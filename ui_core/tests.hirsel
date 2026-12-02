@@ -224,3 +224,95 @@ fn render_root_dispatches_scoped_keymap_actions() -> Result[(), ()] {
     assert(got_action == Some(200u32))
     Ok(())
 }
+
+@test
+fn text_input_word_jump_paste_and_drag_select() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(360.0f32, 80.0f32, 1.0f32)
+    let inp: vnode.View[TestMsg] = vnode.text_input(
+        vnode.key_str("editor"),
+        string.from("alpha beta"),
+        string.from("Type..."),
+        [W(300.0), H(36.0), PadXY(x: 10.0, y: 6.0), FontSize(14.0)],
+        [],
+        None,
+    )
+    root.set_view(mut rr, take inp)
+    root.redraw(mut rr)
+
+    // Click to focus at end, Ctrl+Shift+Left selects "beta", Ctrl+V requests clipboard, handle_paste replaces it!
+    root.handle_pointer_event(mut rr, PointerDown(x: 250.0, y: 18.0, button: 0))
+    root.handle_pointer_event(mut rr, PointerUp(x: 250.0, y: 18.0, button: 0))
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_LEFT, mods: root.MOD_CTRL | root.MOD_SHIFT))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_V, mods: root.MOD_CTRL))
+    let sigs = root.drain_signals(mut rr)
+    let mut saw_paste_req = false
+    for s in sigs {
+        match s {
+            SigClipboardRequest => { saw_paste_req = true },
+            _ => {},
+        }
+    }
+    assert(saw_paste_req)
+    root.handle_paste(mut rr, string.from("gamma"))
+    assert(root.text_input_value(rr, rr.focused_node) == "alpha gamma")
+
+    // Drag selection from x=10 across first word and press Delete.
+    root.handle_pointer_event(mut rr, PointerDown(x: 10.0, y: 18.0, button: 0))
+    root.handle_pointer_event(mut rr, PointerMove(x: 62.0, y: 18.0))
+    root.handle_pointer_event(mut rr, PointerUp(x: 62.0, y: 18.0, button: 0))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_DELETE, mods: 0u32))
+    assert(string.byte_len(root.text_input_value(rr, rr.focused_node)) < 11u64)
+    Ok(())
+}
+
+@test
+fn a11y_tree_syncs_roles_focus_and_clears_dirty() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 160.0f32, 1.0f32)
+    let mut rgba: Bytes = list.new()
+    for _ in 0u64 .. 4 {
+        list.push(mut rgba, 255u8)
+        list.push(mut rgba, 128u8)
+        list.push(mut rgba, 64u8)
+        list.push(mut rgba, 255u8)
+    }
+    let img_id = result.unwrap(image.register_rgba8(mut rr.images, 2u32, 2u32, rgba))
+
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.button(vnode.key_str("btn"), string.from("Save"), [W(80.0), H(30.0)], [], Clicked(1u32)))
+    list.push(mut kids, vnode.text_input(vnode.key_str("inp"), string.from("val"), string.from("Hint"), [W(120.0), H(30.0)], [], None))
+    list.push(mut kids, vnode.image(vnode.key_str("pic"), img_id, [W(24.0), H(24.0)]))
+    root.set_view(mut rr, vnode.col([W(320.0), H(160.0)], take kids))
+
+    assert(root.sync_a11y(mut rr))
+    assert(rr.a11y.update_count == 1u64)
+    // Second sync with zero changes must be a no-op (dirty_a11y cleared).
+    assert(!root.sync_a11y(mut rr))
+
+    let mut saw_btn = false
+    let mut saw_inp = false
+    let mut saw_img = false
+    for n in rr.a11y.nodes {
+        if n.role == RoleButton && n.label == "Save" { saw_btn = true }
+        if n.role == RoleTextInput && n.value == "val" { saw_inp = true }
+        if n.role == RoleImage { saw_img = true }
+    }
+    assert(saw_btn && saw_inp && saw_img)
+    Ok(())
+}
+
+@test
+fn render_root_spring_animation_schedules_and_settles() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
+    let k = vnode.key_str("thumb_x")
+    let v0 = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
+    assert(float.lt(float.abs(v0 - 0.0f32), 0.01f32))
+    let mut frames: u64 = 0
+    while root.tick_animations(mut rr, 0.016f32) && frames < 120 {
+        frames += 1
+    }
+    let v_end = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
+    assert(frames > 5u64 && frames < 120u64)
+    assert(float.lt(float.abs(v_end - 16.0f32), 0.1f32))
+    Ok(())
+}

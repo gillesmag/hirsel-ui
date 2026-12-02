@@ -155,3 +155,59 @@ fn inset_shadow_dashed_border_and_segment_rasterize_cleanly() -> Result[(), ()] 
     assert(raster.fb_owner_at(fb, 60u32, 65u32) == 3u32)
     Ok(())
 }
+
+@test
+fn png_round_trip_into_image_store_and_kind_image_raster() -> Result[(), ()] {
+    // 1. Build a crisp 8x8 orange-teal checker framebuffer and encode as PNG.
+    let mut src = raster.fb_new(8u32, 8u32, ui_core.geom.hex(0xFAB387))
+    for y in 0u64 .. 4 {
+        for x in 0u64 .. 4 {
+            let o = (y * 8 + x) * 4
+            src.pixels[o] = 0x89u8
+            src.pixels[o + 1] = 0xB4u8
+            src.pixels[o + 2] = 0xFAu8
+            src.pixels[o + 3] = 255u8
+        }
+    }
+    let png_bytes = png.encode_rgba(src)
+
+    // 2. Decode the PNG back into RenderRoot.images via ui_core.image.register_png!
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(64.0f32, 64.0f32, 1.0f32)
+    let img_id = result.unwrap(ui_core.image.register_png(mut h.root.images, png_bytes))
+    harness.set_view(mut h, ui_core.vnode.image(
+        ui_core.vnode.key_str("thumb"),
+        img_id,
+        [W(64.0), H(64.0), Radius(8.0)],
+    ))
+    let fb = harness.render(mut h)
+
+    // Top-left quadrant is blue (0x89B4FA), bottom-right quadrant is peach (0xFAB387).
+    let (tl_r, _, tl_b, _) = raster.fb_pixel_at(fb, 16u32, 16u32)
+    let (br_r, _, br_b, _) = raster.fb_pixel_at(fb, 48u32, 48u32)
+    assert(tl_b > 230u8 && tl_r < 160u8)
+    assert(br_r > 230u8 && br_b < 160u8)
+    Ok(())
+}
+
+@test
+fn virtual_clock_drives_render_root_spring_animations() -> Result[(), ()] {
+    let (clk, hand0) = provide.clock(0u64, 0u64)
+    let mut hand = hand0
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(200.0f32, 100.0f32, 1.0f32)
+    let k = ui_core.vnode.key_str("panel_slide")
+    let _ = ui_core.root.animate_spring(mut rr, k, 0.0f32, 100.0f32, 260.0f32, 26.0f32)
+    let mut last_ns = host.mono_ns(clk)
+    let frame_ns: u64 = 16666667u64
+
+    for f in 1u64 .. 61u64 {
+        clock.advance_to(mut hand, f * frame_ns)
+        let now = host.mono_ns(clk)
+        let dt_f: f32 = float.from_int(now - last_ns)
+        last_ns = now
+        let _ = ui_core.root.tick_animations(mut rr, dt_f * 1.0e-9f32)
+    }
+
+    let settled = ui_core.root.animate_spring(mut rr, k, 0.0f32, 100.0f32, 260.0f32, 26.0f32)
+    assert(float.lt(float.abs(settled - 100.0f32), 0.25f32))
+    Ok(())
+}

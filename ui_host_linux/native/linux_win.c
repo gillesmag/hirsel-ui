@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/eventfd.h>
@@ -53,6 +54,9 @@ extern const struct wl_interface wl_keyboard_interface;
 extern const struct wl_interface wl_callback_interface;
 extern const struct wl_interface wl_output_interface;
 extern const struct wl_interface wl_data_device_manager_interface;
+extern const struct wl_interface wl_data_device_interface;
+extern const struct wl_interface wl_data_source_interface;
+extern const struct wl_interface wl_data_offer_interface;
 
 extern struct wl_display *wl_display_connect(const char *name);
 extern void wl_display_disconnect(struct wl_display *display);
@@ -184,6 +188,62 @@ static const struct wl_interface wp_fractional_scale_v1_iface = {
     "wp_fractional_scale_v1", 1, 1, wp_frac_requests, 1, wp_frac_events
 };
 
+// Static wp_cursor_shape_v1 protocol definitions (zero unprefixed globals).
+static const struct wl_interface wp_cursor_shape_device_v1_iface;
+static const struct wl_interface *wp_cursor_mgr_get_ptr_types[] = {
+    &wp_cursor_shape_device_v1_iface, &wl_pointer_interface
+};
+static const struct wl_message wp_cursor_mgr_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "get_pointer", "no", wp_cursor_mgr_get_ptr_types },
+    { "get_tablet_tool_v2", "no", xdg_types_none },
+};
+static const struct wl_interface wp_cursor_shape_manager_v1_iface = {
+    "wp_cursor_shape_manager_v1", 1, 3, wp_cursor_mgr_requests, 0, NULL
+};
+static const struct wl_message wp_cursor_dev_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "set_shape", "uu", xdg_types_none },
+};
+static const struct wl_interface wp_cursor_shape_device_v1_iface = {
+    "wp_cursor_shape_device_v1", 1, 2, wp_cursor_dev_requests, 0, NULL
+};
+
+// Static zwp_text_input_v3 protocol definitions (zero unprefixed globals).
+static const struct wl_interface zwp_text_input_v3_iface;
+static const struct wl_interface *zwp_ti_mgr_get_types[] = {
+    &zwp_text_input_v3_iface, &wl_seat_interface
+};
+static const struct wl_message zwp_ti_mgr_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "get_text_input", "no", zwp_ti_mgr_get_types },
+};
+static const struct wl_interface zwp_text_input_manager_v3_iface = {
+    "zwp_text_input_manager_v3", 1, 2, zwp_ti_mgr_requests, 0, NULL
+};
+static const struct wl_message zwp_ti_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "enable", "", xdg_types_none },
+    { "disable", "", xdg_types_none },
+    { "set_surrounding_text", "sii", xdg_types_none },
+    { "set_text_change_cause", "u", xdg_types_none },
+    { "set_content_type", "uu", xdg_types_none },
+    { "set_cursor_rectangle", "iiii", xdg_types_none },
+    { "commit", "", xdg_types_none },
+};
+static const struct wl_interface *zwp_ti_enter_types[] = { &wl_surface_interface };
+static const struct wl_message zwp_ti_events[] = {
+    { "enter", "o", zwp_ti_enter_types },
+    { "leave", "o", zwp_ti_enter_types },
+    { "preedit_string", "?sii", xdg_types_none },
+    { "commit_string", "?s", xdg_types_none },
+    { "delete_surrounding_text", "uu", xdg_types_none },
+    { "done", "u", xdg_types_none },
+};
+static const struct wl_interface zwp_text_input_v3_iface = {
+    "zwp_text_input_v3", 1, 8, zwp_ti_requests, 6, zwp_ti_events
+};
+
 // ============================================================================
 // Event ring & Linux window state
 // ============================================================================
@@ -201,11 +261,15 @@ enum {
     EV_FRAME_TICK    = 10,
     EV_CLOSE_REQ     = 11,
     EV_FOCUS         = 12,
+    EV_IME_PREEDIT   = 13,
+    EV_IME_COMMIT    = 14,
 };
 
 #define RING_CAP 256u
 #define EV_WORDS 8u
 #define MAX_SUBLAYERS 32u
+#define CLIP_MAX 65536u
+#define IME_BUF_MAX 4096u
 
 typedef struct {
     uint32_t layer_id;
@@ -224,6 +288,14 @@ typedef struct {
     struct wl_proxy *xdg_wm_base;
     struct wl_proxy *frac_mgr;
     struct wl_proxy *frac_scale;
+    struct wl_proxy *cursor_mgr;
+    struct wl_proxy *cursor_dev;
+    struct wl_proxy *data_mgr;
+    struct wl_proxy *data_dev;
+    struct wl_proxy *data_src;
+    struct wl_proxy *data_offer;
+    struct wl_proxy *ti_mgr;
+    struct wl_proxy *text_input;
     struct wl_proxy *surface;
     struct wl_proxy *xdg_surface;
     struct wl_proxy *xdg_toplevel;
@@ -238,11 +310,31 @@ typedef struct {
     int wake_fd;
     uint32_t width;
     uint32_t height;
+    uint32_t pending_w;
+    uint32_t pending_h;
     uint32_t scale_x120;
     float pointer_x;
     float pointer_y;
     uint32_t mods;
+    uint32_t last_serial;
+    uint32_t ptr_enter_serial;
     int configured;
+
+    char clip_buf[CLIP_MAX];
+    uint32_t clip_len;
+    int clip_self_owned;
+    int offer_has_utf8;
+
+    char ime_pending_preedit[IME_BUF_MAX];
+    uint32_t ime_pending_preedit_len;
+    int32_t ime_preedit_c0;
+    int32_t ime_preedit_c1;
+    int ime_has_preedit;
+    char ime_pending_commit[IME_BUF_MAX];
+    uint32_t ime_pending_commit_len;
+    int ime_has_commit;
+    char ime_ready_buf[IME_BUF_MAX];
+    uint32_t ime_ready_len;
 
     uint32_t ring[RING_CAP * EV_WORDS];
     uint32_t ring_head;
@@ -288,6 +380,16 @@ static void on_xdg_surface_configure(void *data, struct wl_proxy *xs, uint32_t s
     LinuxWinState *st = (LinuxWinState *)data;
     wl_proxy_marshal_flags(xs, 4u, NULL, wl_proxy_get_version(xs), 0u, serial);
     st->configured = 1;
+    // Emit one coalesced resize event per xdg_surface.configure commit.
+    if (st->pending_w > 0u && st->pending_h > 0u &&
+        (st->pending_w != st->width || st->pending_h != st->height))
+    {
+        st->width = st->pending_w;
+        st->height = st->pending_h;
+        push_event(st, EV_RESIZE, st->width, st->height, 0, 0);
+    }
+    st->pending_w = 0u;
+    st->pending_h = 0u;
 }
 static void (*xdg_surface_listener[])(void) = { (void (*)(void))on_xdg_surface_configure };
 
@@ -295,10 +397,9 @@ static void on_toplevel_configure(void *data, struct wl_proxy *tl, int32_t w, in
     (void)tl;
     (void)states;
     LinuxWinState *st = (LinuxWinState *)data;
-    if (w > 0 && h > 0 && ((uint32_t)w != st->width || (uint32_t)h != st->height)) {
-        st->width = (uint32_t)w;
-        st->height = (uint32_t)h;
-        push_event(st, EV_RESIZE, st->width, st->height, 0, 0);
+    if (w > 0 && h > 0) {
+        st->pending_w = (uint32_t)w;
+        st->pending_h = (uint32_t)h;
     }
 }
 static void on_toplevel_close(void *data, struct wl_proxy *tl) {
@@ -330,8 +431,10 @@ static void on_frac_scale(void *data, struct wl_proxy *fs, uint32_t scale) {
 static void (*frac_scale_listener[])(void) = { (void (*)(void))on_frac_scale };
 
 static void on_ptr_enter(void *data, struct wl_proxy *p, uint32_t serial, struct wl_proxy *s, int32_t sx, int32_t sy) {
-    (void)p; (void)serial; (void)s;
+    (void)p; (void)s;
     LinuxWinState *st = (LinuxWinState *)data;
+    st->last_serial = serial;
+    st->ptr_enter_serial = serial;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
@@ -349,8 +452,9 @@ static void on_ptr_motion(void *data, struct wl_proxy *p, uint32_t t, int32_t sx
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
 }
 static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p; (void)serial; (void)t;
+    (void)p; (void)t;
     LinuxWinState *st = (LinuxWinState *)data;
+    st->last_serial = serial;
     uint32_t mapped = (btn == 0x110u) ? 0u : (btn == 0x111u ? 1u : 2u);
     push_event(st, state ? EV_POINTER_DOWN : EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, 0);
 }
@@ -406,8 +510,9 @@ static void on_kbd_leave(void *data, struct wl_proxy *k, uint32_t s, struct wl_p
     push_event((LinuxWinState *)data, EV_FOCUS, 0, 0, 0, 0);
 }
 static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
-    (void)k; (void)s; (void)t;
+    (void)k; (void)t;
     LinuxWinState *st = (LinuxWinState *)data;
+    st->last_serial = s;
     uint32_t cp = 0;
     uint32_t xkb_key = key + 8u;
     if (st->xkb_state) {
@@ -447,11 +552,159 @@ static void (*keyboard_listener[])(void) = {
     (void (*)(void))on_kbd_repeat,
 };
 
+// --- Wayland Clipboard (wl_data_device / wl_data_source / wl_data_offer) ---
+
+static void on_data_offer_offer(void *data, struct wl_proxy *offer, const char *mime) {
+    (void)offer;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (mime && (strcmp(mime, "text/plain;charset=utf-8") == 0 || strcmp(mime, "UTF8_STRING") == 0 || strcmp(mime, "text/plain") == 0)) {
+        st->offer_has_utf8 = 1;
+    }
+}
+static void on_data_offer_src_actions(void *data, struct wl_proxy *offer, uint32_t actions) { (void)data; (void)offer; (void)actions; }
+static void on_data_offer_action(void *data, struct wl_proxy *offer, uint32_t action) { (void)data; (void)offer; (void)action; }
+static void (*data_offer_listener[])(void) = {
+    (void (*)(void))on_data_offer_offer,
+    (void (*)(void))on_data_offer_src_actions,
+    (void (*)(void))on_data_offer_action,
+};
+
+static void on_data_dev_offer(void *data, struct wl_proxy *dev, struct wl_proxy *offer) {
+    (void)dev;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (offer) {
+        st->offer_has_utf8 = 0;
+        wl_proxy_add_listener(offer, data_offer_listener, st);
+    }
+}
+static void on_data_dev_enter(void *data, struct wl_proxy *d, uint32_t s, struct wl_proxy *sf, int32_t x, int32_t y, struct wl_proxy *o) {
+    (void)data; (void)d; (void)s; (void)sf; (void)x; (void)y; (void)o;
+}
+static void on_data_dev_leave(void *data, struct wl_proxy *d) { (void)data; (void)d; }
+static void on_data_dev_motion(void *data, struct wl_proxy *d, uint32_t t, int32_t x, int32_t y) { (void)data; (void)d; (void)t; (void)x; (void)y; }
+static void on_data_dev_drop(void *data, struct wl_proxy *d) { (void)data; (void)d; }
+static void on_data_dev_selection(void *data, struct wl_proxy *dev, struct wl_proxy *offer) {
+    (void)dev;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (st->data_offer && st->data_offer != offer) {
+        wl_proxy_destroy(st->data_offer);
+    }
+    st->data_offer = offer;
+    if (offer) {
+        st->clip_self_owned = 0;
+    }
+}
+static void (*data_device_listener[])(void) = {
+    (void (*)(void))on_data_dev_offer,
+    (void (*)(void))on_data_dev_enter,
+    (void (*)(void))on_data_dev_leave,
+    (void (*)(void))on_data_dev_motion,
+    (void (*)(void))on_data_dev_drop,
+    (void (*)(void))on_data_dev_selection,
+};
+
+static void on_data_src_target(void *data, struct wl_proxy *src, const char *mime) { (void)data; (void)src; (void)mime; }
+static void on_data_src_send(void *data, struct wl_proxy *src, const char *mime, int fd) {
+    (void)src; (void)mime;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (fd >= 0) {
+        if (st->clip_len > 0u) {
+            ssize_t _w = write(fd, st->clip_buf, st->clip_len);
+            (void)_w;
+        }
+        close(fd);
+    }
+}
+static void on_data_src_cancelled(void *data, struct wl_proxy *src) {
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (st->data_src == src) {
+        wl_proxy_destroy(src);
+        st->data_src = NULL;
+        st->clip_self_owned = 0;
+    }
+}
+static void on_data_src_dnd_drop(void *data, struct wl_proxy *s) { (void)data; (void)s; }
+static void on_data_src_dnd_fin(void *data, struct wl_proxy *s) { (void)data; (void)s; }
+static void on_data_src_action(void *data, struct wl_proxy *s, uint32_t a) { (void)data; (void)s; (void)a; }
+static void (*data_source_listener[])(void) = {
+    (void (*)(void))on_data_src_target,
+    (void (*)(void))on_data_src_send,
+    (void (*)(void))on_data_src_cancelled,
+    (void (*)(void))on_data_src_dnd_drop,
+    (void (*)(void))on_data_src_dnd_fin,
+    (void (*)(void))on_data_src_action,
+};
+
+// --- Wayland IME (zwp_text_input_v3) ---
+
+static void on_ti_enter(void *data, struct wl_proxy *ti, struct wl_proxy *surf) { (void)data; (void)ti; (void)surf; }
+static void on_ti_leave(void *data, struct wl_proxy *ti, struct wl_proxy *surf) { (void)data; (void)ti; (void)surf; }
+static void on_ti_preedit(void *data, struct wl_proxy *ti, const char *text, int32_t c0, int32_t c1) {
+    (void)ti;
+    LinuxWinState *st = (LinuxWinState *)data;
+    st->ime_has_preedit = 1;
+    st->ime_preedit_c0 = c0 < 0 ? 0 : c0;
+    st->ime_preedit_c1 = c1 < 0 ? 0 : c1;
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= IME_BUF_MAX) n = IME_BUF_MAX - 1u;
+        memcpy(st->ime_pending_preedit, text, n);
+        st->ime_pending_preedit_len = (uint32_t)n;
+    } else {
+        st->ime_pending_preedit_len = 0u;
+    }
+}
+static void on_ti_commit(void *data, struct wl_proxy *ti, const char *text) {
+    (void)ti;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (text && *text) {
+        st->ime_has_commit = 1;
+        size_t n = strlen(text);
+        if (n >= IME_BUF_MAX) n = IME_BUF_MAX - 1u;
+        memcpy(st->ime_pending_commit, text, n);
+        st->ime_pending_commit_len = (uint32_t)n;
+    }
+}
+static void on_ti_delete_surrounding(void *data, struct wl_proxy *ti, uint32_t before, uint32_t after) {
+    (void)data; (void)ti; (void)before; (void)after;
+}
+static void on_ti_done(void *data, struct wl_proxy *ti, uint32_t serial) {
+    (void)ti; (void)serial;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (st->ime_has_commit) {
+        memcpy(st->ime_ready_buf, st->ime_pending_commit, st->ime_pending_commit_len);
+        st->ime_ready_len = st->ime_pending_commit_len;
+        push_event(st, EV_IME_COMMIT, st->ime_ready_len, 0u, 0u, 0u);
+        st->ime_has_commit = 0;
+        st->ime_pending_commit_len = 0u;
+    } else if (st->ime_has_preedit) {
+        memcpy(st->ime_ready_buf, st->ime_pending_preedit, st->ime_pending_preedit_len);
+        st->ime_ready_len = st->ime_pending_preedit_len;
+        push_event(st, EV_IME_PREEDIT, st->ime_ready_len, (uint32_t)st->ime_preedit_c0, (uint32_t)st->ime_preedit_c1, 0u);
+        st->ime_has_preedit = 0;
+        st->ime_pending_preedit_len = 0u;
+    }
+}
+static void (*text_input_listener[])(void) = {
+    (void (*)(void))on_ti_enter,
+    (void (*)(void))on_ti_leave,
+    (void (*)(void))on_ti_preedit,
+    (void (*)(void))on_ti_commit,
+    (void (*)(void))on_ti_delete_surrounding,
+    (void (*)(void))on_ti_done,
+};
+
 static void on_seat_caps(void *data, struct wl_proxy *seat, uint32_t caps) {
     LinuxWinState *st = (LinuxWinState *)data;
     if ((caps & 1u) && !st->pointer) {
         st->pointer = wl_proxy_marshal_flags(seat, 0u, &wl_pointer_interface, wl_proxy_get_version(seat), 0u, NULL);
-        if (st->pointer) wl_proxy_add_listener(st->pointer, pointer_listener, st);
+        if (st->pointer) {
+            wl_proxy_add_listener(st->pointer, pointer_listener, st);
+            if (st->cursor_mgr && !st->cursor_dev) {
+                st->cursor_dev = wl_proxy_marshal_flags(
+                    st->cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, st->pointer);
+            }
+        }
     }
     if ((caps & 2u) && !st->keyboard) {
         st->keyboard = wl_proxy_marshal_flags(seat, 1u, &wl_keyboard_interface, wl_proxy_get_version(seat), 0u, NULL);
@@ -483,6 +736,13 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
         if (st->xdg_wm_base) wl_proxy_add_listener(st->xdg_wm_base, wm_base_listener, st);
     } else if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 && !st->frac_mgr) {
         st->frac_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_fractional_scale_manager_v1_iface, 1u, 0u, name, "wp_fractional_scale_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "wp_cursor_shape_manager_v1") == 0 && !st->cursor_mgr) {
+        st->cursor_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_cursor_shape_manager_v1_iface, 1u, 0u, name, "wp_cursor_shape_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "wl_data_device_manager") == 0 && !st->data_mgr) {
+        uint32_t v = ver < 3u ? ver : 3u;
+        st->data_mgr = wl_proxy_marshal_flags(reg, 0u, &wl_data_device_manager_interface, v, 0u, name, "wl_data_device_manager", v, NULL);
+    } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !st->ti_mgr) {
+        st->ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
     }
 }
 static void on_registry_remove(void *data, struct wl_proxy *reg, uint32_t name) {
@@ -578,6 +838,22 @@ void *hlinw_open(
             st->frac_mgr, 1u, &wp_fractional_scale_v1_iface, 1u, 0u, NULL, st->surface);
         if (st->frac_scale) wl_proxy_add_listener(st->frac_scale, frac_scale_listener, st);
     }
+    if (st->cursor_mgr && st->pointer && !st->cursor_dev) {
+        st->cursor_dev = wl_proxy_marshal_flags(
+            st->cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, st->pointer);
+    }
+    if (st->data_mgr && st->seat) {
+        // wl_data_device_manager.get_data_device (opcode 1)
+        st->data_dev = wl_proxy_marshal_flags(
+            st->data_mgr, 1u, &wl_data_device_interface, wl_proxy_get_version(st->data_mgr), 0u, NULL, st->seat);
+        if (st->data_dev) wl_proxy_add_listener(st->data_dev, data_device_listener, st);
+    }
+    if (st->ti_mgr && st->seat) {
+        // zwp_text_input_manager_v3.get_text_input (opcode 1)
+        st->text_input = wl_proxy_marshal_flags(
+            st->ti_mgr, 1u, &zwp_text_input_v3_iface, 1u, 0u, NULL, st->seat);
+        if (st->text_input) wl_proxy_add_listener(st->text_input, text_input_listener, st);
+    }
 
     hlinw_set_title(st, title_ptr, title_len);
     arm_frame_callback(st);
@@ -603,6 +879,14 @@ void hlinw_close(void *win) {
     }
     if (st->frame_cb) wl_proxy_destroy(st->frame_cb);
     if (st->frac_scale) wl_proxy_destroy(st->frac_scale);
+    if (st->text_input) wl_proxy_destroy(st->text_input);
+    if (st->ti_mgr) wl_proxy_destroy(st->ti_mgr);
+    if (st->data_offer) wl_proxy_destroy(st->data_offer);
+    if (st->data_src) wl_proxy_destroy(st->data_src);
+    if (st->data_dev) wl_proxy_destroy(st->data_dev);
+    if (st->data_mgr) wl_proxy_destroy(st->data_mgr);
+    if (st->cursor_dev) wl_proxy_destroy(st->cursor_dev);
+    if (st->cursor_mgr) wl_proxy_destroy(st->cursor_mgr);
     if (st->xdg_toplevel) wl_proxy_destroy(st->xdg_toplevel);
     if (st->xdg_surface) wl_proxy_destroy(st->xdg_surface);
     if (st->surface) wl_proxy_destroy(st->surface);
@@ -684,12 +968,105 @@ void hlinw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
 }
 
 void hlinw_set_cursor(void *win, uint32_t cursor_kind) {
-    (void)win;
-    (void)cursor_kind;
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->cursor_dev) return;
+    // Map Hirsel cursor kinds to wp_cursor_shape_device_v1::shape enum:
+    // 0 -> default (1), 1 -> pointer (9), 2 -> text (10), 3 -> col-resize (15), 4 -> row-resize (16), 5 -> grab (11)
+    uint32_t shape = 1u;
+    if (cursor_kind == 1u) shape = 9u;
+    else if (cursor_kind == 2u) shape = 10u;
+    else if (cursor_kind == 3u) shape = 15u;
+    else if (cursor_kind == 4u) shape = 16u;
+    else if (cursor_kind == 5u) shape = 11u;
+    // wp_cursor_shape_device_v1.set_shape (opcode 1)
+    wl_proxy_marshal_flags(st->cursor_dev, 1u, NULL, 1u, 0u, st->ptr_enter_serial, shape);
+    wl_display_flush(st->display);
+}
+
+void hlinw_set_ime_active(void *win, uint32_t active) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->text_input) return;
+    // zwp_text_input_v3.enable (1) / disable (2), then commit (7)
+    wl_proxy_marshal_flags(st->text_input, active ? 1u : 2u, NULL, 1u, 0u);
+    wl_proxy_marshal_flags(st->text_input, 7u, NULL, 1u, 0u);
+    wl_display_flush(st->display);
 }
 
 void hlinw_set_ime_rect(void *win, int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)win; (void)x; (void)y; (void)w; (void)h;
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->text_input) return;
+    // zwp_text_input_v3.set_cursor_rectangle (opcode 6), then commit (7)
+    wl_proxy_marshal_flags(st->text_input, 6u, NULL, 1u, 0u, x, y, w > 0 ? w : 1, h > 0 ? h : 1);
+    wl_proxy_marshal_flags(st->text_input, 7u, NULL, 1u, 0u);
+    wl_display_flush(st->display);
+}
+
+uint32_t hlinw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !out_ptr || out_len == 0u || st->ime_ready_len == 0u) return 0u;
+    uint32_t n = st->ime_ready_len;
+    if ((uint64_t)n > out_len) n = (uint32_t)out_len;
+    memcpy(out_ptr, st->ime_ready_buf, n);
+    st->ime_ready_len = 0u;
+    return n;
+}
+
+int32_t hlinw_clipboard_set(void *win, const uint8_t *utf8_ptr, uint64_t utf8_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st) return -1;
+    uint32_t n = utf8_len < CLIP_MAX ? (uint32_t)utf8_len : CLIP_MAX;
+    if (n > 0u && utf8_ptr) {
+        memcpy(st->clip_buf, utf8_ptr, n);
+    }
+    st->clip_len = n;
+    st->clip_self_owned = 1;
+
+    if (!st->data_mgr || !st->data_dev) return 0;
+    if (st->data_src) {
+        wl_proxy_destroy(st->data_src);
+        st->data_src = NULL;
+    }
+    // wl_data_device_manager.create_data_source (opcode 0)
+    st->data_src = wl_proxy_marshal_flags(
+        st->data_mgr, 0u, &wl_data_source_interface, wl_proxy_get_version(st->data_mgr), 0u, NULL);
+    if (!st->data_src) return -2;
+    wl_proxy_add_listener(st->data_src, data_source_listener, st);
+    // wl_data_source.offer (opcode 0)
+    wl_proxy_marshal_flags(st->data_src, 0u, NULL, wl_proxy_get_version(st->data_src), 0u, "text/plain;charset=utf-8");
+    wl_proxy_marshal_flags(st->data_src, 0u, NULL, wl_proxy_get_version(st->data_src), 0u, "UTF8_STRING");
+    // wl_data_device.set_selection (opcode 1)
+    wl_proxy_marshal_flags(st->data_dev, 1u, NULL, wl_proxy_get_version(st->data_dev), 0u, st->data_src, st->last_serial);
+    wl_display_flush(st->display);
+    return 0;
+}
+
+uint32_t hlinw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !out_ptr || out_len == 0u) return 0u;
+    if (st->clip_self_owned || !st->data_offer) {
+        uint32_t n = st->clip_len;
+        if ((uint64_t)n > out_len) n = (uint32_t)out_len;
+        if (n > 0u) memcpy(out_ptr, st->clip_buf, n);
+        return n;
+    }
+    int fds[2] = { -1, -1 };
+    if (pipe2(fds, O_CLOEXEC) != 0) return 0u;
+    // wl_data_offer.receive (opcode 1)
+    wl_proxy_marshal_flags(st->data_offer, 1u, NULL, wl_proxy_get_version(st->data_offer), 0u, "text/plain;charset=utf-8", fds[1]);
+    close(fds[1]);
+    wl_display_flush(st->display);
+
+    uint32_t total = 0u;
+    struct pollfd pfd;
+    pfd.fd = fds[0];
+    pfd.events = POLLIN;
+    while ((uint64_t)total < out_len && poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLIN)) {
+        ssize_t got = read(fds[0], out_ptr + total, (size_t)(out_len - total));
+        if (got <= 0) break;
+        total += (uint32_t)got;
+    }
+    close(fds[0]);
+    return total;
 }
 
 uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t layers_len) {

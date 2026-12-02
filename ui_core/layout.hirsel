@@ -44,6 +44,7 @@ fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
 pub fn measure_node[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
     id: u32,
     avail_w: f32,
     avail_h: f32,
@@ -64,12 +65,12 @@ pub fn measure_node[Msg](
             return hit
         }
         // Masonry safety rail: recompute and assert cache purity!
-        let recomputed = measure_node_uncached(mut t, mut fonts, id, avail_w, avail_h, verify_purity)
+        let recomputed = measure_node_uncached(mut t, mut fonts, images, id, avail_w, avail_h, verify_purity)
         assert(float.lt(float.abs(hit.w - recomputed.w), 0.01f32))
         assert(float.lt(float.abs(hit.h - recomputed.h), 0.01f32))
         return hit
     }
-    let res = measure_node_uncached(mut t, mut fonts, id, avail_w, avail_h, verify_purity)
+    let res = measure_node_uncached(mut t, mut fonts, images, id, avail_w, avail_h, verify_purity)
     let mut mc = t.measure_caches[idx]
     cache_store(mut mc, aw_bits, ah_bits, res)
     t.measure_caches[idx] = mc
@@ -79,6 +80,7 @@ pub fn measure_node[Msg](
 fn measure_node_uncached[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
     id: u32,
     avail_w: f32,
     avail_h: f32,
@@ -130,6 +132,21 @@ fn measure_node_uncached[Msg](
         )
     }
 
+    if kind == KindImage {
+        let (iw, ih) = match image.lookup(images, t.image_ids[idx]) {
+            Some(rec) => {
+                let wf: f32 = float.from_int(rec.width)
+                let hf: f32 = float.from_int(rec.height)
+                (wf, hf)
+            },
+            None => (0.0f32, 0.0f32),
+        }
+        return geom.size(
+            resolve_axis(st.width, avail_w, iw + pad_h, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, ih + pad_v, st.min_h, st.max_h),
+        )
+    }
+
     let is_row = st.dir == RowDir
     let mut main_sum: f32 = 0.0
     let mut cross_max: f32 = 0.0
@@ -140,7 +157,7 @@ fn measure_node_uncached[Msg](
         let cidx: u64 = int.widen(ch)
         let next = t.links[cidx].next_sibling
         if !t.flags[cidx].stashed && t.links[cidx].kind != KindOverlay {
-            let csz = measure_node(mut t, mut fonts, ch, inner_avail_w, inner_avail_h, verify_purity)
+            let csz = measure_node(mut t, mut fonts, images, ch, inner_avail_w, inner_avail_h, verify_purity)
             if is_row {
                 main_sum += csz.w
                 cross_max = std.float.max_f32(cross_max, csz.h)
@@ -174,6 +191,7 @@ fn measure_node_uncached[Msg](
 pub fn layout_node[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
     id: u32,
     box_rect: geom.Rect,
     scale: f32,
@@ -268,7 +286,7 @@ pub fn layout_node[Msg](
             let cidx: u64 = int.widen(cid)
             let cst = t.styles[cidx]
             let gw = if is_row { grow_weight(cst.width) } else { grow_weight(cst.height) }
-            let measured = measure_node(mut t, mut fonts, cid, inner_w, inner_h, verify_purity)
+            let measured = measure_node(mut t, mut fonts, images, cid, inner_w, inner_h, verify_purity)
             let bm = if float.gt(gw, 0.0f32) {
                 if is_row { cst.min_w } else { cst.min_h }
             } else if is_row {
@@ -360,7 +378,7 @@ pub fn layout_node[Msg](
             } else {
                 geom.rect(st.pad.left + cross_off, st.pad.top + cursor, cc, cm)
             }
-            laid_out += layout_node(mut t, mut fonts, cid, child_r, scale, verify_purity)
+            laid_out += layout_node(mut t, mut fonts, images, cid, child_r, scale, verify_purity)
             cursor += cm + st.gap + step_extra
         }
     }
@@ -368,7 +386,7 @@ pub fn layout_node[Msg](
     // Layout floating overlays anchored to parent box.
     for oid in overlays {
         let oidx: u64 = int.widen(oid)
-        let osz = measure_node(mut t, mut fonts, oid, snapped.w, snapped.h, verify_purity)
+        let osz = measure_node(mut t, mut fonts, images, oid, snapped.w, snapped.h, verify_purity)
         let (ox, oy) = match t.overlays[oidx] {
             Some(spec) => {
                 let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
@@ -377,7 +395,7 @@ pub fn layout_node[Msg](
             },
             None => (0.0f32, 0.0f32),
         }
-        laid_out += layout_node(mut t, mut fonts, oid, geom.rect(ox, oy, osz.w, osz.h), scale, verify_purity)
+        laid_out += layout_node(mut t, mut fonts, images, oid, geom.rect(ox, oy, osz.w, osz.h), scale, verify_purity)
     }
 
     laid_out

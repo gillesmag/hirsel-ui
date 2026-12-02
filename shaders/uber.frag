@@ -8,6 +8,7 @@ const uint KIND_GLYPH        = 2u;
 const uint KIND_INSET_SHADOW = 3u;
 const uint KIND_GRADIENT     = 4u;
 const uint KIND_SEGMENT      = 5u;
+const uint KIND_IMAGE        = 7u;
 const uint KIND_DASHED       = 10u;
 
 layout(push_constant) uniform Globals {
@@ -34,6 +35,10 @@ layout(std430, set = 0, binding = 0) readonly buffer Instances {
 
 layout(std430, set = 0, binding = 1) readonly buffer Outlines {
     uvec4 outlines[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Images {
+    uint image_pixels[];
 };
 
 layout(location = 0) in vec2 v_local_pos;
@@ -113,6 +118,30 @@ float eval_windfoil_coverage(uint band_base, uint band_count, float y_min, float
     return clamp(total * 0.25, 0.0, 1.0);
 }
 
+vec4 unpack_rgba8(uint word) {
+    return vec4(
+        float(word & 0xFFu),
+        float((word >> 8u) & 0xFFu),
+        float((word >> 16u) & 0xFFu),
+        float((word >> 24u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+vec4 sample_image_bilinear(uint base, uint w, uint h, vec2 uv) {
+    if (w == 0u || h == 0u) return vec4(0.0);
+    vec2 f = clamp(uv * vec2(float(w), float(h)) - 0.5, vec2(0.0), max(vec2(0.0), vec2(float(w) - 1.0, float(h) - 1.0)));
+    uint x0 = min(uint(floor(f.x)), w - 1u);
+    uint y0 = min(uint(floor(f.y)), h - 1u);
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    vec2 t = fract(f);
+    vec4 c00 = unpack_rgba8(image_pixels[base + y0 * w + x0]);
+    vec4 c10 = unpack_rgba8(image_pixels[base + y0 * w + x1]);
+    vec4 c01 = unpack_rgba8(image_pixels[base + y1 * w + x0]);
+    vec4 c11 = unpack_rgba8(image_pixels[base + y1 * w + x1]);
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
 void main() {
     Instance inst = insts[v_inst_id];
     vec2 p = v_local_pos;
@@ -185,6 +214,16 @@ void main() {
         float d = length(pa - ba * h) - border_w;
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         out_color = inst.fill * cov;
+        return;
+    } else if (kind == KIND_IMAGE) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));
+        vec2 uv = mix(inst.uv.xy, inst.uv.zw, t);
+        uint img_w = inst.aux.y & 0xFFFFu;
+        uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
+        vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
+        out_color = tex * inst.fill * cov;
         return;
     } else if (kind == KIND_GLYPH) {
         vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));

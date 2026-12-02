@@ -21,6 +21,8 @@ pub const EV_SCALE: u32 = 9u32
 pub const EV_FRAME_TICK: u32 = 10u32
 pub const EV_CLOSE_REQ: u32 = 11u32
 pub const EV_FOCUS: u32 = 12u32
+pub const EV_IME_PREEDIT: u32 = 13u32
+pub const EV_IME_COMMIT: u32 = 14u32
 
 pub const EVENT_WORDS: u64 = 8u64
 pub const RING_CAP_EVENTS: u64 = 128u64
@@ -43,7 +45,9 @@ pub opaque resource type LinuxWindow {
     scale_factor: f32,
     ring_buf: List[u32],
     sublayer_buf: List[u32],
+    io_buf: Bytes,
     uploaded_outline_gen: u64,
+    uploaded_image_words: u64,
     should_close: bool,
 }
     drop(w) {
@@ -99,6 +103,8 @@ pub fn open_window(
     let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
     list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
     let sublayer_buf: List[u32] = list.new()
+    let mut io_buf: Bytes = list.with_capacity(4096)
+    list.fill(mut io_buf, 4096, 0u8)
 
     match LinuxWindow(
         win_cap: win_cap,
@@ -113,11 +119,13 @@ pub fn open_window(
         scale_factor: scale,
         ring_buf: take ring_buf,
         sublayer_buf: take sublayer_buf,
+        io_buf: take io_buf,
         uploaded_outline_gen: 0,
+        uploaded_image_words: 0,
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -136,6 +144,59 @@ pub fn wake(gpu_cap: Foreign[LinuxGpu], fd: u64) {
 
 pub fn set_title(w: LinuxWindow, title: String) waits {
     win_native.set_title(w.win_cap, w.win, string.as_bytes(title))
+}
+
+pub fn set_cursor(w: LinuxWindow, cursor_kind: u32) waits {
+    win_native.set_cursor(w.win_cap, w.win, cursor_kind)
+}
+
+pub fn set_ime_active(w: LinuxWindow, active: bool) waits {
+    win_native.set_ime_active(w.win_cap, w.win, if active { 1u32 } else { 0u32 })
+}
+
+pub fn clipboard_set(w: LinuxWindow, text: String) waits {
+    let _ = win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text))
+}
+
+fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
+    let n: u64 = int.widen(n_u32)
+    let lim = if n < list.len(buf) { n } else { list.len(buf) }
+    let mut sub: Bytes = list.with_capacity(lim)
+    for i in 0u64 .. lim {
+        list.push(mut sub, buf[i])
+    }
+    match string.from_utf8(take sub) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn clipboard_get(mut w: LinuxWindow) -> String waits {
+    let n = win_native.clipboard_get(w.win_cap, w.win, mut w.io_buf)
+    bytes_prefix_to_string(w.io_buf, n)
+}
+
+// Applies platform signals (clipboard, IME, cursor, title) emitted by `RenderRoot`.
+pub fn handle_host_signal[Msg](
+    mut w: LinuxWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    sig: ui_core.root.RenderRootSignal[Msg],
+) waits {
+    match sig {
+        SigSetTitle(t) => { set_title(w, t) },
+        SigSetCursor(k) => { set_cursor(w, k) },
+        SigStartIme => { set_ime_active(w, true) },
+        SigEndIme => { set_ime_active(w, false) },
+        SigImeMoved(r) => { set_ime_rect(w, r) },
+        SigClipboardStore(text) => { clipboard_set(w, text) },
+        SigClipboardRequest => {
+            let clip = clipboard_get(mut w)
+            if string.byte_len(clip) > 0 {
+                ui_core.root.handle_paste(mut rr, clip)
+            }
+        },
+        _ => {},
+    }
 }
 
 pub fn set_ime_rect(w: LinuxWindow, r: ui_core.geom.Rect) waits {
@@ -221,6 +282,19 @@ pub fn pump_into_root[Msg: plain](
             }
         } else if kind == EV_FRAME_TICK {
             needs_redraw = true
+        } else if kind == EV_IME_PREEDIT {
+            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+            let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
+            ui_core.root.handle_ime_event(
+                mut rr,
+                ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
+            )
+            needs_redraw = true
+        } else if kind == EV_IME_COMMIT {
+            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+            let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
+            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+            needs_redraw = true
         } else if kind == EV_CLOSE_REQ {
             w.should_close = true
         }
@@ -244,6 +318,15 @@ pub fn present_root[Msg](
             return Error(FrameSubmitFailed(rc))
         }
         w.uploaded_outline_gen = gen
+    }
+
+    let img_words = list.len(rr.images.pixels)
+    if img_words != w.uploaded_image_words {
+        let rc = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels)
+        if rc != 0i32 {
+            return Error(FrameSubmitFailed(rc))
+        }
+        w.uploaded_image_words = img_words
     }
 
     // Pack VisualLayerPlan into scalar u32 words (8 words per layer) for wl_subsurface sync.

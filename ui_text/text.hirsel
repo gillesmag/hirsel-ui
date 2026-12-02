@@ -13,6 +13,7 @@ pub type FontFace {
 pub type FontRegistry {
     faces: List[FontFace],
     outlines: outline.OutlineStore,
+    fallbacks: List[u32],
 }
 
 pub fn registry_new() -> FontRegistry {
@@ -26,7 +27,15 @@ pub fn registry_new() -> FontRegistry {
         line_gap_em: 0.2f32,
         default_advance_em: 0.6f32,
     ))
-    FontRegistry(faces: take faces, outlines: outline.store_new())
+    let fallbacks: List[u32] = list.new()
+    FontRegistry(faces: take faces, outlines: outline.store_new(), fallbacks: take fallbacks)
+}
+
+pub fn register_fallback(mut reg: FontRegistry, font_id: u32) {
+    let idx: u64 = int.widen(font_id)
+    if idx < list.len(reg.faces) {
+        list.push(mut reg.fallbacks, font_id)
+    }
 }
 
 pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.TtfError] {
@@ -185,6 +194,22 @@ fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
     }
 }
 
+fn resolve_font_and_gid(reg: FontRegistry, primary_font_id: u32, cp: u32) -> (u32, u32) noalloc {
+    let primary_gid = cmap_glyph_id(reg, primary_font_id, cp)
+    if primary_gid != 0u32 || cp <= 32u32 {
+        return (primary_font_id, primary_gid)
+    }
+    for fb_id in reg.fallbacks {
+        if fb_id != primary_font_id {
+            let fgid = cmap_glyph_id(reg, fb_id, cp)
+            if fgid != 0u32 {
+                return (fb_id, fgid)
+            }
+        }
+    }
+    (primary_font_id, 0u32)
+}
+
 fn pair_kern_em(reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 noalloc {
     let idx: u64 = int.widen(font_id)
     if idx >= list.len(reg.faces) {
@@ -240,48 +265,53 @@ pub fn layout_text(
     let lh = line_height_px(reg, font_id, size_px)
     let asc = ascent_px(reg, font_id, size_px)
 
-    // Stage 1: decode UTF-8 scalars to initial glyph IDs + byte offsets.
+    // Stage 1: decode UTF-8 scalars to initial (font_id, glyph_id) + byte offsets (with fallback chain).
     let mut raw_cps: List[u32] = list.new()
+    let mut raw_fids: List[u32] = list.new()
     let mut raw_gids: List[u32] = list.new()
     let mut raw_bytes: List[u64] = list.new()
     let mut at: u64 = 0
     while let Some((ch, next_at)) = string.next_scalar(content, at) {
         let cp: u32 = char.to_u32(ch)
         list.push(mut raw_cps, cp)
-        let gid = if cp == 10u32 { 0u32 } else { cmap_glyph_id(reg, font_id, cp) }
+        let (use_fid, gid) = if cp == 10u32 { (font_id, 0u32) } else { resolve_font_and_gid(reg, font_id, cp) }
+        list.push(mut raw_fids, use_fid)
         list.push(mut raw_gids, gid)
         list.push(mut raw_bytes, at)
         at = next_at
     }
 
-    // Stage 2: OpenType GSUB `liga` ligature substitution across non-newline runs.
+    // Stage 2: OpenType GSUB `liga` ligature substitution across same-font non-newline runs.
     let mut shaped_cps: List[u32] = list.new()
+    let mut shaped_fids: List[u32] = list.new()
     let mut shaped_gids: List[u32] = list.new()
     let mut shaped_bytes: List[u64] = list.new()
-    let use_gsub = has_gsub(reg, font_id)
     let raw_n = list.len(raw_gids)
     let mut ri: u64 = 0
     while ri < raw_n {
         let cp = raw_cps[ri]
+        let fid = raw_fids[ri]
         if cp == 10u32 {
             list.push(mut shaped_cps, cp)
+            list.push(mut shaped_fids, fid)
             list.push(mut shaped_gids, 0u32)
             list.push(mut shaped_bytes, raw_bytes[ri])
             ri += 1
             continue
         }
-        if use_gsub {
-            if let Some((lig_gid, consumed)) = match_ligature(reg, font_id, raw_gids, ri) {
-                // Ensure ligature doesn't cross a newline or space boundary.
+        if has_gsub(reg, fid) {
+            if let Some((lig_gid, consumed)) = match_ligature(reg, fid, raw_gids, ri) {
+                // Ensure ligature doesn't cross a newline, space, or font-fallback boundary.
                 let mut valid_span = true
                 for k in 1u64 .. consumed {
-                    if raw_cps[ri + k] == 10u32 || raw_cps[ri + k] == 32u32 {
+                    if raw_cps[ri + k] == 10u32 || raw_cps[ri + k] == 32u32 || raw_fids[ri + k] != fid {
                         valid_span = false
                         break
                     }
                 }
                 if valid_span {
                     list.push(mut shaped_cps, cp)
+                    list.push(mut shaped_fids, fid)
                     list.push(mut shaped_gids, lig_gid)
                     list.push(mut shaped_bytes, raw_bytes[ri])
                     ri += consumed
@@ -290,6 +320,7 @@ pub fn layout_text(
             }
         }
         list.push(mut shaped_cps, cp)
+        list.push(mut shaped_fids, fid)
         list.push(mut shaped_gids, raw_gids[ri])
         list.push(mut shaped_bytes, raw_bytes[ri])
         ri += 1
@@ -301,11 +332,13 @@ pub fn layout_text(
     let mut line_start: u32 = 0
     let mut max_line_w: f32 = 0.0
     let mut prev_gid: Option[u32] = None
+    let mut prev_fid: u32 = font_id
     let mut last_space_glyph: Option[u64] = None
 
     let shaped_n = list.len(shaped_gids)
     for si in 0u64 .. shaped_n {
         let cp = shaped_cps[si]
+        let gid_fid = shaped_fids[si]
         let byte_idx = shaped_bytes[si]
         if cp == 10u32 {
             let g_now: u32 = int.narrow(list.len(glyphs))
@@ -328,9 +361,13 @@ pub fn layout_text(
         }
 
         let gid = shaped_gids[si]
-        let rec = ensure_glyph_by_id(mut reg, font_id, gid)
+        let rec = ensure_glyph_by_id(mut reg, gid_fid, gid)
         let kern = match prev_gid {
-            Some(pg) => pair_kern_em(reg, font_id, pg, gid) * size_px,
+            Some(pg) => if prev_fid == gid_fid {
+                pair_kern_em(reg, gid_fid, pg, gid) * size_px
+            } else {
+                0.0f32
+            },
             None => 0.0f32,
         }
         let adv = rec.advance_em * size_px
@@ -404,7 +441,7 @@ pub fn layout_text(
         let gx = cur_x + kern
         list.push(mut glyphs, ShapedGlyph(
             glyph_id: gid,
-            font_id: font_id,
+            font_id: gid_fid,
             brush_index: brush_index,
             x: gx,
             y: cur_bl,
@@ -414,6 +451,7 @@ pub fn layout_text(
         ))
         cur_x = gx + adv
         prev_gid = Some(gid)
+        prev_fid = gid_fid
     }
 
     // Flush final line.
@@ -621,6 +659,94 @@ pub fn edit_move_right(mut ed: TextEdit, extend_selection: bool) noalloc {
     if !extend_selection {
         ed.anchor = ed.focus
     }
+}
+
+fn is_word_byte(b: u8) -> bool noalloc {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+pub fn edit_move_word_left(mut ed: TextEdit, extend_selection: bool) noalloc {
+    let raw = string.as_bytes(ed.text)
+    let mut p = ed.focus
+    while p > 0 && !is_word_byte(raw[p - 1]) {
+        p -= 1
+    }
+    while p > 0 && is_word_byte(raw[p - 1]) {
+        p -= 1
+    }
+    while p > 0 && !std.string.is_boundary(ed.text, p) {
+        p -= 1
+    }
+    ed.focus = p
+    if !extend_selection {
+        ed.anchor = p
+    }
+}
+
+pub fn edit_move_word_right(mut ed: TextEdit, extend_selection: bool) noalloc {
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    let mut p = ed.focus
+    while p < n && !is_word_byte(raw[p]) {
+        p += 1
+    }
+    while p < n && is_word_byte(raw[p]) {
+        p += 1
+    }
+    while p < n && !std.string.is_boundary(ed.text, p) {
+        p += 1
+    }
+    ed.focus = p
+    if !extend_selection {
+        ed.anchor = p
+    }
+}
+
+pub fn edit_move_home(mut ed: TextEdit, extend_selection: bool) noalloc {
+    ed.focus = 0u64
+    if !extend_selection {
+        ed.anchor = 0u64
+    }
+}
+
+pub fn edit_move_end(mut ed: TextEdit, extend_selection: bool) noalloc {
+    let n = string.byte_len(ed.text)
+    ed.focus = n
+    if !extend_selection {
+        ed.anchor = n
+    }
+}
+
+pub fn edit_delete_forward(mut ed: TextEdit) {
+    let (lo, hi) = selection_range(ed)
+    let n = string.byte_len(ed.text)
+    if lo == n && hi == n {
+        return
+    }
+    push_undo(mut ed)
+    let cut_hi = if lo < hi {
+        hi
+    } else {
+        let mut p = hi + 1
+        while p < n && !std.string.is_boundary(ed.text, p) {
+            p += 1
+        }
+        p
+    }
+    let mut out = string.new()
+    if lo > 0 {
+        string.push(mut out, string.slice(ed.text, 0, lo))
+    }
+    if cut_hi < n {
+        string.push(mut out, string.slice(ed.text, cut_hi, n))
+    }
+    ed.text = take out
+    ed.anchor = lo
+    ed.focus = lo
 }
 
 pub fn edit_select_all(mut ed: TextEdit) noalloc {
