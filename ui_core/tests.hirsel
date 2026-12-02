@@ -138,3 +138,89 @@ fn keymap_bubbles_from_deepest_context_to_global() -> Result[(), ()] {
     assert(keymap.match_action(km, outer, save_stroke) == Some(10u32))
     Ok(())
 }
+
+@test
+fn text_input_focus_typing_undo_clipboard_and_ime() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 80.0f32, 1.0f32)
+    let inp = vnode.text_input(
+        vnode.key_str("search"),
+        string.from("ab"),
+        string.from("Filter..."),
+        [W(240.0), H(36.0), PadXY(x: 10.0, y: 6.0), Bg(geom.hex(0x181825)), Border(width: 1.0, color: geom.hex(0x313244)), Radius(6.0)],
+        [Border(width: 1.5, color: geom.hex(0x89B4FA))],
+        Some(Clicked(99u32)),
+    )
+    root.set_view(mut rr, take inp)
+    root.redraw(mut rr)
+
+    // 1. Click right side of input to focus & place caret at end.
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerDown(x: 100.0, y: 18.0, button: 0))
+    let sigs_focus = root.drain_signals(mut rr)
+    let mut saw_ime_start = false
+    let mut saw_ime_moved = false
+    for s in sigs_focus {
+        match s {
+            SigStartIme => { saw_ime_start = true },
+            SigImeMoved(_) => { saw_ime_moved = true },
+            _ => {},
+        }
+    }
+    assert(saw_ime_start && saw_ime_moved)
+    assert(rr.focused_node != arena.NONE_NODE)
+
+    // 2. Type 'c' (99), verify SigTextChanged("abc"), then Backspace -> "ab", then Ctrl+Z -> "abc".
+    root.handle_key_event(mut rr, KeyDown(codepoint: 99u32, key_code: 99u32, mods: 0u32))
+    assert(root.text_input_value(rr, rr.focused_node) == "abc")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_BACKSPACE, mods: 0u32))
+    assert(root.text_input_value(rr, rr.focused_node) == "ab")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL))
+    assert(root.text_input_value(rr, rr.focused_node) == "abc")
+
+    // 3. Ctrl+A + Ctrl+C emits SigClipboardStore("abc"), Enter emits SigAction(Clicked(99)).
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_A, mods: root.MOD_CTRL))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_C, mods: root.MOD_CTRL))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ENTER, mods: 0u32))
+    let sigs_cmd = root.drain_signals(mut rr)
+    let mut copied = false
+    let mut submitted = false
+    for s in sigs_cmd {
+        match s {
+            SigClipboardStore(v) => { if v == "abc" { copied = true } },
+            SigAction(Clicked(n)) => { if n == 99u32 { submitted = true } },
+            _ => {},
+        }
+    }
+    assert(copied && submitted)
+    Ok(())
+}
+
+@test
+fn render_root_dispatches_scoped_keymap_actions() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 120.0f32, 1.0f32)
+    let ctx_ws = keymap.context_id("Workspace")
+    let ctx_ed = keymap.context_id("Editor")
+    root.bind_key(mut rr, ctx_ws, 82u32, root.MOD_CTRL, 100u32)
+    root.bind_key(mut rr, ctx_ed, 82u32, root.MOD_CTRL, 200u32)
+
+    let inner_leaf: vnode.View[TestMsg] = vnode.text_v("Editor", [W(100.0), H(40.0)])
+    let ed_node = vnode.focusable(vnode.key_str("ed"), 0, ctx_ed, take inner_leaf)
+    let ws_node = vnode.focusable(vnode.key_str("ws"), 0, ctx_ws, take ed_node)
+    root.set_view(mut rr, take ws_node)
+
+    // Focus the inner Editor node by clicking inside it, then press Ctrl+R (82).
+    root.handle_pointer_event(mut rr, PointerDown(x: 20.0, y: 15.0, button: 0))
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: 82u32, mods: root.MOD_CTRL))
+    let sigs = root.drain_signals(mut rr)
+    let mut got_action: Option[u32] = None
+    for s in sigs {
+        match s {
+            SigKeyAction(aid) => { got_action = Some(aid) },
+            _ => {},
+        }
+    }
+    assert(got_action == Some(200u32))
+    Ok(())
+}

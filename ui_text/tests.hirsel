@@ -252,5 +252,250 @@ fn text_edit_and_ime_machine() -> Result[(), ()] {
     assert(ed.text == "hi! o")
     assert(text.edit_undo(mut ed))
     assert(ed.text == "hi! ok")
+    text.edit_select_all(mut ed)
+    assert(text.edit_selected_text(ed) == "hi! ok")
+    text.edit_move_left(mut ed, false)
+    assert(ed.focus == 0u64)
+    text.edit_move_right(mut ed, true)
+    assert(text.edit_selected_text(ed) == "h")
+    Ok(())
+}
+
+// Builds a spec-valid OpenType TTF with:
+//   glyph 1 = 'A' (65, adv 600), glyph 2 = 'V' (86, adv 600),
+//   glyph 3 = 'f' (102, adv 400), glyph 4 = 'i' (105, adv 300),
+//   glyph 5 = 'fi' ligature (adv 620)
+// plus GPOS LookupType 2 (Format 1: (A,V) -> -80 FUnits) and GSUB LookupType 4 (`liga`: f+i -> glyph 5).
+fn build_opentype_gpos_gsub_ttf() -> Bytes {
+    // 1. head (54 bytes): unitsPerEm=1000, loca long
+    let mut t_head: Bytes = list.new()
+    list.fill(mut t_head, 54, 0u8)
+    t_head[18] = 0x03u8
+    t_head[19] = 0xE8u8
+    t_head[51] = 1u8
+
+    // 2. hhea (36 bytes): numHMetrics=6
+    let mut t_hhea: Bytes = list.new()
+    list.fill(mut t_hhea, 36, 0u8)
+    t_hhea[4] = 0x03u8
+    t_hhea[5] = 0x20u8
+    t_hhea[6] = 0xFFu8
+    t_hhea[7] = 0x38u8
+    t_hhea[8] = 0x00u8
+    t_hhea[9] = 0xC8u8
+    t_hhea[35] = 6u8
+
+    // 3. maxp: numGlyphs=6
+    let mut t_maxp: Bytes = list.new()
+    push_u32_be(mut t_maxp, 0x00005000u32)
+    push_u16_be(mut t_maxp, 6u16)
+
+    // 4. hmtx: [500, 600, 600, 400, 300, 620]
+    let mut t_hmtx: Bytes = list.new()
+    let advs: Inline[u16, 6] = [500u16, 600u16, 600u16, 400u16, 300u16, 620u16]
+    for a in advs {
+        push_u16_be(mut t_hmtx, a)
+        push_i16_be(mut t_hmtx, 0i16)
+    }
+
+    // 5. cmap format 12: 65->1, 86->2, 102->3, 105->4
+    let mut t_cmap: Bytes = list.new()
+    push_u16_be(mut t_cmap, 0u16)
+    push_u16_be(mut t_cmap, 1u16)
+    push_u16_be(mut t_cmap, 3u16)
+    push_u16_be(mut t_cmap, 10u16)
+    push_u32_be(mut t_cmap, 12u32)
+    // format 12 header (16 bytes) + 4 groups * 12 bytes = 64 bytes
+    push_u16_be(mut t_cmap, 12u16)
+    push_u16_be(mut t_cmap, 0u16)
+    push_u32_be(mut t_cmap, 64u32)
+    push_u32_be(mut t_cmap, 0u32)
+    push_u32_be(mut t_cmap, 4u32)
+    // Group 0: 65..65 -> 1
+    push_u32_be(mut t_cmap, 65u32)
+    push_u32_be(mut t_cmap, 65u32)
+    push_u32_be(mut t_cmap, 1u32)
+    // Group 1: 86..86 -> 2
+    push_u32_be(mut t_cmap, 86u32)
+    push_u32_be(mut t_cmap, 86u32)
+    push_u32_be(mut t_cmap, 2u32)
+    // Group 2: 102..102 -> 3
+    push_u32_be(mut t_cmap, 102u32)
+    push_u32_be(mut t_cmap, 102u32)
+    push_u32_be(mut t_cmap, 3u32)
+    // Group 3: 105..105 -> 4
+    push_u32_be(mut t_cmap, 105u32)
+    push_u32_be(mut t_cmap, 105u32)
+    push_u32_be(mut t_cmap, 4u32)
+
+    // 6. glyf + loca: empty glyphs (valid for shaping/metrics test)
+    let t_glyf: Bytes = list.new()
+    let mut t_loca: Bytes = list.new()
+    for _ in 0u64 .. 7 {
+        push_u32_be(mut t_loca, 0u32)
+    }
+
+    // 7. GPOS table:
+    //   0..10: header (v1.0, scriptList=10, featureList=12, lookupList=26)
+    //   10..12: scriptList (count=0)
+    //   12..26: featureList (count=1, tag='kern', off=8 -> at 20: params=0, lookupCount=1, idx=0)
+    //   26..38: lookupList (count=1, off=4 -> at 30: type=2, flag=0, subCount=1, subOff=8 -> at 38)
+    //   38..62: PairPos Format 1 (fmt=1, covOff=12 -> at 50, vf1=4 (xAdv), vf2=0, pairSetCount=1, psOff=18 -> at 56)
+    //   50..56: Coverage Format 1 (fmt=1, count=1, glyph=1)
+    //   56..62: PairSet (count=1, secondGlyph=2, value1.xAdvance=-80)
+    let mut t_gpos: Bytes = list.new()
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 0u16)
+    push_u16_be(mut t_gpos, 10u16)
+    push_u16_be(mut t_gpos, 12u16)
+    push_u16_be(mut t_gpos, 26u16)
+    // scriptList @ 10
+    push_u16_be(mut t_gpos, 0u16)
+    // featureList @ 12 (2 + 6 + 6 = 14 bytes -> ends at 26)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u32_be(mut t_gpos, 0x6b65726eu32)
+    push_u16_be(mut t_gpos, 8u16)
+    // FeatureTable @ 20 (6 bytes)
+    push_u16_be(mut t_gpos, 0u16)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 0u16)
+    // lookupList @ 26 (4 bytes)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 4u16)
+    // Lookup @ 30 (8 bytes -> subtable at 38)
+    push_u16_be(mut t_gpos, 2u16)
+    push_u16_be(mut t_gpos, 0u16)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 8u16)
+    // PairPos Format 1 @ 38 (12 bytes header -> cov @ +12 = 50, ps @ +18 = 56)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 12u16)
+    push_u16_be(mut t_gpos, 4u16)
+    push_u16_be(mut t_gpos, 0u16)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 18u16)
+    // Coverage Format 1 @ 50 (6 bytes)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 1u16)
+    // PairSet @ 56 (6 bytes)
+    push_u16_be(mut t_gpos, 1u16)
+    push_u16_be(mut t_gpos, 2u16)
+    push_i16_be(mut t_gpos, -80i16)
+
+    // 8. GSUB table:
+    //   0..10: header (v1.0, scriptList=10, featureList=12, lookupList=26)
+    //   10..12: scriptList (count=0)
+    //   12..26: featureList (count=1, tag='liga', off=8 -> FeatureTable @ 20: idx=0)
+    //   26..38: lookupList (count=1, off=4 -> Lookup @ 30: type=4, subCount=1, subOff=8 -> at 38)
+    //   38..46: LigatureSubst Format 1 (fmt=1, covOff=8 -> at 46, setCount=1, setOff=14 -> at 52)
+    //   46..52: Coverage Format 1 (fmt=1, count=1, glyph=3 'f')
+    //   52..56: LigatureSet (ligCount=1, ligOff=4 -> at 56)
+    //   56..62: Ligature (ligGlyph=5, compCount=2, comp[1]=4 'i')
+    let mut t_gsub: Bytes = list.new()
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 0u16)
+    push_u16_be(mut t_gsub, 10u16)
+    push_u16_be(mut t_gsub, 12u16)
+    push_u16_be(mut t_gsub, 26u16)
+    // scriptList @ 10
+    push_u16_be(mut t_gsub, 0u16)
+    // featureList @ 12
+    push_u16_be(mut t_gsub, 1u16)
+    push_u32_be(mut t_gsub, 0x6c696761u32)
+    push_u16_be(mut t_gsub, 8u16)
+    // FeatureTable @ 20
+    push_u16_be(mut t_gsub, 0u16)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 0u16)
+    // lookupList @ 26
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 4u16)
+    // Lookup @ 30 (type=4 Ligature)
+    push_u16_be(mut t_gsub, 4u16)
+    push_u16_be(mut t_gsub, 0u16)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 8u16)
+    // LigatureSubst Format 1 @ 38 (8 bytes -> cov @ +8 = 46, lset @ +14 = 52)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 8u16)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 14u16)
+    // Coverage Format 1 @ 46 (6 bytes)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 3u16)
+    // LigatureSet @ 52 (4 bytes)
+    push_u16_be(mut t_gsub, 1u16)
+    push_u16_be(mut t_gsub, 4u16)
+    // Ligature @ 56 (6 bytes): lig_gid=5, comp_count=2, comp[1]=4 ('i')
+    push_u16_be(mut t_gsub, 5u16)
+    push_u16_be(mut t_gsub, 2u16)
+    push_u16_be(mut t_gsub, 4u16)
+
+    // Assemble 9-table SFNT binary.
+    let mut out: Bytes = list.new()
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 9u16)
+    push_u16_be(mut out, 128u16)
+    push_u16_be(mut out, 3u16)
+    push_u16_be(mut out, 16u16)
+
+    let tags: Inline[u32, 9] = [
+        0x47504f53u32, 0x47535542u32, 0x636d6170u32, 0x676c7966u32,
+        0x68656164u32, 0x68686561u32, 0x686d7478u32, 0x6c6f6361u32, 0x6d617870u32,
+    ]
+    let mut tables: List[Bytes] = list.new()
+    list.push(mut tables, take t_gpos)
+    list.push(mut tables, take t_gsub)
+    list.push(mut tables, take t_cmap)
+    list.push(mut tables, take t_glyf)
+    list.push(mut tables, take t_head)
+    list.push(mut tables, take t_hhea)
+    list.push(mut tables, take t_hmtx)
+    list.push(mut tables, take t_loca)
+    list.push(mut tables, take t_maxp)
+
+    let base_off: u32 = 12 + 9 * 16
+    let mut dir: Bytes = list.new()
+    let mut payload: Bytes = list.new()
+    for i in 0u64 .. 9 {
+        let off: u32 = base_off + int.narrow(list.len(payload))
+        let len: u32 = int.narrow(list.len(tables[i]))
+        push_u32_be(mut dir, tags[i])
+        push_u32_be(mut dir, 0u32)
+        push_u32_be(mut dir, off)
+        push_u32_be(mut dir, len)
+        list.append(mut payload, tables[i])
+        pad4(mut payload)
+    }
+    list.append(mut out, dir)
+    list.append(mut out, payload)
+    out
+}
+
+@test
+fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
+    let raw = build_opentype_gpos_gsub_ttf()
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, take raw))
+
+    // 1. GPOS pair kerning: "AV" = (0.6 + 0.6 - 0.08) * 20 = 22.4 px
+    let lay_av = text.layout_text(mut reg, "AV", fid, 20.0f32, 0u32, None)
+    assert(list.len(lay_av.glyphs) == 2)
+    assert(float.lt(float.abs(lay_av.width - 22.4f32), 0.05f32))
+
+    // 2. GSUB ligature: "fi" collapses 2 scalars -> 1 ligature glyph (gid 5, adv 0.62 * 20 = 12.4 px)
+    let lay_fi = text.layout_text(mut reg, "fi", fid, 20.0f32, 0u32, None)
+    assert(list.len(lay_fi.glyphs) == 1)
+    assert(lay_fi.glyphs[0].glyph_id == 5u32)
+    assert(float.lt(float.abs(lay_fi.width - 12.4f32), 0.05f32))
+
+    // 3. Caret & hit-test mapping on "AV"
+    assert(float.lt(float.abs(text.caret_x_for_byte(lay_av, 0u64) - 0.0f32), 0.01f32))
+    assert(float.lt(float.abs(text.caret_x_for_byte(lay_av, 2u64) - 22.4f32), 0.05f32))
+    assert(text.hit_test_byte_index(lay_av, 2u64, 1.0f32) == 0u64)
+    assert(text.hit_test_byte_index(lay_av, 2u64, 12.0f32) == 1u64)
+    assert(text.hit_test_byte_index(lay_av, 2u64, 21.0f32) == 2u64)
     Ok(())
 }

@@ -8,6 +8,7 @@ pub type NodeKind: key =
     KindEmpty
     | KindBox
     | KindText
+    | KindTextInput
     | KindScroll
     | KindOverlay
     | KindFocusable
@@ -60,7 +61,7 @@ pub type ScrollState {
 pub type FocusMeta {
     focusable: bool,
     tab_index: i32,
-    context_tag: u32,
+    context_tag: u64,
     descendant_focusable: bool,
 }
 
@@ -80,9 +81,13 @@ pub type RetainedTree[Msg] {
     styles: List[style.CompactStyle],
     visuals: List[style.VisualStyle],
     hover_visuals: List[Option[style.VisualStyle]],
+    focus_visuals: List[Option[style.VisualStyle]],
     texts: List[String],
+    placeholders: List[String],
+    edits: List[Option[ui_text.text.TextEdit]],
     text_layouts: List[Option[ui_text.text.TextLayout]],
     clicks: List[Option[Msg]],
+    submits: List[Option[Msg]],
     scrolls: List[ScrollState],
     overlays: List[Option[vnode.OverlaySpec]],
     focus_meta: List[FocusMeta],
@@ -133,9 +138,13 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let styles: List[style.CompactStyle] = list.new()
     let visuals: List[style.VisualStyle] = list.new()
     let hover_visuals: List[Option[style.VisualStyle]] = list.new()
+    let focus_visuals: List[Option[style.VisualStyle]] = list.new()
     let texts: List[String] = list.new()
+    let placeholders: List[String] = list.new()
+    let edits: List[Option[ui_text.text.TextEdit]] = list.new()
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
     let clicks: List[Option[Msg]] = list.new()
+    let submits: List[Option[Msg]] = list.new()
     let scrolls: List[ScrollState] = list.new()
     let overlays: List[Option[vnode.OverlaySpec]] = list.new()
     let focus_meta: List[FocusMeta] = list.new()
@@ -154,9 +163,13 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         styles: take styles,
         visuals: take visuals,
         hover_visuals: take hover_visuals,
+        focus_visuals: take focus_visuals,
         texts: take texts,
+        placeholders: take placeholders,
+        edits: take edits,
         text_layouts: take text_layouts,
         clicks: take clicks,
+        submits: take submits,
         scrolls: take scrolls,
         overlays: take overlays,
         focus_meta: take focus_meta,
@@ -212,12 +225,16 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.styles[idx] = style.compact_default()
         t.visuals[idx] = style.visual_default()
         t.hover_visuals[idx] = None
+        t.focus_visuals[idx] = None
         t.texts[idx] = string.new()
+        t.placeholders[idx] = string.new()
+        t.edits[idx] = None
         t.text_layouts[idx] = None
         t.clicks[idx] = None
+        t.submits[idx] = None
         t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
         t.overlays[idx] = None
-        t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0, descendant_focusable: false)
+        t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false)
         t.flags[idx] = NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false)
         t.measure_caches[idx] = measure_cache_empty()
         t.local_rects[idx] = geom.rect_zero()
@@ -245,12 +262,16 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.styles, style.compact_default())
     list.push(mut t.visuals, style.visual_default())
     list.push(mut t.hover_visuals, None)
+    list.push(mut t.focus_visuals, None)
     list.push(mut t.texts, string.new())
+    list.push(mut t.placeholders, string.new())
+    list.push(mut t.edits, None)
     list.push(mut t.text_layouts, None)
     list.push(mut t.clicks, None)
+    list.push(mut t.submits, None)
     list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
     list.push(mut t.overlays, None)
-    list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0, descendant_focusable: false))
+    list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false))
     list.push(mut t.flags, NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false))
     list.push(mut t.measure_caches, measure_cache_empty())
     list.push(mut t.local_rects, geom.rect_zero())
@@ -281,6 +302,8 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.links[idx].next_sibling = NONE_NODE
     t.links[idx].child_count = 0
     t.clicks[idx] = None
+    t.submits[idx] = None
+    t.edits[idx] = None
     t.text_layouts[idx] = None
     list.push(mut t.free_list, id)
 }
@@ -411,6 +434,8 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && grad_eq
         && color_eq(a.border_color, b.border_color)
         && float.to_bits32(a.border_width) == float.to_bits32(b.border_width)
+        && float.to_bits32(a.border_dash) == float.to_bits32(b.border_dash)
+        && float.to_bits32(a.border_gap) == float.to_bits32(b.border_gap)
         && float.to_bits32(a.radii.tl) == float.to_bits32(b.radii.tl)
         && float.to_bits32(a.radii.tr) == float.to_bits32(b.radii.tr)
         && float.to_bits32(a.radii.br) == float.to_bits32(b.radii.br)
@@ -418,6 +443,7 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && a.squircle == b.squircle
         && color_eq(a.shadow_color, b.shadow_color)
         && float.to_bits32(a.shadow_blur) == float.to_bits32(b.shadow_blur)
+        && a.shadow_inset == b.shadow_inset
         && float.to_bits32(a.opacity) == float.to_bits32(b.opacity)
         && color_eq(a.text_color, b.text_color)
         && float.to_bits32(a.font_size) == float.to_bits32(b.font_size)
@@ -429,6 +455,7 @@ fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
         Empty => KindEmpty,
         BoxNode(..) => KindBox,
         TextNode(..) => KindText,
+        TextInputNode(..) => KindTextInput,
         ScrollNode(..) => KindScroll,
         OverlayNode(..) => KindOverlay,
         FocusableNode(..) => KindFocusable,
@@ -441,6 +468,7 @@ fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
         Empty => 0,
         BoxNode(key, ..) => key,
         TextNode(key, ..) => key,
+        TextInputNode(key, ..) => key,
         ScrollNode(key, ..) => key,
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
@@ -505,6 +533,39 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             if !visual_style_eq(t.visuals[idx], rs.visual) {
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
+            }
+        },
+        TextInputNode(key: _, value: take value, placeholder: take placeholder, style: rs, focus_style, on_submit: take os) => {
+            let value_changed = match t.edits[idx] {
+                None => true,
+                Some(ed) => ed.text != value,
+            }
+            if value_changed {
+                t.edits[idx] = Some(ui_text.text.edit_new(take value))
+            }
+            let ph_changed = t.placeholders[idx] != placeholder
+            if ph_changed {
+                t.placeholders[idx] = take placeholder
+            }
+            let font_changed = t.visuals[idx].font_id != rs.visual.font_id
+                || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
+            if !compact_style_eq(t.styles[idx], rs.layout) || value_changed || ph_changed || font_changed {
+                t.styles[idx] = rs.layout
+                t.text_layouts[idx] = None
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+            t.focus_visuals[idx] = match focus_style {
+                Some(fs) => Some(fs.visual),
+                None => None,
+            }
+            t.submits[idx] = take os
+            t.focus_meta[idx].focusable = true
+            if t.focus_meta[idx].context_tag == 0u64 {
+                t.focus_meta[idx].context_tag = keymap.context_id("TextInput")
             }
         },
         ScrollNode(key: _, style: rs, scroll_x, scroll_y, child: take ch) => {
