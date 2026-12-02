@@ -4,7 +4,8 @@
 // - Compiled with `-fno-objc-msgsend-selector-stubs -fno-autolink` (no selector stubs, no LC_LINKER_OPTION).
 // - Explicit objc_autoreleasePoolPush / objc_autoreleasePoolPop on every entry.
 // - Uses [NSView displayLinkWithTarget:selector:] (macOS 14+ CADisplayLink) instead of CVDisplayLink.
-// - Imports directly from AppKit, CoreFoundation, CoreGraphics, Foundation, QuartzCore, objc.
+// - Imports only FFI-3 listed symbols of AppKit, CoreFoundation, CoreGraphics and objc; every
+//   other class is looked up at run time with objc_getClass.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -40,14 +41,13 @@ extern id objc_msgSend(id self, SEL op, ...);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
-// AppKit / Foundation / QuartzCore direct symbol refs (guarantees every declared system library is imported)
+// AppKit / CoreFoundation / CoreGraphics direct symbol refs. Every one is on the toolchain's
+// FFI-3 system library list for aarch64-apple-darwin; anything else is refused at admission.
 extern id NSApp;
-extern void NSAccessibilityPostNotification(id element, id notification);
 extern const void *NSDefaultRunLoopMode;
 extern const void *NSWindowWillCloseNotification;
-extern void *CFRunLoopGetMain(void);
-extern void CFRunLoopWakeUp(void *rl);
-extern void *CGColorSpaceCreateDeviceRGB(void);
+extern const void *kCGColorSpaceSRGB;
+extern void *CGColorSpaceCreateWithName(const void *name);
 extern void CGColorSpaceRelease(void *cs);
 
 // Helper typed msgSend casts (arm64 ABI requires exact signature casts for objc_msgSend!)
@@ -86,6 +86,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     float scale;
+    BOOL closed;
     CGRect ime_rect;
 
     uint32_t ring[RING_CAP * EV_WORDS];
@@ -140,7 +141,8 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
 
 static void view_on_window_close(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win) {
+    if (g_active_win && !g_active_win->closed) {
+        g_active_win->closed = 1;
         push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
     }
 }
@@ -185,6 +187,8 @@ void *hdarw_open(
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     if (!app) app = NSApp;
     MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 0);
+    // The pump drives events itself instead of [NSApp run], so finish launching by hand.
+    MSG0(void, app, sel_registerName("finishLaunching"));
 
     ensure_view_class();
     CGRect frame = { { 120.0, 120.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
@@ -194,6 +198,8 @@ void *hdarw_open(
     id win_alloc = MSG0(id, ns_win_cls, sel_registerName("alloc"));
     st->window = MSG4(id, win_alloc, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
                       CGRect, frame, uint64_t, style_mask, uint64_t, 2ull /* NSBackingStoreBuffered */, BOOL, 0);
+    // hdarw_close owns the window's lifetime; a user close must not free it underneath us.
+    MSG1(void, st->window, sel_registerName("setReleasedWhenClosed:"), BOOL, 0);
 
     CGRect bounds = { { 0.0, 0.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
     id view_alloc = MSG0(id, g_view_cls ? g_view_cls : objc_getClass("NSView"), sel_registerName("alloc"));
@@ -202,7 +208,7 @@ void *hdarw_open(
 
     Class metal_layer_cls = objc_getClass("CAMetalLayer");
     st->metal_layer = MSG0(id, metal_layer_cls, sel_registerName("layer"));
-    void *cs = CGColorSpaceCreateDeviceRGB();
+    void *cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (cs) {
         MSG1(void, st->metal_layer, sel_registerName("setColorspace:"), void *, cs);
         CGColorSpaceRelease(cs);
@@ -232,12 +238,13 @@ void *hdarw_open(
     MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
     CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
     if (backing > 0.0) st->scale = (float)backing;
+    MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, (CGFloat)st->scale);
 
     g_active_win = st;
-    void *cf_rl = CFRunLoopGetMain();
     if (out_meta_ptr && out_meta_len >= 4u) {
         out_meta_ptr[0] = (uint64_t)(uintptr_t)st->metal_layer;
-        out_meta_ptr[1] = (uint64_t)(uintptr_t)cf_rl;
+        // Wake token for hdarg_wake_pump: the NSApplication that receives its wake event.
+        out_meta_ptr[1] = (uint64_t)(uintptr_t)app;
         out_meta_ptr[2] = (uint64_t)(uint32_t)(st->scale * 120.0f);
         out_meta_ptr[3] = 0u;
     }
@@ -253,9 +260,16 @@ void hdarw_close(void *win) {
         if (st->display_link) {
             MSG0(void, st->display_link, sel_registerName("invalidate"));
         }
-        if (st->window) {
-            MSG0(void, st->window, sel_registerName("close"));
+        if (st->view) {
+            Class nc_cls = objc_getClass("NSNotificationCenter");
+            id nc = MSG0(id, nc_cls, sel_registerName("defaultCenter"));
+            MSG1(void, nc, sel_registerName("removeObserver:"), id, st->view);
         }
+        if (st->window) {
+            if (!st->closed) MSG0(void, st->window, sel_registerName("close"));
+            MSG0(void, st->window, sel_registerName("release"));
+        }
+        if (st->view) MSG0(void, st->view, sel_registerName("release"));
         if (g_active_win == st) g_active_win = NULL;
         free(st);
     }
@@ -308,7 +322,29 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             if (flags & (1ull << 20)) mods |= 8u;
             push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, 0u, (uint32_t)kc, mods, 0);
         }
-        MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
+        // Key events stay out of the responder chain: the view implements no keyDown:, so
+        // AppKit would beep on every key.
+        if (etype != 10u && etype != 11u) {
+            MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
+        }
+    }
+
+    // Report live resizes and display changes so layout, hit-testing and the drawable follow.
+    if (st->view && !st->closed) {
+        CGRect b = MSG0(CGRect, st->view, sel_registerName("bounds"));
+        uint32_t bw = b.size.width >= 1.0 ? (uint32_t)b.size.width : 1u;
+        uint32_t bh = b.size.height >= 1.0 ? (uint32_t)b.size.height : 1u;
+        CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
+        if (backing > 0.0 && (float)backing != st->scale) {
+            st->scale = (float)backing;
+            MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, backing);
+            push_event(st, EV_SCALE, (uint32_t)(st->scale * 120.0f), 0, 0, 0);
+        }
+        if (bw != st->width || bh != st->height) {
+            st->width = bw;
+            st->height = bh;
+            push_event(st, EV_RESIZE, bw, bh, 0, 0);
+        }
     }
 
     uint64_t max_ev = ring_out_len / EV_WORDS;
@@ -321,7 +357,6 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         emitted += 1u;
     }
 
-    CFRunLoopWakeUp(CFRunLoopGetMain());
     objc_autoreleasePoolPop(pool);
     return emitted;
 }
@@ -344,12 +379,6 @@ void hdarw_set_ime_rect(void *win, float x, float y, float w, float h) {
     st->ime_rect.origin.y = (CGFloat)y;
     st->ime_rect.size.width = (CGFloat)w;
     st->ime_rect.size.height = (CGFloat)h;
-    if (st->view) {
-        // Notify VoiceOver/IME observers via AppKit NSAccessibility.
-        id note = make_nsstring((const uint8_t *)"AXLayoutChanged", 15u);
-        NSAccessibilityPostNotification(st->view, note);
-        MSG0(void, note, sel_registerName("release"));
-    }
 }
 
 uint32_t hdarw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t layers_len) {

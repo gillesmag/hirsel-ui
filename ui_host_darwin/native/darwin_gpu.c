@@ -1,4 +1,4 @@
-// Single-TU macOS Metal GPU renderer + CFRunLoop waker (`thread: Any` per FFI-7).
+// Single-TU macOS Metal GPU renderer + NSEvent pump waker (`thread: Any` per FFI-7).
 // Strictly FFI-3 compliant for aarch64-apple-darwin:
 // - Pure C + objc_msgSend + MTLCreateSystemDefaultDevice (zero selector stubs, zero __objc_classlist).
 // - Explicit objc_autoreleasePoolPush / Pop on every call.
@@ -16,8 +16,11 @@ HIRSEL_ABI_TEXT
 typedef void *id;
 typedef void *Class;
 typedef void *SEL;
+typedef signed char BOOL;
 typedef double CGFloat;
 typedef struct { CGFloat width; CGFloat height; } CGSize;
+typedef struct { CGFloat x; CGFloat y; } CGPoint;
+typedef struct { double red; double green; double blue; double alpha; } MTLClearColor;
 
 extern Class objc_getClass(const char *name);
 extern SEL sel_registerName(const char *name);
@@ -25,7 +28,6 @@ extern id objc_msgSend(id self, SEL op, ...);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern id MTLCreateSystemDefaultDevice(void);
-extern void CFRunLoopWakeUp(void *rl);
 extern void *dispatch_data_create(const void *buffer, size_t size, void *queue, void *destructor);
 extern void dispatch_release(void *object);
 
@@ -161,17 +163,31 @@ int32_t hdarg_submit_frame(
         objc_autoreleasePoolPop(pool);
         return -1;
     }
+    // The uber-quad pipeline is not wired up yet: the frame is cleared to `bg_rgba` and presented.
     (void)instances_ptr; (void)instances_len;
-    (void)viewport_w; (void)viewport_h; (void)scale_factor; (void)bg_rgba;
+    (void)viewport_w; (void)viewport_h; (void)scale_factor;
 
     if (st->layer) {
         id drawable = MSG0(id, st->layer, sel_registerName("nextDrawable"));
-        if (drawable) {
-            id cmd = MSG0(id, st->queue, sel_registerName("commandBuffer"));
-            if (cmd) {
-                MSG1(void, cmd, sel_registerName("presentDrawable:"), id, drawable);
-                MSG0(void, cmd, sel_registerName("commit"));
-            }
+        id cmd = drawable ? MSG0(id, st->queue, sel_registerName("commandBuffer")) : NULL;
+        if (cmd) {
+            id pass = MSG0(id, objc_getClass("MTLRenderPassDescriptor"), sel_registerName("renderPassDescriptor"));
+            id atts = MSG0(id, pass, sel_registerName("colorAttachments"));
+            id att = MSG1(id, atts, sel_registerName("objectAtIndexedSubscript:"), uint64_t, 0ull);
+            MTLClearColor clear = {
+                (double)((bg_rgba >> 24) & 0xffu) / 255.0,
+                (double)((bg_rgba >> 16) & 0xffu) / 255.0,
+                (double)((bg_rgba >> 8) & 0xffu) / 255.0,
+                (double)(bg_rgba & 0xffu) / 255.0,
+            };
+            MSG1(void, att, sel_registerName("setTexture:"), id, MSG0(id, drawable, sel_registerName("texture")));
+            MSG1(void, att, sel_registerName("setLoadAction:"), uint64_t, 2ull /* MTLLoadActionClear */);
+            MSG1(void, att, sel_registerName("setStoreAction:"), uint64_t, 1ull /* MTLStoreActionStore */);
+            MSG1(void, att, sel_registerName("setClearColor:"), MTLClearColor, clear);
+            id enc = MSG1(id, cmd, sel_registerName("renderCommandEncoderWithDescriptor:"), id, pass);
+            if (enc) MSG0(void, enc, sel_registerName("endEncoding"));
+            MSG1(void, cmd, sel_registerName("presentDrawable:"), id, drawable);
+            MSG0(void, cmd, sel_registerName("commit"));
         }
     }
     st->frames_submitted += 1u;
@@ -179,9 +195,19 @@ int32_t hdarg_submit_frame(
     return 0;
 }
 
+// `runloop_ptr` is the wake token hdarw_open reports: the NSApplication. Posting an
+// application-defined event is thread-safe and makes the Initial pump's
+// nextEventMatchingMask: return at once.
 int32_t hdarg_wake_pump(uint64_t runloop_ptr) {
-    void *rl = (void *)(uintptr_t)runloop_ptr;
-    if (!rl) return -1;
-    CFRunLoopWakeUp(rl);
-    return 0;
+    id app = (id)(uintptr_t)runloop_ptr;
+    if (!app) return -1;
+    void *pool = objc_autoreleasePoolPush();
+    CGPoint origin = { 0.0, 0.0 };
+    id ev = ((id (*)(id, SEL, uint64_t, CGPoint, uint64_t, double, int64_t, id, int16_t, int64_t, int64_t))(void *)objc_msgSend)(
+        (id)objc_getClass("NSEvent"),
+        sel_registerName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15ull /* NSEventTypeApplicationDefined */, origin, 0ull, 0.0, 0, NULL, 0, 0, 0);
+    if (ev) MSG2(void, app, sel_registerName("postEvent:atStart:"), id, ev, BOOL, 0);
+    objc_autoreleasePoolPop(pool);
+    return ev ? 0 : -1;
 }

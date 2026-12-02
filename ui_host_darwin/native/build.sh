@@ -1,35 +1,77 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Builds the two FFI-3 archives of ui_host_darwin with the toolchain's Darwin foreign kit
+# (pinned clang + pinned Zig Darwin headers; no Xcode SDK is read) and pins them in hirsel.hcfg.
 HIRSEL="${HIRSEL:-$HOME/.local/share/hirsel-cargo/hirsel}"
-HIRSEL_REPO="${HIRSEL_REPO:-/workspace/hirsel}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="$ROOT/native/aarch64-apple-darwin"
+TRIPLE="aarch64-apple-darwin"
+OUT_DIR="$ROOT/native/$TRIPLE"
 mkdir -p "$OUT_DIR"
 
-echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
-"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/win_native > "$OUT_DIR/hdarw_abi.h"
-"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/gpu_native > "$OUT_DIR/hdarg_abi.h"
+HIRSEL_BIN="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(command -v "$HIRSEL")")"
+darwin_kit="${HIRSEL_DARWIN_KIT:-$(dirname "$HIRSEL_BIN")/libexec/hirsel/darwin-foreign}"
+# A cargo-built toolchain ships no kit; the standalone installation's kit carries the same pins.
+if [ ! -x "$darwin_kit/darwin-cc" ] && [ -x "$HOME/.hirsel/current/libexec/hirsel/darwin-foreign/darwin-cc" ]; then
+    darwin_kit="$HOME/.hirsel/current/libexec/hirsel/darwin-foreign"
+fi
+if [ ! -x "$darwin_kit/darwin-cc" ]; then
+    echo "no Darwin foreign kit at $darwin_kit; set HIRSEL_DARWIN_KIT" >&2
+    exit 1
+fi
+# The kit downloads its pinned compiler and headers here once and reuses them.
+SCRATCH="${HIRSEL_DARWIN_SCRATCH:-$HOME/.cache/hirsel-darwin-kit}"
+mkdir -p "$SCRATCH"
+. "$darwin_kit/foreign-env.sh"
+darwin_setup "$SCRATCH"
+trap 'rm -rf "$stage"' EXIT
 
-CC="$HIRSEL_REPO/tools/native-toolchain/darwin/foreign-cc.sh"
-AR_SCRIPT="$HIRSEL_REPO/tools/native-toolchain/darwin/foreign-archive.sh"
-CFLAGS="-O2 -fno-objc-msgsend-selector-stubs -fno-autolink -Wall -Wextra -I$OUT_DIR"
+# Ensure archive paths exist for initial bootstrap before hirsel inspect --foreign-header.
+[ -f "$OUT_DIR/libhirsel_darwin_win.a" ] || printf '!<arch>\n' > "$OUT_DIR/libhirsel_darwin_win.a"
+[ -f "$OUT_DIR/libhirsel_darwin_gpu.a" ] || printf '!<arch>\n' > "$OUT_DIR/libhirsel_darwin_gpu.a"
+
+echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
+"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
+"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/gpu_native > "$stage/hdarg_abi.h"
+
+CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unterminated-string-initialization -I$stage"
 
 echo "== Compiling darwin_win.c -> libhirsel_darwin_win.a =="
-"$CC" $CFLAGS -c "$ROOT/native/darwin_win.c" -o "$OUT_DIR/darwin_win.o"
-"$AR_SCRIPT" "$OUT_DIR/libhirsel_darwin_win.a" "$OUT_DIR/darwin_win.o"
+"$darwin_kit/darwin-cc" $CFLAGS -c "$ROOT/native/darwin_win.c" -o "$stage/darwin_win.o"
+rm -f "$OUT_DIR/libhirsel_darwin_win.a"
+"$darwin_kit/foreign-archive.sh" --native "$OUT_DIR/libhirsel_darwin_win.a" "$stage/darwin_win.o"
 
 echo "== Compiling darwin_gpu.c -> libhirsel_darwin_gpu.a =="
-"$CC" $CFLAGS -c "$ROOT/native/darwin_gpu.c" -o "$OUT_DIR/darwin_gpu.o"
-"$AR_SCRIPT" "$OUT_DIR/libhirsel_darwin_gpu.a" "$OUT_DIR/darwin_gpu.o"
+"$darwin_kit/darwin-cc" $CFLAGS -c "$ROOT/native/darwin_gpu.c" -o "$stage/darwin_gpu.o"
+rm -f "$OUT_DIR/libhirsel_darwin_gpu.a"
+"$darwin_kit/foreign-archive.sh" --native "$OUT_DIR/libhirsel_darwin_gpu.a" "$stage/darwin_gpu.o"
 
-if command -v xcrun >/dev/null 2>&1; then
+if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
     echo "== Compiling shaders/uber.metal -> uber.metallib =="
-    xcrun -sdk macosx metal -c "$ROOT/../shaders/uber.metal" -o "$OUT_DIR/uber.air"
-    xcrun -sdk macosx metallib "$OUT_DIR/uber.air" -o "$OUT_DIR/uber.metallib"
+    xcrun -sdk macosx metal -c "$ROOT/../shaders/uber.metal" -o "$stage/uber.air"
+    xcrun -sdk macosx metallib "$stage/uber.air" -o "$OUT_DIR/uber.metallib"
 fi
 
 WIN_SHA=$(shasum -a 256 "$OUT_DIR/libhirsel_darwin_win.a" | awk '{print $1}')
 GPU_SHA=$(shasum -a 256 "$OUT_DIR/libhirsel_darwin_gpu.a" | awk '{print $1}')
 echo "win_native sha256: $WIN_SHA"
 echo "gpu_native sha256: $GPU_SHA"
+
+python3 - "$ROOT/hirsel.hcfg" "$WIN_SHA" "$GPU_SHA" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+win_sha, gpu_sha = sys.argv[2], sys.argv[3]
+s = p.read_text()
+s = re.sub(
+    r'(libhirsel_darwin_win\.a",\s*sha256:\s*")[0-9a-f]{64}(")',
+    rf'\g<1>{win_sha}\g<2>',
+    s,
+)
+s = re.sub(
+    r'(libhirsel_darwin_gpu\.a",\s*sha256:\s*")[0-9a-f]{64}(")',
+    rf'\g<1>{gpu_sha}\g<2>',
+    s,
+)
+p.write_text(s)
+PY
+echo "Updated $ROOT/hirsel.hcfg pins."
