@@ -80,6 +80,7 @@ typedef struct {
     uint64_t depth_h;
     id outline_buf;
     uint64_t outline_gen;
+    id image_buf;
     uint32_t width;
     uint32_t height;
     float scale;
@@ -192,6 +193,7 @@ static id depth_texture_for(DarwinGpuState *st, id color_tex) {
 }
 
 static void destroy_state(DarwinGpuState *st) {
+    release(&st->image_buf);
     release(&st->outline_buf);
     release(&st->depth_tex);
     release(&st->depth_alpha);
@@ -285,6 +287,23 @@ int32_t hdarg_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t te
     return 0;
 }
 
+// Packed premultiplied RGBA8 words of ui_core.image.ImageStore, sampled by KIND_IMAGE instances.
+int32_t hdarg_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinGpuState *st = (DarwinGpuState *)gpu;
+    if (!st || !st->device) {
+        objc_autoreleasePoolPop(pool);
+        return -1;
+    }
+    release(&st->image_buf);
+    if (pixels_len > 0u) {
+        st->image_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
+                             const void *, pixels_ptr, size_t, (size_t)(pixels_len * sizeof(uint32_t)), uint64_t, 0ull);
+    }
+    objc_autoreleasePoolPop(pool);
+    return 0;
+}
+
 int32_t hdarg_submit_frame(
     void *gpu,
     const uint32_t *instances_ptr, uint64_t instances_len,
@@ -343,21 +362,24 @@ int32_t hdarg_submit_frame(
         id inst_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
                            const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
         id outline_buf = st->outline_buf;
+        id image_buf = st->image_buf;
         id placeholder = NULL;
-        if (!outline_buf) {
-            // fs_main always binds buffer 2, even for a scene without glyphs.
+        if (!outline_buf || !image_buf) {
+            // fs_main always binds buffers 2 and 3, even for a scene without glyphs or images.
             static const uint32_t zero[4] = { 0u, 0u, 0u, 0u };
             placeholder = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
                                const void *, zero, size_t, sizeof(zero), uint64_t, 0ull);
-            outline_buf = placeholder;
+            if (!outline_buf) outline_buf = placeholder;
+            if (!image_buf) image_buf = placeholder;
         }
-        if (inst_buf && outline_buf) {
+        if (inst_buf && outline_buf && image_buf) {
             Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
             MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
             MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
             MSG3(void, enc, SEL_("setVertexBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
             MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
             MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, outline_buf, uint64_t, 0ull, uint64_t, 2ull);
+            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, image_buf, uint64_t, 0ull, uint64_t, 3ull);
 
             // Pass 1: early-Z opaque pre-pass.
             MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_opaque);

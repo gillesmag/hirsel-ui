@@ -119,9 +119,81 @@ fn clamp_i32_to_u32(v: f32, hi: u32) -> u32 noalloc {
     }
 }
 
+fn unpack_rgba8(word: u32) -> (f32, f32, f32, f32) noalloc {
+    let inv = 1.0f32 / 255.0f32
+    let r: f32 = float.from_int(word & 0xFFu32)
+    let g: f32 = float.from_int((word >> 8) & 0xFFu32)
+    let b: f32 = float.from_int((word >> 16) & 0xFFu32)
+    let a: f32 = float.from_int((word >> 24) & 0xFFu32)
+    (r * inv, g * inv, b * inv, a * inv)
+}
+
+fn sample_image_bilinear(
+    pixels: List[u32],
+    base: u32,
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+) -> (f32, f32, f32, f32) noalloc {
+    if w == 0u32 || h == 0u32 {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let wf: f32 = float.from_int(w)
+    let hf: f32 = float.from_int(h)
+    let fx = std.float.clamp_f32(u * wf - 0.5f32, 0.0f32, std.float.max_f32(0.0f32, wf - 1.0f32))
+    let fy = std.float.clamp_f32(v * hf - 0.5f32, 0.0f32, std.float.max_f32(0.0f32, hf - 1.0f32))
+    let x0 = clamp_i32_to_u32(float.floor(fx), w - 1u32)
+    let y0 = clamp_i32_to_u32(float.floor(fy), h - 1u32)
+    let x1 = if x0 + 1u32 < w { x0 + 1u32 } else { w - 1u32 }
+    let y1 = if y0 + 1u32 < h { y0 + 1u32 } else { h - 1u32 }
+    let tx = fx - float.floor(fx)
+    let ty = fy - float.floor(fy)
+
+    let base64: u64 = int.widen(base)
+    let w64: u64 = int.widen(w)
+    let x0_64: u64 = int.widen(x0)
+    let x1_64: u64 = int.widen(x1)
+    let y0_64: u64 = int.widen(y0)
+    let y1_64: u64 = int.widen(y1)
+    let total = list.len(pixels)
+    let i00 = base64 + y0_64 * w64 + x0_64
+    let i10 = base64 + y0_64 * w64 + x1_64
+    let i01 = base64 + y1_64 * w64 + x0_64
+    let i11 = base64 + y1_64 * w64 + x1_64
+    if i11 >= total {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let (r00, g00, b00, a00) = unpack_rgba8(pixels[i00])
+    let (r10, g10, b10, a10) = unpack_rgba8(pixels[i10])
+    let (r01, g01, b01, a01) = unpack_rgba8(pixels[i01])
+    let (r11, g11, b11, a11) = unpack_rgba8(pixels[i11])
+
+    let wx0 = 1.0f32 - tx
+    let wy0 = 1.0f32 - ty
+    let r = (r00 * wx0 + r10 * tx) * wy0 + (r01 * wx0 + r11 * tx) * ty
+    let g = (g00 * wx0 + g10 * tx) * wy0 + (g01 * wx0 + g11 * tx) * ty
+    let b = (b00 * wx0 + b10 * tx) * wy0 + (b01 * wx0 + b11 * tx) * ty
+    let a = (a00 * wx0 + a10 * tx) * wy0 + (a01 * wx0 + a11 * tx) * ty
+    (r, g, b, a)
+}
+
 pub fn render_scene(
     sc: ui_core.scene.Scene,
     outlines: ui_text.outline.OutlineStore,
+    width: u32,
+    height: u32,
+    scale: f32,
+    bg: ui_core.geom.Color,
+) -> FrameBuffer {
+    let empty_imgs = ui_core.image.store_new()
+    render_scene_with_images(sc, outlines, empty_imgs, width, height, scale, bg)
+}
+
+pub fn render_scene_with_images(
+    sc: ui_core.scene.Scene,
+    outlines: ui_text.outline.OutlineStore,
+    images: ui_core.image.ImageStore,
     width: u32,
     height: u32,
     scale: f32,
@@ -290,6 +362,22 @@ pub fn render_scene(
                     sg = fg * cov
                     sb = fbl * cov
                     sa = fa * cov
+                } else if kind == ui_core.scene.KIND_IMAGE {
+                    let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
+                    let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
+                    if float.gt(cov, 0.0f32) {
+                        let tx = (lx - rx) / std.float.max_f32(rw, 1.0e-5f32)
+                        let ty = (ly - ry) / std.float.max_f32(rh, 1.0e-5f32)
+                        let su = u0 + tx * (u1 - u0)
+                        let sv = v0 + ty * (v1 - v0)
+                        let img_w = aux1 & 0xFFFFu32
+                        let img_h = (aux1 >> 16) & 0xFFFFu32
+                        let (ir, ig, ib, ia) = sample_image_bilinear(images.pixels, aux0, img_w, img_h, su, sv)
+                        sr = ir * fr * cov
+                        sg = ig * fg * cov
+                        sb = ib * fbl * cov
+                        sa = ia * fa * cov
+                    }
                 } else if kind == ui_core.scene.KIND_GLYPH {
                     let tx = (lx - rx) / std.float.max_f32(rw, 1.0e-5f32)
                     let ty = (ly - ry) / std.float.max_f32(rh, 1.0e-5f32)

@@ -11,6 +11,7 @@ constant uint KIND_GLYPH        = 2u;
 constant uint KIND_INSET_SHADOW = 3u;
 constant uint KIND_GRADIENT     = 4u;
 constant uint KIND_SEGMENT      = 5u;
+constant uint KIND_IMAGE        = 7u;
 constant uint KIND_DASHED       = 10u;
 constant uint FLAG_OPAQUE       = 1u;
 
@@ -181,11 +182,36 @@ vertex VertexOut vs_main(
     return out;
 }
 
+static float4 unpack_rgba8(uint word) {
+    return float4(
+        float(word & 0xFFu),
+        float((word >> 8u) & 0xFFu),
+        float((word >> 16u) & 0xFFu),
+        float((word >> 24u) & 0xFFu)
+    ) * (1.0f / 255.0f);
+}
+
+static float4 sample_image_bilinear(device const uint* pixels, uint base, uint w, uint h, float2 uv) {
+    if (w == 0u || h == 0u) return float4(0.0f);
+    float2 f = clamp(uv * float2(float(w), float(h)) - 0.5f, float2(0.0f), max(float2(0.0f), float2(float(w) - 1.0f, float(h) - 1.0f)));
+    uint x0 = min(uint(floor(f.x)), w - 1u);
+    uint y0 = min(uint(floor(f.y)), h - 1u);
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    float2 t = fract(f);
+    float4 c00 = unpack_rgba8(pixels[base + y0 * w + x0]);
+    float4 c10 = unpack_rgba8(pixels[base + y0 * w + x1]);
+    float4 c01 = unpack_rgba8(pixels[base + y1 * w + x0]);
+    float4 c11 = unpack_rgba8(pixels[base + y1 * w + x1]);
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
 fragment float4 fs_main(
     VertexOut in [[stage_in]],
     constant Globals& g [[buffer(0)]],
     device const Instance* insts [[buffer(1)]],
-    device const uint4* outlines [[buffer(2)]]
+    device const uint4* outlines [[buffer(2)]],
+    device const uint* image_pixels [[buffer(3)]]
 ) {
     Instance inst = insts[in.inst_id];
     float2 p = in.local_pos;
@@ -248,6 +274,15 @@ fragment float4 fs_main(
         float d = length(pa - ba * h) - border_w;
         float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
         return inst.fill * cov;
+    } else if (kind == KIND_IMAGE) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
+        float2 uv = mix(inst.uv.xy, inst.uv.zw, t);
+        uint img_w = inst.aux.y & 0xFFFFu;
+        uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
+        float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
+        return tex * inst.fill * cov;
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));

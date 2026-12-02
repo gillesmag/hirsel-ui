@@ -9,6 +9,7 @@ pub type NodeKind: key =
     | KindBox
     | KindText
     | KindTextInput
+    | KindImage
     | KindScroll
     | KindOverlay
     | KindFocusable
@@ -88,6 +89,7 @@ pub type RetainedTree[Msg] {
     text_layouts: List[Option[ui_text.text.TextLayout]],
     clicks: List[Option[Msg]],
     submits: List[Option[Msg]],
+    image_ids: List[u32],
     scrolls: List[ScrollState],
     overlays: List[Option[vnode.OverlaySpec]],
     focus_meta: List[FocusMeta],
@@ -145,6 +147,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
     let clicks: List[Option[Msg]] = list.new()
     let submits: List[Option[Msg]] = list.new()
+    let image_ids: List[u32] = list.new()
     let scrolls: List[ScrollState] = list.new()
     let overlays: List[Option[vnode.OverlaySpec]] = list.new()
     let focus_meta: List[FocusMeta] = list.new()
@@ -170,6 +173,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         text_layouts: take text_layouts,
         clicks: take clicks,
         submits: take submits,
+        image_ids: take image_ids,
         scrolls: take scrolls,
         overlays: take overlays,
         focus_meta: take focus_meta,
@@ -232,6 +236,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.text_layouts[idx] = None
         t.clicks[idx] = None
         t.submits[idx] = None
+        t.image_ids[idx] = 0u32
         t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
         t.overlays[idx] = None
         t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false)
@@ -269,6 +274,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.text_layouts, None)
     list.push(mut t.clicks, None)
     list.push(mut t.submits, None)
+    list.push(mut t.image_ids, 0u32)
     list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
     list.push(mut t.overlays, None)
     list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false))
@@ -361,6 +367,11 @@ pub fn mark_dirty_paint_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     std.bitset.set(mut t.dirty_paint, idx)
     t.frag_ranges[idx].valid = false
     bubble_paint(mut t, id)
+}
+
+pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    std.bitset.set(mut t.dirty_a11y, idx)
 }
 
 pub fn mark_dirty_all[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -456,6 +467,7 @@ fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
         BoxNode(..) => KindBox,
         TextNode(..) => KindText,
         TextInputNode(..) => KindTextInput,
+        ImageNode(..) => KindImage,
         ScrollNode(..) => KindScroll,
         OverlayNode(..) => KindOverlay,
         FocusableNode(..) => KindFocusable,
@@ -469,6 +481,7 @@ fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
         BoxNode(key, ..) => key,
         TextNode(key, ..) => key,
         TextInputNode(key, ..) => key,
+        ImageNode(key, ..) => key,
         ScrollNode(key, ..) => key,
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
@@ -566,6 +579,21 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             t.focus_meta[idx].focusable = true
             if t.focus_meta[idx].context_tag == 0u64 {
                 t.focus_meta[idx].context_tag = keymap.context_id("TextInput")
+            }
+            if value_changed || ph_changed {
+                std.bitset.set(mut t.dirty_a11y, idx)
+            }
+        },
+        ImageNode(key: _, image_id, style: rs) => {
+            let img_changed = t.image_ids[idx] != image_id
+            if !compact_style_eq(t.styles[idx], rs.layout) || img_changed {
+                t.styles[idx] = rs.layout
+                t.image_ids[idx] = image_id
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) || img_changed {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
             }
         },
         ScrollNode(key: _, style: rs, scroll_x, scroll_y, child: take ch) => {

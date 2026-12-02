@@ -39,6 +39,7 @@ pub opaque resource type DarwinWindow {
     ring_buf: List[u32],
     sublayer_buf: List[u32],
     uploaded_outline_gen: u64,
+    uploaded_image_words: u64,
     should_close: bool,
 }
     drop(w) {
@@ -103,10 +104,11 @@ pub fn open_window(
         ring_buf: take ring_buf,
         sublayer_buf: take sublayer_buf,
         uploaded_outline_gen: 0,
+        uploaded_image_words: 0,
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -205,6 +207,16 @@ pub fn present_root[Msg](
             return Error(FrameSubmitFailed(rc))
         }
         w.uploaded_outline_gen = gen
+    }
+
+    // The image store only grows, so its length says whether the GPU copy is current.
+    let img_words = list.len(rr.images.pixels)
+    if img_words != w.uploaded_image_words {
+        let rc = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels)
+        if rc != 0i32 {
+            return Error(FrameSubmitFailed(rc))
+        }
+        w.uploaded_image_words = img_words
     }
 
     list.clear(mut w.sublayer_buf)

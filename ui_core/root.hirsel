@@ -17,6 +17,7 @@ pub type RenderRootSignal[Msg] =
     | SigEndIme
     | SigImeMoved(geom.Rect)
     | SigClipboardStore(String)
+    | SigClipboardRequest
     | SigSyncCompositorLayer(layer_id: u64, bounds: geom.Rect, opacity: f32)
 
 pub type PointerEvent =
@@ -33,16 +34,25 @@ pub type KeyEvent =
 pub const KEY_BACKSPACE: u32 = 8
 pub const KEY_TAB: u32 = 9
 pub const KEY_ENTER: u32 = 13
+pub const KEY_END: u32 = 35
+pub const KEY_HOME: u32 = 36
 pub const KEY_LEFT: u32 = 37
 pub const KEY_RIGHT: u32 = 39
 pub const KEY_A: u32 = 65
 pub const KEY_C: u32 = 67
+pub const KEY_V: u32 = 86
 pub const KEY_Z: u32 = 90
+pub const KEY_DELETE: u32 = 127
 
 pub const MOD_SHIFT: u32 = 1
 pub const MOD_CTRL: u32 = 2
 pub const MOD_ALT: u32 = 4
 pub const MOD_META: u32 = 8
+
+pub type SpringTrack {
+    key: u64,
+    spring: machine.SpringState,
+}
 
 pub type Hitbox {
     node_id: u32,
@@ -62,6 +72,9 @@ pub type PassStats {
 pub type RenderRoot[Msg] {
     tree: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    a11y: a11y.A11yTree,
+    springs: List[SpringTrack],
     scene: scene.Scene,
     viewport: geom.Size,
     scale_factor: f32,
@@ -87,9 +100,13 @@ pub type RenderRoot[Msg] {
 pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
     let hitboxes: List[Hitbox] = list.new()
     let signals: List[RenderRootSignal[Msg]] = list.new()
+    let springs: List[SpringTrack] = list.new()
     RenderRoot(
         tree: arena.tree_new(),
         fonts: ui_text.text.registry_new(),
+        images: image.store_new(),
+        a11y: a11y.tree_new(),
+        springs: take springs,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
         viewport: geom.size(width, height),
         scale_factor: scale_factor,
@@ -110,6 +127,74 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         needs_redraw: true,
         stats: PassStats(layout_nodes: 0, compose_nodes: 0, painted_nodes: 0, reused_fragments: 0, rewrite_rounds: 0),
     )
+}
+
+// Declarative spring animation tracker keyed by node/property key.
+// Emits SigRequestAnimFrame whenever a spring is actively converging toward `target`.
+pub fn animate_spring[Msg](
+    mut rr: RenderRoot[Msg],
+    key: u64,
+    initial: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+) -> f32 {
+    let n = list.len(rr.springs)
+    for i in 0u64 .. n {
+        if rr.springs[i].key == key {
+            let mut sp = rr.springs[i].spring
+            if float.to_bits32(sp.target) != float.to_bits32(target) {
+                machine.spring_retarget(mut sp, target)
+            }
+            rr.springs[i].spring = sp
+            if !machine.spring_settled(sp) {
+                list.push(mut rr.signals, SigRequestAnimFrame)
+            }
+            return sp.value
+        }
+    }
+    let mut sp = machine.spring_new(initial, stiffness, damping)
+    if float.to_bits32(initial) != float.to_bits32(target) {
+        machine.spring_retarget(mut sp, target)
+        list.push(mut rr.signals, SigRequestAnimFrame)
+    }
+    let val = sp.value
+    list.push(mut rr.springs, SpringTrack(key: key, spring: sp))
+    val
+}
+
+// Advances all active springs by `dt_s` seconds (deterministic under `provide.clock`).
+// Returns true if any spring moved and schedules another frame while active.
+pub fn tick_animations[Msg](mut rr: RenderRoot[Msg], dt_s: f32) -> bool {
+    let mut any_active = false
+    let mut any_moved = false
+    let n = list.len(rr.springs)
+    for i in 0u64 .. n {
+        let mut sp = rr.springs[i].spring
+        if !machine.spring_settled(sp) {
+            let prev = sp.value
+            let still = machine.spring_step(mut sp, dt_s)
+            rr.springs[i].spring = sp
+            if float.to_bits32(prev) != float.to_bits32(sp.value) {
+                any_moved = true
+            }
+            if still {
+                any_active = true
+            }
+        }
+    }
+    if any_active {
+        list.push(mut rr.signals, SigRequestAnimFrame)
+    }
+    if any_moved {
+        rr.needs_redraw = true
+    }
+    any_moved
+}
+
+// Rebuilds the retained AccessKit-style accessibility tree whenever `dirty_a11y` or focus changed.
+pub fn sync_a11y[Msg](mut rr: RenderRoot[Msg]) -> bool {
+    a11y.sync_from_tree(mut rr.tree, rr.focused_node, mut rr.a11y)
 }
 
 pub fn bind_key[Msg](mut rr: RenderRoot[Msg], context_hash: u64, key_code: u32, mods: u32, action_id: u32) {
@@ -360,6 +445,7 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
             rr.stats.layout_nodes += layout.layout_node(
                 mut rr.tree,
                 mut rr.fonts,
+                rr.images,
                 root_id,
                 vp_rect,
                 rr.scale_factor,
@@ -518,6 +604,27 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
     }
 }
 
+pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
+    let fid = rr.focused_node
+    if fid == arena.NONE_NODE || string.byte_len(text) == 0 {
+        return
+    }
+    let idx: u64 = int.widen(fid)
+    if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
+        return
+    }
+    if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {
+        let mut ed = take ed0
+        ui_text.text.edit_insert(mut ed, text)
+        let next_val = string.from(ed.text)
+        rr.tree.edits[idx] = Some(take ed)
+        arena.mark_dirty_a11y(mut rr.tree, fid)
+        list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[idx].key, value: take next_val))
+        relayout_text_input(mut rr, fid)
+        run_rewrite_passes(mut rr)
+    }
+}
+
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     rr.last_input_was_keyboard = false
     match ev {
@@ -525,6 +632,31 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
+            // Drag-to-select inside a captured TextInputNode.
+            if rr.captured_node != arena.NONE_NODE {
+                let cidx: u64 = int.widen(rr.captured_node)
+                if cidx < list.len(rr.tree.links) && rr.tree.links[cidx].alive && rr.tree.links[cidx].kind == KindTextInput {
+                    let wr = rr.tree.window_rects[cidx]
+                    let st = rr.tree.styles[cidx]
+                    let local_x = x - (wr.x + st.pad.left)
+                    if let Some(take ed0) = replace(mut rr.tree.edits[cidx], None) {
+                        let mut ed = take ed0
+                        let byte_pos = match rr.tree.text_layouts[cidx] {
+                            Some(lay) => ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x),
+                            None => 0u64,
+                        }
+                        if ed.focus != byte_pos {
+                            ui_text.text.edit_set_cursor(mut ed, byte_pos, true)
+                            rr.tree.edits[cidx] = Some(take ed)
+                            arena.mark_dirty_paint_only(mut rr.tree, rr.captured_node)
+                            arena.mark_dirty_a11y(mut rr.tree, rr.captured_node)
+                            sync_text_input_ime(mut rr, rr.captured_node)
+                        } else {
+                            rr.tree.edits[cidx] = Some(take ed)
+                        }
+                    }
+                }
+            }
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button: _) => {
@@ -671,16 +803,36 @@ fn handle_text_input_key[Msg: plain](
                 list.push(mut rr.signals, SigClipboardStore(take sel))
             }
             consumed = true
+        } else if key_code == KEY_V || key_code == 118u32 {
+            list.push(mut rr.signals, SigClipboardRequest)
+            consumed = true
         } else if key_code == KEY_Z || key_code == 122u32 {
             if ui_text.text.edit_undo(mut ed) {
                 text_mutated = true
             }
+            consumed = true
+        } else if key_code == KEY_LEFT {
+            ui_text.text.edit_move_word_left(mut ed, has_shift)
+            cursor_mutated = true
+            consumed = true
+        } else if key_code == KEY_RIGHT {
+            ui_text.text.edit_move_word_right(mut ed, has_shift)
+            cursor_mutated = true
             consumed = true
         }
     } else if !has_ctrl && !has_alt {
         if key_code == KEY_BACKSPACE {
             let before = string.byte_len(ed.text)
             ui_text.text.edit_backspace(mut ed)
+            if string.byte_len(ed.text) != before {
+                text_mutated = true
+            } else {
+                cursor_mutated = true
+            }
+            consumed = true
+        } else if key_code == KEY_DELETE {
+            let before = string.byte_len(ed.text)
+            ui_text.text.edit_delete_forward(mut ed)
             if string.byte_len(ed.text) != before {
                 text_mutated = true
             } else {
@@ -695,6 +847,14 @@ fn handle_text_input_key[Msg: plain](
             ui_text.text.edit_move_right(mut ed, has_shift)
             cursor_mutated = true
             consumed = true
+        } else if key_code == KEY_HOME {
+            ui_text.text.edit_move_home(mut ed, has_shift)
+            cursor_mutated = true
+            consumed = true
+        } else if key_code == KEY_END {
+            ui_text.text.edit_move_end(mut ed, has_shift)
+            cursor_mutated = true
+            consumed = true
         } else if codepoint >= 32u32 && codepoint != 127u32 {
             if ui_text.text.edit_insert_codepoint(mut ed, codepoint) {
                 text_mutated = true
@@ -707,9 +867,11 @@ fn handle_text_input_key[Msg: plain](
     rr.tree.edits[fidx] = Some(take ed)
 
     if text_mutated {
+        arena.mark_dirty_a11y(mut rr.tree, fid)
         list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[fidx].key, value: take next_val))
         relayout_text_input(mut rr, fid)
     } else if cursor_mutated {
+        arena.mark_dirty_a11y(mut rr.tree, fid)
         arena.mark_dirty_paint_only(mut rr.tree, fid)
         sync_text_input_ime(mut rr, fid)
     }
@@ -775,6 +937,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
     id: u32,
 ) {
     let idx: u64 = int.widen(id)
@@ -1021,6 +1184,18 @@ fn paint_node_into_fragment[Msg](
                 )
             }
         }
+    } else if kind == KindImage {
+        if let Some(rec) = image.lookup(images, t.image_ids[idx]) {
+            let st = t.styles[idx]
+            let img_r = geom.rect(
+                wr.x + st.pad.left,
+                wr.y + st.pad.top,
+                std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
+                std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
+            )
+            let tint = geom.color_scale_alpha(geom.rgba(1.0, 1.0, 1.0, 1.0), vis.opacity)
+            scene.scene_push_image(mut scratch, img_r, vis.radii, vis.squircle, tint, rec, id)
+        }
     }
 
     let post_start = scene.scene_instance_count(scratch)
@@ -1057,7 +1232,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
-        paint_node_into_fragment(mut rr.tree, rr.fonts, id)
+        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, id)
         rr.stats.painted_nodes += 1
     } else {
         rr.stats.reused_fragments += 1

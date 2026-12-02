@@ -1,0 +1,221 @@
+// Pure-Hirsel flat RGBA8 ImageStore (SSBO-ready List[u32] packed R|G<<8|B<<16|A<<24)
+// and deterministic PNG decoder using std.flate (Zlib) for any 8-bit RGB/RGBA PNG.
+
+pub type ImageError =
+    InvalidPngSignature
+    | TruncatedPng
+    | UnsupportedPngFormat
+    | BadImageDimensions
+
+pub type ImageRecord {
+    id: u32,
+    width: u32,
+    height: u32,
+    pixel_base: u32,
+}
+
+pub type ImageStore {
+    records: List[ImageRecord],
+    // Flat packed premultiplied RGBA8 words (u32 = r | (g << 8) | (b << 16) | (a << 24)),
+    // uploaded directly to GPU SSBO binding 2 and sampled identically by ui_test.raster.
+    pixels: List[u32],
+}
+
+pub fn store_new() -> ImageStore noalloc {
+    let records: List[ImageRecord] = list.new()
+    let pixels: List[u32] = list.new()
+    ImageStore(records: take records, pixels: take pixels)
+}
+
+fn premul_pack(r: u8, g: u8, b: u8, a: u8) -> u32 noalloc {
+    let a32: u32 = int.widen(a)
+    let rw: u32 = int.widen(r)
+    let gw: u32 = int.widen(g)
+    let bw: u32 = int.widen(b)
+    let r32: u32 = (rw * a32 + 127u32) / 255u32
+    let g32: u32 = (gw * a32 + 127u32) / 255u32
+    let b32: u32 = (bw * a32 + 127u32) / 255u32
+    r32 | (g32 << 8) | (b32 << 16) | (a32 << 24)
+}
+
+pub fn register_rgba8(mut store: ImageStore, width: u32, height: u32, rgba: Bytes) -> Result[u32, ImageError] {
+    if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 {
+        return Error(BadImageDimensions)
+    }
+    let w64: u64 = int.widen(width)
+    let h64: u64 = int.widen(height)
+    let total = w64 * h64
+    if list.len(rgba) < total * 4 {
+        return Error(BadImageDimensions)
+    }
+    let prev_n: u32 = int.narrow(list.len(store.records))
+    let id: u32 = prev_n + 1u32
+    let base: u32 = int.narrow(list.len(store.pixels))
+    for i in 0u64 .. total {
+        let o = i * 4
+        list.push(mut store.pixels, premul_pack(rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]))
+    }
+    list.push(mut store.records, ImageRecord(id: id, width: width, height: height, pixel_base: base))
+    Ok(id)
+}
+
+pub fn lookup(store: ImageStore, image_id: u32) -> Option[ImageRecord] noalloc {
+    if image_id == 0u32 {
+        return None
+    }
+    let idx: u64 = int.widen(image_id - 1u32)
+    if idx >= list.len(store.records) {
+        return None
+    }
+    Some(store.records[idx])
+}
+
+fn read_u32_be(b: Bytes, at: u64) -> Result[u32, ImageError] noalloc {
+    if at + 4 > list.len(b) {
+        return Error(TruncatedPng)
+    }
+    let b0: u32 = int.widen(b[at])
+    let b1: u32 = int.widen(b[at + 1])
+    let b2: u32 = int.widen(b[at + 2])
+    let b3: u32 = int.widen(b[at + 3])
+    Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 noalloc {
+    let ai: i32 = int.widen(a)
+    let bi: i32 = int.widen(b)
+    let ci: i32 = int.widen(c)
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+// Decodes an uncompressed (stored-DEFLATE) 8-bit RGB or RGBA PNG into straight RGBA8 bytes
+// and registers it in `store`. Supports PNG scanline filters 0..4 (None/Sub/Up/Average/Paeth).
+pub fn register_png(mut store: ImageStore, raw: Bytes) -> Result[u32, ImageError] {
+    if list.len(raw) < 33 {
+        return Error(TruncatedPng)
+    }
+    if raw[0] != 0x89u8 || raw[1] != 0x50u8 || raw[2] != 0x4Eu8 || raw[3] != 0x47u8
+        || raw[4] != 0x0Du8 || raw[5] != 0x0Au8 || raw[6] != 0x1Au8 || raw[7] != 0x0Au8
+    {
+        return Error(InvalidPngSignature)
+    }
+
+    let mut width: u32 = 0
+    let mut height: u32 = 0
+    let mut bpp: u64 = 0
+    let mut idat: Bytes = list.new()
+    let mut pos: u64 = 8
+    let total_len = list.len(raw)
+
+    while pos + 12 <= total_len {
+        let clen: u64 = int.widen(read_u32_be(raw, pos)?)
+        let ctype = read_u32_be(raw, pos + 4)?
+        let data_start = pos + 8
+        let data_end = data_start + clen
+        if data_end + 4 > total_len {
+            return Error(TruncatedPng)
+        }
+        if ctype == 0x49484452u32 {
+            // IHDR
+            if clen < 13 { return Error(TruncatedPng) }
+            width = read_u32_be(raw, data_start)?
+            height = read_u32_be(raw, data_start + 4)?
+            let bit_depth = raw[data_start + 8]
+            let color_type = raw[data_start + 9]
+            let interlace = raw[data_start + 12]
+            if bit_depth != 8u8 || interlace != 0u8 {
+                return Error(UnsupportedPngFormat)
+            }
+            if color_type == 6u8 {
+                bpp = 4u64
+            } else if color_type == 2u8 {
+                bpp = 3u64
+            } else {
+                return Error(UnsupportedPngFormat)
+            }
+        } else if ctype == 0x49444154u32 {
+            // IDAT
+            for i in data_start .. data_end {
+                list.push(mut idat, raw[i])
+            }
+        } else if ctype == 0x49454E44u32 {
+            break
+        }
+        pos = data_end + 4
+    }
+
+    if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 || bpp == 0u64 || list.len(idat) < 6 {
+        return Error(UnsupportedPngFormat)
+    }
+
+    let w64: u64 = int.widen(width)
+    let h64: u64 = int.widen(height)
+    let stride = w64 * bpp
+    let expected = h64 * (stride + 1)
+
+    // Decompress full zlib stream via std.flate with exact output bound (bomb-safe).
+    let mut inflated: Bytes = list.with_capacity(expected)
+    match std.flate.decode(mut inflated, Zlib, idat, expected) {
+        Ok(()) => {},
+        Error(_) => return Error(UnsupportedPngFormat),
+    }
+    if list.len(inflated) < expected {
+        return Error(TruncatedPng)
+    }
+
+    let mut prev_row: Bytes = list.new()
+    list.fill(mut prev_row, stride, 0u8)
+    let mut cur_row: Bytes = list.new()
+    list.fill(mut cur_row, stride, 0u8)
+    let mut rgba: Bytes = list.with_capacity(w64 * h64 * 4)
+
+    for y in 0u64 .. h64 {
+        let row_off = y * (stride + 1)
+        let filt = inflated[row_off]
+        for x in 0u64 .. stride {
+            let raw_b = inflated[row_off + 1 + x]
+            let left: u8 = if x >= bpp { cur_row[x - bpp] } else { 0u8 }
+            let up: u8 = prev_row[x]
+            let up_left: u8 = if x >= bpp { prev_row[x - bpp] } else { 0u8 }
+            let recon: u8 = if filt == 0u8 {
+                raw_b
+            } else if filt == 1u8 {
+                int.wrapping_add(raw_b, left)
+            } else if filt == 2u8 {
+                int.wrapping_add(raw_b, up)
+            } else if filt == 3u8 {
+                let lw: u16 = int.widen(left)
+                let uw: u16 = int.widen(up)
+                let avg: u8 = int.truncate((lw + uw) >> 1)
+                int.wrapping_add(raw_b, avg)
+            } else if filt == 4u8 {
+                int.wrapping_add(raw_b, paeth_predictor(left, up, up_left))
+            } else {
+                return Error(UnsupportedPngFormat)
+            }
+            cur_row[x] = recon
+        }
+        for px in 0u64 .. w64 {
+            let o = px * bpp
+            list.push(mut rgba, cur_row[o])
+            list.push(mut rgba, cur_row[o + 1])
+            list.push(mut rgba, cur_row[o + 2])
+            if bpp == 4u64 {
+                list.push(mut rgba, cur_row[o + 3])
+            } else {
+                list.push(mut rgba, 255u8)
+            }
+        }
+        for x in 0u64 .. stride {
+            prev_row[x] = cur_row[x]
+        }
+    }
+
+    register_rgba8(mut store, width, height, rgba)
+}

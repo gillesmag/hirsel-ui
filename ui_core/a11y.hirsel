@@ -1,0 +1,169 @@
+// AccessKit-style pure-Hirsel retained Accessibility Tree built incrementally from
+// RetainedTree[Msg] whenever `dirty_a11y` has bits set (shared by AT-SPI / NSAccessibility / Fuchsia).
+
+pub type A11yRole: key =
+    RoleWindow
+    | RoleGroup
+    | RoleButton
+    | RoleLabel
+    | RoleTextInput
+    | RoleScrollView
+    | RoleImage
+    | RoleDialog
+
+pub type A11yNode {
+    node_id: u32,
+    role: A11yRole,
+    bounds: geom.Rect,
+    label: String,
+    value: String,
+    focused: bool,
+    disabled: bool,
+    sel_anchor: u64,
+    sel_focus: u64,
+    children: List[u32],
+}
+
+pub type A11yTree {
+    root_id: u32,
+    focused_id: u32,
+    nodes: List[A11yNode],
+    update_count: u64,
+}
+
+pub fn tree_new() -> A11yTree noalloc {
+    let nodes: List[A11yNode] = list.new()
+    A11yTree(root_id: arena.NONE_NODE, focused_id: arena.NONE_NODE, nodes: take nodes, update_count: 0u64)
+}
+
+fn collect_first_text[Msg](t: arena.RetainedTree[Msg], id: u32) -> String {
+    let idx: u64 = int.widen(id)
+    if t.links[idx].kind == KindText {
+        return string.from(t.texts[idx])
+    }
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let s = collect_first_text(t, ch)
+        if string.byte_len(s) > 0 {
+            return s
+        }
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+    string.new()
+}
+
+fn build_a11y_subtree[Msg](
+    mut t: arena.RetainedTree[Msg],
+    id: u32,
+    is_root: bool,
+    mut out: List[A11yNode],
+) {
+    if id == arena.NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    if !t.links[idx].alive || t.flags[idx].stashed {
+        return
+    }
+    std.bitset.clear(mut t.dirty_a11y, idx)
+
+    let kind = t.links[idx].kind
+    let role = if is_root {
+        RoleWindow
+    } else if kind == KindText {
+        RoleLabel
+    } else if kind == KindTextInput {
+        RoleTextInput
+    } else if kind == KindScroll {
+        RoleScrollView
+    } else if kind == KindImage {
+        RoleImage
+    } else if kind == KindOverlay {
+        RoleDialog
+    } else {
+        match t.clicks[idx] {
+            Some(_) => RoleButton,
+            None => RoleGroup,
+        }
+    }
+
+    let label = if kind == KindText {
+        string.from(t.texts[idx])
+    } else if kind == KindTextInput {
+        string.from(t.placeholders[idx])
+    } else if role == RoleButton {
+        collect_first_text(t, id)
+    } else {
+        string.new()
+    }
+
+    let (val, sel_a, sel_f) = if kind == KindTextInput {
+        match t.edits[idx] {
+            Some(ed) => (string.from(ed.text), ed.anchor, ed.focus),
+            None => (string.new(), 0u64, 0u64),
+        }
+    } else {
+        (string.new(), 0u64, 0u64)
+    }
+
+    let mut kids: List[u32] = list.new()
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let cidx: u64 = int.widen(ch)
+        if t.links[cidx].alive && !t.flags[cidx].stashed {
+            list.push(mut kids, ch)
+        }
+        ch = t.links[cidx].next_sibling
+    }
+
+    list.push(mut out, A11yNode(
+        node_id: id,
+        role: role,
+        bounds: t.window_rects[idx],
+        label: take label,
+        value: take val,
+        focused: t.flags[idx].focused,
+        disabled: t.flags[idx].disabled,
+        sel_anchor: sel_a,
+        sel_focus: sel_f,
+        children: take kids,
+    ))
+
+    let mut ch2 = t.links[idx].first_child
+    while ch2 != arena.NONE_NODE {
+        let next = t.links[int.widen(ch2)].next_sibling
+        build_a11y_subtree(mut t, ch2, false, mut out)
+        ch2 = next
+    }
+}
+
+pub fn sync_from_tree[Msg](
+    mut t: arena.RetainedTree[Msg],
+    focused_id: u32,
+    mut a11y: A11yTree,
+) -> bool {
+    if t.root == arena.NONE_NODE {
+        return false
+    }
+    let mut any_dirty = a11y.root_id != t.root || a11y.focused_id != focused_id
+    if !any_dirty {
+        let n = list.len(t.links)
+        for i in 0u64 .. n {
+            if t.links[i].alive && std.bitset.get(t.dirty_a11y, i) {
+                any_dirty = true
+                break
+            }
+        }
+    }
+    if !any_dirty {
+        return false
+    }
+
+    let mut nodes: List[A11yNode] = list.new()
+    build_a11y_subtree(mut t, t.root, true, mut nodes)
+    a11y.root_id = t.root
+    a11y.focused_id = focused_id
+    a11y.nodes = take nodes
+    a11y.update_count += 1u64
+    true
+}

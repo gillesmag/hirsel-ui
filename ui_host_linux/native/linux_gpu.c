@@ -846,6 +846,7 @@ typedef struct {
 
     MappedBuffer instance_ssbo;
     MappedBuffer outline_ssbo;
+    MappedBuffer image_ssbo;
 
     // Function tables
     PFN_vkDestroyInstance pfn_destroy_instance;
@@ -949,8 +950,8 @@ static void destroy_mapped_buffer(LinuxGpuState *st, MappedBuffer *mb) {
 
 static void update_ssbo_descriptors(LinuxGpuState *st) {
     if (!st->device || !st->desc_set || !st->pfn_update_ds) return;
-    VkWriteDescriptorSet writes[2];
-    VkDescriptorBufferInfo infos[2];
+    VkWriteDescriptorSet writes[3];
+    VkDescriptorBufferInfo infos[3];
     uint32_t count = 0;
 
     if (st->instance_ssbo.buffer) {
@@ -974,6 +975,19 @@ static void update_ssbo_descriptors(LinuxGpuState *st) {
         writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[count].dstSet = st->desc_set;
         writes[count].dstBinding = 1;
+        writes[count].descriptorCount = 1;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[count].pBufferInfo = &infos[count];
+        count++;
+    }
+    if (st->image_ssbo.buffer) {
+        infos[count].buffer = st->image_ssbo.buffer;
+        infos[count].offset = 0;
+        infos[count].range = VK_WHOLE_SIZE;
+        memset(&writes[count], 0, sizeof(writes[count]));
+        writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[count].dstSet = st->desc_set;
+        writes[count].dstBinding = 2;
         writes[count].descriptorCount = 1;
         writes[count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[count].pBufferInfo = &infos[count];
@@ -1518,9 +1532,9 @@ void *hling_create(
                 st->pfn_create_shader(st->device, &smci, NULL, &st->frag_mod);
             }
 
-            // Descriptor layout: binding 0 = Instance SSBO, binding 1 = Windfoil OutlineStore SSBO.
+            // Descriptor layout: binding 0 = Instance SSBO, binding 1 = OutlineStore SSBO, binding 2 = ImageStore SSBO.
             if (st->pfn_create_dsl && st->pfn_create_dp && st->pfn_alloc_ds && st->pfn_create_pl) {
-                VkDescriptorSetLayoutBinding bindings[2];
+                VkDescriptorSetLayoutBinding bindings[3];
                 memset(bindings, 0, sizeof(bindings));
                 bindings[0].binding = 0;
                 bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1530,14 +1544,18 @@ void *hling_create(
                 bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 bindings[1].descriptorCount = 1;
                 bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+                bindings[2].binding = 2;
+                bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                bindings[2].descriptorCount = 1;
+                bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
                 VkDescriptorSetLayoutCreateInfo dslci = {0};
                 dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-                dslci.bindingCount = 2;
+                dslci.bindingCount = 3;
                 dslci.pBindings = bindings;
                 st->pfn_create_dsl(st->device, &dslci, NULL, &st->desc_layout);
 
-                VkDescriptorPoolSize pool_sz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+                VkDescriptorPoolSize pool_sz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
                 VkDescriptorPoolCreateInfo dpci = {0};
                 dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
                 dpci.maxSets = 1;
@@ -1591,6 +1609,7 @@ void *hling_create(
 
             ensure_mapped_buffer(st, &st->instance_ssbo, 262144u);
             ensure_mapped_buffer(st, &st->outline_ssbo, 65536u);
+            ensure_mapped_buffer(st, &st->image_ssbo, 65536u);
             if (st->surface != 0) {
                 create_swapchain_resources(st);
             }
@@ -1609,6 +1628,7 @@ void hling_destroy(void *gpu) {
         destroy_swapchain_resources(st);
         destroy_mapped_buffer(st, &st->instance_ssbo);
         destroy_mapped_buffer(st, &st->outline_ssbo);
+        destroy_mapped_buffer(st, &st->image_ssbo);
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
             if (st->img_avail[i] && st->pfn_destroy_sem) st->pfn_destroy_sem(st->device, st->img_avail[i], NULL);
             if (st->render_done[i] && st->pfn_destroy_sem) st->pfn_destroy_sem(st->device, st->render_done[i], NULL);
@@ -1657,6 +1677,18 @@ int32_t hling_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t te
     int rc = ensure_mapped_buffer(st, &st->outline_ssbo, bytes);
     if (rc != 0) return rc;
     memcpy(st->outline_ssbo.mapped, texels_ptr, (size_t)bytes);
+    return 0;
+}
+
+int32_t hling_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st) return -1;
+    if (!st->device || pixels_len == 0u) return 0;
+
+    VkDeviceSize bytes = (VkDeviceSize)pixels_len * sizeof(uint32_t);
+    int rc = ensure_mapped_buffer(st, &st->image_ssbo, bytes);
+    if (rc != 0) return rc;
+    memcpy(st->image_ssbo.mapped, pixels_ptr, (size_t)bytes);
     return 0;
 }
 

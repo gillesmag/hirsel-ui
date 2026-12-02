@@ -5,7 +5,11 @@ fn load_fonts(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], fonts_root: Dir
     let reg = app.load_font_or_zero(mut rr, fonts_root, string.from("liberation/LiberationSans-Regular.ttf"))
     let bold = app.load_font_or_zero(mut rr, fonts_root, string.from("liberation/LiberationSans-Bold.ttf"))
     let mono = app.load_font_or_zero(mut rr, fonts_root, string.from("noto/NotoSansMono-Regular.ttf"))
-    app.FontSet(regular: reg, bold: bold, mono: mono)
+    if mono != 0u32 {
+        ui_text.text.register_fallback(mut rr.fonts, mono)
+    }
+    let emblem = app.register_studio_emblem(mut rr)
+    app.FontSet(regular: reg, bold: bold, mono: mono, logo_img: emblem)
 }
 
 fn drain_and_apply(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], mut st: app.WorkbenchState, fonts: app.FontSet) {
@@ -75,10 +79,11 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
     for _ in 0u64 .. 4 {
         ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_LEFT, mods: ui_core.root.MOD_SHIFT))
     }
+    let _ = ui_core.root.sync_a11y(mut rr)
     ui_core.root.redraw(mut rr)
 
     let bg = ui_core.geom.hex(0x11111B)
-    let fb = ui_test.raster.render_scene(rr.scene, rr.fonts.outlines, 2080u32, 1280u32, scale, bg)
+    let fb = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, 2080u32, 1280u32, scale, bg)
     let png_bytes = ui_test.png.encode_rgba(fb)
     match std.file.write(out_dir, "workbench.png", png_bytes) {
         Ok(()) => Ok(()),
@@ -91,10 +96,14 @@ pub fn main(
     gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
     out_dir: Dir,
     fonts_root: Dir,
+    shaders_dir: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] waits {
-    let empty_spv: Bytes = list.new()
+    let mut vert_spv: Bytes = list.new()
+    let mut frag_spv: Bytes = list.new()
+    let _ = std.file.read(shaders_dir, mut vert_spv, string.from("uber.vert.spv"))
+    let _ = std.file.read(shaders_dir, mut frag_spv, string.from("uber.frag.spv"))
     let win_res = ui_host_linux.host.open_window(
-        win_cap, gpu_cap, "Hirsel Studio", 1040u32, 640u32, empty_spv, empty_spv,
+        win_cap, gpu_cap, "Hirsel Studio", 1040u32, 640u32, vert_spv, frag_spv,
     )
     let mut win = match win_res {
         Ok(take w) => take w,
@@ -109,11 +118,13 @@ pub fn main(
     let fonts = load_fonts(mut rr, fonts_root)
     let mut st = app.initial_state()
     ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+    let _ = ui_core.root.sync_a11y(mut rr)
     let bg = ui_core.geom.hex(0x11111B)
     ui_host_linux.host.present_root(mut win, mut rr, bg)?
 
     while !ui_host_linux.host.should_close(win) {
         let redraw = ui_host_linux.host.pump_into_root(mut win, mut rr, 16u32)
+        let anim_moved = ui_core.root.tick_animations(mut rr, 0.016f32)
         let sigs = ui_core.root.drain_signals(mut rr)
         let mut changed = false
         for take s in take sigs {
@@ -129,14 +140,16 @@ pub fn main(
                     st.search_query = take v
                     changed = true
                 },
-                SigImeMoved(r) => { ui_host_linux.host.set_ime_rect(win, r) },
-                _ => {},
+                other => {
+                    ui_host_linux.host.handle_host_signal(mut win, mut rr, other)
+                },
             }
         }
         if changed {
             ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+            let _ = ui_core.root.sync_a11y(mut rr)
         }
-        if redraw || changed {
+        if redraw || changed || anim_moved {
             ui_host_linux.host.present_root(mut win, mut rr, bg)?
         }
     }
@@ -148,9 +161,12 @@ pub fn main(
 @test
 fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
-    let fonts = app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32)
+    let emblem = app.register_studio_emblem(mut rr)
+    let fonts = app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem)
     let mut st = app.initial_state()
     ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(rr.a11y.nodes) > 20u64)
     ui_core.root.redraw(mut rr)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 40u32)
 
