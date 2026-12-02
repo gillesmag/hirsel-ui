@@ -7,6 +7,8 @@ const uint KIND_SHADOW       = 1u;
 const uint KIND_GLYPH        = 2u;
 const uint KIND_INSET_SHADOW = 3u;
 const uint KIND_GRADIENT     = 4u;
+const uint KIND_SEGMENT      = 5u;
+const uint KIND_DASHED       = 10u;
 
 layout(push_constant) uniform Globals {
     vec2  viewport_size;
@@ -149,6 +151,40 @@ void main() {
         float gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
         float gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
         out_color = inst.fill * clamp(gx * gy, 0.0, 1.0);
+        return;
+    } else if (kind == KIND_INSET_SHADOW) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float inside = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
+        float gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
+        float gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
+        out_color = inst.fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
+        return;
+    } else if (kind == KIND_DASHED) {
+        vec2 lp = p - center;
+        float d = rounded_box_sdf(lp, half_sz, inst.radii);
+        float outer = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
+        float ring = max(0.0, outer - inner);
+        float dist_h = abs(half_sz.y - abs(lp.y));
+        float dist_v = abs(half_sz.x - abs(lp.x));
+        float arc = (dist_h <= dist_v)
+            ? ((lp.y < 0.0) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + inst.rect.z + inst.rect.w))
+            : ((lp.x >= 0.0) ? ((lp.y + half_sz.y) + inst.rect.z) : ((half_sz.y - lp.y) + inst.rect.z * 2.0 + inst.rect.w));
+        float dash = max(sigma, 1.0);
+        float gap = max(inst.uv.x, 1.0);
+        float period = dash + gap;
+        float phase = arc - floor(arc / period) * period;
+        float dash_cov = min(clamp(phase * g.scale_factor, 0.0, 1.0), clamp((dash - phase) * g.scale_factor, 0.0, 1.0));
+        out_color = inst.fill * (ring * dash_cov);
+        return;
+    } else if (kind == KIND_SEGMENT) {
+        vec2 pa = p - inst.uv.xy;
+        vec2 ba = inst.uv.zw - inst.uv.xy;
+        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+        float d = length(pa - ba * h) - border_w;
+        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        out_color = inst.fill * cov;
         return;
     } else if (kind == KIND_GLYPH) {
         vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));

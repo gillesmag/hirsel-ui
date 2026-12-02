@@ -10,6 +10,8 @@ constant uint KIND_SHADOW       = 1u;
 constant uint KIND_GLYPH        = 2u;
 constant uint KIND_INSET_SHADOW = 3u;
 constant uint KIND_GRADIENT     = 4u;
+constant uint KIND_SEGMENT      = 5u;
+constant uint KIND_DASHED       = 10u;
 constant uint FLAG_OPAQUE       = 1u;
 
 struct Globals {
@@ -215,6 +217,37 @@ fragment float4 fs_main(
         float gx = 0.5f * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
         float gy = 0.5f * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
         return inst.fill * clamp(gx * gy, 0.0f, 1.0f);
+    } else if (kind == KIND_INSET_SHADOW) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float inside = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        float inv_s = 1.0f / (max(sigma, 0.5f) * 1.41421356f);
+        float gx = 0.5f * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
+        float gy = 0.5f * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
+        return inst.fill * (inside * (1.0f - clamp(gx * gy, 0.0f, 1.0f)));
+    } else if (kind == KIND_DASHED) {
+        float2 lp = p - center;
+        float d = rounded_box_sdf(lp, half_sz, inst.radii);
+        float outer = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        float inner = clamp(0.5f - (d + border_w) * g.scale_factor, 0.0f, 1.0f);
+        float ring = max(0.0f, outer - inner);
+        float dist_h = abs(half_sz.y - abs(lp.y));
+        float dist_v = abs(half_sz.x - abs(lp.x));
+        float arc = (dist_h <= dist_v)
+            ? ((lp.y < 0.0f) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + inst.rect.z + inst.rect.w))
+            : ((lp.x >= 0.0f) ? ((lp.y + half_sz.y) + inst.rect.z) : ((half_sz.y - lp.y) + inst.rect.z * 2.0f + inst.rect.w));
+        float dash = max(sigma, 1.0f);
+        float gap = max(inst.uv.x, 1.0f);
+        float period = dash + gap;
+        float phase = arc - floor(arc / period) * period;
+        float dash_cov = min(clamp(phase * g.scale_factor, 0.0f, 1.0f), clamp((dash - phase) * g.scale_factor, 0.0f, 1.0f));
+        return inst.fill * (ring * dash_cov);
+    } else if (kind == KIND_SEGMENT) {
+        float2 pa = p - inst.uv.xy;
+        float2 ba = inst.uv.zw - inst.uv.xy;
+        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+        float d = length(pa - ba * h) - border_w;
+        float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        return inst.fill * cov;
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));

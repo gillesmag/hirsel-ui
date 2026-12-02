@@ -97,29 +97,23 @@ fn builtin_glyph_curves(codepoint: u32, mut out: List[outline.QuadCurve]) {
     }
 }
 
-// Ensures a glyph is uploaded into reg.outlines and returns its GlyphRecord.
-pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32, outline.GlyphRecord) {
+// Ensures a glyph by glyph_id is uploaded into reg.outlines and returns its GlyphRecord.
+// Used after GSUB ligature substitution when a ligature glyph has no direct cmap entry.
+pub fn ensure_glyph_by_id(mut reg: FontRegistry, font_id: u32, gid: u32) -> outline.GlyphRecord {
     let idx: u64 = int.widen(font_id)
     let use_id: u32 = if idx < list.len(reg.faces) { font_id } else { 0u32 }
     let use_idx: u64 = int.widen(use_id)
 
-    let (gid, adv_em) = match reg.faces[use_idx].ttf {
-        Some(f) => {
-            let g = match ttf.glyph_index(f, codepoint) {
-                Ok(v) => v,
-                Error(_) => 0u32,
-            }
-            let a = match ttf.glyph_advance_em(f, g) {
-                Ok(v) => v,
-                Error(_) => 0.6f32,
-            }
-            (g, a)
-        },
-        None => (codepoint, reg.faces[use_idx].default_advance_em),
+    if let Some(cached) = outline.store_lookup(reg.outlines, use_id, gid) {
+        return cached
     }
 
-    if let Some(cached) = outline.store_lookup(reg.outlines, use_id, gid) {
-        return (gid, cached)
+    let adv_em = match reg.faces[use_idx].ttf {
+        Some(f) => match ttf.glyph_advance_em(f, gid) {
+            Ok(v) => v,
+            Error(_) => 0.6f32,
+        },
+        None => reg.faces[use_idx].default_advance_em,
     }
 
     let mut curves: List[outline.QuadCurve] = list.new()
@@ -128,11 +122,67 @@ pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32
             let _ = ttf.extract_glyph_curves(f, gid, mut curves)
         },
         None => {
-            builtin_glyph_curves(codepoint, mut curves)
+            builtin_glyph_curves(gid, mut curves)
         },
     }
-    let rec = outline.store_insert_glyph(mut reg.outlines, use_id, gid, curves, adv_em)
+    outline.store_insert_glyph(mut reg.outlines, use_id, gid, curves, adv_em)
+}
+
+// Ensures a glyph is uploaded into reg.outlines and returns its GlyphRecord.
+pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32, outline.GlyphRecord) {
+    let idx: u64 = int.widen(font_id)
+    let use_id: u32 = if idx < list.len(reg.faces) { font_id } else { 0u32 }
+    let use_idx: u64 = int.widen(use_id)
+
+    let gid = match reg.faces[use_idx].ttf {
+        Some(f) => match ttf.glyph_index(f, codepoint) {
+            Ok(v) => v,
+            Error(_) => 0u32,
+        },
+        None => codepoint,
+    }
+    let rec = ensure_glyph_by_id(mut reg, use_id, gid)
     (gid, rec)
+}
+
+fn has_gsub(reg: FontRegistry, font_id: u32) -> bool noalloc {
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return false
+    }
+    match reg.faces[idx].ttf {
+        Some(f) => match f.tables.gsub_off {
+            Some(_) => true,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn match_ligature(reg: FontRegistry, font_id: u32, gids: List[u32], at: u64) -> Option[(u32, u64)] noalloc {
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return None
+    }
+    match reg.faces[idx].ttf {
+        Some(f) => match ttf.gsub_match_ligature(f, gids, at) {
+            Ok(res) => res,
+            Error(_) => None,
+        },
+        None => None,
+    }
+}
+
+fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
+    let idx: u64 = int.widen(font_id)
+    let use_idx: u64 = if idx < list.len(reg.faces) { idx } else { 0u64 }
+    match reg.faces[use_idx].ttf {
+        Some(f) => match ttf.glyph_index(f, cp) {
+            Ok(g) => g,
+            Error(_) => 0u32,
+        },
+        None => cp,
+    }
 }
 
 fn pair_kern_em(reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 noalloc {
@@ -175,8 +225,8 @@ pub type TextLayout {
     height: f32,
 }
 
-// Shapes and wraps UTF-8 text into lines using real font metrics and kerning.
-// Preserves `brush_index` indirection (Masonry pattern) so color changes never re-shape.
+// Shapes and wraps UTF-8 text into lines using OpenType GSUB ligatures, GPOS/kern kerning,
+// and real font metrics. Preserves `brush_index` indirection so color changes never re-shape.
 pub fn layout_text(
     mut reg: FontRegistry,
     content: String,
@@ -190,6 +240,62 @@ pub fn layout_text(
     let lh = line_height_px(reg, font_id, size_px)
     let asc = ascent_px(reg, font_id, size_px)
 
+    // Stage 1: decode UTF-8 scalars to initial glyph IDs + byte offsets.
+    let mut raw_cps: List[u32] = list.new()
+    let mut raw_gids: List[u32] = list.new()
+    let mut raw_bytes: List[u64] = list.new()
+    let mut at: u64 = 0
+    while let Some((ch, next_at)) = string.next_scalar(content, at) {
+        let cp: u32 = char.to_u32(ch)
+        list.push(mut raw_cps, cp)
+        let gid = if cp == 10u32 { 0u32 } else { cmap_glyph_id(reg, font_id, cp) }
+        list.push(mut raw_gids, gid)
+        list.push(mut raw_bytes, at)
+        at = next_at
+    }
+
+    // Stage 2: OpenType GSUB `liga` ligature substitution across non-newline runs.
+    let mut shaped_cps: List[u32] = list.new()
+    let mut shaped_gids: List[u32] = list.new()
+    let mut shaped_bytes: List[u64] = list.new()
+    let use_gsub = has_gsub(reg, font_id)
+    let raw_n = list.len(raw_gids)
+    let mut ri: u64 = 0
+    while ri < raw_n {
+        let cp = raw_cps[ri]
+        if cp == 10u32 {
+            list.push(mut shaped_cps, cp)
+            list.push(mut shaped_gids, 0u32)
+            list.push(mut shaped_bytes, raw_bytes[ri])
+            ri += 1
+            continue
+        }
+        if use_gsub {
+            if let Some((lig_gid, consumed)) = match_ligature(reg, font_id, raw_gids, ri) {
+                // Ensure ligature doesn't cross a newline or space boundary.
+                let mut valid_span = true
+                for k in 1u64 .. consumed {
+                    if raw_cps[ri + k] == 10u32 || raw_cps[ri + k] == 32u32 {
+                        valid_span = false
+                        break
+                    }
+                }
+                if valid_span {
+                    list.push(mut shaped_cps, cp)
+                    list.push(mut shaped_gids, lig_gid)
+                    list.push(mut shaped_bytes, raw_bytes[ri])
+                    ri += consumed
+                    continue
+                }
+            }
+        }
+        list.push(mut shaped_cps, cp)
+        list.push(mut shaped_gids, raw_gids[ri])
+        list.push(mut shaped_bytes, raw_bytes[ri])
+        ri += 1
+    }
+
+    // Stage 3: glyph outline upload, GPOS/kern pair positioning, and greedy word wrap.
     let mut cur_x: f32 = 0.0
     let mut line_idx: u64 = 0
     let mut line_start: u32 = 0
@@ -197,9 +303,10 @@ pub fn layout_text(
     let mut prev_gid: Option[u32] = None
     let mut last_space_glyph: Option[u64] = None
 
-    let mut at: u64 = 0
-    while let Some((ch, next_at)) = string.next_scalar(content, at) {
-        let cp: u32 = char.to_u32(ch)
+    let shaped_n = list.len(shaped_gids)
+    for si in 0u64 .. shaped_n {
+        let cp = shaped_cps[si]
+        let byte_idx = shaped_bytes[si]
         if cp == 10u32 {
             let g_now: u32 = int.narrow(list.len(glyphs))
             let li_f: f32 = float.from_int(line_idx)
@@ -217,27 +324,27 @@ pub fn layout_text(
             cur_x = 0.0
             prev_gid = None
             last_space_glyph = None
-            at = next_at
             continue
         }
 
-        let (gid, rec) = ensure_glyph(mut reg, font_id, cp)
+        let gid = shaped_gids[si]
+        let rec = ensure_glyph_by_id(mut reg, font_id, gid)
         let kern = match prev_gid {
             Some(pg) => pair_kern_em(reg, font_id, pg, gid) * size_px,
             None => 0.0f32,
         }
         let adv = rec.advance_em * size_px
 
-        // Wrap line if exceeding max_width.
+        // Wrap line if exceeding max_width (with 0.25 px tolerance for float/snap rounding).
         if let Some(limit_w) = max_width {
-            if float.gt(cur_x + kern + adv, limit_w) && float.gt(cur_x, 0.0f32) {
+            if float.gt(cur_x + kern + adv, limit_w + 0.25f32) && float.gt(cur_x, 0.0f32) {
                 if let Some(sp_idx) = last_space_glyph {
                     // Break after the last space on this line and shift trailing word to next line.
                     let break_after = sp_idx + 1
                     let break_u32: u32 = int.narrow(break_after)
                     let line_w = glyphs[sp_idx].x
                     let li_f: f32 = float.from_int(line_idx)
-            let bl = li_f * lh + asc
+                    let bl = li_f * lh + asc
                     list.push(mut lines, TextLine(
                         glyph_start: line_start,
                         glyph_count: break_u32 - line_start,
@@ -272,7 +379,7 @@ pub fn layout_text(
                 } else {
                     let g_now: u32 = int.narrow(list.len(glyphs))
                     let li_f: f32 = float.from_int(line_idx)
-            let bl = li_f * lh + asc
+                    let bl = li_f * lh + asc
                     list.push(mut lines, TextLine(
                         glyph_start: line_start,
                         glyph_count: g_now - line_start,
@@ -303,11 +410,10 @@ pub fn layout_text(
             y: cur_bl,
             advance: adv,
             size_px: size_px,
-            byte_index: at,
+            byte_index: byte_idx,
         ))
         cur_x = gx + adv
         prev_gid = Some(gid)
-        at = next_at
     }
 
     // Flush final line.
@@ -325,6 +431,38 @@ pub fn layout_text(
     let n_lines_f: f32 = float.from_int(list.len(lines))
     let total_h = n_lines_f * lh
     TextLayout(glyphs: take glyphs, lines: take lines, width: max_line_w, height: total_h)
+}
+
+// Returns the horizontal X offset in pixels for a UTF-8 byte index in a single-line TextLayout.
+pub fn caret_x_for_byte(lay: TextLayout, byte_idx: u64) -> f32 noalloc {
+    let n = list.len(lay.glyphs)
+    if n == 0 {
+        return 0.0f32
+    }
+    for i in 0u64 .. n {
+        let g = lay.glyphs[i]
+        if g.byte_index >= byte_idx {
+            return g.x
+        }
+    }
+    let last = lay.glyphs[n - 1]
+    last.x + last.advance
+}
+
+// Hit-tests a local X coordinate in pixels to the closest UTF-8 byte boundary in a single-line TextLayout.
+pub fn hit_test_byte_index(lay: TextLayout, total_bytes: u64, local_x: f32) -> u64 noalloc {
+    let n = list.len(lay.glyphs)
+    if n == 0 || float.le(local_x, 0.0f32) {
+        return 0u64
+    }
+    for i in 0u64 .. n {
+        let g = lay.glyphs[i]
+        let mid = g.x + g.advance * 0.5f32
+        if float.lt(local_x, mid) {
+            return g.byte_index
+        }
+    }
+    total_bytes
 }
 
 // ============================================================================
@@ -427,6 +565,106 @@ pub fn edit_undo(mut ed: TextEdit) -> bool {
             true
         },
         None => false,
+    }
+}
+
+pub fn edit_selection_range(ed: TextEdit) -> (u64, u64) noalloc {
+    selection_range(ed)
+}
+
+pub fn edit_set_cursor(mut ed: TextEdit, byte_pos: u64, extend_selection: bool) noalloc {
+    let n = string.byte_len(ed.text)
+    let mut p = if byte_pos > n { n } else { byte_pos }
+    while p > 0 && !std.string.is_boundary(ed.text, p) {
+        p -= 1
+    }
+    ed.focus = p
+    if !extend_selection {
+        ed.anchor = p
+    }
+}
+
+pub fn edit_move_left(mut ed: TextEdit, extend_selection: bool) noalloc {
+    let (lo, hi) = selection_range(ed)
+    if !extend_selection && lo < hi {
+        ed.anchor = lo
+        ed.focus = lo
+        return
+    }
+    if ed.focus > 0 {
+        let mut p = ed.focus - 1
+        while p > 0 && !std.string.is_boundary(ed.text, p) {
+            p -= 1
+        }
+        ed.focus = p
+    }
+    if !extend_selection {
+        ed.anchor = ed.focus
+    }
+}
+
+pub fn edit_move_right(mut ed: TextEdit, extend_selection: bool) noalloc {
+    let (lo, hi) = selection_range(ed)
+    if !extend_selection && lo < hi {
+        ed.anchor = hi
+        ed.focus = hi
+        return
+    }
+    let n = string.byte_len(ed.text)
+    if ed.focus < n {
+        let mut p = ed.focus + 1
+        while p < n && !std.string.is_boundary(ed.text, p) {
+            p += 1
+        }
+        ed.focus = p
+    }
+    if !extend_selection {
+        ed.anchor = ed.focus
+    }
+}
+
+pub fn edit_select_all(mut ed: TextEdit) noalloc {
+    ed.anchor = 0u64
+    ed.focus = string.byte_len(ed.text)
+}
+
+pub fn edit_selected_text(ed: TextEdit) -> String {
+    let (lo, hi) = selection_range(ed)
+    if lo < hi {
+        string.from(string.slice(ed.text, lo, hi))
+    } else {
+        string.new()
+    }
+}
+
+pub fn edit_insert_codepoint(mut ed: TextEdit, cp: u32) -> bool {
+    match char.from_u32(cp) {
+        Some(ch) => {
+            let mut s = string.new()
+            string.push_char(mut s, ch)
+            edit_insert(mut ed, s)
+            true
+        },
+        None => false,
+    }
+}
+
+pub fn edit_display_text(ed: TextEdit) -> String {
+    match ed.ime {
+        ImeIdle => string.from(ed.text),
+        ImeComposing(preedit, ..) => {
+            let (lo, hi) = selection_range(ed)
+            let n = string.byte_len(ed.text)
+            let mut out = string.new()
+            if lo > 0 {
+                string.push(mut out, string.slice(ed.text, 0, lo))
+            }
+            string.push(mut out, preedit)
+            if hi < n {
+                string.push(mut out, string.slice(ed.text, hi, n))
+            }
+            out
+        },
     }
 }
 

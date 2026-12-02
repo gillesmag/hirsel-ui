@@ -28,9 +28,10 @@ pub type View[Msg] =
     Empty
     | BoxNode(key: u64, style: style.ResolvedStyle, hover_style: Option[style.ResolvedStyle], on_click: Option[Msg], children: List[View[Msg]])
     | TextNode(key: u64, content: String, style: style.ResolvedStyle)
+    | TextInputNode(key: u64, value: String, placeholder: String, style: style.ResolvedStyle, focus_style: Option[style.ResolvedStyle], on_submit: Option[Msg])
     | ScrollNode(key: u64, style: style.ResolvedStyle, scroll_x: f32, scroll_y: f32, child: Box[View[Msg]])
     | OverlayNode(key: u64, spec: OverlaySpec, style: style.ResolvedStyle, child: Box[View[Msg]])
-    | FocusableNode(key: u64, tab_index: i32, focus_context: u32, child: Box[View[Msg]])
+    | FocusableNode(key: u64, tab_index: i32, focus_context: u64, child: Box[View[Msg]])
     | MemoNode(key: u64, memo_hash: u64, child: Box[View[Msg]])
 
 pub type MessageResult[Msg] =
@@ -81,6 +82,26 @@ pub fn text_v[Msg](take content: String, ops: List[style.StyleOp]) -> View[Msg] 
     TextNode(key: 0, content: take content, style: style.resolve_ops(ops))
 }
 
+pub fn text_input[Msg](
+    key: u64,
+    take value: String,
+    take placeholder: String,
+    ops: List[style.StyleOp],
+    focus_ops: List[style.StyleOp],
+    take on_submit: Option[Msg],
+) -> View[Msg] {
+    let base = style.resolve_ops(ops)
+    let foc = style.resolve_ops_base(base, focus_ops)
+    TextInputNode(
+        key: key,
+        value: take value,
+        placeholder: take placeholder,
+        style: base,
+        focus_style: Some(foc),
+        on_submit: take on_submit,
+    )
+}
+
 pub fn button[Msg](
     key: u64,
     take label: String,
@@ -90,9 +111,25 @@ pub fn button[Msg](
 ) -> View[Msg] {
     let base = style.resolve_ops(ops)
     let hover = style.resolve_ops_base(base, hover_ops)
+    let mut label_style = style.resolve_ops([])
+    label_style.visual.text_color = base.visual.text_color
+    label_style.visual.font_size = base.visual.font_size
+    label_style.visual.font_id = base.visual.font_id
     let mut kids: List[View[Msg]] = list.new()
-    list.push(mut kids, TextNode(key: 0, content: take label, style: base))
+    list.push(mut kids, TextNode(key: 0, content: take label, style: label_style))
     BoxNode(key: key, style: base, hover_style: Some(hover), on_click: Some(take msg), children: take kids)
+}
+
+pub fn clickable[Msg](
+    key: u64,
+    ops: List[style.StyleOp],
+    hover_ops: List[style.StyleOp],
+    take msg: Msg,
+    take children: List[View[Msg]],
+) -> View[Msg] {
+    let base = style.resolve_ops(ops)
+    let hover = style.resolve_ops_base(base, hover_ops)
+    BoxNode(key: key, style: base, hover_style: Some(hover), on_click: Some(take msg), children: take children)
 }
 
 pub fn scroll[Msg](key: u64, ops: List[style.StyleOp], scroll_x: f32, scroll_y: f32, take child: View[Msg]) -> View[Msg] {
@@ -106,7 +143,7 @@ pub fn overlay[Msg](key: u64, spec: OverlaySpec, ops: List[style.StyleOp], take 
     OverlayNode(key: key, spec: spec, style: style.resolve_ops(ops), child: box.new(take child))
 }
 
-pub fn focusable[Msg](key: u64, tab_index: i32, focus_context: u32, take child: View[Msg]) -> View[Msg] {
+pub fn focusable[Msg](key: u64, tab_index: i32, focus_context: u64, take child: View[Msg]) -> View[Msg] {
     FocusableNode(key: key, tab_index: tab_index, focus_context: focus_context, child: box.new(take child))
 }
 
@@ -130,6 +167,20 @@ pub fn map_msg[A, B](take v: View[A], f: fn(take A) -> B) -> View[B] {
             BoxNode(key: key, style: style, hover_style: hover_style, on_click: take mapped_click, children: take mapped_kids)
         },
         TextNode(key, content: take c, style) => TextNode(key: key, content: take c, style: style),
+        TextInputNode(key, value: take val, placeholder: take ph, style, focus_style, on_submit: take os) => {
+            let mapped_sub = match take os {
+                Some(take m) => Some(f(take m)),
+                None => None,
+            }
+            TextInputNode(
+                key: key,
+                value: take val,
+                placeholder: take ph,
+                style: style,
+                focus_style: focus_style,
+                on_submit: take mapped_sub,
+            )
+        },
         ScrollNode(key, style, scroll_x, scroll_y, child: take ch) => {
             let inner = box.unbox(take ch)
             ScrollNode(key: key, style: style, scroll_x: scroll_x, scroll_y: scroll_y, child: box.new(map_msg(take inner, f)))
