@@ -1,0 +1,679 @@
+// Platform-agnostic RenderRoot state machine (Masonry RenderRoot + RenderRootSignal
+// + GPUI between-prepaint-and-paint 2-tier Hitbox + DispatchTree + 3-fragment paint cache
+// + compose-only scroll pass + built-in PassStats spy).
+
+pub const REWRITE_PASSES_MAX: u32 = 4
+
+// Platform-independent signals drained by any OS host (macOS / Linux / Fuchsia / TestHarness).
+pub type RenderRootSignal[Msg] =
+    SigAction(Msg)
+    | SigRequestRedraw
+    | SigRequestAnimFrame
+    | SigSetCursor(u32)
+    | SigSetTitle(String)
+    | SigStartIme
+    | SigEndIme
+    | SigImeMoved(geom.Rect)
+    | SigClipboardStore(String)
+    | SigSyncCompositorLayer(layer_id: u64, bounds: geom.Rect, opacity: f32)
+
+pub type PointerEvent =
+    PointerMove(x: f32, y: f32)
+    | PointerDown(x: f32, y: f32, button: u32)
+    | PointerUp(x: f32, y: f32, button: u32)
+    | PointerWheel(x: f32, y: f32, dx: f32, dy: f32)
+    | PointerLeave
+
+pub type KeyEvent =
+    KeyDown(codepoint: u32, key_code: u32, mods: u32)
+    | KeyUp(key_code: u32, mods: u32)
+
+pub const KEY_TAB: u32 = 9
+pub const MOD_SHIFT: u32 = 1
+
+pub type Hitbox {
+    node_id: u32,
+    bounds: geom.Rect,
+    clip: geom.Rect,
+    behavior: style.HitBehavior,
+}
+
+pub type KeyBinding {
+    context_tag: u32,
+    key_code: u32,
+    mods: u32,
+    action_id: u32,
+}
+
+pub type PassStats {
+    layout_nodes: u64,
+    compose_nodes: u64,
+    painted_nodes: u64,
+    reused_fragments: u64,
+    rewrite_rounds: u64,
+}
+
+pub type RenderRoot[Msg] {
+    tree: arena.RetainedTree[Msg],
+    fonts: ui_text.text.FontRegistry,
+    scene: scene.Scene,
+    viewport: geom.Size,
+    scale_factor: f32,
+    mouse_pos: geom.Point,
+    mouse_inside: bool,
+    last_input_was_keyboard: bool,
+    hovered_node: u32,
+    captured_node: u32,
+    focused_node: u32,
+    hitboxes: List[Hitbox],
+    hover_hitbox_count: u64,
+    signals: List[RenderRootSignal[Msg]],
+    bindings: List[KeyBinding],
+    last_ime_rect: Option[geom.Rect],
+    verify_cache_purity: bool,
+    panic_on_saturation: bool,
+    needs_redraw: bool,
+    stats: PassStats,
+}
+
+pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
+    let hitboxes: List[Hitbox] = list.new()
+    let signals: List[RenderRootSignal[Msg]] = list.new()
+    let bindings: List[KeyBinding] = list.new()
+    RenderRoot(
+        tree: arena.tree_new(),
+        fonts: ui_text.text.registry_new(),
+        scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
+        viewport: geom.size(width, height),
+        scale_factor: scale_factor,
+        mouse_pos: geom.pt(-1.0, -1.0),
+        mouse_inside: false,
+        last_input_was_keyboard: false,
+        hovered_node: arena.NONE_NODE,
+        captured_node: arena.NONE_NODE,
+        focused_node: arena.NONE_NODE,
+        hitboxes: take hitboxes,
+        hover_hitbox_count: 0,
+        signals: take signals,
+        bindings: take bindings,
+        last_ime_rect: None,
+        verify_cache_purity: true,
+        panic_on_saturation: true,
+        needs_redraw: true,
+        stats: PassStats(layout_nodes: 0, compose_nodes: 0, painted_nodes: 0, reused_fragments: 0, rewrite_rounds: 0),
+    )
+}
+
+pub fn reset_stats[Msg](mut rr: RenderRoot[Msg]) noalloc {
+    rr.stats = PassStats(layout_nodes: 0, compose_nodes: 0, painted_nodes: 0, reused_fragments: 0, rewrite_rounds: 0)
+}
+
+pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale_factor: f32) {
+    rr.viewport = geom.size(width, height)
+    rr.scale_factor = scale_factor
+    if rr.tree.root != arena.NONE_NODE {
+        arena.mark_dirty_layout(mut rr.tree, rr.tree.root)
+    }
+    run_rewrite_passes(mut rr)
+}
+
+pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.View[Msg]) {
+    arena.reconcile_root(mut rr.tree, take v)
+    run_rewrite_passes(mut rr)
+}
+
+// Direct zero-repaint scroll update on a retained Scroll node (triggers compose only!).
+pub fn set_scroll[Msg](mut rr: RenderRoot[Msg], node_id: u32, offset_x: f32, offset_y: f32) {
+    if node_id == arena.NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(node_id)
+    if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
+        return
+    }
+    let st = rr.tree.scrolls[idx]
+    let max_x = std.float.max_f32(0.0f32, st.content_w - rr.tree.local_rects[idx].w)
+    let max_y = std.float.max_f32(0.0f32, st.content_h - rr.tree.local_rects[idx].h)
+    let nx = std.float.clamp_f32(offset_x, 0.0f32, max_x)
+    let ny = std.float.clamp_f32(offset_y, 0.0f32, max_y)
+    if float.to_bits32(st.offset_x) != float.to_bits32(nx) || float.to_bits32(st.offset_y) != float.to_bits32(ny) {
+        rr.tree.scrolls[idx].offset_x = nx
+        rr.tree.scrolls[idx].offset_y = ny
+        arena.mark_dirty_compose_only(mut rr.tree, node_id)
+        run_rewrite_passes(mut rr)
+    }
+}
+
+pub fn drain_signals[Msg](mut rr: RenderRoot[Msg]) -> List[RenderRootSignal[Msg]] {
+    replace(mut rr.signals, list.new())
+}
+
+pub fn set_ime_rect[Msg](mut rr: RenderRoot[Msg], r: geom.Rect) {
+    // Deduplicate ImeMoved (Masonry KDE/Wayland feedback-loop guard).
+    if let Some(prev) = rr.last_ime_rect {
+        if float.to_bits32(prev.x) == float.to_bits32(r.x)
+            && float.to_bits32(prev.y) == float.to_bits32(r.y)
+            && float.to_bits32(prev.w) == float.to_bits32(r.w)
+            && float.to_bits32(prev.h) == float.to_bits32(r.h)
+        {
+            return
+        }
+    }
+    rr.last_ime_rect = Some(r)
+    list.push(mut rr.signals, SigImeMoved(r))
+}
+
+// ============================================================================
+// Fixed-point rewrite passes (Masonry pass system + GPUI prepaint hit-test)
+// ============================================================================
+
+fn update_focusable_pass[Msg](mut t: arena.RetainedTree[Msg], id: u32) -> bool noalloc {
+    if id == arena.NONE_NODE {
+        return false
+    }
+    let idx: u64 = int.widen(id)
+    if t.flags[idx].stashed || t.flags[idx].disabled {
+        t.focus_meta[idx].descendant_focusable = false
+        return false
+    }
+    let mut any = t.focus_meta[idx].focusable
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let next = t.links[int.widen(ch)].next_sibling
+        if update_focusable_pass(mut t, ch) {
+            any = true
+        }
+        ch = next
+    }
+    t.focus_meta[idx].descendant_focusable = any
+    any
+}
+
+// Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
+// WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
+fn compose_pass[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut hitboxes: List[Hitbox],
+    id: u32,
+    parent_ox: f32,
+    parent_oy: f32,
+    clip: geom.Rect,
+) -> (geom.Rect, u64) {
+    if id == arena.NONE_NODE {
+        return (geom.rect_zero(), 0)
+    }
+    let idx: u64 = int.widen(id)
+    if t.flags[idx].stashed {
+        std.bitset.clear(mut t.dirty_compose, idx)
+        std.bitset.clear(mut t.needs_compose, idx)
+        return (geom.rect_zero(), 0)
+    }
+
+    let lr = t.local_rects[idx]
+    let wr = geom.rect(parent_ox + lr.x, parent_oy + lr.y, lr.w, lr.h)
+    t.window_rects[idx] = wr
+    std.bitset.clear(mut t.dirty_compose, idx)
+    std.bitset.clear(mut t.needs_compose, idx)
+
+    let st = t.styles[idx]
+    let vis_rect = geom.rect_intersect(wr, clip)
+    if !geom.rect_is_empty(vis_rect) {
+        list.push(mut hitboxes, Hitbox(node_id: id, bounds: wr, clip: clip, behavior: st.hit_behavior))
+    }
+
+    let child_clip = if st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible {
+        vis_rect
+    } else {
+        clip
+    }
+
+    let (scroll_dx, scroll_dy) = if t.links[idx].kind == KindScroll {
+        (-t.scrolls[idx].offset_x, -t.scrolls[idx].offset_y)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+
+    let mut bbox = vis_rect
+    let mut visited: u64 = 1
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let next = t.links[int.widen(ch)].next_sibling
+        let (cb, cnt) = compose_pass(mut t, mut hitboxes, ch, wr.x + scroll_dx, wr.y + scroll_dy, child_clip)
+        bbox = geom.rect_union(bbox, cb)
+        visited += cnt
+        ch = next
+    }
+    t.bounding_boxes[idx] = bbox
+    (bbox, visited)
+}
+
+// Two-tier back-to-front hit-test (GPUI BlockMouse vs BlockMouseExceptScroll + keyboard-suppresses-hover).
+fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
+    let mut new_hover = arena.NONE_NODE
+    let mut hover_count: u64 = 0
+
+    if rr.mouse_inside && !rr.last_input_was_keyboard {
+        if rr.captured_node != arena.NONE_NODE {
+            new_hover = rr.captured_node
+        } else {
+            let n = list.len(rr.hitboxes)
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                let hb = rr.hitboxes[i]
+                let eff = geom.rect_intersect(hb.bounds, hb.clip)
+                if geom.rect_contains(eff, rr.mouse_pos) {
+                    if new_hover == arena.NONE_NODE {
+                        new_hover = hb.node_id
+                    }
+                    hover_count += 1
+                    match hb.behavior {
+                        HitBlockMouse => { break },
+                        HitBlockExceptScroll => { break },
+                        HitNormal => {},
+                    }
+                }
+            }
+        }
+    }
+
+    rr.hover_hitbox_count = hover_count
+    if new_hover != rr.hovered_node {
+        if rr.hovered_node != arena.NONE_NODE {
+            let old_idx: u64 = int.widen(rr.hovered_node)
+            if old_idx < list.len(rr.tree.flags) {
+                rr.tree.flags[old_idx].hovered = false
+                if let Some(_) = rr.tree.hover_visuals[old_idx] {
+                    arena.mark_dirty_paint_only(mut rr.tree, rr.hovered_node)
+                }
+            }
+        }
+        rr.hovered_node = new_hover
+        if new_hover != arena.NONE_NODE {
+            let new_idx: u64 = int.widen(new_hover)
+            rr.tree.flags[new_idx].hovered = true
+            if let Some(_) = rr.tree.hover_visuals[new_idx] {
+                arena.mark_dirty_paint_only(mut rr.tree, new_hover)
+            }
+        }
+    }
+}
+
+pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
+    if rr.tree.root == arena.NONE_NODE {
+        return
+    }
+    let root_id = rr.tree.root
+    let root_idx: u64 = int.widen(root_id)
+    let vp_rect = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
+
+    let mut round: u32 = 0
+    while round < REWRITE_PASSES_MAX {
+        let need_lay = std.bitset.get(rr.tree.needs_layout, root_idx) || std.bitset.get(rr.tree.dirty_layout, root_idx)
+        let need_comp = std.bitset.get(rr.tree.needs_compose, root_idx) || std.bitset.get(rr.tree.dirty_compose, root_idx)
+        if !need_lay && !need_comp {
+            break
+        }
+        rr.stats.rewrite_rounds += 1
+        let _ = update_focusable_pass(mut rr.tree, root_id)
+
+        if need_lay {
+            rr.stats.layout_nodes += layout.layout_node(
+                mut rr.tree,
+                mut rr.fonts,
+                root_id,
+                vp_rect,
+                rr.scale_factor,
+                rr.verify_cache_purity,
+            )
+        }
+
+        if need_lay || need_comp {
+            list.clear(mut rr.hitboxes)
+            let (_, cnt) = compose_pass(mut rr.tree, mut rr.hitboxes, root_id, 0.0f32, 0.0f32, vp_rect)
+            rr.stats.compose_nodes += cnt
+            // Hit-test between prepaint/compose and paint (GPUI pattern: zero 1-frame hover lag!).
+            run_hit_test(mut rr)
+        }
+
+        round += 1
+    }
+
+    let still_dirty = std.bitset.get(rr.tree.needs_layout, root_idx) || std.bitset.get(rr.tree.needs_compose, root_idx)
+    if still_dirty && rr.panic_on_saturation {
+        fail("RenderRoot rewrite passes did not converge within REWRITE_PASSES_MAX")
+    }
+
+    if std.bitset.get(rr.tree.needs_paint, root_idx) || std.bitset.get(rr.tree.dirty_paint, root_idx) {
+        rr.needs_redraw = true
+        list.push(mut rr.signals, SigRequestRedraw)
+    }
+}
+
+// ============================================================================
+// Event handlers (Pointer & Keyboard + Focus traversal)
+// ============================================================================
+
+fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
+    let mut cur = start
+    while cur != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        if rr.tree.links[idx].kind == KindScroll {
+            return cur
+        }
+        cur = rr.tree.links[idx].parent
+    }
+    arena.NONE_NODE
+}
+
+fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
+    let n = list.len(rr.hitboxes)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let hb = rr.hitboxes[i]
+        let eff = geom.rect_intersect(hb.bounds, hb.clip)
+        if geom.rect_contains(eff, p) {
+            let scroll_id = find_scroll_ancestor(rr, hb.node_id)
+            if scroll_id != arena.NONE_NODE {
+                return scroll_id
+            }
+            if hb.behavior == HitBlockMouse {
+                return arena.NONE_NODE
+            }
+            // HitBlockExceptScroll intentionally falls through to find scroll containers behind!
+        }
+    }
+    arena.NONE_NODE
+}
+
+pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
+    rr.last_input_was_keyboard = false
+    match ev {
+        PointerMove(x, y) => {
+            rr.mouse_pos = geom.pt(x, y)
+            rr.mouse_inside = true
+            run_hit_test(mut rr)
+            run_rewrite_passes(mut rr)
+        },
+        PointerDown(x, y, button: _) => {
+            rr.mouse_pos = geom.pt(x, y)
+            rr.mouse_inside = true
+            run_hit_test(mut rr)
+            rr.captured_node = rr.hovered_node
+            if rr.hovered_node != arena.NONE_NODE {
+                // Walk up from hovered node to find nearest clickable ancestor (event bubbling).
+                let mut cur = rr.hovered_node
+                while cur != arena.NONE_NODE {
+                    let idx: u64 = int.widen(cur)
+                    if let Some(msg) = rr.tree.clicks[idx] {
+                        list.push(mut rr.signals, SigAction(msg))
+                        break
+                    }
+                    cur = rr.tree.links[idx].parent
+                }
+            }
+            run_rewrite_passes(mut rr)
+        },
+        PointerUp(x, y, button: _) => {
+            rr.mouse_pos = geom.pt(x, y)
+            rr.captured_node = arena.NONE_NODE
+            run_hit_test(mut rr)
+            run_rewrite_passes(mut rr)
+        },
+        PointerWheel(x, y, dx, dy) => {
+            let target = hit_test_scroll_target(rr, geom.pt(x, y))
+            if target != arena.NONE_NODE {
+                let st = rr.tree.scrolls[int.widen(target)]
+                set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
+            }
+        },
+        PointerLeave => {
+            rr.mouse_inside = false
+            rr.captured_node = arena.NONE_NODE
+            run_hit_test(mut rr)
+            run_rewrite_passes(mut rr)
+        },
+    }
+}
+
+fn collect_focusables[Msg](t: arena.RetainedTree[Msg], id: u32, mut out: List[u32]) {
+    if id == arena.NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    if !t.focus_meta[idx].descendant_focusable {
+        return
+    }
+    if t.focus_meta[idx].focusable {
+        list.push(mut out, id)
+    }
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        collect_focusables(t, ch, mut out)
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+}
+
+pub fn handle_key_event[Msg](mut rr: RenderRoot[Msg], ev: KeyEvent) {
+    rr.last_input_was_keyboard = true
+    // Suppress hover rings on keyboard navigation (GPUI pattern).
+    run_hit_test(mut rr)
+    match ev {
+        KeyDown(codepoint: _, key_code, mods) => {
+            if key_code == KEY_TAB && rr.tree.root != arena.NONE_NODE {
+                let mut foc: List[u32] = list.new()
+                collect_focusables(rr.tree, rr.tree.root, mut foc)
+                let n = list.len(foc)
+                if n > 0 {
+                    let mut cur_pos: Option[u64] = None
+                    for i in 0u64 .. n {
+                        if foc[i] == rr.focused_node {
+                            cur_pos = Some(i)
+                        }
+                    }
+                    let reverse = (mods & MOD_SHIFT) != 0
+                    let next_idx = match cur_pos {
+                        Some(p) => if reverse {
+                            if p == 0 { n - 1 } else { p - 1 }
+                        } else {
+                            (p + 1) % n
+                        },
+                        None => if reverse { n - 1 } else { 0u64 },
+                    }
+                    if rr.focused_node != arena.NONE_NODE {
+                        rr.tree.flags[int.widen(rr.focused_node)].focused = false
+                    }
+                    rr.focused_node = foc[next_idx]
+                    rr.tree.flags[int.widen(rr.focused_node)].focused = true
+                }
+            }
+        },
+        KeyUp(..) => {},
+    }
+    run_rewrite_passes(mut rr)
+}
+
+// ============================================================================
+// Lazy 3-fragment paint pass (reuses cached fragments across compose-only scrolls!)
+// ============================================================================
+
+fn paint_node_into_fragment[Msg](
+    mut t: arena.RetainedTree[Msg],
+    fonts: ui_text.text.FontRegistry,
+    id: u32,
+) {
+    let idx: u64 = int.widen(id)
+    let wr = t.window_rects[idx]
+    let vis = if t.flags[idx].hovered {
+        match t.hover_visuals[idx] {
+            Some(hv) => hv,
+            None => t.visuals[idx],
+        }
+    } else {
+        t.visuals[idx]
+    }
+
+    let mut scratch = scene.scene_new(geom.rect(-1.0e6f32, -1.0e6f32, 2.0e6f32, 2.0e6f32))
+    let pre_start = scene.scene_instance_count(scratch)
+
+    // Pre-paint: drop shadow + background/gradient + border.
+    if geom.color_is_visible(vis.shadow_color) && float.gt(vis.shadow_blur, 0.0f32) {
+        scene.scene_push_shadow(
+            mut scratch,
+            wr,
+            vis.radii,
+            geom.color_scale_alpha(vis.shadow_color, vis.opacity),
+            vis.shadow_blur,
+            vis.shadow_offset_x,
+            vis.shadow_offset_y,
+            vis.shadow_inset,
+            id,
+        )
+    }
+
+    match vis.bg_bottom {
+        Some(bot) => {
+            scene.scene_push_gradient(
+                mut scratch,
+                wr,
+                vis.radii,
+                vis.squircle,
+                geom.color_scale_alpha(vis.bg, vis.opacity),
+                geom.color_scale_alpha(bot, vis.opacity),
+                id,
+            )
+            if geom.color_is_visible(vis.border_color) && float.gt(vis.border_width, 0.0f32) {
+                scene.scene_push_rect(
+                    mut scratch,
+                    wr,
+                    vis.radii,
+                    vis.squircle,
+                    geom.transparent(),
+                    geom.color_scale_alpha(vis.border_color, vis.opacity),
+                    vis.border_width,
+                    id,
+                )
+            }
+        },
+        None => {
+            if geom.color_is_visible(vis.bg) || (geom.color_is_visible(vis.border_color) && float.gt(vis.border_width, 0.0f32)) {
+                scene.scene_push_rect(
+                    mut scratch,
+                    wr,
+                    vis.radii,
+                    vis.squircle,
+                    geom.color_scale_alpha(vis.bg, vis.opacity),
+                    geom.color_scale_alpha(vis.border_color, vis.opacity),
+                    vis.border_width,
+                    id,
+                )
+            }
+        },
+    }
+
+    let content_start = scene.scene_instance_count(scratch)
+    let pre_count = content_start - pre_start
+
+    // Content paint: shaped text glyphs referencing FontRegistry.outlines.
+    if t.links[idx].kind == KindText {
+        let st = t.styles[idx]
+        let ox = wr.x + st.pad.left
+        let oy = wr.y + st.pad.top
+        let col = geom.color_scale_alpha(vis.text_color, vis.opacity)
+        if let Some(lay) = t.text_layouts[idx] {
+            for g in lay.glyphs {
+                if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
+                    scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
+                }
+            }
+        }
+    }
+
+    let post_start = scene.scene_instance_count(scratch)
+    let content_count = post_start - content_start
+
+    // Append fragment words to retained frag_words slab.
+    let slab_base: u32 = int.narrow(list.len(t.frag_words) / scene.INSTANCE_WORDS)
+    for w in scratch.words {
+        list.push(mut t.frag_words, w)
+    }
+    t.frag_ranges[idx] = arena.FragmentRange(
+        pre_start: slab_base + pre_start,
+        pre_count: pre_count,
+        content_start: slab_base + content_start,
+        content_count: content_count,
+        post_start: slab_base + post_start,
+        post_count: 0,
+        cached_origin_x: wr.x,
+        cached_origin_y: wr.y,
+        valid: true,
+    )
+    std.bitset.clear(mut t.dirty_paint, idx)
+}
+
+fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
+    if id == arena.NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    if rr.tree.flags[idx].stashed {
+        std.bitset.clear(mut rr.tree.needs_paint, idx)
+        return
+    }
+    std.bitset.clear(mut rr.tree.needs_paint, idx)
+
+    if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
+        paint_node_into_fragment(mut rr.tree, rr.fonts, id)
+        rr.stats.painted_nodes += 1
+    } else {
+        rr.stats.reused_fragments += 1
+    }
+
+    let fr = rr.tree.frag_ranges[idx]
+    let wr = rr.tree.window_rects[idx]
+    let dx = wr.x - fr.cached_origin_x
+    let dy = wr.y - fr.cached_origin_y
+
+    // Pre-paint (unclipped: shadow, background, border).
+    scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.pre_start, fr.pre_count, dx, dy)
+
+    let st = rr.tree.styles[idx]
+    let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible
+    if clips {
+        scene.scene_push_clip(mut rr.scene, wr)
+    }
+
+    // Content paint + children (clipped).
+    scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.content_start, fr.content_count, dx, dy)
+
+    let mut ch = rr.tree.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let next = rr.tree.links[int.widen(ch)].next_sibling
+        stitch_paint_tree(mut rr, ch)
+        ch = next
+    }
+
+    if clips {
+        scene.scene_pop_clip(mut rr.scene)
+    }
+
+    // Post-paint (unclipped overlays / focus rings).
+    scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
+
+    // Emit native compositor layer sync signal when requested (Raph Levien / Next 100 GUIs).
+    if st.compositor_layer {
+        let layer_id: u64 = int.widen(id)
+        list.push(mut rr.signals, SigSyncCompositorLayer(layer_id: layer_id, bounds: wr, opacity: rr.tree.visuals[idx].opacity))
+    }
+}
+
+pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
+    let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
+    scene.scene_reset(mut rr.scene, vp)
+    if rr.tree.root != arena.NONE_NODE {
+        stitch_paint_tree(mut rr, rr.tree.root)
+    }
+    scene.scene_finalize_layers(mut rr.scene, vp)
+    rr.needs_redraw = false
+}

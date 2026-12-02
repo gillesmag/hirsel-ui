@@ -1,0 +1,250 @@
+// Declarative StyleOp modifier lists folded into a hot CompactStyle + VisualStyle split.
+// Works cleanly with Hirsel LANG-7 contextual variants, LANG-11 forward typing, and SEM-9 lists.
+
+pub type FlexDir: key = RowDir | ColDir
+
+pub type Align: key = AlignStart | AlignCenter | AlignEnd | AlignStretch
+
+pub type Justify: key = JustifyStart | JustifyCenter | JustifyEnd | JustifyBetween
+
+pub type Overflow: key = OverflowVisible | OverflowClip | OverflowScroll
+
+pub type SizeSpec =
+    SizeAuto
+    | SizePx(f32)
+    | SizePct(f32)
+    | SizeGrow(f32)
+
+pub type HitBehavior: key =
+    HitNormal
+    | HitBlockMouse
+    | HitBlockExceptScroll
+
+// Hot layout fields kept compact and cache-friendly (plain, no heap pointers).
+pub type CompactStyle {
+    dir: FlexDir,
+    align: Align,
+    justify: Justify,
+    overflow_x: Overflow,
+    overflow_y: Overflow,
+    width: SizeSpec,
+    height: SizeSpec,
+    min_w: f32,
+    min_h: f32,
+    max_w: f32,
+    max_h: f32,
+    pad: geom.Edges,
+    gap: f32,
+    flex_shrink: f32,
+    hit_behavior: HitBehavior,
+    compositor_layer: bool,
+}
+
+// Visual/paint properties stored in a parallel cold SoA table.
+pub type VisualStyle {
+    bg: geom.Color,
+    bg_bottom: Option[geom.Color],
+    border_color: geom.Color,
+    border_width: f32,
+    radii: geom.Corners,
+    squircle: bool,
+    shadow_color: geom.Color,
+    shadow_blur: f32,
+    shadow_offset_x: f32,
+    shadow_offset_y: f32,
+    shadow_inset: bool,
+    backdrop_blur: f32,
+    opacity: f32,
+    text_color: geom.Color,
+    font_size: f32,
+    font_id: u32,
+}
+
+pub type ResolvedStyle {
+    layout: CompactStyle,
+    visual: VisualStyle,
+}
+
+// Ergonomic declarative modifier sum type:
+//   [Row, Gap(8.0), Pad(12.0), Radius(8.0), Bg(geom.hex(0x1E1E2E))]
+pub type StyleOp =
+    Row
+    | Col
+    | AlignItems(Align)
+    | JustifyContent(Justify)
+    | W(f32)
+    | H(f32)
+    | WPct(f32)
+    | HPct(f32)
+    | WGrow(f32)
+    | HGrow(f32)
+    | Grow
+    | MinW(f32)
+    | MinH(f32)
+    | MaxW(f32)
+    | MaxH(f32)
+    | Pad(f32)
+    | PadXY(x: f32, y: f32)
+    | PadEdges(geom.Edges)
+    | Gap(f32)
+    | Shrink(f32)
+    | Clip
+    | ScrollY
+    | ScrollXY
+    | Bg(geom.Color)
+    | BgGradient(top: geom.Color, bottom: geom.Color)
+    | Border(width: f32, color: geom.Color)
+    | Radius(f32)
+    | Squircle(f32)
+    | Radii(geom.Corners)
+    | Shadow(blur: f32, dy: f32, color: geom.Color)
+    | InsetShadow(blur: f32, color: geom.Color)
+    | BackdropBlur(f32)
+    | Opacity(f32)
+    | TextColor(geom.Color)
+    | FontSize(f32)
+    | FontId(u32)
+    | BlockMouse
+    | BlockExceptScroll
+    | CompositorLayer
+
+pub const INF_SIZE: f32 = 1.0e9f32
+
+pub fn compact_default() -> CompactStyle noalloc {
+    CompactStyle(
+        dir: ColDir,
+        align: AlignStretch,
+        justify: JustifyStart,
+        overflow_x: OverflowVisible,
+        overflow_y: OverflowVisible,
+        width: SizeAuto,
+        height: SizeAuto,
+        min_w: 0.0,
+        min_h: 0.0,
+        max_w: INF_SIZE,
+        max_h: INF_SIZE,
+        pad: geom.edges_zero(),
+        gap: 0.0,
+        flex_shrink: 1.0,
+        hit_behavior: HitNormal,
+        compositor_layer: false,
+    )
+}
+
+pub fn visual_default() -> VisualStyle noalloc {
+    VisualStyle(
+        bg: geom.transparent(),
+        bg_bottom: None,
+        border_color: geom.transparent(),
+        border_width: 0.0,
+        radii: geom.corners_zero(),
+        squircle: false,
+        shadow_color: geom.transparent(),
+        shadow_blur: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_inset: false,
+        backdrop_blur: 0.0,
+        opacity: 1.0,
+        text_color: geom.hex(0xE6E9EF),
+        font_size: 14.0,
+        font_id: 0,
+    )
+}
+
+pub fn resolved_default() -> ResolvedStyle noalloc {
+    ResolvedStyle(layout: compact_default(), visual: visual_default())
+}
+
+pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
+    match op {
+        Row => { s.layout.dir = RowDir },
+        Col => { s.layout.dir = ColDir },
+        AlignItems(a) => { s.layout.align = a },
+        JustifyContent(j) => { s.layout.justify = j },
+        W(v) => { s.layout.width = SizePx(v) },
+        H(v) => { s.layout.height = SizePx(v) },
+        WPct(v) => { s.layout.width = SizePct(v) },
+        HPct(v) => { s.layout.height = SizePct(v) },
+        WGrow(w) => { s.layout.width = SizeGrow(w) },
+        HGrow(w) => { s.layout.height = SizeGrow(w) },
+        Grow => {
+            s.layout.width = SizeGrow(1.0)
+            s.layout.height = SizeGrow(1.0)
+        },
+        MinW(v) => { s.layout.min_w = v },
+        MinH(v) => { s.layout.min_h = v },
+        MaxW(v) => { s.layout.max_w = v },
+        MaxH(v) => { s.layout.max_h = v },
+        Pad(v) => { s.layout.pad = geom.edges_all(v) },
+        PadXY(x, y) => { s.layout.pad = geom.edges_xy(x, y) },
+        PadEdges(e) => { s.layout.pad = e },
+        Gap(v) => { s.layout.gap = v },
+        Shrink(v) => { s.layout.flex_shrink = v },
+        Clip => {
+            s.layout.overflow_x = OverflowClip
+            s.layout.overflow_y = OverflowClip
+        },
+        ScrollY => {
+            s.layout.overflow_x = OverflowClip
+            s.layout.overflow_y = OverflowScroll
+        },
+        ScrollXY => {
+            s.layout.overflow_x = OverflowScroll
+            s.layout.overflow_y = OverflowScroll
+        },
+        Bg(c) => { s.visual.bg = c },
+        BgGradient(top, bottom) => {
+            s.visual.bg = top
+            s.visual.bg_bottom = Some(bottom)
+        },
+        Border(width, color) => {
+            s.visual.border_width = width
+            s.visual.border_color = color
+        },
+        Radius(r) => {
+            s.visual.radii = geom.corners_all(r)
+            s.visual.squircle = false
+        },
+        Squircle(r) => {
+            s.visual.radii = geom.corners_all(r)
+            s.visual.squircle = true
+        },
+        Radii(c) => { s.visual.radii = c },
+        Shadow(blur, dy, color) => {
+            s.visual.shadow_blur = blur
+            s.visual.shadow_offset_y = dy
+            s.visual.shadow_color = color
+            s.visual.shadow_inset = false
+        },
+        InsetShadow(blur, color) => {
+            s.visual.shadow_blur = blur
+            s.visual.shadow_color = color
+            s.visual.shadow_inset = true
+        },
+        BackdropBlur(sigma) => { s.visual.backdrop_blur = sigma },
+        Opacity(a) => { s.visual.opacity = std.float.clamp_f32(a, 0.0f32, 1.0f32) },
+        TextColor(c) => { s.visual.text_color = c },
+        FontSize(sz) => { s.visual.font_size = sz },
+        FontId(id) => { s.visual.font_id = id },
+        BlockMouse => { s.layout.hit_behavior = HitBlockMouse },
+        BlockExceptScroll => { s.layout.hit_behavior = HitBlockExceptScroll },
+        CompositorLayer => { s.layout.compositor_layer = true },
+    }
+}
+
+pub fn resolve_ops(ops: List[StyleOp]) -> ResolvedStyle noalloc {
+    let mut s = resolved_default()
+    for op in ops {
+        apply_op(mut s, op)
+    }
+    s
+}
+
+pub fn resolve_ops_base(base: ResolvedStyle, ops: List[StyleOp]) -> ResolvedStyle noalloc {
+    let mut s = base
+    for op in ops {
+        apply_op(mut s, op)
+    }
+    s
+}

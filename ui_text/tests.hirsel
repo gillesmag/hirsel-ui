@@ -1,0 +1,256 @@
+// Pure-Hirsel tests for ui_text:
+// 1) Windfoil outline band encoding + box-filter coverage
+// 2) Full binary SFNT/TrueType parser (head, hhea, maxp, hmtx, cmap fmt 4, loca, glyf, kern fmt 0)
+// 3) Paragraph wrapping + BrushIndex indirection
+// 4) TextEdit + IME state machine
+
+fn push_u16_be(mut b: Bytes, v: u16) {
+    list.push(mut b, int.truncate((v >> 8) & 0xFF))
+    list.push(mut b, int.truncate(v & 0xFF))
+}
+
+fn push_i16_be(mut b: Bytes, v: i16) {
+    let u: u16 = int.truncate(v)
+    push_u16_be(mut b, u)
+}
+
+fn push_u32_be(mut b: Bytes, v: u32) {
+    list.push(mut b, int.truncate((v >> 24) & 0xFF))
+    list.push(mut b, int.truncate((v >> 16) & 0xFF))
+    list.push(mut b, int.truncate((v >> 8) & 0xFF))
+    list.push(mut b, int.truncate(v & 0xFF))
+}
+
+fn pad4(mut b: Bytes) {
+    while list.len(b) % 4 != 0 {
+        list.push(mut b, 0u8)
+    }
+}
+
+// Builds a minimal, spec-valid TrueType binary containing glyph 0 (.notdef) and glyph 1 ('A')
+// with a real triangular contour and kern pair (1, 1) -> -50 FUnits.
+fn build_minimal_ttf() -> Bytes {
+    // 8 tables: cmap, glyf, head, hhea, hmtx, kern, loca, maxp
+    // 1. head (54 bytes): unitsPerEm=1000 at +18, indexToLocFormat=1 (long) at +50
+    let mut t_head: Bytes = list.new()
+    list.fill(mut t_head, 54, 0u8)
+    t_head[18] = 0x03u8
+    t_head[19] = 0xE8u8
+    t_head[51] = 1u8
+
+    // 2. hhea (36 bytes): ascent=800 (+4), descent=-200 (+6), lineGap=200 (+8), numHMetrics=2 (+34)
+    let mut t_hhea: Bytes = list.new()
+    list.fill(mut t_hhea, 36, 0u8)
+    t_hhea[4] = 0x03u8
+    t_hhea[5] = 0x20u8
+    t_hhea[6] = 0xFFu8
+    t_hhea[7] = 0x38u8
+    t_hhea[8] = 0x00u8
+    t_hhea[9] = 0xC8u8
+    t_hhea[35] = 2u8
+
+    // 3. maxp (6 bytes): version 0.5, numGlyphs=2
+    let mut t_maxp: Bytes = list.new()
+    push_u32_be(mut t_maxp, 0x00005000u32)
+    push_u16_be(mut t_maxp, 2u16)
+
+    // 4. hmtx (8 bytes): glyph 0 adv=500, glyph 1 adv=600
+    let mut t_hmtx: Bytes = list.new()
+    push_u16_be(mut t_hmtx, 500u16)
+    push_i16_be(mut t_hmtx, 0i16)
+    push_u16_be(mut t_hmtx, 600u16)
+    push_i16_be(mut t_hmtx, 0i16)
+
+    // 5. cmap format 4 mapping 'A' (65) -> glyph 1
+    let mut t_cmap: Bytes = list.new()
+    push_u16_be(mut t_cmap, 0u16)
+    push_u16_be(mut t_cmap, 1u16)
+    push_u16_be(mut t_cmap, 3u16)
+    push_u16_be(mut t_cmap, 1u16)
+    push_u32_be(mut t_cmap, 12u32)
+    // Subtable format 4 at offset 12: segCount=2 (seg 0: 65..=65 delta=-64 -> 1; seg 1: 0xFFFF)
+    push_u16_be(mut t_cmap, 4u16)
+    push_u16_be(mut t_cmap, 32u16)
+    push_u16_be(mut t_cmap, 0u16)
+    push_u16_be(mut t_cmap, 4u16)
+    push_u16_be(mut t_cmap, 4u16)
+    push_u16_be(mut t_cmap, 1u16)
+    push_u16_be(mut t_cmap, 0u16)
+    // endCode[2], reservedPad, startCode[2], idDelta[2], idRangeOffset[2]
+    push_u16_be(mut t_cmap, 65u16)
+    push_u16_be(mut t_cmap, 0xFFFFu16)
+    push_u16_be(mut t_cmap, 0u16)
+    push_u16_be(mut t_cmap, 65u16)
+    push_u16_be(mut t_cmap, 0xFFFFu16)
+    push_i16_be(mut t_cmap, -64i16)
+    push_u16_be(mut t_cmap, 1u16)
+    push_u16_be(mut t_cmap, 0u16)
+    push_u16_be(mut t_cmap, 0u16)
+
+    // 6. glyf: glyph 0 empty (0 bytes), glyph 1 simple square contour [100,100]->[500,100]->[500,700]->[100,700]
+    let mut t_glyf: Bytes = list.new()
+    push_i16_be(mut t_glyf, 1i16)
+    push_i16_be(mut t_glyf, 100i16)
+    push_i16_be(mut t_glyf, 100i16)
+    push_i16_be(mut t_glyf, 500i16)
+    push_i16_be(mut t_glyf, 700i16)
+    // endPtsOfContours[0] = 3, instructionLength = 0
+    push_u16_be(mut t_glyf, 3u16)
+    push_u16_be(mut t_glyf, 0u16)
+    // 4 flags (all on-curve, 16-bit signed deltas): flag = 1
+    list.push(mut t_glyf, 1u8)
+    list.push(mut t_glyf, 1u8)
+    list.push(mut t_glyf, 1u8)
+    list.push(mut t_glyf, 1u8)
+    // X deltas: +100, +400, 0, -400
+    push_i16_be(mut t_glyf, 100i16)
+    push_i16_be(mut t_glyf, 400i16)
+    push_i16_be(mut t_glyf, 0i16)
+    push_i16_be(mut t_glyf, -400i16)
+    // Y deltas: +100, 0, +600, 0
+    push_i16_be(mut t_glyf, 100i16)
+    push_i16_be(mut t_glyf, 0i16)
+    push_i16_be(mut t_glyf, 600i16)
+    push_i16_be(mut t_glyf, 0i16)
+    let glyf_len: u32 = int.narrow(list.len(t_glyf))
+
+    // 7. loca (long format, 3 entries: [0, 0, glyf_len])
+    let mut t_loca: Bytes = list.new()
+    push_u32_be(mut t_loca, 0u32)
+    push_u32_be(mut t_loca, 0u32)
+    push_u32_be(mut t_loca, glyf_len)
+
+    // 8. kern format 0: pair (1, 1) -> -50 FUnits
+    let mut t_kern: Bytes = list.new()
+    push_u16_be(mut t_kern, 0u16)
+    push_u16_be(mut t_kern, 1u16)
+    push_u16_be(mut t_kern, 0u16)
+    push_u16_be(mut t_kern, 20u16)
+    push_u16_be(mut t_kern, 1u16)
+    push_u16_be(mut t_kern, 1u16)
+    push_u16_be(mut t_kern, 6u16)
+    push_u16_be(mut t_kern, 0u16)
+    push_u16_be(mut t_kern, 0u16)
+    push_u16_be(mut t_kern, 1u16)
+    push_u16_be(mut t_kern, 1u16)
+    push_i16_be(mut t_kern, -50i16)
+
+    let mut out: Bytes = list.new()
+    push_u32_be(mut out, 0x00010000u32)
+    push_u16_be(mut out, 8u16)
+    push_u16_be(mut out, 128u16)
+    push_u16_be(mut out, 3u16)
+    push_u16_be(mut out, 0u16)
+
+    // Compute table offsets starting right after 12 + 8*16 = 140 bytes.
+    let mut payload: Bytes = list.new()
+    let base_off: u32 = 140
+    let mut dir: Bytes = list.new()
+
+    // Helper sequence: append each table padded to 4 bytes.
+    let tags: Inline[u32, 8] = [
+        0x636d6170u32, 0x676c7966u32, 0x68656164u32, 0x68686561u32,
+        0x686d7478u32, 0x6b65726eu32, 0x6c6f6361u32, 0x6d617870u32,
+    ]
+    let mut tables: List[Bytes] = list.new()
+    list.push(mut tables, take t_cmap)
+    list.push(mut tables, take t_glyf)
+    list.push(mut tables, take t_head)
+    list.push(mut tables, take t_hhea)
+    list.push(mut tables, take t_hmtx)
+    list.push(mut tables, take t_kern)
+    list.push(mut tables, take t_loca)
+    list.push(mut tables, take t_maxp)
+
+    for i in 0u64 .. 8 {
+        let off: u32 = base_off + int.narrow(list.len(payload))
+        let len: u32 = int.narrow(list.len(tables[i]))
+        push_u32_be(mut dir, tags[i])
+        push_u32_be(mut dir, 0u32)
+        push_u32_be(mut dir, off)
+        push_u32_be(mut dir, len)
+        list.append(mut payload, tables[i])
+        pad4(mut payload)
+    }
+
+    list.append(mut out, dir)
+    list.append(mut out, payload)
+    out
+}
+
+@test
+fn ttf_parser_end_to_end_outline_and_kerning() -> Result[(), ()] {
+    let raw = build_minimal_ttf()
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, take raw))
+    assert(fid == 1u32)
+
+    let (gid, rec) = text.ensure_glyph(mut reg, fid, 65u32)
+    assert(gid == 1u32)
+    assert(float.lt(float.abs(rec.advance_em - 0.6f32), 1.0e-4f32))
+    assert(rec.band_count == outline.OUTLINE_BANDS)
+
+    // Verify parsed TTF glyph interior [0.1..0.5] x [0.1..0.7] evaluates covered.
+    let mid = outline.eval_outline_coverage(
+        reg.outlines.texels, rec.band_texel_base, rec.band_count, rec.y_min, rec.y_max, 0.3f32, 0.4f32, 0.02f32,
+    )
+    let out_pt = outline.eval_outline_coverage(
+        reg.outlines.texels, rec.band_texel_base, rec.band_count, rec.y_min, rec.y_max, 0.02f32, 0.4f32, 0.02f32,
+    )
+    assert(float.gt(mid, 0.95f32))
+    assert(float.lt(out_pt, 0.05f32))
+
+    // Verify kerning pair ("AA" -> 2 * 0.6 - 0.05 = 1.15 em -> 23.0 px at 20px).
+    let lay = text.layout_text(mut reg, "AA", fid, 20.0f32, 0u32, None)
+    assert(list.len(lay.glyphs) == 2)
+    assert(float.lt(float.abs(lay.width - 23.0f32), 0.05f32))
+    Ok(())
+}
+
+@test
+fn outline_box_coverage_center_and_outside() -> Result[(), ()] {
+    let mut store = outline.store_new()
+    let mut curves: List[outline.QuadCurve] = list.new()
+    list.push(mut curves, outline.QuadCurve(p0x: 0.1, p0y: 0.1, p1x: 0.5, p1y: 0.1, p2x: 0.9, p2y: 0.1))
+    list.push(mut curves, outline.QuadCurve(p0x: 0.9, p0y: 0.1, p1x: 0.9, p1y: 0.5, p2x: 0.9, p2y: 0.9))
+    list.push(mut curves, outline.QuadCurve(p0x: 0.9, p0y: 0.9, p1x: 0.5, p1y: 0.9, p2x: 0.1, p2y: 0.9))
+    list.push(mut curves, outline.QuadCurve(p0x: 0.1, p0y: 0.9, p1x: 0.1, p1y: 0.5, p2x: 0.1, p2y: 0.1))
+
+    let rec = outline.store_insert_glyph(mut store, 0u32, 65u32, curves, 1.0f32)
+    assert(rec.band_count == outline.OUTLINE_BANDS)
+
+    let inside = outline.eval_outline_coverage(
+        store.texels, rec.band_texel_base, rec.band_count, rec.y_min, rec.y_max, 0.5f32, 0.5f32, 0.05f32,
+    )
+    let outside = outline.eval_outline_coverage(
+        store.texels, rec.band_texel_base, rec.band_count, rec.y_min, rec.y_max, 0.02f32, 0.5f32, 0.02f32,
+    )
+    assert(float.gt(inside, 0.95f32))
+    assert(float.lt(outside, 0.05f32))
+    Ok(())
+}
+
+@test
+fn text_wrapping_and_brush_indirection() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let lay = text.layout_text(mut reg, "hello world from hirsel", 0u32, 16.0f32, 7u32, Some(100.0f32))
+    assert(list.len(lay.lines) >= 2)
+    assert(list.len(lay.glyphs) == 23)
+    assert(lay.glyphs[0].brush_index == 7u32)
+    Ok(())
+}
+
+@test
+fn text_edit_and_ime_machine() -> Result[(), ()] {
+    let mut ed = text.edit_new(string.from("hi"))
+    text.edit_insert(mut ed, "!")
+    assert(ed.text == "hi!")
+    let _ = text.edit_step_ime(mut ed, ImePreedit(text: string.from("ni"), cursor_start: 0, cursor_end: 2))
+    let _ = text.edit_step_ime(mut ed, ImeCommit(text: string.from(" ok")))
+    assert(ed.text == "hi! ok")
+    text.edit_backspace(mut ed)
+    assert(ed.text == "hi! o")
+    assert(text.edit_undo(mut ed))
+    assert(ed.text == "hi! ok")
+    Ok(())
+}

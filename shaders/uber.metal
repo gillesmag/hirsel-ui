@@ -1,0 +1,227 @@
+// Canonical Metal shader matching ui_core/scene.hirsel (128 B Instance, 32 x u32)
+// and ui_text/outline.hirsel (Windfoil Rgba32Uint banded outline store).
+// Compiled offline via `xcrun metal` -> `.metallib` for zero cold-start shader compilation.
+
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint KIND_RECT         = 0u;
+constant uint KIND_SHADOW       = 1u;
+constant uint KIND_GLYPH        = 2u;
+constant uint KIND_INSET_SHADOW = 3u;
+constant uint KIND_GRADIENT     = 4u;
+constant uint FLAG_OPAQUE       = 1u;
+
+struct Globals {
+    float2 viewport_size;
+    float  scale_factor;
+    float  depth_scale;
+};
+
+// Exact 128-byte (8 x vec4) ABI matching ui_core/scene.hirsel
+struct Instance {
+    float4 rect;
+    float4 radii;
+    float4 fill;
+    float4 border;
+    uint4  params; // [as_type<uint>(border_w), kind, as_type<uint>(sigma), order]
+    float4 uv;
+    float4 clip;
+    uint4  aux;    // [band_base, band_count, flags, node_id]
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 local_pos;
+    uint   inst_id [[flat]];
+};
+
+static float rounded_box_sdf(float2 p, float2 half_sz, float4 radii) {
+    float raw_r = (p.x < 0.0f) ? ((p.y < 0.0f) ? radii.x : radii.w)
+                               : ((p.y < 0.0f) ? radii.y : radii.z);
+    bool squircle = raw_r < 0.0f;
+    float r = min(abs(raw_r), min(half_sz.x, half_sz.y));
+    float2 q = abs(p) - half_sz + r;
+    float2 o = max(q, float2(0.0f));
+    float outside = (squircle && r > 0.0f)
+        ? pow(o.x * o.x * o.x + o.y * o.y * o.y, 1.0f / 3.0f)
+        : length(o);
+    float inside = min(max(q.x, q.y), 0.0f);
+    return outside + inside - r;
+}
+
+static float approx_erf(float x) {
+    float s = sign(x);
+    float ax = abs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-ax * ax);
+    return s * y;
+}
+
+static float eval_windfoil_coverage(
+    device const uint4* outlines,
+    uint band_base,
+    uint band_count,
+    float y_min,
+    float y_max,
+    float2 em_pt,
+    float em_per_px
+) {
+    if (band_count == 0u || em_per_px <= 0.0f) return 0.0f;
+    float y_span = y_max - y_min;
+    if (y_span <= 1e-6f) return 0.0f;
+    float inv_px = 1.0f / em_per_px;
+    float total = 0.0f;
+
+    for (int s = 0; s < 4; ++s) {
+        float sy = em_pt.y + ((float(s) + 0.5f) * 0.25f - 0.5f) * em_per_px;
+        if (sy < y_min || sy > y_max) continue;
+        float norm = clamp((sy - y_min) / y_span, 0.0f, 0.9999f);
+        uint b_idx = min(uint(floor(norm * float(band_count))), band_count - 1u);
+        uint4 hdr = outlines[band_base + b_idx];
+        uint curve_start = hdr.x;
+        uint curve_count = hdr.y;
+
+        float winding = 0.0f;
+        for (uint ci = 0u; ci < curve_count; ++ci) {
+            uint4 t0 = outlines[curve_start + ci * 2u];
+            uint4 t1 = outlines[curve_start + ci * 2u + 1u];
+            float2 p0 = float2(as_type<float>(t0.x), as_type<float>(t0.y));
+            float2 p1 = float2(as_type<float>(t0.z), as_type<float>(t0.w));
+            float2 p2 = float2(as_type<float>(t1.x), as_type<float>(t1.y));
+            float y_lo = min(p0.y, p2.y);
+            float y_hi = max(p0.y, p2.y);
+            if (sy < y_lo || sy >= y_hi) continue;
+
+            float a = p0.y - 2.0f * p1.y + p2.y;
+            float b = p1.y - p0.y;
+            float c = p0.y - sy;
+            float t = 0.0f;
+            if (abs(a) < 1e-6f) {
+                if (abs(b) < 1e-7f) continue;
+                t = clamp(-c / (2.0f * b), 0.0f, 1.0f);
+            } else {
+                float disc = max(b * b - a * c, 0.0f);
+                float sr = sqrt(disc);
+                float t1v = (-b + sr) / a;
+                float t2v = (-b - sr) / a;
+                t = (t1v >= -1e-4f && t1v <= 1.0001f) ? clamp(t1v, 0.0f, 1.0f) : clamp(t2v, 0.0f, 1.0f);
+            }
+            float u = 1.0f - t;
+            float ix = u * u * p0.x + 2.0f * u * t * p1.x + t * t * p2.x;
+            float cov = clamp((ix - em_pt.x) * inv_px + 0.5f, 0.0f, 1.0f);
+            winding += (p0.y < p2.y) ? cov : -cov;
+        }
+        total += clamp(abs(winding), 0.0f, 1.0f);
+    }
+    return clamp(total * 0.25f, 0.0f, 1.0f);
+}
+
+// Early-Z opaque pre-pass vertex shader (GPUI pattern; culls non-opaque instances).
+vertex VertexOut vs_opaque(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]]
+) {
+    VertexOut out;
+    Instance inst = insts[iid];
+    if ((inst.aux.z & FLAG_OPAQUE) == 0u) {
+        out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        out.local_pos = float2(0.0f);
+        out.inst_id = iid;
+        return out;
+    }
+    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
+    float2 pos = inst.rect.xy + corner * inst.rect.zw;
+    float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+    float z = 1.0f - float(inst.params.w + 1u) * g.depth_scale;
+    out.position = float4(ndc, z, 1.0f);
+    out.local_pos = pos;
+    out.inst_id = iid;
+    return out;
+}
+
+fragment float4 fs_opaque(
+    VertexOut in [[stage_in]],
+    device const Instance* insts [[buffer(1)]]
+) {
+    Instance inst = insts[in.inst_id];
+    if (in.local_pos.x < inst.clip.x || in.local_pos.y < inst.clip.y ||
+        in.local_pos.x > inst.clip.z || in.local_pos.y > inst.clip.w) {
+        discard_fragment();
+    }
+    return inst.fill;
+}
+
+// Main blended pass vertex shader (4-vertex TriangleStrip, zero vertex buffers).
+vertex VertexOut vs_main(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]]
+) {
+    VertexOut out;
+    Instance inst = insts[iid];
+    if ((inst.aux.z & FLAG_OPAQUE) != 0u) {
+        out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        out.local_pos = float2(0.0f);
+        out.inst_id = iid;
+        return out;
+    }
+    float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
+    float2 pos = inst.rect.xy + corner * inst.rect.zw;
+    float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+    float z = 1.0f - float(inst.params.w + 1u) * g.depth_scale;
+    out.position = float4(ndc, z, 1.0f);
+    out.local_pos = pos;
+    out.inst_id = iid;
+    return out;
+}
+
+fragment float4 fs_main(
+    VertexOut in [[stage_in]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]],
+    device const uint4* outlines [[buffer(2)]]
+) {
+    Instance inst = insts[in.inst_id];
+    float2 p = in.local_pos;
+    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+        discard_fragment();
+    }
+    uint kind = inst.params.y;
+    float border_w = as_type<float>(inst.params.x);
+    float sigma = as_type<float>(inst.params.z);
+    float2 half_sz = inst.rect.zw * 0.5f;
+    float2 center = inst.rect.xy + half_sz;
+
+    if (kind == KIND_RECT) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        if (border_w > 0.0f && inst.border.a > 0.0f) {
+            float inner = clamp(0.5f - (d + border_w) * g.scale_factor, 0.0f, 1.0f);
+            float ring = max(0.0f, cov - inner);
+            return inst.fill * inner + inst.border * ring;
+        }
+        return inst.fill * cov;
+    } else if (kind == KIND_GRADIENT) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        float t = clamp((p.y - inst.rect.y) / max(inst.rect.w, 1e-4f), 0.0f, 1.0f);
+        return mix(inst.fill, inst.border, t) * cov;
+    } else if (kind == KIND_SHADOW) {
+        float inv_s = 1.0f / (max(sigma, 0.5f) * 1.41421356f);
+        float gx = 0.5f * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
+        float gy = 0.5f * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
+        return inst.fill * clamp(gx * gy, 0.0f, 1.0f);
+    } else if (kind == KIND_GLYPH) {
+        float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
+        float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
+        float cov = eval_windfoil_coverage(
+            outlines, inst.aux.x, inst.aux.y, inst.border.x, inst.border.y, em_pt, sigma / max(g.scale_factor, 0.25f)
+        );
+        return inst.fill * cov;
+    }
+    return float4(0.0f);
+}

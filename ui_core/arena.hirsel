@@ -1,0 +1,605 @@
+// SoA split-field RetainedTree arena (exploiting OWN-9 distinct-field disjointness)
+// with compact u32 node IDs, generational slots, std.bitset.BitSet dirty masks,
+// Masonry-style 3-fragment paint cache, and MeasurementCache.
+
+pub const NONE_NODE: u32 = 0xFFFFFFFFu32
+
+pub type NodeKind: key =
+    KindEmpty
+    | KindBox
+    | KindText
+    | KindScroll
+    | KindOverlay
+    | KindFocusable
+    | KindMemo
+
+pub type TreeLinks {
+    parent: u32,
+    first_child: u32,
+    next_sibling: u32,
+    child_count: u32,
+    kind: NodeKind,
+    key: u64,
+    generation: u32,
+    alive: bool,
+}
+
+// 4-slot linear-LRU measurement cache per node (Masonry pattern).
+pub type MeasureEntry {
+    valid: bool,
+    avail_w_bits: u32,
+    avail_h_bits: u32,
+    out_w: f32,
+    out_h: f32,
+}
+
+pub type MeasureCache {
+    entries: Inline[MeasureEntry, 4],
+    next_evict: u8,
+}
+
+pub type FragmentRange {
+    pre_start: u32,
+    pre_count: u32,
+    content_start: u32,
+    content_count: u32,
+    post_start: u32,
+    post_count: u32,
+    cached_origin_x: f32,
+    cached_origin_y: f32,
+    valid: bool,
+}
+
+pub type ScrollState {
+    offset_x: f32,
+    offset_y: f32,
+    content_w: f32,
+    content_h: f32,
+}
+
+pub type FocusMeta {
+    focusable: bool,
+    tab_index: i32,
+    context_tag: u32,
+    descendant_focusable: bool,
+}
+
+pub type NodeFlags {
+    hovered: bool,
+    active: bool,
+    focused: bool,
+    disabled: bool,
+    stashed: bool,
+}
+
+// Parallel SoA fields: distinct fields never alias under OWN-9, so layout can read
+// `links` + `styles` while writing `mut rects` + `mut measure_caches` with zero UnsafeCell.
+pub type RetainedTree[Msg] {
+    root: u32,
+    links: List[TreeLinks],
+    styles: List[style.CompactStyle],
+    visuals: List[style.VisualStyle],
+    hover_visuals: List[Option[style.VisualStyle]],
+    texts: List[String],
+    text_layouts: List[Option[ui_text.text.TextLayout]],
+    clicks: List[Option[Msg]],
+    scrolls: List[ScrollState],
+    overlays: List[Option[vnode.OverlaySpec]],
+    focus_meta: List[FocusMeta],
+    flags: List[NodeFlags],
+    measure_caches: List[MeasureCache],
+    local_rects: List[geom.Rect],
+    window_rects: List[geom.Rect],
+    bounding_boxes: List[geom.Rect],
+    frag_ranges: List[FragmentRange],
+    frag_words: List[u32],
+    memo_hashes: List[u64],
+    memo_skips: u64,
+    free_list: List[u32],
+    // Per-pass invalidation bitsets (Masonry zombie-flag discipline: clear on visit!).
+    dirty_layout: std.bitset.BitSet,
+    dirty_compose: std.bitset.BitSet,
+    dirty_paint: std.bitset.BitSet,
+    dirty_a11y: std.bitset.BitSet,
+    needs_layout: std.bitset.BitSet,
+    needs_compose: std.bitset.BitSet,
+    needs_paint: std.bitset.BitSet,
+}
+
+fn empty_measure_entry() -> MeasureEntry noalloc {
+    MeasureEntry(valid: false, avail_w_bits: 0, avail_h_bits: 0, out_w: 0.0, out_h: 0.0)
+}
+
+pub fn measure_cache_empty() -> MeasureCache noalloc {
+    MeasureCache(entries: [empty_measure_entry(); 4], next_evict: 0)
+}
+
+pub fn frag_range_empty() -> FragmentRange noalloc {
+    FragmentRange(
+        pre_start: 0,
+        pre_count: 0,
+        content_start: 0,
+        content_count: 0,
+        post_start: 0,
+        post_count: 0,
+        cached_origin_x: 0.0,
+        cached_origin_y: 0.0,
+        valid: false,
+    )
+}
+
+pub fn tree_new[Msg]() -> RetainedTree[Msg] {
+    let links: List[TreeLinks] = list.new()
+    let styles: List[style.CompactStyle] = list.new()
+    let visuals: List[style.VisualStyle] = list.new()
+    let hover_visuals: List[Option[style.VisualStyle]] = list.new()
+    let texts: List[String] = list.new()
+    let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
+    let clicks: List[Option[Msg]] = list.new()
+    let scrolls: List[ScrollState] = list.new()
+    let overlays: List[Option[vnode.OverlaySpec]] = list.new()
+    let focus_meta: List[FocusMeta] = list.new()
+    let flags: List[NodeFlags] = list.new()
+    let measure_caches: List[MeasureCache] = list.new()
+    let local_rects: List[geom.Rect] = list.new()
+    let window_rects: List[geom.Rect] = list.new()
+    let bounding_boxes: List[geom.Rect] = list.new()
+    let frag_ranges: List[FragmentRange] = list.new()
+    let frag_words: List[u32] = list.new()
+    let memo_hashes: List[u64] = list.new()
+    let free_list: List[u32] = list.new()
+    RetainedTree(
+        root: NONE_NODE,
+        links: take links,
+        styles: take styles,
+        visuals: take visuals,
+        hover_visuals: take hover_visuals,
+        texts: take texts,
+        text_layouts: take text_layouts,
+        clicks: take clicks,
+        scrolls: take scrolls,
+        overlays: take overlays,
+        focus_meta: take focus_meta,
+        flags: take flags,
+        measure_caches: take measure_caches,
+        local_rects: take local_rects,
+        window_rects: take window_rects,
+        bounding_boxes: take bounding_boxes,
+        frag_ranges: take frag_ranges,
+        frag_words: take frag_words,
+        memo_hashes: take memo_hashes,
+        memo_skips: 0,
+        free_list: take free_list,
+        dirty_layout: std.bitset.new(64),
+        dirty_compose: std.bitset.new(64),
+        dirty_paint: std.bitset.new(64),
+        dirty_a11y: std.bitset.new(64),
+        needs_layout: std.bitset.new(64),
+        needs_compose: std.bitset.new(64),
+        needs_paint: std.bitset.new(64),
+    )
+}
+
+fn ensure_bitset_capacity[Msg](mut t: RetainedTree[Msg], min_len: u64) {
+    if min_len <= std.bitset.len(t.dirty_layout) {
+        return
+    }
+    let next_cap = std.bitset.len(t.dirty_layout) * 2
+    let cap = if next_cap < min_len { min_len } else { next_cap }
+    std.bitset.resize(mut t.dirty_layout, cap)
+    std.bitset.resize(mut t.dirty_compose, cap)
+    std.bitset.resize(mut t.dirty_paint, cap)
+    std.bitset.resize(mut t.dirty_a11y, cap)
+    std.bitset.resize(mut t.needs_layout, cap)
+    std.bitset.resize(mut t.needs_compose, cap)
+    std.bitset.resize(mut t.needs_paint, cap)
+}
+
+pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, parent: u32) -> u32 {
+    if let Some(id) = list.pop(mut t.free_list) {
+        let idx: u64 = int.widen(id)
+        let prev_gen = t.links[idx].generation
+        t.links[idx] = TreeLinks(
+            parent: parent,
+            first_child: NONE_NODE,
+            next_sibling: NONE_NODE,
+            child_count: 0,
+            kind: kind,
+            key: key,
+            generation: int.wrapping_add(prev_gen, 1u32),
+            alive: true,
+        )
+        t.styles[idx] = style.compact_default()
+        t.visuals[idx] = style.visual_default()
+        t.hover_visuals[idx] = None
+        t.texts[idx] = string.new()
+        t.text_layouts[idx] = None
+        t.clicks[idx] = None
+        t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
+        t.overlays[idx] = None
+        t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0, descendant_focusable: false)
+        t.flags[idx] = NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false)
+        t.measure_caches[idx] = measure_cache_empty()
+        t.local_rects[idx] = geom.rect_zero()
+        t.window_rects[idx] = geom.rect_zero()
+        t.bounding_boxes[idx] = geom.rect_zero()
+        t.frag_ranges[idx] = frag_range_empty()
+        t.memo_hashes[idx] = 0
+        mark_dirty_all(mut t, id)
+        return id
+    }
+
+    let id: u32 = int.narrow(list.len(t.links))
+    let idx: u64 = int.widen(id)
+    ensure_bitset_capacity(mut t, idx + 1)
+    list.push(mut t.links, TreeLinks(
+        parent: parent,
+        first_child: NONE_NODE,
+        next_sibling: NONE_NODE,
+        child_count: 0,
+        kind: kind,
+        key: key,
+        generation: 1,
+        alive: true,
+    ))
+    list.push(mut t.styles, style.compact_default())
+    list.push(mut t.visuals, style.visual_default())
+    list.push(mut t.hover_visuals, None)
+    list.push(mut t.texts, string.new())
+    list.push(mut t.text_layouts, None)
+    list.push(mut t.clicks, None)
+    list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
+    list.push(mut t.overlays, None)
+    list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0, descendant_focusable: false))
+    list.push(mut t.flags, NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false))
+    list.push(mut t.measure_caches, measure_cache_empty())
+    list.push(mut t.local_rects, geom.rect_zero())
+    list.push(mut t.window_rects, geom.rect_zero())
+    list.push(mut t.bounding_boxes, geom.rect_zero())
+    list.push(mut t.frag_ranges, frag_range_empty())
+    list.push(mut t.memo_hashes, 0)
+    mark_dirty_all(mut t, id)
+    id
+}
+
+pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
+    if id == NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    if !t.links[idx].alive {
+        return
+    }
+    let mut ch = t.links[idx].first_child
+    while ch != NONE_NODE {
+        let next = t.links[int.widen(ch)].next_sibling
+        free_subtree(mut t, ch)
+        ch = next
+    }
+    t.links[idx].alive = false
+    t.links[idx].first_child = NONE_NODE
+    t.links[idx].next_sibling = NONE_NODE
+    t.links[idx].child_count = 0
+    t.clicks[idx] = None
+    t.text_layouts[idx] = None
+    list.push(mut t.free_list, id)
+}
+
+// Bubbles `needs_*` flags up to the root and invalidates ancestor MeasurementCaches.
+pub fn bubble_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let mut cur = id
+    while cur != NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        std.bitset.set(mut t.needs_layout, idx)
+        t.measure_caches[idx] = measure_cache_empty()
+        cur = t.links[idx].parent
+    }
+}
+
+pub fn bubble_compose[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let mut cur = id
+    while cur != NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        std.bitset.set(mut t.needs_compose, idx)
+        cur = t.links[idx].parent
+    }
+}
+
+pub fn bubble_paint[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let mut cur = id
+    while cur != NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        std.bitset.set(mut t.needs_paint, idx)
+        cur = t.links[idx].parent
+    }
+}
+
+pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    std.bitset.set(mut t.dirty_layout, idx)
+    std.bitset.set(mut t.dirty_compose, idx)
+    std.bitset.set(mut t.dirty_paint, idx)
+    t.frag_ranges[idx].valid = false
+    bubble_layout(mut t, id)
+    bubble_compose(mut t, id)
+    bubble_paint(mut t, id)
+}
+
+// Transform-only invalidation (Masonry compose pattern): skips layout and skips widget paint!
+pub fn mark_dirty_compose_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    std.bitset.set(mut t.dirty_compose, idx)
+    bubble_compose(mut t, id)
+    bubble_paint(mut t, id)
+}
+
+pub fn mark_dirty_paint_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    std.bitset.set(mut t.dirty_paint, idx)
+    t.frag_ranges[idx].valid = false
+    bubble_paint(mut t, id)
+}
+
+pub fn mark_dirty_all[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    std.bitset.set(mut t.dirty_a11y, idx)
+    mark_dirty_layout(mut t, id)
+}
+
+pub fn append_child[Msg](mut t: RetainedTree[Msg], parent: u32, child: u32) noalloc {
+    let pidx: u64 = int.widen(parent)
+    let cidx: u64 = int.widen(child)
+    t.links[cidx].parent = parent
+    t.links[cidx].next_sibling = NONE_NODE
+    if t.links[pidx].first_child == NONE_NODE {
+        t.links[pidx].first_child = child
+    } else {
+        let mut tail = t.links[pidx].first_child
+        while t.links[int.widen(tail)].next_sibling != NONE_NODE {
+            tail = t.links[int.widen(tail)].next_sibling
+        }
+        t.links[int.widen(tail)].next_sibling = child
+    }
+    t.links[pidx].child_count += 1
+}
+
+fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noalloc {
+    a.dir == b.dir
+        && a.align == b.align
+        && a.justify == b.justify
+        && a.overflow_x == b.overflow_x
+        && a.overflow_y == b.overflow_y
+        && size_spec_eq(a.width, b.width)
+        && size_spec_eq(a.height, b.height)
+        && float.to_bits32(a.min_w) == float.to_bits32(b.min_w)
+        && float.to_bits32(a.min_h) == float.to_bits32(b.min_h)
+        && float.to_bits32(a.max_w) == float.to_bits32(b.max_w)
+        && float.to_bits32(a.max_h) == float.to_bits32(b.max_h)
+        && float.to_bits32(a.pad.top) == float.to_bits32(b.pad.top)
+        && float.to_bits32(a.pad.right) == float.to_bits32(b.pad.right)
+        && float.to_bits32(a.pad.bottom) == float.to_bits32(b.pad.bottom)
+        && float.to_bits32(a.pad.left) == float.to_bits32(b.pad.left)
+        && float.to_bits32(a.gap) == float.to_bits32(b.gap)
+        && a.hit_behavior == b.hit_behavior
+        && a.compositor_layer == b.compositor_layer
+}
+
+fn size_spec_eq(a: style.SizeSpec, b: style.SizeSpec) -> bool noalloc {
+    match (a, b) {
+        (SizeAuto, SizeAuto) => true,
+        (SizePx(x), SizePx(y)) => float.to_bits32(x) == float.to_bits32(y),
+        (SizePct(x), SizePct(y)) => float.to_bits32(x) == float.to_bits32(y),
+        (SizeGrow(x), SizeGrow(y)) => float.to_bits32(x) == float.to_bits32(y),
+        _ => false,
+    }
+}
+
+fn color_eq(a: geom.Color, b: geom.Color) -> bool noalloc {
+    float.to_bits32(a.r) == float.to_bits32(b.r)
+        && float.to_bits32(a.g) == float.to_bits32(b.g)
+        && float.to_bits32(a.b) == float.to_bits32(b.b)
+        && float.to_bits32(a.a) == float.to_bits32(b.a)
+}
+
+fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
+    let grad_eq = match (a.bg_bottom, b.bg_bottom) {
+        (None, None) => true,
+        (Some(x), Some(y)) => color_eq(x, y),
+        _ => false,
+    }
+    color_eq(a.bg, b.bg)
+        && grad_eq
+        && color_eq(a.border_color, b.border_color)
+        && float.to_bits32(a.border_width) == float.to_bits32(b.border_width)
+        && float.to_bits32(a.radii.tl) == float.to_bits32(b.radii.tl)
+        && float.to_bits32(a.radii.tr) == float.to_bits32(b.radii.tr)
+        && float.to_bits32(a.radii.br) == float.to_bits32(b.radii.br)
+        && float.to_bits32(a.radii.bl) == float.to_bits32(b.radii.bl)
+        && a.squircle == b.squircle
+        && color_eq(a.shadow_color, b.shadow_color)
+        && float.to_bits32(a.shadow_blur) == float.to_bits32(b.shadow_blur)
+        && float.to_bits32(a.opacity) == float.to_bits32(b.opacity)
+        && color_eq(a.text_color, b.text_color)
+        && float.to_bits32(a.font_size) == float.to_bits32(b.font_size)
+        && a.font_id == b.font_id
+}
+
+fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
+    match v {
+        Empty => KindEmpty,
+        BoxNode(..) => KindBox,
+        TextNode(..) => KindText,
+        ScrollNode(..) => KindScroll,
+        OverlayNode(..) => KindOverlay,
+        FocusableNode(..) => KindFocusable,
+        MemoNode(..) => KindMemo,
+    }
+}
+
+fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
+    match v {
+        Empty => 0,
+        BoxNode(key, ..) => key,
+        TextNode(key, ..) => key,
+        ScrollNode(key, ..) => key,
+        OverlayNode(key, ..) => key,
+        FocusableNode(key, ..) => key,
+        MemoNode(key, ..) => key,
+    }
+}
+
+// Reconciles a pure View[Msg] tree into the retained SoA tree, preserving untouched nodes,
+// MeasurementCaches, scroll state, and cached paint fragments whenever unchanged!
+pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.View[Msg]) {
+    let old_root = t.root
+    let next_root = reconcile_node(mut t, old_root, NONE_NODE, take v)
+    t.root = next_root
+}
+
+fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, take v: vnode.View[Msg]) -> u32 {
+    let want_kind = view_kind(v)
+    let want_key = view_key(v)
+
+    let id = if existing != NONE_NODE {
+        let eidx: u64 = int.widen(existing)
+        if t.links[eidx].alive && t.links[eidx].kind == want_kind && t.links[eidx].key == want_key {
+            existing
+        } else {
+            free_subtree(mut t, existing)
+            alloc_node(mut t, want_kind, want_key, parent)
+        }
+    } else {
+        alloc_node(mut t, want_kind, want_key, parent)
+    }
+
+    let idx: u64 = int.widen(id)
+    match take v {
+        Empty => {},
+        BoxNode(key: _, style: rs, hover_style, on_click: take oc, children: take kids) => {
+            if !compact_style_eq(t.styles[idx], rs.layout) {
+                t.styles[idx] = rs.layout
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+            t.hover_visuals[idx] = match hover_style {
+                Some(hs) => Some(hs.visual),
+                None => None,
+            }
+            t.clicks[idx] = take oc
+            reconcile_children(mut t, id, take kids)
+        },
+        TextNode(key: _, content: take content, style: rs) => {
+            let text_changed = t.texts[idx] != content
+            let font_changed = t.visuals[idx].font_id != rs.visual.font_id
+                || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
+            if !compact_style_eq(t.styles[idx], rs.layout) || text_changed || font_changed {
+                t.styles[idx] = rs.layout
+                t.texts[idx] = take content
+                t.text_layouts[idx] = None
+                mark_dirty_layout(mut t, id)
+            }
+            // BrushIndex indirection: color-only changes repaint without re-shaping text!
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+        },
+        ScrollNode(key: _, style: rs, scroll_x, scroll_y, child: take ch) => {
+            if !compact_style_eq(t.styles[idx], rs.layout) {
+                t.styles[idx] = rs.layout
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+            let scroll_changed = float.to_bits32(t.scrolls[idx].offset_x) != float.to_bits32(scroll_x)
+                || float.to_bits32(t.scrolls[idx].offset_y) != float.to_bits32(scroll_y)
+            if scroll_changed {
+                t.scrolls[idx].offset_x = scroll_x
+                t.scrolls[idx].offset_y = scroll_y
+                // Zero-repaint scrolling: compose pass only!
+                mark_dirty_compose_only(mut t, id)
+            }
+            let mut one_kid: List[vnode.View[Msg]] = list.new()
+            list.push(mut one_kid, box.unbox(take ch))
+            reconcile_children(mut t, id, take one_kid)
+        },
+        OverlayNode(key: _, spec, style: rs, child: take ch) => {
+            if !compact_style_eq(t.styles[idx], rs.layout) {
+                t.styles[idx] = rs.layout
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+            t.overlays[idx] = Some(spec)
+            let mut one_kid: List[vnode.View[Msg]] = list.new()
+            list.push(mut one_kid, box.unbox(take ch))
+            reconcile_children(mut t, id, take one_kid)
+        },
+        FocusableNode(key: _, tab_index, focus_context, child: take ch) => {
+            t.focus_meta[idx].focusable = true
+            t.focus_meta[idx].tab_index = tab_index
+            t.focus_meta[idx].context_tag = focus_context
+            let mut one_kid: List[vnode.View[Msg]] = list.new()
+            list.push(mut one_kid, box.unbox(take ch))
+            reconcile_children(mut t, id, take one_kid)
+        },
+        MemoNode(key: _, memo_hash, child: take ch) => {
+            if t.links[idx].first_child != NONE_NODE && t.memo_hashes[idx] == memo_hash {
+                t.memo_skips += 1
+            } else {
+                t.memo_hashes[idx] = memo_hash
+                let mut one_kid: List[vnode.View[Msg]] = list.new()
+                list.push(mut one_kid, box.unbox(take ch))
+                reconcile_children(mut t, id, take one_kid)
+            }
+        },
+    }
+    id
+}
+
+fn reconcile_children[Msg](mut t: RetainedTree[Msg], parent: u32, take kids: List[vnode.View[Msg]]) {
+    let pidx: u64 = int.widen(parent)
+    // Collect existing child IDs in order.
+    let mut old_kids: List[u32] = list.new()
+    let mut cur = t.links[pidx].first_child
+    while cur != NONE_NODE {
+        list.push(mut old_kids, cur)
+        cur = t.links[int.widen(cur)].next_sibling
+    }
+
+    let old_n = list.len(old_kids)
+    let new_n = list.len(kids)
+    let mut structure_changed = old_n != new_n
+
+    // Reset parent child list links and rebuild from reconciled children.
+    t.links[pidx].first_child = NONE_NODE
+    t.links[pidx].child_count = 0
+
+    let mut i: u64 = 0
+    for take kv in take kids {
+        let existing = if i < old_n { old_kids[i] } else { NONE_NODE }
+        let cid = reconcile_node(mut t, existing, parent, take kv)
+        if cid != existing {
+            structure_changed = true
+        }
+        append_child(mut t, parent, cid)
+        i += 1
+    }
+
+    // Free surplus old children.
+    while i < old_n {
+        free_subtree(mut t, old_kids[i])
+        i += 1
+    }
+
+    if structure_changed {
+        mark_dirty_layout(mut t, parent)
+    }
+}

@@ -1,0 +1,304 @@
+// Pure-Hirsel scalar CPU reference rasterizer (Rune `rune-ref` pattern).
+// Consumes the EXACT same flat 32-word (128-byte) `Instance` List[u32] and Windfoil
+// `OutlineStore` List[u32] that the Metal/Vulkan GPU shaders consume, preserving 100%
+// FFI-8 determinism, replay, per-pixel provenance, and differential CPU-vs-GPU testing.
+
+pub type FrameBuffer {
+    width: u32,
+    height: u32,
+    // Straight RGBA8 pixels, length = width * height * 4.
+    pixels: Bytes,
+    // Per-pixel last painting node_id (provenance, length = width * height).
+    owners: List[u32],
+}
+
+pub type PixelDiff {
+    mismatched_pixels: u64,
+    max_channel_delta: u8,
+}
+
+pub fn fb_new(width: u32, height: u32, bg: ui_core.geom.Color) -> FrameBuffer {
+    let w64: u64 = int.widen(width)
+    let h64: u64 = int.widen(height)
+    let total = w64 * h64
+    let mut pixels: Bytes = list.with_capacity(total * 4)
+    let mut owners: List[u32] = list.with_capacity(total)
+    let r = to_u8(bg.r)
+    let g = to_u8(bg.g)
+    let b = to_u8(bg.b)
+    let a = to_u8(bg.a)
+    for _ in 0u64 .. total {
+        list.push(mut pixels, r)
+        list.push(mut pixels, g)
+        list.push(mut pixels, b)
+        list.push(mut pixels, a)
+        list.push(mut owners, ui_core.arena.NONE_NODE)
+    }
+    FrameBuffer(width: width, height: height, pixels: take pixels, owners: take owners)
+}
+
+fn to_u8(v: f32) -> u8 noalloc {
+    let clamped = std.float.clamp_f32(v, 0.0f32, 1.0f32)
+    let scaled = float.round(clamped * 255.0f32)
+    let res: Result[u8, FloatError] = float.to_int(scaled)
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u8,
+    }
+}
+
+fn blend_premul(dst_r: u8, dst_g: u8, dst_b: u8, dst_a: u8, sr: f32, sg: f32, sb: f32, sa: f32) -> (u8, u8, u8, u8) noalloc {
+    let inv = 1.0f32 / 255.0f32
+    let da_f: f32 = float.from_int(dst_a)
+    let dr_f: f32 = float.from_int(dst_r)
+    let dg_f: f32 = float.from_int(dst_g)
+    let db_f: f32 = float.from_int(dst_b)
+    let da = da_f * inv
+    let dr = dr_f * inv * da
+    let dg = dg_f * inv * da
+    let db = db_f * inv * da
+    let oma = 1.0f32 - sa
+    let oa = sa + da * oma
+    let out_r = sr + dr * oma
+    let out_g = sg + dg * oma
+    let out_b = sb + db * oma
+    if float.le(oa, 1.0e-5f32) {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let inv_a = 1.0f32 / oa
+    (to_u8(out_r * inv_a), to_u8(out_g * inv_a), to_u8(out_b * inv_a), to_u8(oa))
+}
+
+// Signed distance to a rounded box centered at origin with half-extents (hx, hy) and per-corner radii.
+// Negative radius encodes a superellipse / continuous squircle exponent p=3.0 (Rune pattern).
+fn rounded_box_sdf(px: f32, py: f32, hx: f32, hy: f32, rtl: f32, rtr: f32, rbr: f32, rbl: f32) -> f32 noalloc {
+    let raw_r = if float.lt(px, 0.0f32) {
+        if float.lt(py, 0.0f32) { rtl } else { rbl }
+    } else if float.lt(py, 0.0f32) {
+        rtr
+    } else {
+        rbr
+    }
+    let squircle = float.lt(raw_r, 0.0f32)
+    let r = std.float.min_f32(float.abs(raw_r), std.float.min_f32(hx, hy))
+    let qx = float.abs(px) - hx + r
+    let qy = float.abs(py) - hy + r
+    let ox = std.float.max_f32(qx, 0.0f32)
+    let oy = std.float.max_f32(qy, 0.0f32)
+    let outside = if squircle && float.gt(r, 0.0f32) {
+        // p=3 superellipse corner norm
+        std.float.cbrt_f32(ox * ox * ox + oy * oy * oy)
+    } else {
+        float.sqrt(ox * ox + oy * oy)
+    }
+    let inside = std.float.min_f32(std.float.max_f32(qx, qy), 0.0f32)
+    outside + inside - r
+}
+
+// Fast rational erf approximation (Abramowitz & Stegun 7.1.26) for Evan Wallace Gaussian shadow.
+fn approx_erf(x: f32) -> f32 noalloc {
+    let sign = if float.lt(x, 0.0f32) { -1.0f32 } else { 1.0f32 }
+    let ax = float.abs(x)
+    let t = 1.0f32 / (1.0f32 + 0.3275911f32 * ax)
+    let y = 1.0f32 - (((((1.061405429f32 * t - 1.453152027f32) * t) + 1.421413741f32) * t - 0.284496736f32) * t + 0.254829592f32) * t * std.float.exp_f32(-ax * ax)
+    sign * y
+}
+
+fn clamp_i32_to_u32(v: f32, hi: u32) -> u32 noalloc {
+    if float.le(v, 0.0f32) {
+        return 0u32
+    }
+    let hi_f: f32 = float.from_int(hi)
+    if float.ge(v, hi_f) {
+        return hi
+    }
+    let res: Result[u32, FloatError] = float.to_int(v)
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u32,
+    }
+}
+
+pub fn render_scene(
+    sc: ui_core.scene.Scene,
+    outlines: ui_text.outline.OutlineStore,
+    width: u32,
+    height: u32,
+    scale: f32,
+    bg: ui_core.geom.Color,
+) -> FrameBuffer {
+    let mut fb = fb_new(width, height, bg)
+    let inv_scale = 1.0f32 / std.float.max_f32(scale, 0.25f32)
+    let n_inst: u64 = int.widen(ui_core.scene.scene_instance_count(sc))
+    let w64: u64 = int.widen(width)
+
+    for ii in 0u64 .. n_inst {
+        let base = ii * ui_core.scene.INSTANCE_WORDS
+        let rx = float.from_bits32(sc.words[base])
+        let ry = float.from_bits32(sc.words[base + 1])
+        let rw = float.from_bits32(sc.words[base + 2])
+        let rh = float.from_bits32(sc.words[base + 3])
+        let rtl = float.from_bits32(sc.words[base + 4])
+        let rtr = float.from_bits32(sc.words[base + 5])
+        let rbr = float.from_bits32(sc.words[base + 6])
+        let rbl = float.from_bits32(sc.words[base + 7])
+        let fr = float.from_bits32(sc.words[base + 8])
+        let fg = float.from_bits32(sc.words[base + 9])
+        let fbl = float.from_bits32(sc.words[base + 10])
+        let fa = float.from_bits32(sc.words[base + 11])
+        let br = float.from_bits32(sc.words[base + 12])
+        let bg_c = float.from_bits32(sc.words[base + 13])
+        let bb = float.from_bits32(sc.words[base + 14])
+        let ba = float.from_bits32(sc.words[base + 15])
+        let border_w = float.from_bits32(sc.words[base + 16])
+        let kind = sc.words[base + 17]
+        let sigma = float.from_bits32(sc.words[base + 18])
+        let u0 = float.from_bits32(sc.words[base + 20])
+        let v0 = float.from_bits32(sc.words[base + 21])
+        let u1 = float.from_bits32(sc.words[base + 22])
+        let v1 = float.from_bits32(sc.words[base + 23])
+        let cx0 = float.from_bits32(sc.words[base + 24])
+        let cy0 = float.from_bits32(sc.words[base + 25])
+        let cx1 = float.from_bits32(sc.words[base + 26])
+        let cy1 = float.from_bits32(sc.words[base + 27])
+        let aux0 = sc.words[base + 28]
+        let aux1 = sc.words[base + 29]
+        let node_id = sc.words[base + 31]
+
+        let x0 = std.float.max_f32(rx, cx0) * scale
+        let y0 = std.float.max_f32(ry, cy0) * scale
+        let x1 = std.float.min_f32(rx + rw, cx1) * scale
+        let y1 = std.float.min_f32(ry + rh, cy1) * scale
+        if float.ge(x0, x1) || float.ge(y0, y1) {
+            continue
+        }
+
+        let px0: u64 = int.widen(clamp_i32_to_u32(float.floor(x0), width))
+        let py0: u64 = int.widen(clamp_i32_to_u32(float.floor(y0), height))
+        let px1: u64 = int.widen(clamp_i32_to_u32(float.ceil(x1), width))
+        let py1: u64 = int.widen(clamp_i32_to_u32(float.ceil(y1), height))
+
+        let hx = rw * 0.5f32
+        let hy = rh * 0.5f32
+        let mid_x = rx + hx
+        let mid_y = ry + hy
+
+        for py in py0 .. py1 {
+            let py_f: f32 = float.from_int(py)
+            let ly = (py_f + 0.5f32) * inv_scale
+            for px in px0 .. px1 {
+                let px_f: f32 = float.from_int(px)
+                let lx = (px_f + 0.5f32) * inv_scale
+                let mut sr: f32 = 0.0
+                let mut sg: f32 = 0.0
+                let mut sb: f32 = 0.0
+                let mut sa: f32 = 0.0
+
+                if kind == ui_core.scene.KIND_RECT {
+                    let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
+                    let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
+                    if float.gt(cov, 0.0f32) {
+                        if float.gt(border_w, 0.0f32) && float.gt(ba, 0.0f32) {
+                            let inner_cov = std.float.clamp_f32(0.5f32 - (d + border_w) * scale, 0.0f32, 1.0f32)
+                            let ring_cov = std.float.max_f32(0.0f32, cov - inner_cov)
+                            sr = fr * inner_cov + br * ring_cov
+                            sg = fg * inner_cov + bg_c * ring_cov
+                            sb = fbl * inner_cov + bb * ring_cov
+                            sa = fa * inner_cov + ba * ring_cov
+                        } else {
+                            sr = fr * cov
+                            sg = fg * cov
+                            sb = fbl * cov
+                            sa = fa * cov
+                        }
+                    }
+                } else if kind == ui_core.scene.KIND_GRADIENT {
+                    let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
+                    let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
+                    if float.gt(cov, 0.0f32) {
+                        let t = std.float.clamp_f32((ly - ry) / std.float.max_f32(rh, 1.0e-4f32), 0.0f32, 1.0f32)
+                        let u = 1.0f32 - t
+                        sr = (fr * u + br * t) * cov
+                        sg = (fg * u + bg_c * t) * cov
+                        sb = (fbl * u + bb * t) * cov
+                        sa = (fa * u + ba * t) * cov
+                    }
+                } else if kind == ui_core.scene.KIND_SHADOW {
+                    // Separable Gaussian box integral (u0,v0..u1,v1 = shadow caster bounds).
+                    let inv_s = 1.0f32 / (std.float.max_f32(sigma, 0.5f32) * 1.41421356f32)
+                    let gx = 0.5f32 * (approx_erf((u1 - lx) * inv_s) - approx_erf((u0 - lx) * inv_s))
+                    let gy = 0.5f32 * (approx_erf((v1 - ly) * inv_s) - approx_erf((v0 - ly) * inv_s))
+                    let cov = std.float.clamp_f32(gx * gy, 0.0f32, 1.0f32)
+                    sr = fr * cov
+                    sg = fg * cov
+                    sb = fbl * cov
+                    sa = fa * cov
+                } else if kind == ui_core.scene.KIND_GLYPH {
+                    let tx = (lx - rx) / std.float.max_f32(rw, 1.0e-5f32)
+                    let ty = (ly - ry) / std.float.max_f32(rh, 1.0e-5f32)
+                    let em_x = u0 + tx * (u1 - u0)
+                    // Screen y increases down; font em y increases up.
+                    let em_y = v1 - ty * (v1 - v0)
+                    let cov = ui_text.outline.eval_outline_coverage(
+                        outlines.texels, aux0, aux1, br, bg_c, em_x, em_y, sigma * inv_scale,
+                    )
+                    sr = fr * cov
+                    sg = fg * cov
+                    sb = fbl * cov
+                    sa = fa * cov
+                }
+
+                if float.gt(sa, 1.0e-4f32) {
+                    let p_idx = py * w64 + px
+                    let o = p_idx * 4
+                    let (nr, ng, nb, na) = blend_premul(
+                        fb.pixels[o], fb.pixels[o + 1], fb.pixels[o + 2], fb.pixels[o + 3],
+                        sr, sg, sb, sa,
+                    )
+                    fb.pixels[o] = nr
+                    fb.pixels[o + 1] = ng
+                    fb.pixels[o + 2] = nb
+                    fb.pixels[o + 3] = na
+                    fb.owners[p_idx] = node_id
+                }
+            }
+        }
+    }
+    fb
+}
+
+pub fn fb_pixel_at(fb: FrameBuffer, x: u32, y: u32) -> (u8, u8, u8, u8) noalloc {
+    let x64: u64 = int.widen(x)
+    let y64: u64 = int.widen(y)
+    let w64: u64 = int.widen(fb.width)
+    let idx = (y64 * w64 + x64) * 4
+    (fb.pixels[idx], fb.pixels[idx + 1], fb.pixels[idx + 2], fb.pixels[idx + 3])
+}
+
+pub fn fb_owner_at(fb: FrameBuffer, x: u32, y: u32) -> u32 noalloc {
+    let x64: u64 = int.widen(x)
+    let y64: u64 = int.widen(y)
+    let w64: u64 = int.widen(fb.width)
+    let idx = y64 * w64 + x64
+    fb.owners[idx]
+}
+
+pub fn diff_framebuffers(a: FrameBuffer, b: FrameBuffer, tolerance: u8) -> PixelDiff noalloc {
+    assert(a.width == b.width && a.height == b.height)
+    let n = list.len(a.pixels) / 4
+    let mut bad: u64 = 0
+    let mut max_d: u8 = 0
+    for i in 0u64 .. n {
+        let o = i * 4
+        let mut pix_max: u8 = 0
+        for c in 0u64 .. 4 {
+            let av = a.pixels[o + c]
+            let bv = b.pixels[o + c]
+            let d = if av >= bv { av - bv } else { bv - av }
+            if d > pix_max { pix_max = d }
+        }
+        if pix_max > max_d { max_d = pix_max }
+        if pix_max > tolerance { bad += 1 }
+    }
+    PixelDiff(mismatched_pixels: bad, max_channel_delta: max_d)
+}

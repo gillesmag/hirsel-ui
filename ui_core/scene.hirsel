@@ -1,0 +1,499 @@
+// Flat 128-byte (32 x u32) scalar GPU Instance stream (Rune uber-quad ABI),
+// 8-lane Simd[f32, 8] BoundsTree batching (GPUI pattern), CPU quad interior/edge splitting,
+// and VisualLayerPlan for native compositor layers (CALayer / wl_subsurface / Flatland).
+
+pub const INSTANCE_WORDS: u64 = 32
+pub const INSTANCE_BYTES: u64 = 128
+
+// Primitive kind discriminants (locked between CPU reference oracle and Metal/Vulkan shaders).
+pub const KIND_RECT: u32 = 0
+pub const KIND_SHADOW: u32 = 1
+pub const KIND_GLYPH: u32 = 2
+pub const KIND_INSET_SHADOW: u32 = 3
+pub const KIND_GRADIENT: u32 = 4
+pub const KIND_SEGMENT: u32 = 5
+pub const KIND_TRIANGLE: u32 = 6
+pub const KIND_IMAGE: u32 = 7
+pub const KIND_LAYER: u32 = 8
+pub const KIND_LAYER_END: u32 = 9
+pub const KIND_DASHED: u32 = 10
+pub const KIND_BACKDROP_BLUR: u32 = 11
+
+// Instance word offsets (8 x vec4 = 32 x u32 = 128 bytes):
+//  0..4 : rect     [x, y, w, h] (f32)
+//  4..8 : radii    [tl, tr, br, bl] (f32; negative encodes continuous squircle)
+//  8..12: fill     [r, g, b, a] premultiplied (f32)
+// 12..16: border   [r, g, b, a] premultiplied (f32) OR bottom gradient color / glyph y_min,y_max
+// 16..20: params   [border_w_f32, kind_u32, sigma_or_em_per_px_f32, order_u32]
+// 20..24: uv       [u0, v0, u1, v1] (f32) OR glyph em bounds [em_x0, em_y0, em_x1, em_y1]
+// 24..28: clip     [cx0, cy0, cx1, cy1] pre-intersected scissor rect (f32)
+// 28..32: aux      [aux0_u32, aux1_u32, aux2_u32, aux3_u32] (e.g. glyph band_base, band_count, flags, node_id)
+
+pub const FLAG_OPAQUE: u32 = 1
+
+// ============================================================================
+// GPUI-style 8-lane Simd[f32, 8] BoundsTree for automatic draw-order batching
+// ============================================================================
+
+pub type BoundsPage {
+    min_x: Inline[f32, 8],
+    min_y: Inline[f32, 8],
+    max_x: Inline[f32, 8],
+    max_y: Inline[f32, 8],
+    keys: Inline[u32, 8],
+    count: u32,
+    max_key: u32,
+}
+
+pub type BoundsTree {
+    pages: List[BoundsPage],
+}
+
+pub fn bounds_tree_new() -> BoundsTree {
+    let pages: List[BoundsPage] = list.new()
+    BoundsTree(pages: take pages)
+}
+
+pub fn bounds_tree_clear(mut bt: BoundsTree) {
+    list.clear(mut bt.pages)
+}
+
+// Key encodes (draw_order << 8) | kind_rank so primitives painted in canonical order
+// (Shadow -> Rect -> Gradient -> Glyph) share a single DrawOrder when non-back-overlapping.
+fn pack_order_key(order: u32, kind: u32) -> u32 noalloc {
+    (order << 8) | (kind & 0xFFu32)
+}
+
+fn page_empty() -> BoundsPage noalloc {
+    BoundsPage(
+        min_x: [0.0f32; 8],
+        min_y: [0.0f32; 8],
+        max_x: [0.0f32; 8],
+        max_y: [0.0f32; 8],
+        keys: [0u32; 8],
+        count: 0,
+        max_key: 0,
+    )
+}
+
+// Inserts `r` with primitive `kind` and returns the minimal valid `DrawOrder` that preserves
+// strict painter's-algorithm correctness for every overlapping primitive already inserted.
+pub fn bounds_tree_insert(mut bt: BoundsTree, r: geom.Rect, kind: u32) -> u32 {
+    let rx0 = r.x
+    let ry0 = r.y
+    let rx1 = r.x + r.w
+    let ry1 = r.y + r.h
+    let v_rx0: Simd[f32, 8] = simd.splat(rx0)
+    let v_ry0: Simd[f32, 8] = simd.splat(ry0)
+    let v_rx1: Simd[f32, 8] = simd.splat(rx1)
+    let v_ry1: Simd[f32, 8] = simd.splat(ry1)
+
+    let mut best_key: u32 = 0
+    let mut found = false
+    let page_count = list.len(bt.pages)
+
+    for pi in 0u64 .. page_count {
+        let p = bt.pages[pi]
+        if found && p.max_key <= best_key {
+            continue
+        }
+        let p_min_x: Simd[f32, 8] = simd.from(p.min_x)
+        let p_min_y: Simd[f32, 8] = simd.from(p.min_y)
+        let p_max_x: Simd[f32, 8] = simd.from(p.max_x)
+        let p_max_y: Simd[f32, 8] = simd.from(p.max_y)
+
+        // Two rects intersect iff min_x < rx1 && max_x > rx0 && min_y < ry1 && max_y > ry0.
+        let m0 = simd.lt(p_min_x, v_rx1)
+        let m1 = simd.gt(p_max_x, v_rx0)
+        let m2 = simd.lt(p_min_y, v_ry1)
+        let m3 = simd.gt(p_max_y, v_ry0)
+        let hit_vec = (m0 & m1) & (m2 & m3)
+        let mask = simd.bitmask(hit_vec)
+        if mask != 0 {
+            let cnt: u64 = int.widen(p.count)
+            for lane in 0u64 .. cnt {
+                if ((mask >> lane) & 1u64) != 0 {
+                    let k = p.keys[lane]
+                    if !found || k > best_key {
+                        best_key = k
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+
+    let order: u32 = if !found {
+        0u32
+    } else {
+        let prev_order = best_key >> 8
+        let prev_kind = best_key & 0xFFu32
+        if prev_kind <= kind {
+            prev_order
+        } else {
+            prev_order + 1
+        }
+    }
+
+    let key = pack_order_key(order, kind)
+    if page_count == 0 || bt.pages[page_count - 1].count == 8 {
+        let mut np = page_empty()
+        np.min_x[0] = rx0
+        np.min_y[0] = ry0
+        np.max_x[0] = rx1
+        np.max_y[0] = ry1
+        np.keys[0] = key
+        np.count = 1
+        np.max_key = key
+        list.push(mut bt.pages, np)
+    } else {
+        let last = page_count - 1
+        let mut p = bt.pages[last]
+        let slot: u64 = int.widen(p.count)
+        p.min_x[slot] = rx0
+        p.min_y[slot] = ry0
+        p.max_x[slot] = rx1
+        p.max_y[slot] = ry1
+        p.keys[slot] = key
+        p.count += 1
+        if key > p.max_key {
+            p.max_key = key
+        }
+        bt.pages[last] = p
+    }
+    order
+}
+
+// ============================================================================
+// VisualLayerPlan & Scene (flat scalar List[u32] for zero-copy FFI-5 submit)
+// ============================================================================
+
+pub type LayerKind =
+    SceneLayer
+    | ExternalCompositorLayer(layer_id: u64)
+
+pub type VisualLayer {
+    kind: LayerKind,
+    bounds: geom.Rect,
+    instance_start: u32,
+    instance_count: u32,
+    opacity: f32,
+}
+
+pub type Scene {
+    // Flat 32-word (128-byte) instance records ready for zero-copy FFI-5 upload.
+    words: List[u32],
+    layers: List[VisualLayer],
+    bounds_tree: BoundsTree,
+    clip_stack: List[geom.Rect],
+    current_clip: geom.Rect,
+    opaque_count: u32,
+}
+
+pub fn scene_new(viewport: geom.Rect) -> Scene {
+    let words: List[u32] = list.new()
+    let layers: List[VisualLayer] = list.new()
+    let clip_stack: List[geom.Rect] = list.new()
+    Scene(
+        words: take words,
+        layers: take layers,
+        bounds_tree: bounds_tree_new(),
+        clip_stack: take clip_stack,
+        current_clip: viewport,
+        opaque_count: 0,
+    )
+}
+
+pub fn scene_reset(mut sc: Scene, viewport: geom.Rect) {
+    list.clear(mut sc.words)
+    list.clear(mut sc.layers)
+    bounds_tree_clear(mut sc.bounds_tree)
+    list.clear(mut sc.clip_stack)
+    sc.current_clip = viewport
+    sc.opaque_count = 0
+}
+
+pub fn scene_instance_count(sc: Scene) -> u32 noalloc {
+    int.narrow(list.len(sc.words) / INSTANCE_WORDS)
+}
+
+pub fn scene_push_clip(mut sc: Scene, r: geom.Rect) {
+    list.push(mut sc.clip_stack, sc.current_clip)
+    sc.current_clip = geom.rect_intersect(sc.current_clip, r)
+}
+
+pub fn scene_pop_clip(mut sc: Scene) {
+    if let Some(prev) = list.pop(mut sc.clip_stack) {
+        sc.current_clip = prev
+    }
+}
+
+pub fn scene_push_raw(
+    mut sc: Scene,
+    r: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    fill: geom.Color,
+    border: geom.Color,
+    border_w: f32,
+    kind: u32,
+    sigma: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    aux0: u32,
+    aux1: u32,
+    aux2: u32,
+    aux3: u32,
+) {
+    let clipped = geom.rect_intersect(r, sc.current_clip)
+    if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
+        return
+    }
+    let order = bounds_tree_insert(mut sc.bounds_tree, clipped, kind)
+    let r_sign = if squircle { -1.0f32 } else { 1.0f32 }
+
+    // 0..4: rect
+    list.push(mut sc.words, float.to_bits32(r.x))
+    list.push(mut sc.words, float.to_bits32(r.y))
+    list.push(mut sc.words, float.to_bits32(r.w))
+    list.push(mut sc.words, float.to_bits32(r.h))
+    // 4..8: radii (negative encodes Apple continuous squircle)
+    list.push(mut sc.words, float.to_bits32(radii.tl * r_sign))
+    list.push(mut sc.words, float.to_bits32(radii.tr * r_sign))
+    list.push(mut sc.words, float.to_bits32(radii.br * r_sign))
+    list.push(mut sc.words, float.to_bits32(radii.bl * r_sign))
+    // 8..12: fill
+    list.push(mut sc.words, float.to_bits32(fill.r))
+    list.push(mut sc.words, float.to_bits32(fill.g))
+    list.push(mut sc.words, float.to_bits32(fill.b))
+    list.push(mut sc.words, float.to_bits32(fill.a))
+    // 12..16: border / secondary color
+    list.push(mut sc.words, float.to_bits32(border.r))
+    list.push(mut sc.words, float.to_bits32(border.g))
+    list.push(mut sc.words, float.to_bits32(border.b))
+    list.push(mut sc.words, float.to_bits32(border.a))
+    // 16..20: params
+    list.push(mut sc.words, float.to_bits32(border_w))
+    list.push(mut sc.words, kind)
+    list.push(mut sc.words, float.to_bits32(sigma))
+    list.push(mut sc.words, order)
+    // 20..24: uv / glyph em box
+    list.push(mut sc.words, float.to_bits32(u0))
+    list.push(mut sc.words, float.to_bits32(v0))
+    list.push(mut sc.words, float.to_bits32(u1))
+    list.push(mut sc.words, float.to_bits32(v1))
+    // 24..28: pre-intersected clip
+    list.push(mut sc.words, float.to_bits32(sc.current_clip.x))
+    list.push(mut sc.words, float.to_bits32(sc.current_clip.y))
+    list.push(mut sc.words, float.to_bits32(sc.current_clip.x + sc.current_clip.w))
+    list.push(mut sc.words, float.to_bits32(sc.current_clip.y + sc.current_clip.h))
+    // 28..32: aux
+    list.push(mut sc.words, aux0)
+    list.push(mut sc.words, aux1)
+    list.push(mut sc.words, aux2)
+    list.push(mut sc.words, aux3)
+
+    if (aux2 & FLAG_OPAQUE) != 0 {
+        sc.opaque_count += 1
+    }
+}
+
+// Emits a styled rect, automatically applying GPUI's interior/edge split when large & opaque
+// so hardware early-Z can reject occluded pixels behind the opaque interior.
+pub fn scene_push_rect(
+    mut sc: Scene,
+    r: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    fill: geom.Color,
+    border: geom.Color,
+    border_w: f32,
+    node_id: u32,
+) {
+    let max_rad = std.float.max_f32(
+        std.float.max_f32(radii.tl, radii.tr),
+        std.float.max_f32(radii.br, radii.bl),
+    )
+    let is_flat_opaque = geom.color_is_opaque(fill) && float.le(max_rad, 0.0f32) && float.le(border_w, 0.0f32)
+    if is_flat_opaque {
+        scene_push_raw(
+            mut sc, r, geom.corners_zero(), false, fill, geom.transparent(), 0.0f32,
+            KIND_RECT, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0u32, 0u32, FLAG_OPAQUE, node_id,
+        )
+        return
+    }
+    let inset = std.float.max_f32(max_rad, border_w)
+    // Interior fast-path split for large opaque rounded/bordered surfaces (GPUI pattern).
+    if geom.color_is_opaque(fill) && float.gt(r.w, inset * 2.0f32 + 16.0f32) && float.gt(r.h, inset * 2.0f32 + 16.0f32) && float.gt(inset, 0.0f32) {
+        let inner = geom.rect(r.x + inset, r.y + inset, r.w - inset * 2.0f32, r.h - inset * 2.0f32)
+        scene_push_raw(
+            mut sc, inner, geom.corners_zero(), false, fill, geom.transparent(), 0.0f32,
+            KIND_RECT, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0u32, 0u32, FLAG_OPAQUE, node_id,
+        )
+    }
+    scene_push_raw(
+        mut sc, r, radii, squircle, fill, border, border_w,
+        KIND_RECT, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0u32, 0u32, 0u32, node_id,
+    )
+}
+
+pub fn scene_push_gradient(
+    mut sc: Scene,
+    r: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    top: geom.Color,
+    bottom: geom.Color,
+    node_id: u32,
+) {
+    scene_push_raw(
+        mut sc, r, radii, squircle, top, bottom, 0.0f32,
+        KIND_GRADIENT, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0u32, 0u32, 0u32, node_id,
+    )
+}
+
+pub fn scene_push_shadow(
+    mut sc: Scene,
+    r: geom.Rect,
+    radii: geom.Corners,
+    color: geom.Color,
+    sigma: f32,
+    dx: f32,
+    dy: f32,
+    inset: bool,
+    node_id: u32,
+) {
+    if !geom.color_is_visible(color) || float.le(sigma, 0.0f32) {
+        return
+    }
+    let pad = if inset { 0.0f32 } else { sigma * 3.0f32 }
+    let box_r = geom.rect(r.x + dx - pad, r.y + dy - pad, r.w + pad * 2.0f32, r.h + pad * 2.0f32)
+    let kind = if inset { KIND_INSET_SHADOW } else { KIND_SHADOW }
+    scene_push_raw(
+        mut sc, box_r, radii, false, color, geom.transparent(), pad,
+        kind, sigma, r.x + dx, r.y + dy, r.x + dx + r.w, r.y + dy + r.h, 0u32, 0u32, 0u32, node_id,
+    )
+}
+
+// Emits one Windfoil GPU-outline glyph instance referencing `ui_text.outline.OutlineStore`.
+pub fn scene_push_glyph(
+    mut sc: Scene,
+    x_origin: f32,
+    baseline_y: f32,
+    size_px: f32,
+    rec: ui_text.outline.GlyphRecord,
+    color: geom.Color,
+    node_id: u32,
+) {
+    if rec.band_count == 0 || !geom.color_is_visible(color) {
+        return
+    }
+    // Expand quad by 1 px for antialiasing filter support.
+    let gx0 = x_origin + rec.x_min * size_px - 1.0f32
+    let gx1 = x_origin + rec.x_max * size_px + 1.0f32
+    // Font coordinates are y-up; screen coordinates are y-down.
+    let gy0 = baseline_y - rec.y_max * size_px - 1.0f32
+    let gy1 = baseline_y - rec.y_min * size_px + 1.0f32
+    let r = geom.rect(gx0, gy0, gx1 - gx0, gy1 - gy0)
+    let em_per_px = 1.0f32 / std.float.max_f32(size_px, 1.0f32)
+    let em_x0 = rec.x_min - em_per_px
+    let em_x1 = rec.x_max + em_per_px
+    let em_y0 = rec.y_min - em_per_px
+    let em_y1 = rec.y_max + em_per_px
+    scene_push_raw(
+        mut sc,
+        r,
+        geom.corners_zero(),
+        false,
+        color,
+        geom.Color(r: rec.y_min, g: rec.y_max, b: size_px, a: 0.0f32),
+        0.0f32,
+        KIND_GLYPH,
+        em_per_px,
+        em_x0,
+        em_y0,
+        em_x1,
+        em_y1,
+        rec.band_texel_base,
+        rec.band_count,
+        0u32,
+        node_id,
+    )
+}
+
+// Re-appends a cached fragment slice with an (dx, dy) translation for zero-repaint compose.
+pub fn scene_append_translated(
+    mut dst: Scene,
+    src_words: List[u32],
+    start_inst: u32,
+    count: u32,
+    dx: f32,
+    dy: f32,
+) {
+    let start_u64: u64 = int.widen(start_inst)
+    let count_u64: u64 = int.widen(count)
+    for i in 0u64 .. count_u64 {
+        let base = (start_u64 + i) * INSTANCE_WORDS
+        let rx = float.from_bits32(src_words[base]) + dx
+        let ry = float.from_bits32(src_words[base + 1]) + dy
+        let rw = float.from_bits32(src_words[base + 2])
+        let rh = float.from_bits32(src_words[base + 3])
+        let r = geom.rect(rx, ry, rw, rh)
+        let clipped = geom.rect_intersect(r, dst.current_clip)
+        let kind = src_words[base + 17]
+        if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
+            continue
+        }
+        let order = bounds_tree_insert(mut dst.bounds_tree, clipped, kind)
+        list.push(mut dst.words, float.to_bits32(rx))
+        list.push(mut dst.words, float.to_bits32(ry))
+        list.push(mut dst.words, src_words[base + 2])
+        list.push(mut dst.words, src_words[base + 3])
+        for w in 4u64 .. 19 {
+            list.push(mut dst.words, src_words[base + w])
+        }
+        list.push(mut dst.words, order)
+        // Translate shadow shape bounds when kind is shadow.
+        if kind == KIND_SHADOW || kind == KIND_INSET_SHADOW {
+            list.push(mut dst.words, float.to_bits32(float.from_bits32(src_words[base + 20]) + dx))
+            list.push(mut dst.words, float.to_bits32(float.from_bits32(src_words[base + 21]) + dy))
+            list.push(mut dst.words, float.to_bits32(float.from_bits32(src_words[base + 22]) + dx))
+            list.push(mut dst.words, float.to_bits32(float.from_bits32(src_words[base + 23]) + dy))
+        } else {
+            for w in 20u64 .. 24 {
+                list.push(mut dst.words, src_words[base + w])
+            }
+        }
+        // Intersect translated original clip with current clip.
+        let ocx0 = float.from_bits32(src_words[base + 24]) + dx
+        let ocy0 = float.from_bits32(src_words[base + 25]) + dy
+        let ocx1 = float.from_bits32(src_words[base + 26]) + dx
+        let ocy1 = float.from_bits32(src_words[base + 27]) + dy
+        let merged = geom.rect_intersect(geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0), dst.current_clip)
+        list.push(mut dst.words, float.to_bits32(merged.x))
+        list.push(mut dst.words, float.to_bits32(merged.y))
+        list.push(mut dst.words, float.to_bits32(merged.x + merged.w))
+        list.push(mut dst.words, float.to_bits32(merged.y + merged.h))
+        for w in 28u64 .. 32 {
+            list.push(mut dst.words, src_words[base + w])
+        }
+        if (src_words[base + 30] & FLAG_OPAQUE) != 0 {
+            dst.opaque_count += 1
+        }
+    }
+}
+
+pub fn scene_finalize_layers(mut sc: Scene, root_bounds: geom.Rect) {
+    let count = scene_instance_count(sc)
+    if list.len(sc.layers) == 0 {
+        list.push(mut sc.layers, VisualLayer(
+            kind: SceneLayer,
+            bounds: root_bounds,
+            instance_start: 0,
+            instance_count: count,
+            opacity: 1.0f32,
+        ))
+    }
+}

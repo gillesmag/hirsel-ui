@@ -1,0 +1,366 @@
+// Windfoil-style GPU/CPU outline store: xy-monotone quadratic Bezier curves
+// packed into horizontal bands inside a flat List[u32] (Rgba32Uint texels, 4 x u32 per texel).
+// Shared identically by the pure-Hirsel CPU reference rasterizer and Metal/Vulkan shaders.
+
+pub const TEXEL_WORDS: u64 = 4
+pub const OUTLINE_BANDS: u32 = 8
+
+pub type QuadCurve {
+    p0x: f32,
+    p0y: f32,
+    p1x: f32,
+    p1y: f32,
+    p2x: f32,
+    p2y: f32,
+}
+
+pub type GlyphRecord {
+    band_texel_base: u32,
+    band_count: u32,
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
+    advance_em: f32,
+}
+
+pub type OutlineStore {
+    texels: List[u32],
+    glyphs: Map[u64, GlyphRecord],
+    generation: u64,
+}
+
+pub fn store_new() -> OutlineStore {
+    let texels: List[u32] = list.new()
+    let glyphs: Map[u64, GlyphRecord] = map.new()
+    OutlineStore(texels: take texels, glyphs: take glyphs, generation: 0)
+}
+
+pub fn glyph_key(font_id: u32, glyph_id: u32) -> u64 noalloc {
+    let hi: u64 = int.widen(font_id)
+    let lo: u64 = int.widen(glyph_id)
+    (hi << 32) | lo
+}
+
+pub fn store_lookup(store: OutlineStore, font_id: u32, glyph_id: u32) -> Option[GlyphRecord] noalloc {
+    let k = glyph_key(font_id, glyph_id)
+    match map.get(store.glyphs, k) {
+        Some(v) => Some(v),
+        None => None,
+    }
+}
+
+pub fn store_texel_count(store: OutlineStore) -> u32 noalloc {
+    int.narrow(list.len(store.texels) / TEXEL_WORDS)
+}
+
+// Evaluates a quadratic Bezier at parameter t.
+fn quad_eval(a: f32, b: f32, c: f32, t: f32) -> f32 noalloc {
+    let u = 1.0f32 - t
+    u * u * a + 2.0f32 * u * t * b + t * t * c
+}
+
+// Splits a quadratic Bezier at parameter t into (left, right) via de Casteljau.
+fn quad_split_at(q: QuadCurve, t: f32) -> (QuadCurve, QuadCurve) noalloc {
+    let u = 1.0f32 - t
+    let q01x = u * q.p0x + t * q.p1x
+    let q01y = u * q.p0y + t * q.p1y
+    let q12x = u * q.p1x + t * q.p2x
+    let q12y = u * q.p1y + t * q.p2y
+    let mx = u * q01x + t * q12x
+    let my = u * q01y + t * q12y
+    let left = QuadCurve(p0x: q.p0x, p0y: q.p0y, p1x: q01x, p1y: q01y, p2x: mx, p2y: my)
+    let right = QuadCurve(p0x: mx, p0y: my, p1x: q12x, p1y: q12y, p2x: q.p2x, p2y: q.p2y)
+    (left, right)
+}
+
+// Returns interior extremum t in (0, 1) for a 1D quadratic (a, b, c), or None.
+fn quad_extremum(a: f32, b: f32, c: f32) -> Option[f32] noalloc {
+    let denom = a - 2.0f32 * b + c
+    if float.lt(float.abs(denom), 1.0e-6f32) {
+        return None
+    }
+    let t = (a - b) / denom
+    if float.gt(t, 1.0e-4f32) && float.lt(t, 1.0f32 - 1.0e-4f32) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+// Appends xy-monotone sub-curves of q into out.
+pub fn push_xy_monotone(mut out: List[QuadCurve], q: QuadCurve) {
+    let tx_opt = quad_extremum(q.p0x, q.p1x, q.p2x)
+    let ty_opt = quad_extremum(q.p0y, q.p1y, q.p2y)
+    match (tx_opt, ty_opt) {
+        (None, None) => {
+            list.push(mut out, q)
+        },
+        (Some(t), None) => {
+            let (a, b) = quad_split_at(q, t)
+            list.push(mut out, a)
+            list.push(mut out, b)
+        },
+        (None, Some(t)) => {
+            let (a, b) = quad_split_at(q, t)
+            list.push(mut out, a)
+            list.push(mut out, b)
+        },
+        (Some(tx), Some(ty)) => {
+            let first = std.float.min_f32(tx, ty)
+            let second = std.float.max_f32(tx, ty)
+            let (a, rest) = quad_split_at(q, first)
+            list.push(mut out, a)
+            let span = 1.0f32 - first
+            if float.gt(second - first, 1.0e-4f32) && float.gt(span, 1.0e-6f32) {
+                let rel = (second - first) / span
+                if float.gt(rel, 1.0e-4f32) && float.lt(rel, 1.0f32 - 1.0e-4f32) {
+                    let (b, c) = quad_split_at(rest, rel)
+                    list.push(mut out, b)
+                    list.push(mut out, c)
+                } else {
+                    list.push(mut out, rest)
+                }
+            } else {
+                list.push(mut out, rest)
+            }
+        },
+    }
+}
+
+fn push_texel(mut texels: List[u32], w0: u32, w1: u32, w2: u32, w3: u32) {
+    list.push(mut texels, w0)
+    list.push(mut texels, w1)
+    list.push(mut texels, w2)
+    list.push(mut texels, w3)
+}
+
+// Encodes raw quadratic curves for a glyph into horizontal bands inside `store`.
+// Layout per glyph starting at `band_texel_base`:
+//   - `band_count` header texels:
+//       [curve_texel_start: u32, curve_count: u32, y_lo_bits: u32, y_hi_bits: u32]
+//   - Followed by curve payloads, 2 texels per curve:
+//       texel 0: [p0x_bits, p0y_bits, p1x_bits, p1y_bits]
+//       texel 1: [p2x_bits, p2y_bits, winding_dir_u32, 0u32]
+pub fn store_insert_glyph(
+    mut store: OutlineStore,
+    font_id: u32,
+    glyph_id: u32,
+    raw_curves: List[QuadCurve],
+    advance_em: f32,
+) -> GlyphRecord {
+    let mut mono: List[QuadCurve] = list.new()
+    for q in raw_curves {
+        // Skip degenerate zero-height horizontal segments that contribute no winding.
+        let dy01 = float.abs(q.p1y - q.p0y)
+        let dy12 = float.abs(q.p2y - q.p1y)
+        if float.gt(dy01 + dy12, 1.0e-6f32) {
+            push_xy_monotone(mut mono, q)
+        }
+    }
+
+    let k = glyph_key(font_id, glyph_id)
+    if list.len(mono) == 0 {
+        let empty = GlyphRecord(
+            band_texel_base: 0,
+            band_count: 0,
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: 0.0,
+            y_max: 0.0,
+            advance_em: advance_em,
+        )
+        let _ = map.insert(mut store.glyphs, k, empty)
+        store.generation += 1
+        return empty
+    }
+
+    let first = mono[0]
+    let mut x_min = std.float.min_f32(first.p0x, std.float.min_f32(first.p1x, first.p2x))
+    let mut x_max = std.float.max_f32(first.p0x, std.float.max_f32(first.p1x, first.p2x))
+    let mut y_min = std.float.min_f32(first.p0y, std.float.min_f32(first.p1y, first.p2y))
+    let mut y_max = std.float.max_f32(first.p0y, std.float.max_f32(first.p1y, first.p2y))
+
+    for q in mono {
+        x_min = std.float.min_f32(x_min, std.float.min_f32(q.p0x, std.float.min_f32(q.p1x, q.p2x)))
+        x_max = std.float.max_f32(x_max, std.float.max_f32(q.p0x, std.float.max_f32(q.p1x, q.p2x)))
+        y_min = std.float.min_f32(y_min, std.float.min_f32(q.p0y, std.float.min_f32(q.p1y, q.p2y)))
+        y_max = std.float.max_f32(y_max, std.float.max_f32(q.p0y, std.float.max_f32(q.p1y, q.p2y)))
+    }
+
+    let band_count = OUTLINE_BANDS
+    let band_texel_base = store_texel_count(store)
+    let band_count_u64: u64 = int.widen(band_count)
+    let y_span = std.float.max_f32(y_max - y_min, 1.0e-5f32)
+    let band_count_f: f32 = float.from_int(band_count)
+
+    // Reserve header texels first; we fill them once each band's curves are appended.
+    for _ in 0u64 .. band_count_u64 {
+        push_texel(mut store.texels, 0u32, 0u32, 0u32, 0u32)
+    }
+
+    let base_texel64: u64 = int.widen(band_texel_base)
+    let base_word: u64 = base_texel64 * TEXEL_WORDS
+    for b in 0u64 .. band_count_u64 {
+        let bf: f32 = float.from_int(b)
+        let bnext: f32 = float.from_int(b + 1)
+        let band_lo = y_min + y_span * (bf / band_count_f)
+        let band_hi = y_min + y_span * (bnext / band_count_f)
+        let start_texel = store_texel_count(store)
+        let mut count: u32 = 0
+
+        for q in mono {
+            let q_lo = std.float.min_f32(q.p0y, q.p2y)
+            let q_hi = std.float.max_f32(q.p0y, q.p2y)
+            // Include curves overlapping [band_lo, band_hi] with a small margin for box filter.
+            let margin = y_span * 0.02f32
+            if float.ge(q_hi, band_lo - margin) && float.le(q_lo, band_hi + margin) {
+                let dir: u32 = if float.lt(q.p0y, q.p2y) {
+                    1u32
+                } else {
+                    0u32
+                }
+                push_texel(
+                    mut store.texels,
+                    float.to_bits32(q.p0x),
+                    float.to_bits32(q.p0y),
+                    float.to_bits32(q.p1x),
+                    float.to_bits32(q.p1y),
+                )
+                push_texel(
+                    mut store.texels,
+                    float.to_bits32(q.p2x),
+                    float.to_bits32(q.p2y),
+                    dir,
+                    0u32,
+                )
+                count += 1
+            }
+        }
+
+        let hw = base_word + b * TEXEL_WORDS
+        store.texels[hw] = start_texel
+        store.texels[hw + 1] = count
+        store.texels[hw + 2] = float.to_bits32(band_lo)
+        store.texels[hw + 3] = float.to_bits32(band_hi)
+    }
+
+    let rec = GlyphRecord(
+        band_texel_base: band_texel_base,
+        band_count: band_count,
+        x_min: x_min,
+        y_min: y_min,
+        x_max: x_max,
+        y_max: y_max,
+        advance_em: advance_em,
+    )
+    let _ = map.insert(mut store.glyphs, k, rec)
+    store.generation += 1
+    rec
+}
+
+// Evaluates signed winding + analytic edge coverage for one xy-monotone quadratic Bezier
+// against a horizontal ray at `py` with pixel filter half-width `half_px` (in em space).
+fn curve_coverage_contribution(
+    p0x: f32,
+    p0y: f32,
+    p1x: f32,
+    p1y: f32,
+    p2x: f32,
+    p2y: f32,
+    px: f32,
+    py: f32,
+    inv_px: f32,
+) -> f32 noalloc {
+    let y_lo = std.float.min_f32(p0y, p2y)
+    let y_hi = std.float.max_f32(p0y, p2y)
+    if float.lt(py, y_lo) || float.ge(py, y_hi) {
+        return 0.0f32
+    }
+    // Solve (p0y - 2*p1y + p2y)*t^2 + 2*(p1y - p0y)*t + (p0y - py) = 0 for t in [0, 1].
+    let a = p0y - 2.0f32 * p1y + p2y
+    let b = p1y - p0y
+    let c = p0y - py
+    let t = if float.lt(float.abs(a), 1.0e-6f32) {
+        if float.lt(float.abs(b), 1.0e-7f32) {
+            return 0.0f32
+        }
+        std.float.clamp_f32(-c / (2.0f32 * b), 0.0f32, 1.0f32)
+    } else {
+        let disc = std.float.max_f32(b * b - a * c, 0.0f32)
+        let s = float.sqrt(disc)
+        let t1 = (-b + s) / a
+        let t2 = (-b - s) / a
+        if float.ge(t1, -1.0e-4f32) && float.le(t1, 1.0f32 + 1.0e-4f32) {
+            std.float.clamp_f32(t1, 0.0f32, 1.0f32)
+        } else {
+            std.float.clamp_f32(t2, 0.0f32, 1.0f32)
+        }
+    }
+
+    let ix = quad_eval(p0x, p1x, p2x, t)
+    // Smooth horizontal box-filter coverage across [px - 0.5/inv_px, px + 0.5/inv_px].
+    let cov = std.float.clamp_f32((ix - px) * inv_px + 0.5f32, 0.0f32, 1.0f32)
+    if float.lt(p0y, p2y) {
+        cov
+    } else {
+        -cov
+    }
+}
+
+// Evaluates exact glyph coverage in [0, 1] at em-space point (em_x, em_y) with pixel size `em_per_px`.
+// Uses 4 vertical sub-samples per pixel for clean vertical antialiasing, matching GPU Windfoil shaders.
+pub fn eval_outline_coverage(
+    texels: List[u32],
+    band_texel_base: u32,
+    band_count: u32,
+    y_min: f32,
+    y_max: f32,
+    em_x: f32,
+    em_y: f32,
+    em_per_px: f32,
+) -> f32 noalloc {
+    if band_count == 0 || float.le(em_per_px, 0.0f32) {
+        return 0.0f32
+    }
+    let y_span = y_max - y_min
+    if float.le(y_span, 1.0e-6f32) {
+        return 0.0f32
+    }
+    let inv_px = 1.0f32 / em_per_px
+    let band_count_f: f32 = float.from_int(band_count)
+    let max_band: u64 = int.widen(band_count - 1)
+    let base_texel64: u64 = int.widen(band_texel_base)
+    let base_word: u64 = base_texel64 * TEXEL_WORDS
+
+    let mut total_cov: f32 = 0.0
+    for s in 0u64 .. 4 {
+        let sf: f32 = float.from_int(s)
+        let sy = em_y + ((sf + 0.5f32) * 0.25f32 - 0.5f32) * em_per_px
+        if float.ge(sy, y_min) && float.le(sy, y_max) {
+            let norm = std.float.clamp_f32((sy - y_min) / y_span, 0.0f32, 0.9999f32)
+            let b_res: Result[u64, FloatError] = float.to_int(float.floor(norm * band_count_f))
+            let b_idx: u64 = match b_res {
+                Ok(v) => if v > max_band { max_band } else { v },
+                Error(_) => 0u64,
+            }
+            let hw = base_word + b_idx * TEXEL_WORDS
+            let curve_start: u64 = int.widen(texels[hw])
+            let curve_count: u64 = int.widen(texels[hw + 1])
+
+            let mut winding: f32 = 0.0
+            for ci in 0u64 .. curve_count {
+                let cw = (curve_start + ci * 2) * TEXEL_WORDS
+                let p0x = float.from_bits32(texels[cw])
+                let p0y = float.from_bits32(texels[cw + 1])
+                let p1x = float.from_bits32(texels[cw + 2])
+                let p1y = float.from_bits32(texels[cw + 3])
+                let p2x = float.from_bits32(texels[cw + 4])
+                let p2y = float.from_bits32(texels[cw + 5])
+                winding += curve_coverage_contribution(p0x, p0y, p1x, p1y, p2x, p2y, em_x, sy, inv_px)
+            }
+            total_cov += std.float.clamp_f32(float.abs(winding), 0.0f32, 1.0f32)
+        }
+    }
+    std.float.clamp_f32(total_cov * 0.25f32, 0.0f32, 1.0f32)
+}

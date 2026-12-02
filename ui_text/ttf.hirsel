@@ -1,0 +1,597 @@
+// Pure-Hirsel SFNT / TrueType binary parser (Option B):
+// parses head, hhea, maxp, hmtx, cmap (formats 4 and 12), loca, glyf (simple + compound),
+// and kern (format 0) with zero native FFI, preserving FFI-8 determinism and replay.
+
+pub type TtfError =
+    Truncated
+    | BadSfntTag
+    | MissingTable(u32)
+    | UnsupportedCmap
+    | BadGlyphData
+
+pub type TtfMetrics {
+    units_per_em: u16,
+    ascent: i16,
+    descent: i16,
+    line_gap: i16,
+    num_glyphs: u16,
+    num_hmetrics: u16,
+    loca_is_long: bool,
+}
+
+pub type TtfTables {
+    head_off: u32,
+    hhea_off: u32,
+    maxp_off: u32,
+    hmtx_off: u32,
+    cmap_off: u32,
+    loca_off: u32,
+    glyf_off: u32,
+    kern_off: Option[u32],
+}
+
+pub type TtfFont {
+    data: Bytes,
+    metrics: TtfMetrics,
+    tables: TtfTables,
+}
+
+const TAG_HEAD: u32 = 0x68656164
+const TAG_HHEA: u32 = 0x68686561
+const TAG_MAXP: u32 = 0x6d617870
+const TAG_HMTX: u32 = 0x686d7478
+const TAG_CMAP: u32 = 0x636d6170
+const TAG_LOCA: u32 = 0x6c6f6361
+const TAG_GLYF: u32 = 0x676c7966
+const TAG_KERN: u32 = 0x6b65726e
+
+fn read_u16_be(b: Bytes, at: u64) -> Result[u16, TtfError] noalloc {
+    if at + 2 > list.len(b) {
+        return Error(Truncated)
+    }
+    let hi: u16 = int.widen(b[at])
+    let lo: u16 = int.widen(b[at + 1])
+    Ok((hi << 8) | lo)
+}
+
+fn read_i16_be(b: Bytes, at: u64) -> Result[i16, TtfError] noalloc {
+    let u = read_u16_be(b, at)?
+    Ok(int.truncate(u))
+}
+
+fn read_u32_be(b: Bytes, at: u64) -> Result[u32, TtfError] noalloc {
+    if at + 4 > list.len(b) {
+        return Error(Truncated)
+    }
+    let b0: u32 = int.widen(b[at])
+    let b1: u32 = int.widen(b[at + 1])
+    let b2: u32 = int.widen(b[at + 2])
+    let b3: u32 = int.widen(b[at + 3])
+    Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+pub fn parse(take data: Bytes) -> Result[TtfFont, TtfError] {
+    if list.len(data) < 12 {
+        return Error(Truncated)
+    }
+    let sfnt = read_u32_be(data, 0)?
+    // 0x00010000 = TrueType, 0x74727565 = 'true'
+    if sfnt != 0x00010000u32 && sfnt != 0x74727565u32 {
+        return Error(BadSfntTag)
+    }
+    let num_tables = read_u16_be(data, 4)?
+    let num_tables_u64: u64 = int.widen(num_tables)
+
+    let mut head_off: Option[u32] = None
+    let mut hhea_off: Option[u32] = None
+    let mut maxp_off: Option[u32] = None
+    let mut hmtx_off: Option[u32] = None
+    let mut cmap_off: Option[u32] = None
+    let mut loca_off: Option[u32] = None
+    let mut glyf_off: Option[u32] = None
+    let mut kern_off: Option[u32] = None
+
+    for i in 0u64 .. num_tables_u64 {
+        let rec = 12 + i * 16
+        let tag = read_u32_be(data, rec)?
+        let off = read_u32_be(data, rec + 8)?
+        if tag == TAG_HEAD { head_off = Some(off) }
+        else if tag == TAG_HHEA { hhea_off = Some(off) }
+        else if tag == TAG_MAXP { maxp_off = Some(off) }
+        else if tag == TAG_HMTX { hmtx_off = Some(off) }
+        else if tag == TAG_CMAP { cmap_off = Some(off) }
+        else if tag == TAG_LOCA { loca_off = Some(off) }
+        else if tag == TAG_GLYF { glyf_off = Some(off) }
+        else if tag == TAG_KERN { kern_off = Some(off) }
+    }
+
+    let Some(head_o) = head_off else { return Error(MissingTable(TAG_HEAD)) }
+    let Some(hhea_o) = hhea_off else { return Error(MissingTable(TAG_HHEA)) }
+    let Some(maxp_o) = maxp_off else { return Error(MissingTable(TAG_MAXP)) }
+    let Some(hmtx_o) = hmtx_off else { return Error(MissingTable(TAG_HMTX)) }
+    let Some(cmap_o) = cmap_off else { return Error(MissingTable(TAG_CMAP)) }
+    let Some(loca_o) = loca_off else { return Error(MissingTable(TAG_LOCA)) }
+    let Some(glyf_o) = glyf_off else { return Error(MissingTable(TAG_GLYF)) }
+
+    let head_u64: u64 = int.widen(head_o)
+    let hhea_u64: u64 = int.widen(hhea_o)
+    let maxp_u64: u64 = int.widen(maxp_o)
+
+    let units_per_em = read_u16_be(data, head_u64 + 18)?
+    let loc_fmt = read_i16_be(data, head_u64 + 50)?
+    let ascent = read_i16_be(data, hhea_u64 + 4)?
+    let descent = read_i16_be(data, hhea_u64 + 6)?
+    let line_gap = read_i16_be(data, hhea_u64 + 8)?
+    let num_hmetrics = read_u16_be(data, hhea_u64 + 34)?
+    let num_glyphs = read_u16_be(data, maxp_u64 + 4)?
+
+    let metrics = TtfMetrics(
+        units_per_em: units_per_em,
+        ascent: ascent,
+        descent: descent,
+        line_gap: line_gap,
+        num_glyphs: num_glyphs,
+        num_hmetrics: num_hmetrics,
+        loca_is_long: loc_fmt != 0,
+    )
+    let tables = TtfTables(
+        head_off: head_o,
+        hhea_off: hhea_o,
+        maxp_off: maxp_o,
+        hmtx_off: hmtx_o,
+        cmap_off: cmap_o,
+        loca_off: loca_o,
+        glyf_off: glyf_o,
+        kern_off: kern_off,
+    )
+    Ok(TtfFont(data: take data, metrics: metrics, tables: tables))
+}
+
+// Looks up glyph ID for Unicode scalar value using cmap format 12 (preferred) or format 4.
+pub fn glyph_index(font: TtfFont, codepoint: u32) -> Result[u32, TtfError] noalloc {
+    let cmap: u64 = int.widen(font.tables.cmap_off)
+    let num_sub = read_u16_be(font.data, cmap + 2)?
+    let num_sub_u64: u64 = int.widen(num_sub)
+
+    let mut sub4: Option[u64] = None
+    let mut sub12: Option[u64] = None
+    for i in 0u64 .. num_sub_u64 {
+        let rec = cmap + 4 + i * 8
+        let platform = read_u16_be(font.data, rec)?
+        let encoding = read_u16_be(font.data, rec + 2)?
+        let rel = read_u32_be(font.data, rec + 4)?
+        let sub_off: u64 = cmap + int.widen(rel)
+        let fmt = read_u16_be(font.data, sub_off)?
+        if fmt == 12 && (platform == 0 || (platform == 3 && encoding == 10)) {
+            sub12 = Some(sub_off)
+        } else if fmt == 4 && (platform == 0 || (platform == 3 && encoding == 1)) {
+            sub4 = Some(sub_off)
+        }
+    }
+
+    if let Some(off12) = sub12 {
+        let n_groups: u64 = int.widen(read_u32_be(font.data, off12 + 12)?)
+        let mut lo: u64 = 0
+        let mut hi: u64 = n_groups
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let g = off12 + 16 + mid * 12
+            let start_c = read_u32_be(font.data, g)?
+            let end_c = read_u32_be(font.data, g + 4)?
+            if codepoint < start_c {
+                hi = mid
+            } else if codepoint > end_c {
+                lo = mid + 1
+            } else {
+                let start_gid = read_u32_be(font.data, g + 8)?
+                return Ok(start_gid + (codepoint - start_c))
+            }
+        }
+        return Ok(0)
+    }
+
+    if let Some(off4) = sub4 {
+        if codepoint > 0xFFFFu32 {
+            return Ok(0)
+        }
+        let cp16: u16 = int.narrow(codepoint)
+        let seg_count_x2 = read_u16_be(font.data, off4 + 6)?
+        let seg_count: u64 = int.widen(seg_count_x2 / 2)
+        let end_codes = off4 + 14
+        let start_codes = end_codes + seg_count * 2 + 2
+        let id_deltas = start_codes + seg_count * 2
+        let id_range_offs = id_deltas + seg_count * 2
+
+        for i in 0u64 .. seg_count {
+            let end_c = read_u16_be(font.data, end_codes + i * 2)?
+            if cp16 <= end_c {
+                let start_c = read_u16_be(font.data, start_codes + i * 2)?
+                if cp16 < start_c {
+                    return Ok(0)
+                }
+                let delta = read_u16_be(font.data, id_deltas + i * 2)?
+                let roff = read_u16_be(font.data, id_range_offs + i * 2)?
+                if roff == 0 {
+                    let gid: u16 = int.wrapping_add(cp16, delta)
+                    return Ok(int.widen(gid))
+                }
+                let roff_u64: u64 = int.widen(roff)
+                let diff: u64 = int.widen(cp16 - start_c)
+                let glyph_addr = id_range_offs + i * 2 + roff_u64 + diff * 2
+                let raw_gid = read_u16_be(font.data, glyph_addr)?
+                if raw_gid == 0 {
+                    return Ok(0)
+                }
+                let gid: u16 = int.wrapping_add(raw_gid, delta)
+                return Ok(int.widen(gid))
+            }
+        }
+        return Ok(0)
+    }
+
+    Error(UnsupportedCmap)
+}
+
+// Horizontal advance in em units (advance_width / units_per_em).
+pub fn glyph_advance_em(font: TtfFont, glyph_id: u32) -> Result[f32, TtfError] noalloc {
+    let hmtx: u64 = int.widen(font.tables.hmtx_off)
+    let nh: u32 = int.widen(font.metrics.num_hmetrics)
+    if nh == 0 {
+        return Ok(0.5f32)
+    }
+    let idx: u64 = if glyph_id < nh {
+        int.widen(glyph_id)
+    } else {
+        int.widen(nh - 1)
+    }
+    let adv = read_u16_be(font.data, hmtx + idx * 4)?
+    let adv_f: f32 = float.from_int(adv)
+    let upem_f: f32 = float.from_int(font.metrics.units_per_em)
+    Ok(adv_f / upem_f)
+}
+
+// Pair kerning in em units (kern table format 0).
+pub fn kern_em(font: TtfFont, left_gid: u32, right_gid: u32) -> Result[f32, TtfError] noalloc {
+    let Some(kern_o) = font.tables.kern_off else {
+        return Ok(0.0f32)
+    }
+    let base: u64 = int.widen(kern_o)
+    let n_tables = read_u16_be(font.data, base + 2)?
+    let n_tables_u64: u64 = int.widen(n_tables)
+    let mut off = base + 4
+    let pair_key: u32 = (left_gid << 16) | (right_gid & 0xFFFFu32)
+
+    for _ in 0u64 .. n_tables_u64 {
+        let len_u16 = read_u16_be(font.data, off + 2)?
+        let cov = read_u16_be(font.data, off + 4)?
+        let fmt = cov >> 8
+        let horizontal = (cov & 1) != 0
+        if fmt == 0 && horizontal {
+            let n_pairs: u64 = int.widen(read_u16_be(font.data, off + 6)?)
+            let pairs_base = off + 14
+            let mut lo: u64 = 0
+            let mut hi: u64 = n_pairs
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let p = pairs_base + mid * 6
+                let k = read_u32_be(font.data, p)?
+                if pair_key < k {
+                    hi = mid
+                } else if pair_key > k {
+                    lo = mid + 1
+                } else {
+                    let v = read_i16_be(font.data, p + 4)?
+                    let vf: f32 = float.from_int(v)
+                    let upem_f: f32 = float.from_int(font.metrics.units_per_em)
+                    return Ok(vf / upem_f)
+                }
+            }
+        }
+        let step: u64 = int.widen(len_u16)
+        if step < 6 {
+            return Ok(0.0f32)
+        }
+        off += step
+    }
+    Ok(0.0f32)
+}
+
+fn glyph_byte_range(font: TtfFont, glyph_id: u32) -> Result[(u64, u64), TtfError] noalloc {
+    let ng: u32 = int.widen(font.metrics.num_glyphs)
+    if glyph_id >= ng {
+        return Ok((0, 0))
+    }
+    let loca: u64 = int.widen(font.tables.loca_off)
+    let glyf: u64 = int.widen(font.tables.glyf_off)
+    let gid64: u64 = int.widen(glyph_id)
+    if font.metrics.loca_is_long {
+        let a: u64 = int.widen(read_u32_be(font.data, loca + gid64 * 4)?)
+        let b: u64 = int.widen(read_u32_be(font.data, loca + (gid64 + 1) * 4)?)
+        Ok((glyf + a, glyf + b))
+    } else {
+        let a0: u64 = int.widen(read_u16_be(font.data, loca + gid64 * 2)?)
+        let b0: u64 = int.widen(read_u16_be(font.data, loca + (gid64 + 1) * 2)?)
+        Ok((glyf + a0 * 2, glyf + b0 * 2))
+    }
+}
+
+type GlyfPoint {
+    x: f32,
+    y: f32,
+    on_curve: bool,
+}
+
+// Extracts quadratic Bezier curves in em space (y-up) for one TrueType glyph (simple or compound).
+pub fn extract_glyph_curves(font: TtfFont, glyph_id: u32, mut out: List[outline.QuadCurve]) -> Result[(), TtfError] {
+    extract_glyph_transformed(font, glyph_id, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0, mut out)
+}
+
+fn extract_glyph_transformed(
+    font: TtfFont,
+    glyph_id: u32,
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+    depth: u32,
+    mut out: List[outline.QuadCurve],
+) -> Result[(), TtfError] {
+    if depth > 8 {
+        return Error(BadGlyphData)
+    }
+    let (start, end) = glyph_byte_range(font, glyph_id)?
+    if start >= end {
+        return Ok(())
+    }
+    if end > list.len(font.data) {
+        return Error(Truncated)
+    }
+    let n_contours = read_i16_be(font.data, start)?
+    let inv_upem = 1.0f32 / float.from_int(font.metrics.units_per_em)
+
+    if n_contours >= 0 {
+        let nc: u64 = int.unsigned_abs(n_contours)
+        if nc == 0 {
+            return Ok(())
+        }
+        let mut end_pts: List[u64] = list.new()
+        for i in 0u64 .. nc {
+            let ep: u64 = int.widen(read_u16_be(font.data, start + 10 + i * 2)?)
+            list.push(mut end_pts, ep)
+        }
+        let n_pts = end_pts[nc - 1] + 1
+        let instr_off = start + 10 + nc * 2
+        let instr_len: u64 = int.widen(read_u16_be(font.data, instr_off)?)
+        let mut cursor = instr_off + 2 + instr_len
+
+        // Unpack point flags with RLE repeats.
+        let mut flags: List[u8] = list.with_capacity(n_pts)
+        while list.len(flags) < n_pts {
+            if cursor >= end {
+                return Error(Truncated)
+            }
+            let fl = font.data[cursor]
+            cursor += 1
+            list.push(mut flags, fl)
+            if (fl & 8) != 0 {
+                if cursor >= end {
+                    return Error(Truncated)
+                }
+                let rep: u64 = int.widen(font.data[cursor])
+                cursor += 1
+                for _ in 0u64 .. rep {
+                    if list.len(flags) < n_pts {
+                        list.push(mut flags, fl)
+                    }
+                }
+            }
+        }
+
+        // Unpack X deltas.
+        let mut xs: List[i32] = list.with_capacity(n_pts)
+        let mut cur_x: i32 = 0
+        for i in 0u64 .. n_pts {
+            let fl = flags[i]
+            let x_short = (fl & 2) != 0
+            let x_same_or_pos = (fl & 16) != 0
+            if x_short {
+                if cursor >= end { return Error(Truncated) }
+                let dx: i32 = int.widen(font.data[cursor])
+                cursor += 1
+                if x_same_or_pos { cur_x += dx } else { cur_x -= dx }
+            } else if !x_same_or_pos {
+                let dx: i32 = int.widen(read_i16_be(font.data, cursor)?)
+                cursor += 2
+                cur_x += dx
+            }
+            list.push(mut xs, cur_x)
+        }
+
+        // Unpack Y deltas.
+        let mut pts: List[GlyfPoint] = list.with_capacity(n_pts)
+        let mut cur_y: i32 = 0
+        for i in 0u64 .. n_pts {
+            let fl = flags[i]
+            let y_short = (fl & 4) != 0
+            let y_same_or_pos = (fl & 32) != 0
+            if y_short {
+                if cursor >= end { return Error(Truncated) }
+                let dy: i32 = int.widen(font.data[cursor])
+                cursor += 1
+                if y_same_or_pos { cur_y += dy } else { cur_y -= dy }
+            } else if !y_same_or_pos {
+                let dy: i32 = int.widen(read_i16_be(font.data, cursor)?)
+                cursor += 2
+                cur_y += dy
+            }
+            let x_f: f32 = float.from_int(xs[i])
+            let y_f: f32 = float.from_int(cur_y)
+            let fx = x_f * inv_upem
+            let fy = y_f * inv_upem
+            let px = m00 * fx + m01 * fy + tx
+            let py = m10 * fx + m11 * fy + ty
+            list.push(mut pts, GlyfPoint(x: px, y: py, on_curve: (fl & 1) != 0))
+        }
+
+        // Emit quadratic Bezier segments for each closed contour.
+        let mut c_start: u64 = 0
+        for ci in 0u64 .. nc {
+            let c_end = end_pts[ci]
+            if c_end >= c_start && c_end < n_pts {
+                emit_contour(pts, c_start, c_end, mut out)
+            }
+            c_start = c_end + 1
+        }
+        return Ok(())
+    }
+
+    // Compound glyph (numberOfContours < 0).
+    let mut cursor = start + 10
+    loop {
+        let comp_flags = read_u16_be(font.data, cursor)?
+        let comp_gid: u32 = int.widen(read_u16_be(font.data, cursor + 2)?)
+        cursor += 4
+
+        let args_words = (comp_flags & 1) != 0
+        let args_xy = (comp_flags & 2) != 0
+        let mut dx: f32 = 0.0
+        let mut dy: f32 = 0.0
+        if args_words {
+            let a = read_i16_be(font.data, cursor)?
+            let b = read_i16_be(font.data, cursor + 2)?
+            cursor += 4
+            if args_xy {
+                let af: f32 = float.from_int(a)
+                let bf: f32 = float.from_int(b)
+                dx = af * inv_upem
+                dy = bf * inv_upem
+            }
+        } else {
+            if cursor + 2 > end { return Error(Truncated) }
+            let a_u = font.data[cursor]
+            let b_u = font.data[cursor + 1]
+            let a_w: i16 = int.widen(a_u)
+            let b_w: i16 = int.widen(b_u)
+            let a_i: i16 = if a_u >= 128u8 { a_w - 256i16 } else { a_w }
+            let b_i: i16 = if b_u >= 128u8 { b_w - 256i16 } else { b_w }
+            cursor += 2
+            if args_xy {
+                let af: f32 = float.from_int(a_i)
+                let bf: f32 = float.from_int(b_i)
+                dx = af * inv_upem
+                dy = bf * inv_upem
+            }
+        }
+
+        let mut c00: f32 = 1.0
+        let mut c01: f32 = 0.0
+        let mut c10: f32 = 0.0
+        let mut c11: f32 = 1.0
+        let f2dot14 = 1.0f32 / 16384.0f32
+        if (comp_flags & 8) != 0 {
+            let sf: f32 = float.from_int(read_i16_be(font.data, cursor)?)
+            let s = sf * f2dot14
+            cursor += 2
+            c00 = s
+            c11 = s
+        } else if (comp_flags & 64) != 0 {
+            let s0: f32 = float.from_int(read_i16_be(font.data, cursor)?)
+            let s1: f32 = float.from_int(read_i16_be(font.data, cursor + 2)?)
+            c00 = s0 * f2dot14
+            c11 = s1 * f2dot14
+            cursor += 4
+        } else if (comp_flags & 128) != 0 {
+            let s0: f32 = float.from_int(read_i16_be(font.data, cursor)?)
+            let s1: f32 = float.from_int(read_i16_be(font.data, cursor + 2)?)
+            let s2: f32 = float.from_int(read_i16_be(font.data, cursor + 4)?)
+            let s3: f32 = float.from_int(read_i16_be(font.data, cursor + 6)?)
+            c00 = s0 * f2dot14
+            c10 = s1 * f2dot14
+            c01 = s2 * f2dot14
+            c11 = s3 * f2dot14
+            cursor += 8
+        }
+
+        extract_glyph_transformed(
+            font,
+            comp_gid,
+            m00 * c00 + m01 * c10,
+            m00 * c01 + m01 * c11,
+            m10 * c00 + m11 * c10,
+            m10 * c01 + m11 * c11,
+            m00 * dx + m01 * dy + tx,
+            m10 * dx + m11 * dy + ty,
+            depth + 1,
+            mut out,
+        )?
+
+        if (comp_flags & 32) == 0 {
+            break
+        }
+    }
+    Ok(())
+}
+
+fn emit_contour(pts: List[GlyfPoint], start: u64, end: u64, mut out: List[outline.QuadCurve]) {
+    let count = end - start + 1
+    if count < 2 {
+        return
+    }
+    let p_first = pts[start]
+    let p_last = pts[end]
+    let (cur_x0, cur_y0, begin_idx) = if p_first.on_curve {
+        (p_first.x, p_first.y, 1u64)
+    } else if p_last.on_curve {
+        (p_last.x, p_last.y, 0u64)
+    } else {
+        ((p_first.x + p_last.x) * 0.5f32, (p_first.y + p_last.y) * 0.5f32, 0u64)
+    }
+    let mut cur_x = cur_x0
+    let mut cur_y = cur_y0
+    let start_x = cur_x
+    let start_y = cur_y
+
+    let mut has_ctrl = false
+    let mut ctrl_x: f32 = 0.0
+    let mut ctrl_y: f32 = 0.0
+
+    let mut step = begin_idx
+    while step < count {
+        let p = pts[start + step]
+        if p.on_curve {
+            if has_ctrl {
+                list.push(mut out, outline.QuadCurve(p0x: cur_x, p0y: cur_y, p1x: ctrl_x, p1y: ctrl_y, p2x: p.x, p2y: p.y))
+                has_ctrl = false
+            } else {
+                let mx = (cur_x + p.x) * 0.5f32
+                let my = (cur_y + p.y) * 0.5f32
+                list.push(mut out, outline.QuadCurve(p0x: cur_x, p0y: cur_y, p1x: mx, p1y: my, p2x: p.x, p2y: p.y))
+            }
+            cur_x = p.x
+            cur_y = p.y
+        } else {
+            if has_ctrl {
+                let mx = (ctrl_x + p.x) * 0.5f32
+                let my = (ctrl_y + p.y) * 0.5f32
+                list.push(mut out, outline.QuadCurve(p0x: cur_x, p0y: cur_y, p1x: ctrl_x, p1y: ctrl_y, p2x: mx, p2y: my))
+                cur_x = mx
+                cur_y = my
+            }
+            ctrl_x = p.x
+            ctrl_y = p.y
+            has_ctrl = true
+        }
+        step += 1
+    }
+
+    // Close contour back to (start_x, start_y).
+    if has_ctrl {
+        list.push(mut out, outline.QuadCurve(p0x: cur_x, p0y: cur_y, p1x: ctrl_x, p1y: ctrl_y, p2x: start_x, p2y: start_y))
+    } else if float.gt(float.abs(cur_x - start_x) + float.abs(cur_y - start_y), 1.0e-6f32) {
+        let mx = (cur_x + start_x) * 0.5f32
+        let my = (cur_y + start_y) * 0.5f32
+        list.push(mut out, outline.QuadCurve(p0x: cur_x, p0y: cur_y, p1x: mx, p1y: my, p2x: start_x, p2y: start_y))
+    }
+}

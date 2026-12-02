@@ -1,0 +1,93 @@
+// Headless deterministic TestHarness (Masonry TestHarness + Rune motion_gate):
+// drives RenderRoot + CPU reference rasterizer + virtual Clock + pass stats + motion gate.
+
+pub type MotionIssue =
+    MotionSnap(node_id: u32, delta_px: f32)
+
+pub type TestHarness[Msg] {
+    root: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+    now_ns: u64,
+    prev_rects: Map[u32, ui_core.geom.Rect],
+    motion_issues: List[MotionIssue],
+    snap_threshold_px: f32,
+}
+
+pub fn harness_new[Msg](width: f32, height: f32, scale: f32) -> TestHarness[Msg] {
+    let prev_rects: Map[u32, ui_core.geom.Rect] = map.new()
+    let motion_issues: List[MotionIssue] = list.new()
+    TestHarness(
+        root: ui_core.root.root_new(width, height, scale),
+        bg: ui_core.geom.hex(0x11111B),
+        now_ns: 0,
+        prev_rects: take prev_rects,
+        motion_issues: take motion_issues,
+        snap_threshold_px: 40.0f32,
+    )
+}
+
+pub fn set_view[Msg](mut h: TestHarness[Msg], take v: ui_core.vnode.View[Msg]) {
+    ui_core.root.set_view(mut h.root, take v)
+}
+
+pub fn click[Msg: plain](mut h: TestHarness[Msg], x: f32, y: f32) -> List[Msg] {
+    let _ = ui_core.root.drain_signals(mut h.root)
+    ui_core.root.handle_pointer_event(mut h.root, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut h.root, PointerDown(x: x, y: y, button: 0))
+    ui_core.root.handle_pointer_event(mut h.root, PointerUp(x: x, y: y, button: 0))
+    let sigs = ui_core.root.drain_signals(mut h.root)
+    let mut actions: List[Msg] = list.new()
+    for s in sigs {
+        match s {
+            SigAction(m) => { list.push(mut actions, m) },
+            _ => {},
+        }
+    }
+    actions
+}
+
+pub fn wheel[Msg: plain](mut h: TestHarness[Msg], x: f32, y: f32, dx: f32, dy: f32) {
+    ui_core.root.handle_pointer_event(mut h.root, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+}
+
+pub fn render[Msg](mut h: TestHarness[Msg]) -> raster.FrameBuffer {
+    ui_core.root.redraw(mut h.root)
+    record_motion_frame(mut h)
+    let pw_res: Result[u32, FloatError] = float.to_int(float.round(h.root.viewport.w * h.root.scale_factor))
+    let pw: u32 = match pw_res {
+        Ok(v) => v,
+        Error(_) => 1u32,
+    }
+    let ph_res: Result[u32, FloatError] = float.to_int(float.round(h.root.viewport.h * h.root.scale_factor))
+    let ph: u32 = match ph_res {
+        Ok(v) => v,
+        Error(_) => 1u32,
+    }
+    raster.render_scene(h.root.scene, h.root.fonts.outlines, pw, ph, h.root.scale_factor, h.bg)
+}
+
+pub fn render_png[Msg](mut h: TestHarness[Msg]) -> Bytes {
+    let fb = render(mut h)
+    png.encode_rgba(fb)
+}
+
+// Perceptual motion_gate check (Rune pattern): flags sudden single-frame jumps > snap_threshold_px.
+fn record_motion_frame[Msg](mut h: TestHarness[Msg]) {
+    let n = list.len(h.root.tree.links)
+    for i in 0u64 .. n {
+        if !h.root.tree.links[i].alive {
+            continue
+        }
+        let id: u32 = int.narrow(i)
+        let cur = h.root.tree.window_rects[i]
+        if let Some(prev) = map.get(h.prev_rects, id) {
+            let dx = float.abs(cur.x - prev.x)
+            let dy = float.abs(cur.y - prev.y)
+            let jump = std.float.max_f32(dx, dy)
+            if float.gt(jump, h.snap_threshold_px) {
+                list.push(mut h.motion_issues, MotionSnap(node_id: id, delta_px: jump))
+            }
+        }
+        let _ = map.insert(mut h.prev_rects, id, cur)
+    }
+}

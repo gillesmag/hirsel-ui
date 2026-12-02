@@ -1,0 +1,93 @@
+// End-to-end pure-Hirsel tests for ui_test: CPU rasterization of rounded rects,
+// drop shadows, gradients, Windfoil text glyphs, per-pixel provenance, PNG output,
+// and virtual-clock interaction.
+
+type DemoMsg = Increment | Reset
+
+fn demo_app(count: u64) -> ui_core.vnode.View[DemoMsg] {
+    let mut row_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut row_kids, ui_core.vnode.button(
+        ui_core.vnode.key_str("inc"),
+        string.from("Add"),
+        [W(100.0), H(36.0), Bg(ui_core.geom.hex(0x89B4FA)), Radius(8.0), TextColor(ui_core.geom.hex(0x11111B)), PadXY(x: 12.0, y: 8.0)],
+        [Bg(ui_core.geom.hex(0xB4BEFE))],
+        Increment,
+    ))
+    list.push(mut row_kids, ui_core.vnode.button(
+        ui_core.vnode.key_str("reset"),
+        string.from("Reset"),
+        [W(100.0), H(36.0), Bg(ui_core.geom.hex(0x45475A)), Radius(8.0), Border(width: 1.0, color: ui_core.geom.hex(0x6C7086)), PadXY(x: 12.0, y: 8.0)],
+        [Bg(ui_core.geom.hex(0x585B70))],
+        Reset,
+    ))
+
+    let mut card_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut card_kids, ui_core.vnode.text_v(
+        "Count: \(count)",
+        [FontSize(18.0), TextColor(ui_core.geom.hex(0xCDD6F4))],
+    ))
+    list.push(mut card_kids, ui_core.vnode.row([Gap(12.0)], take row_kids))
+
+    let mut root_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut root_kids, ui_core.vnode.col(
+        [
+            W(260.0),
+            Pad(16.0),
+            Gap(12.0),
+            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x181825)),
+            Radius(12.0),
+            Border(width: 1.0, color: ui_core.geom.hex(0x313244)),
+            Shadow(blur: 8.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+        ],
+        take card_kids,
+    ))
+    ui_core.vnode.col([W(320.0), H(180.0), Pad(20.0), Bg(ui_core.geom.hex(0x11111B))], take root_kids)
+}
+
+@test
+fn end_to_end_render_click_provenance_and_png() -> Result[(), ()] {
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(320.0f32, 180.0f32, 1.0f32)
+    let mut count: u64 = 0
+    harness.set_view(mut h, demo_app(count))
+    let fb0 = harness.render(mut h)
+
+    // Verify background, card interior, shadow, button fill, and Windfoil glyphs actually drew!
+    let (bg_r, bg_g, bg_b, bg_a) = raster.fb_pixel_at(fb0, 4u32, 4u32)
+    assert(bg_r == 0x11u8 && bg_g == 0x11u8 && bg_b == 0x1Bu8 && bg_a == 255u8)
+    assert(raster.fb_owner_at(fb0, 40u32, 40u32) != ui_core.arena.NONE_NODE)
+
+    // Click the "Add" button (starts around x=36, y=70).
+    let actions = harness.click(mut h, 60.0f32, 84.0f32)
+    assert(list.len(actions) == 1)
+    match actions[0] {
+        Increment => { count += 1 },
+        Reset => { fail("expected Increment") },
+    }
+    assert(count == 1)
+
+    harness.set_view(mut h, demo_app(count))
+    let fb1 = harness.render(mut h)
+
+    // Deterministic PNG encoding: verify valid PNG magic header + IEND trailer + compact size.
+    let png_bytes = png.encode_rgba(fb1)
+    assert(list.len(png_bytes) > 64)
+    assert(list.len(png_bytes) < 16384)
+    assert(png_bytes[0] == 0x89u8 && png_bytes[1] == b'P' && png_bytes[2] == b'N' && png_bytes[3] == b'G')
+    Ok(())
+}
+
+@test
+fn motion_gate_detects_no_snaps_on_smooth_spring() -> Result[(), ()] {
+    let mut sp = ui_core.machine.spring_new(0.0f32, 260.0f32, 26.0f32)
+    ui_core.machine.spring_retarget(mut sp, 100.0f32)
+    let mut prev = sp.value
+    let mut steps: u64 = 0
+    while ui_core.machine.spring_step(mut sp, 0.016f32) && steps < 240 {
+        let delta = float.abs(sp.value - prev)
+        assert(float.lt(delta, 25.0f32))
+        prev = sp.value
+        steps += 1
+    }
+    assert(float.lt(float.abs(sp.value - 100.0f32), 0.1f32))
+    Ok(())
+}

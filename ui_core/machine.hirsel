@@ -1,0 +1,101 @@
+// Pure data state-machine building blocks (Rune machine + retained motion scene):
+// monotonic Attempt fencing tokens, analytic damped springs, catch_up/dt frame split.
+
+pub type Seq {
+    next_attempt: u32,
+}
+
+pub fn seq_new() -> Seq noalloc {
+    Seq(next_attempt: 1)
+}
+
+pub fn seq_issue(mut s: Seq) -> u32 noalloc {
+    let id = s.next_attempt
+    s.next_attempt = int.wrapping_add(s.next_attempt, 1u32)
+    if s.next_attempt == 0 {
+        s.next_attempt = 1
+    }
+    id
+}
+
+// Critically/underdamped spring track for retained animations (views never re-run to animate).
+pub type SpringState {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+pub fn spring_new(initial: f32, stiffness: f32, damping: f32) -> SpringState noalloc {
+    SpringState(value: initial, velocity: 0.0, target: initial, stiffness: stiffness, damping: damping)
+}
+
+pub fn spring_retarget(mut sp: SpringState, target: f32) noalloc {
+    sp.target = target
+}
+
+pub fn spring_snap(mut sp: SpringState, value: f32) noalloc {
+    sp.value = value
+    sp.target = value
+    sp.velocity = 0.0
+}
+
+pub fn spring_settled(sp: SpringState) -> bool noalloc {
+    float.lt(float.abs(sp.value - sp.target), 0.001f32) && float.lt(float.abs(sp.velocity), 0.001f32)
+}
+
+// Semi-implicit Euler sub-stepped at <= 4 ms for unconditional stability without heap allocation.
+pub fn spring_step(mut sp: SpringState, dt_sec: f32) -> bool noalloc {
+    if spring_settled(sp) {
+        sp.value = sp.target
+        sp.velocity = 0.0
+        return false
+    }
+    let clamped = std.float.clamp_f32(dt_sec, 0.0f32, 0.1f32)
+    let mut rem = clamped
+    let max_step = 0.004f32
+    while float.gt(rem, 0.0f32) {
+        let h = std.float.min_f32(rem, max_step)
+        let force = (sp.target - sp.value) * sp.stiffness
+        let damp = sp.velocity * sp.damping
+        sp.velocity += (force - damp) * h
+        sp.value += sp.velocity * h
+        rem -= h
+    }
+    if spring_settled(sp) {
+        sp.value = sp.target
+        sp.velocity = 0.0
+        false
+    } else {
+        true
+    }
+}
+
+pub type NodePhase =
+    PhaseEntering
+    | PhasePresent
+    | PhaseExiting(generation: u32)
+
+pub type MotionNode {
+    x: SpringState,
+    y: SpringState,
+    opacity: SpringState,
+    phase: NodePhase,
+}
+
+pub fn motion_node_at(x: f32, y: f32, opacity: f32) -> MotionNode noalloc {
+    MotionNode(
+        x: spring_new(x, 260.0f32, 26.0f32),
+        y: spring_new(y, 260.0f32, 26.0f32),
+        opacity: spring_new(opacity, 220.0f32, 24.0f32),
+        phase: PhasePresent,
+    )
+}
+
+pub fn motion_node_step(mut m: MotionNode, dt_sec: f32) -> bool noalloc {
+    let ax = spring_step(mut m.x, dt_sec)
+    let ay = spring_step(mut m.y, dt_sec)
+    let ao = spring_step(mut m.opacity, dt_sec)
+    ax || ay || ao
+}

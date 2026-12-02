@@ -1,0 +1,68 @@
+// Pure-Hirsel RGBA8 PNG encoder using std.flate (Zlib) and std.crc32.
+// Zero native FFI: keeps snapshot emission 100% deterministic and replay-safe.
+
+fn push_u32_be(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate((v >> 24) & 0xFF))
+    list.push(mut out, int.truncate((v >> 16) & 0xFF))
+    list.push(mut out, int.truncate((v >> 8) & 0xFF))
+    list.push(mut out, int.truncate(v & 0xFF))
+}
+
+fn push_chunk(mut out: Bytes, t0: u8, t1: u8, t2: u8, t3: u8, payload: Bytes) {
+    let len_u32: u32 = int.narrow(list.len(payload))
+    push_u32_be(mut out, len_u32)
+    let mut crc_buf: Bytes = list.with_capacity(4 + list.len(payload))
+    list.push(mut crc_buf, t0)
+    list.push(mut crc_buf, t1)
+    list.push(mut crc_buf, t2)
+    list.push(mut crc_buf, t3)
+    list.append(mut crc_buf, payload)
+    let crc = std.crc32.hash(crc_buf)
+    list.append(mut out, crc_buf)
+    push_u32_be(mut out, crc)
+}
+
+pub fn encode_rgba(fb: raster.FrameBuffer) -> Bytes {
+    let mut out: Bytes = list.new()
+    // 8-byte PNG signature.
+    list.push(mut out, 0x89u8)
+    list.push(mut out, b'P')
+    list.push(mut out, b'N')
+    list.push(mut out, b'G')
+    list.push(mut out, 0x0Du8)
+    list.push(mut out, 0x0Au8)
+    list.push(mut out, 0x1Au8)
+    list.push(mut out, 0x0Au8)
+
+    // IHDR: width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filter=0, interlace=0.
+    let mut ihdr: Bytes = list.with_capacity(13)
+    push_u32_be(mut ihdr, fb.width)
+    push_u32_be(mut ihdr, fb.height)
+    list.push(mut ihdr, 8u8)
+    list.push(mut ihdr, 6u8)
+    list.push(mut ihdr, 0u8)
+    list.push(mut ihdr, 0u8)
+    list.push(mut ihdr, 0u8)
+    push_chunk(mut out, b'I', b'H', b'D', b'R', ihdr)
+
+    // Raw scanlines with filter byte 0 (None) per row.
+    let w64: u64 = int.widen(fb.width)
+    let row_bytes: u64 = w64 * 4
+    let h64: u64 = int.widen(fb.height)
+    let mut raw: Bytes = list.with_capacity(h64 * (1 + row_bytes))
+    for y in 0u64 .. h64 {
+        list.push(mut raw, 0u8)
+        let row_start = y * row_bytes
+        for x in 0u64 .. row_bytes {
+            list.push(mut raw, fb.pixels[row_start + x])
+        }
+    }
+
+    let mut idat: Bytes = list.new()
+    std.flate.encode(mut idat, Zlib, raw, 6u8)
+    push_chunk(mut out, b'I', b'D', b'A', b'T', idat)
+
+    let empty: Bytes = list.new()
+    push_chunk(mut out, b'I', b'E', b'N', b'D', empty)
+    out
+}

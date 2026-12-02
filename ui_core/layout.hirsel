@@ -1,0 +1,363 @@
+// 2-phase cooperative Flexbox measure/layout solver over SoA RetainedTree,
+// with 4-slot MeasurementCache, Masonry-style cache-purity cross-check,
+// and physical-pixel snapping (fixing Masonry's logical-only rounding issue #1264).
+
+fn cache_lookup(c: arena.MeasureCache, aw_bits: u32, ah_bits: u32) -> Option[geom.Size] noalloc {
+    for i in 0u64 .. 4 {
+        let e = c.entries[i]
+        if e.valid && e.avail_w_bits == aw_bits && e.avail_h_bits == ah_bits {
+            return Some(geom.size(e.out_w, e.out_h))
+        }
+    }
+    None
+}
+
+fn cache_store(mut c: arena.MeasureCache, aw_bits: u32, ah_bits: u32, sz: geom.Size) noalloc {
+    let slot: u64 = int.widen(c.next_evict % 4u8)
+    c.entries[slot] = arena.MeasureEntry(
+        valid: true,
+        avail_w_bits: aw_bits,
+        avail_h_bits: ah_bits,
+        out_w: sz.w,
+        out_h: sz.h,
+    )
+    c.next_evict = int.wrapping_add(c.next_evict, 1u8) % 4u8
+}
+
+fn resolve_axis(spec: style.SizeSpec, avail: f32, content: f32, min_v: f32, max_v: f32) -> f32 noalloc {
+    let raw = match spec {
+        SizeAuto => content,
+        SizePx(px) => px,
+        SizePct(pct) => avail * pct,
+        SizeGrow(_) => std.float.max_f32(content, avail),
+    }
+    std.float.clamp_f32(raw, min_v, max_v)
+}
+
+fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
+    match spec {
+        SizeGrow(w) => std.float.max_f32(w, 0.0f32),
+        _ => 0.0f32,
+    }
+}
+
+pub fn measure_node[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    id: u32,
+    avail_w: f32,
+    avail_h: f32,
+    verify_purity: bool,
+) -> geom.Size {
+    if id == arena.NONE_NODE {
+        return geom.size(0.0, 0.0)
+    }
+    let idx: u64 = int.widen(id)
+    if t.flags[idx].stashed {
+        return geom.size(0.0, 0.0)
+    }
+    let aw_bits = float.to_bits32(avail_w)
+    let ah_bits = float.to_bits32(avail_h)
+    let cached = cache_lookup(t.measure_caches[idx], aw_bits, ah_bits)
+    if let Some(hit) = cached {
+        if !verify_purity {
+            return hit
+        }
+        // Masonry safety rail: recompute and assert cache purity!
+        let recomputed = measure_node_uncached(mut t, mut fonts, id, avail_w, avail_h, verify_purity)
+        assert(float.lt(float.abs(hit.w - recomputed.w), 0.01f32))
+        assert(float.lt(float.abs(hit.h - recomputed.h), 0.01f32))
+        return hit
+    }
+    let res = measure_node_uncached(mut t, mut fonts, id, avail_w, avail_h, verify_purity)
+    let mut mc = t.measure_caches[idx]
+    cache_store(mut mc, aw_bits, ah_bits, res)
+    t.measure_caches[idx] = mc
+    res
+}
+
+fn measure_node_uncached[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    id: u32,
+    avail_w: f32,
+    avail_h: f32,
+    verify_purity: bool,
+) -> geom.Size {
+    let idx: u64 = int.widen(id)
+    let st = t.styles[idx]
+    let pad_h = st.pad.left + st.pad.right
+    let pad_v = st.pad.top + st.pad.bottom
+    let inner_avail_w = std.float.max_f32(0.0f32, avail_w - pad_h)
+    let inner_avail_h = std.float.max_f32(0.0f32, avail_h - pad_v)
+
+    let kind = t.links[idx].kind
+    if kind == KindText {
+        let vis = t.visuals[idx]
+        let wrap_w: Option[f32] = if float.lt(inner_avail_w, style.INF_SIZE * 0.5f32) {
+            Some(inner_avail_w)
+        } else {
+            None
+        }
+        let lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0u32, wrap_w)
+        let cw = lay.width + pad_h
+        let ch = lay.height + pad_v
+        t.text_layouts[idx] = Some(take lay)
+        return geom.size(
+            resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
+        )
+    }
+
+    let is_row = st.dir == RowDir
+    let mut main_sum: f32 = 0.0
+    let mut cross_max: f32 = 0.0
+    let mut vis_count: u32 = 0
+
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let cidx: u64 = int.widen(ch)
+        let next = t.links[cidx].next_sibling
+        if !t.flags[cidx].stashed && t.links[cidx].kind != KindOverlay {
+            let csz = measure_node(mut t, mut fonts, ch, inner_avail_w, inner_avail_h, verify_purity)
+            if is_row {
+                main_sum += csz.w
+                cross_max = std.float.max_f32(cross_max, csz.h)
+            } else {
+                main_sum += csz.h
+                cross_max = std.float.max_f32(cross_max, csz.w)
+            }
+            vis_count += 1
+        }
+        ch = next
+    }
+
+    let gap_total = if vis_count > 1 {
+        st.gap * float.from_int(vis_count - 1)
+    } else {
+        0.0f32
+    }
+    let (cw, ch_out) = if is_row {
+        (main_sum + gap_total + pad_h, cross_max + pad_v)
+    } else {
+        (cross_max + pad_h, main_sum + gap_total + pad_v)
+    }
+
+    geom.size(
+        resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
+        resolve_axis(st.height, avail_h, ch_out, st.min_h, st.max_h),
+    )
+}
+
+// Performs top-down final layout and physical-pixel placement, clearing `dirty_layout`/`needs_layout`.
+pub fn layout_node[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    id: u32,
+    box_rect: geom.Rect,
+    scale: f32,
+    verify_purity: bool,
+) -> u64 {
+    if id == arena.NONE_NODE {
+        return 0
+    }
+    let idx: u64 = int.widen(id)
+    let snapped = geom.snap_rect(box_rect, scale)
+    let prev = t.local_rects[idx]
+    let rect_changed = float.to_bits32(prev.x) != float.to_bits32(snapped.x)
+        || float.to_bits32(prev.y) != float.to_bits32(snapped.y)
+        || float.to_bits32(prev.w) != float.to_bits32(snapped.w)
+        || float.to_bits32(prev.h) != float.to_bits32(snapped.h)
+
+    if !rect_changed && !std.bitset.get(t.needs_layout, idx) && !std.bitset.get(t.dirty_layout, idx) {
+        return 0
+    }
+
+    t.local_rects[idx] = snapped
+    std.bitset.clear(mut t.dirty_layout, idx)
+    std.bitset.clear(mut t.needs_layout, idx)
+    std.bitset.set(mut t.dirty_compose, idx)
+    std.bitset.set(mut t.needs_compose, idx)
+    if rect_changed {
+        std.bitset.set(mut t.dirty_paint, idx)
+        std.bitset.set(mut t.needs_paint, idx)
+        t.frag_ranges[idx].valid = false
+    }
+
+    let mut laid_out: u64 = 1
+    let st = t.styles[idx]
+    let kind = t.links[idx].kind
+    let pad_h = st.pad.left + st.pad.right
+    let pad_v = st.pad.top + st.pad.bottom
+    let inner_w = std.float.max_f32(0.0f32, snapped.w - pad_h)
+    let inner_h = std.float.max_f32(0.0f32, snapped.h - pad_v)
+
+    if kind == KindText {
+        let vis = t.visuals[idx]
+        let lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0u32, Some(inner_w))
+        t.text_layouts[idx] = Some(take lay)
+        return laid_out
+    }
+
+    // Collect non-stashed flow children.
+    let mut kids: List[u32] = list.new()
+    let mut overlays: List[u32] = list.new()
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let cidx: u64 = int.widen(ch)
+        let next = t.links[cidx].next_sibling
+        if !t.flags[cidx].stashed {
+            if t.links[cidx].kind == KindOverlay {
+                list.push(mut overlays, ch)
+            } else {
+                list.push(mut kids, ch)
+            }
+        }
+        ch = next
+    }
+
+    let n = list.len(kids)
+    if n > 0 {
+        let is_row = st.dir == RowDir
+        let main_avail = if is_row { inner_w } else { inner_h }
+        let cross_avail = if is_row { inner_h } else { inner_w }
+        let gap_total = if n > 1 { st.gap * float.from_int(n - 1) } else { 0.0f32 }
+
+        let mut base_main: List[f32] = list.with_capacity(n)
+        let mut base_cross: List[f32] = list.with_capacity(n)
+        let mut weights: List[f32] = list.with_capacity(n)
+        let mut fixed_sum: f32 = 0.0
+        let mut total_grow: f32 = 0.0
+
+        for cid in kids {
+            let cidx: u64 = int.widen(cid)
+            let cst = t.styles[cidx]
+            let gw = if is_row { grow_weight(cst.width) } else { grow_weight(cst.height) }
+            let measured = measure_node(mut t, mut fonts, cid, inner_w, inner_h, verify_purity)
+            let bm = if float.gt(gw, 0.0f32) {
+                if is_row { cst.min_w } else { cst.min_h }
+            } else if is_row {
+                measured.w
+            } else {
+                measured.h
+            }
+            let bc = if is_row { measured.h } else { measured.w }
+            list.push(mut base_main, bm)
+            list.push(mut base_cross, bc)
+            list.push(mut weights, gw)
+            fixed_sum += bm
+            total_grow += gw
+        }
+
+        let free_space = std.float.max_f32(0.0f32, main_avail - fixed_sum - gap_total)
+        let mut final_main: List[f32] = list.with_capacity(n)
+        let mut used_main: f32 = gap_total
+
+        for i in 0u64 .. n {
+            let cid = kids[i]
+            let cst = t.styles[int.widen(cid)]
+            let extra = if float.gt(total_grow, 0.0f32) && float.gt(weights[i], 0.0f32) {
+                free_space * (weights[i] / total_grow)
+            } else {
+                0.0f32
+            }
+            let raw_m = base_main[i] + extra
+            let clamped = if is_row {
+                std.float.clamp_f32(raw_m, cst.min_w, cst.max_w)
+            } else {
+                std.float.clamp_f32(raw_m, cst.min_h, cst.max_h)
+            }
+            list.push(mut final_main, clamped)
+            used_main += clamped
+        }
+
+        // Scroll container records total content extent.
+        if kind == KindScroll {
+            if is_row {
+                t.scrolls[idx].content_w = used_main + pad_h
+                t.scrolls[idx].content_h = snapped.h
+            } else {
+                t.scrolls[idx].content_w = snapped.w
+                t.scrolls[idx].content_h = used_main + pad_v
+            }
+        }
+
+        let rem_main = std.float.max_f32(0.0f32, main_avail - used_main)
+        let (cursor0, step_extra) = match st.justify {
+            JustifyStart => (0.0f32, 0.0f32),
+            JustifyCenter => (rem_main * 0.5f32, 0.0f32),
+            JustifyEnd => (rem_main, 0.0f32),
+            JustifyBetween => if n > 1 {
+                let denom: f32 = float.from_int(n - 1)
+                (0.0f32, rem_main / denom)
+            } else {
+                (0.0f32, 0.0f32)
+            },
+        }
+        let mut cursor = cursor0
+
+        for i in 0u64 .. n {
+            let cid = kids[i]
+            let cst = t.styles[int.widen(cid)]
+            let cm = final_main[i]
+            let cc = match st.align {
+                AlignStretch => {
+                    let cross_spec = if is_row { cst.height } else { cst.width }
+                    match cross_spec {
+                        SizeAuto => if is_row {
+                            std.float.clamp_f32(cross_avail, cst.min_h, cst.max_h)
+                        } else {
+                            std.float.clamp_f32(cross_avail, cst.min_w, cst.max_w)
+                        },
+                        _ => base_cross[i],
+                    }
+                },
+                _ => base_cross[i],
+            }
+            let cross_off = match st.align {
+                AlignStart => 0.0f32,
+                AlignStretch => 0.0f32,
+                AlignCenter => std.float.max_f32(0.0f32, (cross_avail - cc) * 0.5f32),
+                AlignEnd => std.float.max_f32(0.0f32, cross_avail - cc),
+            }
+            let child_r = if is_row {
+                geom.rect(st.pad.left + cursor, st.pad.top + cross_off, cm, cc)
+            } else {
+                geom.rect(st.pad.left + cross_off, st.pad.top + cursor, cc, cm)
+            }
+            laid_out += layout_node(mut t, mut fonts, cid, child_r, scale, verify_purity)
+            cursor += cm + st.gap + step_extra
+        }
+    }
+
+    // Layout floating overlays anchored to parent box.
+    for oid in overlays {
+        let oidx: u64 = int.widen(oid)
+        let osz = measure_node(mut t, mut fonts, oid, snapped.w, snapped.h, verify_purity)
+        let (ox, oy) = match t.overlays[oidx] {
+            Some(spec) => {
+                let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
+                let sp = anchor_point(spec.self_anchor, osz.w, osz.h)
+                (tp.x - sp.x + spec.offset_x, tp.y - sp.y + spec.offset_y)
+            },
+            None => (0.0f32, 0.0f32),
+        }
+        laid_out += layout_node(mut t, mut fonts, oid, geom.rect(ox, oy, osz.w, osz.h), scale, verify_purity)
+    }
+
+    laid_out
+}
+
+fn anchor_point(a: vnode.OverlayAnchor, w: f32, h: f32) -> geom.Point noalloc {
+    match a {
+        AnchorTopLeft => geom.pt(0.0, 0.0),
+        AnchorTopCenter => geom.pt(w * 0.5f32, 0.0),
+        AnchorTopRight => geom.pt(w, 0.0),
+        AnchorCenterLeft => geom.pt(0.0, h * 0.5f32),
+        AnchorCenter => geom.pt(w * 0.5f32, h * 0.5f32),
+        AnchorCenterRight => geom.pt(w, h * 0.5f32),
+        AnchorBottomLeft => geom.pt(0.0, h),
+        AnchorBottomCenter => geom.pt(w * 0.5f32, h),
+        AnchorBottomRight => geom.pt(w, h),
+    }
+}

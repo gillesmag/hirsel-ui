@@ -1,0 +1,455 @@
+// Text shaping, BrushIndex-indexed paragraph layout, FontRegistry (with builtin
+// geometric glyph fallback for hermetic tests), and TextEdit + IME state machine.
+
+pub type FontFace {
+    id: u32,
+    ttf: Option[ttf.TtfFont],
+    ascent_em: f32,
+    descent_em: f32,
+    line_gap_em: f32,
+    default_advance_em: f32,
+}
+
+pub type FontRegistry {
+    faces: List[FontFace],
+    outlines: outline.OutlineStore,
+}
+
+pub fn registry_new() -> FontRegistry {
+    let mut faces: List[FontFace] = list.new()
+    // Font 0 is always the built-in hermetic geometric fallback font (deterministic across OSes).
+    list.push(mut faces, FontFace(
+        id: 0,
+        ttf: None,
+        ascent_em: 0.8f32,
+        descent_em: -0.2f32,
+        line_gap_em: 0.2f32,
+        default_advance_em: 0.6f32,
+    ))
+    FontRegistry(faces: take faces, outlines: outline.store_new())
+}
+
+pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.TtfError] {
+    let parsed = ttf.parse(take raw)?
+    let upem: f32 = float.from_int(parsed.metrics.units_per_em)
+    let asc_f: f32 = float.from_int(parsed.metrics.ascent)
+    let desc_f: f32 = float.from_int(parsed.metrics.descent)
+    let gap_f: f32 = float.from_int(parsed.metrics.line_gap)
+    let ascent_em: f32 = asc_f / upem
+    let descent_em: f32 = desc_f / upem
+    let line_gap_em: f32 = gap_f / upem
+    let id: u32 = int.narrow(list.len(reg.faces))
+    list.push(mut reg.faces, FontFace(
+        id: id,
+        ttf: Some(take parsed),
+        ascent_em: ascent_em,
+        descent_em: descent_em,
+        line_gap_em: line_gap_em,
+        default_advance_em: 0.6f32,
+    ))
+    Ok(id)
+}
+
+pub fn line_height_px(reg: FontRegistry, font_id: u32, size_px: f32) -> f32 noalloc {
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return size_px * 1.2f32
+    }
+    let f = view reg.faces[idx]
+    (f.ascent_em - f.descent_em + f.line_gap_em) * size_px
+}
+
+pub fn ascent_px(reg: FontRegistry, font_id: u32, size_px: f32) -> f32 noalloc {
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return size_px * 0.8f32
+    }
+    reg.faces[idx].ascent_em * size_px
+}
+
+fn push_rect_contour(mut curves: List[outline.QuadCurve], x0: f32, y0: f32, x1: f32, y1: f32) {
+    let mx = (x0 + x1) * 0.5f32
+    let my = (y0 + y1) * 0.5f32
+    list.push(mut curves, outline.QuadCurve(p0x: x0, p0y: y0, p1x: mx, p1y: y0, p2x: x1, p2y: y0))
+    list.push(mut curves, outline.QuadCurve(p0x: x1, p0y: y0, p1x: x1, p1y: my, p2x: x1, p2y: y1))
+    list.push(mut curves, outline.QuadCurve(p0x: x1, p0y: y1, p1x: mx, p1y: y1, p2x: x0, p2y: y1))
+    list.push(mut curves, outline.QuadCurve(p0x: x0, p0y: y1, p1x: x0, p1y: my, p2x: x0, p2y: y0))
+}
+
+// Built-in deterministic geometric glyph outlines for hermetic tests (no external TTF needed).
+fn builtin_glyph_curves(codepoint: u32, mut out: List[outline.QuadCurve]) {
+    if codepoint <= 32u32 {
+        return
+    }
+    // Draw a crisp geometric glyph box whose inner cutout varies deterministically by codepoint.
+    push_rect_contour(mut out, 0.08f32, 0.0f32, 0.52f32, 0.72f32)
+    // Inner counter (reversed winding) to carve a recognizable geometric form.
+    let style = codepoint % 4u32
+    if style == 0 {
+        // Hollow O-like box
+        push_rect_contour(mut out, 0.18f32, 0.60f32, 0.42f32, 0.12f32)
+    } else if style == 1 {
+        // Top-notched glyph
+        push_rect_contour(mut out, 0.22f32, 0.72f32, 0.38f32, 0.36f32)
+    } else if style == 2 {
+        // Bottom-notched glyph
+        push_rect_contour(mut out, 0.22f32, 0.36f32, 0.38f32, 0.0f32)
+    }
+}
+
+// Ensures a glyph is uploaded into reg.outlines and returns its GlyphRecord.
+pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32, outline.GlyphRecord) {
+    let idx: u64 = int.widen(font_id)
+    let use_id: u32 = if idx < list.len(reg.faces) { font_id } else { 0u32 }
+    let use_idx: u64 = int.widen(use_id)
+
+    let (gid, adv_em) = match reg.faces[use_idx].ttf {
+        Some(f) => {
+            let g = match ttf.glyph_index(f, codepoint) {
+                Ok(v) => v,
+                Error(_) => 0u32,
+            }
+            let a = match ttf.glyph_advance_em(f, g) {
+                Ok(v) => v,
+                Error(_) => 0.6f32,
+            }
+            (g, a)
+        },
+        None => (codepoint, reg.faces[use_idx].default_advance_em),
+    }
+
+    if let Some(cached) = outline.store_lookup(reg.outlines, use_id, gid) {
+        return (gid, cached)
+    }
+
+    let mut curves: List[outline.QuadCurve] = list.new()
+    match reg.faces[use_idx].ttf {
+        Some(f) => {
+            let _ = ttf.extract_glyph_curves(f, gid, mut curves)
+        },
+        None => {
+            builtin_glyph_curves(codepoint, mut curves)
+        },
+    }
+    let rec = outline.store_insert_glyph(mut reg.outlines, use_id, gid, curves, adv_em)
+    (gid, rec)
+}
+
+fn pair_kern_em(reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 noalloc {
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return 0.0f32
+    }
+    match reg.faces[idx].ttf {
+        Some(f) => match ttf.kern_em(f, left_gid, right_gid) {
+            Ok(k) => k,
+            Error(_) => 0.0f32,
+        },
+        None => 0.0f32,
+    }
+}
+
+pub type ShapedGlyph {
+    glyph_id: u32,
+    font_id: u32,
+    brush_index: u32,
+    x: f32,
+    y: f32,
+    advance: f32,
+    size_px: f32,
+    byte_index: u64,
+}
+
+pub type TextLine {
+    glyph_start: u32,
+    glyph_count: u32,
+    baseline_y: f32,
+    width: f32,
+    height: f32,
+}
+
+pub type TextLayout {
+    glyphs: List[ShapedGlyph],
+    lines: List[TextLine],
+    width: f32,
+    height: f32,
+}
+
+// Shapes and wraps UTF-8 text into lines using real font metrics and kerning.
+// Preserves `brush_index` indirection (Masonry pattern) so color changes never re-shape.
+pub fn layout_text(
+    mut reg: FontRegistry,
+    content: String,
+    font_id: u32,
+    size_px: f32,
+    brush_index: u32,
+    max_width: Option[f32],
+) -> TextLayout {
+    let mut glyphs: List[ShapedGlyph] = list.new()
+    let mut lines: List[TextLine] = list.new()
+    let lh = line_height_px(reg, font_id, size_px)
+    let asc = ascent_px(reg, font_id, size_px)
+
+    let mut cur_x: f32 = 0.0
+    let mut line_idx: u64 = 0
+    let mut line_start: u32 = 0
+    let mut max_line_w: f32 = 0.0
+    let mut prev_gid: Option[u32] = None
+    let mut last_space_glyph: Option[u64] = None
+
+    let mut at: u64 = 0
+    while let Some((ch, next_at)) = string.next_scalar(content, at) {
+        let cp: u32 = char.to_u32(ch)
+        if cp == 10u32 {
+            let g_now: u32 = int.narrow(list.len(glyphs))
+            let li_f: f32 = float.from_int(line_idx)
+            let bl = li_f * lh + asc
+            list.push(mut lines, TextLine(
+                glyph_start: line_start,
+                glyph_count: g_now - line_start,
+                baseline_y: bl,
+                width: cur_x,
+                height: lh,
+            ))
+            max_line_w = std.float.max_f32(max_line_w, cur_x)
+            line_start = g_now
+            line_idx += 1
+            cur_x = 0.0
+            prev_gid = None
+            last_space_glyph = None
+            at = next_at
+            continue
+        }
+
+        let (gid, rec) = ensure_glyph(mut reg, font_id, cp)
+        let kern = match prev_gid {
+            Some(pg) => pair_kern_em(reg, font_id, pg, gid) * size_px,
+            None => 0.0f32,
+        }
+        let adv = rec.advance_em * size_px
+
+        // Wrap line if exceeding max_width.
+        if let Some(limit_w) = max_width {
+            if float.gt(cur_x + kern + adv, limit_w) && float.gt(cur_x, 0.0f32) {
+                if let Some(sp_idx) = last_space_glyph {
+                    // Break after the last space on this line and shift trailing word to next line.
+                    let break_after = sp_idx + 1
+                    let break_u32: u32 = int.narrow(break_after)
+                    let line_w = glyphs[sp_idx].x
+                    let li_f: f32 = float.from_int(line_idx)
+            let bl = li_f * lh + asc
+                    list.push(mut lines, TextLine(
+                        glyph_start: line_start,
+                        glyph_count: break_u32 - line_start,
+                        baseline_y: bl,
+                        width: line_w,
+                        height: lh,
+                    ))
+                    max_line_w = std.float.max_f32(max_line_w, line_w)
+                    line_idx += 1
+                    line_start = break_u32
+
+                    let new_li_f: f32 = float.from_int(line_idx)
+                    let new_bl = new_li_f * lh + asc
+                    let mut shift_x: f32 = 0.0
+                    let total_g = list.len(glyphs)
+                    for wi in break_after .. total_g {
+                        let old = glyphs[wi]
+                        glyphs[wi] = ShapedGlyph(
+                            glyph_id: old.glyph_id,
+                            font_id: old.font_id,
+                            brush_index: old.brush_index,
+                            x: shift_x,
+                            y: new_bl,
+                            advance: old.advance,
+                            size_px: old.size_px,
+                            byte_index: old.byte_index,
+                        )
+                        shift_x += old.advance
+                    }
+                    cur_x = shift_x
+                    last_space_glyph = None
+                } else {
+                    let g_now: u32 = int.narrow(list.len(glyphs))
+                    let li_f: f32 = float.from_int(line_idx)
+            let bl = li_f * lh + asc
+                    list.push(mut lines, TextLine(
+                        glyph_start: line_start,
+                        glyph_count: g_now - line_start,
+                        baseline_y: bl,
+                        width: cur_x,
+                        height: lh,
+                    ))
+                    max_line_w = std.float.max_f32(max_line_w, cur_x)
+                    line_start = g_now
+                    line_idx += 1
+                    cur_x = 0.0
+                    prev_gid = None
+                }
+            }
+        }
+
+        if cp == 32u32 {
+            last_space_glyph = Some(list.len(glyphs))
+        }
+        let cur_li_f: f32 = float.from_int(line_idx)
+        let cur_bl = cur_li_f * lh + asc
+        let gx = cur_x + kern
+        list.push(mut glyphs, ShapedGlyph(
+            glyph_id: gid,
+            font_id: font_id,
+            brush_index: brush_index,
+            x: gx,
+            y: cur_bl,
+            advance: adv,
+            size_px: size_px,
+            byte_index: at,
+        ))
+        cur_x = gx + adv
+        prev_gid = Some(gid)
+        at = next_at
+    }
+
+    // Flush final line.
+    let g_end: u32 = int.narrow(list.len(glyphs))
+    let final_li_f: f32 = float.from_int(line_idx)
+    let final_bl = final_li_f * lh + asc
+    list.push(mut lines, TextLine(
+        glyph_start: line_start,
+        glyph_count: g_end - line_start,
+        baseline_y: final_bl,
+        width: cur_x,
+        height: lh,
+    ))
+    max_line_w = std.float.max_f32(max_line_w, cur_x)
+    let n_lines_f: f32 = float.from_int(list.len(lines))
+    let total_h = n_lines_f * lh
+    TextLayout(glyphs: take glyphs, lines: take lines, width: max_line_w, height: total_h)
+}
+
+// ============================================================================
+// TextEdit buffer & pure IME composition state machine (Rune pattern)
+// ============================================================================
+
+pub type ImeState =
+    ImeIdle
+    | ImeComposing(preedit: String, cursor_start: u64, cursor_end: u64)
+
+pub type ImeEvent =
+    ImePreedit(text: String, cursor_start: u64, cursor_end: u64)
+    | ImeCommit(text: String)
+    | ImeDisable
+
+pub type TextEdit {
+    text: String,
+    anchor: u64,
+    focus: u64,
+    ime: ImeState,
+    undo_stack: List[String],
+}
+
+pub fn edit_new(take initial: String) -> TextEdit {
+    let end = string.byte_len(initial)
+    let undo_stack: List[String] = list.new()
+    TextEdit(text: take initial, anchor: end, focus: end, ime: ImeIdle, undo_stack: take undo_stack)
+}
+
+fn push_undo(mut ed: TextEdit) {
+    if list.len(ed.undo_stack) >= 64 {
+        let _ = std.list.remove(mut ed.undo_stack, 0)
+    }
+    list.push(mut ed.undo_stack, string.from(ed.text))
+}
+
+fn selection_range(ed: TextEdit) -> (u64, u64) noalloc {
+    if ed.anchor <= ed.focus {
+        (ed.anchor, ed.focus)
+    } else {
+        (ed.focus, ed.anchor)
+    }
+}
+
+pub fn edit_insert(mut ed: TextEdit, insert_str: String) {
+    push_undo(mut ed)
+    let (lo, hi) = selection_range(ed)
+    let mut out = string.new()
+    let n = string.byte_len(ed.text)
+    if lo > 0 {
+        string.push(mut out, string.slice(ed.text, 0, lo))
+    }
+    string.push(mut out, insert_str)
+    if hi < n {
+        string.push(mut out, string.slice(ed.text, hi, n))
+    }
+    let next_pos = lo + string.byte_len(insert_str)
+    ed.text = take out
+    ed.anchor = next_pos
+    ed.focus = next_pos
+}
+
+pub fn edit_backspace(mut ed: TextEdit) {
+    let (lo, hi) = selection_range(ed)
+    if lo == 0 && hi == 0 {
+        return
+    }
+    push_undo(mut ed)
+    let cut_lo = if lo < hi {
+        lo
+    } else {
+        // Walk back to previous UTF-8 scalar boundary.
+        let mut p = lo - 1
+        while p > 0 && !std.string.is_boundary(ed.text, p) {
+            p -= 1
+        }
+        p
+    }
+    let n = string.byte_len(ed.text)
+    let mut out = string.new()
+    if cut_lo > 0 {
+        string.push(mut out, string.slice(ed.text, 0, cut_lo))
+    }
+    if hi < n {
+        string.push(mut out, string.slice(ed.text, hi, n))
+    }
+    ed.text = take out
+    ed.anchor = cut_lo
+    ed.focus = cut_lo
+}
+
+pub fn edit_undo(mut ed: TextEdit) -> bool {
+    match list.pop(mut ed.undo_stack) {
+        Some(take prev) => {
+            let end = string.byte_len(prev)
+            ed.text = take prev
+            ed.anchor = end
+            ed.focus = end
+            ed.ime = ImeIdle
+            true
+        },
+        None => false,
+    }
+}
+
+pub fn edit_step_ime(mut ed: TextEdit, take ev: ImeEvent) -> bool {
+    match take ev {
+        ImePreedit(text: take s, cursor_start, cursor_end) => {
+            if string.byte_len(s) == 0 {
+                ed.ime = ImeIdle
+            } else {
+                ed.ime = ImeComposing(preedit: take s, cursor_start: cursor_start, cursor_end: cursor_end)
+            }
+            true
+        },
+        ImeCommit(text: take s) => {
+            ed.ime = ImeIdle
+            if string.byte_len(s) > 0 {
+                edit_insert(mut ed, s)
+            }
+            true
+        },
+        ImeDisable => {
+            ed.ime = ImeIdle
+            true
+        },
+    }
+}
