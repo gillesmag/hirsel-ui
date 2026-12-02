@@ -1,0 +1,677 @@
+// Hirsel Studio: Multi-pane desktop workspace inspector built with hirsel-ui.
+// Exercises:
+//   - 3 simultaneous TrueType fonts (LiberationSans Regular + Bold, NotoSansMono Regular)
+//     parsed in pure Hirsel and rendered via Windfoil Rgba32Uint quadratic Bezier bands
+//   - Multi-column Flexbox layout (titlebar, sidebar, 3 KPI cards, split code/pipeline panes)
+//   - Squircle SDF cards, vertical gradients, hairline borders, analytic Gaussian shadows
+//   - Interactive sidebar selection, segmented tabs, filter pills, toggle switches,
+//     clipped scroll viewport (vnode.scroll), MemoNode subtree skip, and floating vnode.overlay
+// Host-independent: the view, its messages and state. Each host package supplies `main`.
+
+
+pub type FontSet {
+    regular: u32,
+    bold: u32,
+    mono: u32,
+}
+
+pub type WorkbenchMsg =
+    SelectPackage(u32)
+    | SelectTab(u32)
+    | SelectFilter(u32)
+    | ToggleEarlyZ
+    | ToggleSquircle
+    | ToggleMemo
+    | RunSuite
+
+pub const ACTION_RUN_SUITE: u32 = 1u32
+
+pub type WorkbenchState {
+    selected_pkg: u32,
+    active_tab: u32,
+    filter_mode: u32,
+    early_z: bool,
+    squircle_cards: bool,
+    memo_enabled: bool,
+    runs_completed: u64,
+    scroll_y: f32,
+    search_query: String,
+}
+
+// ============================================================================
+// Reusable UI building blocks (pure View[WorkbenchMsg] functions)
+// ============================================================================
+
+fn dot(size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
+    let empty_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    ui_core.vnode.box_v([W(size), H(size), Radius(size * 0.5f32), Bg(color)], take empty_kids)
+}
+
+fn h_divider() -> ui_core.vnode.View[WorkbenchMsg] {
+    let empty_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    ui_core.vnode.box_v([H(1.0), Bg(ui_core.geom.hex(0x313244))], take empty_kids)
+}
+
+fn badge(
+    take text: String,
+    fg: ui_core.geom.Color,
+    bg: ui_core.geom.Color,
+    font_id: u32,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(take text, [FontSize(11.0), FontId(font_id), TextColor(fg)]))
+    ui_core.vnode.box_v([PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(bg)], take kids)
+}
+
+fn progress_bar(width: f32, frac: f32, fill: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
+    let fill_w = std.float.clamp_f32(width * frac, 4.0f32, width)
+    let empty_inner: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.box_v([W(fill_w), H(5.0), Radius(3.0), Bg(fill)], take empty_inner))
+    ui_core.vnode.box_v([W(width), H(5.0), Radius(3.0), Bg(ui_core.geom.hex(0x313244))], take kids)
+}
+
+fn nav_item(
+    idx: u32,
+    selected: u32,
+    take name: String,
+    take count_label: String,
+    dot_color: ui_core.geom.Color,
+    fonts: FontSet,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let is_sel = idx == selected
+    let row_bg = if is_sel { ui_core.geom.hex(0x2A2B3D) } else { ui_core.geom.transparent() }
+    let hover_bg = if is_sel { ui_core.geom.hex(0x313244) } else { ui_core.geom.hex(0x232434) }
+    let text_col = if is_sel { ui_core.geom.hex(0xCDD6F4) } else { ui_core.geom.hex(0xA6ADC8) }
+    let label_font = if is_sel { fonts.bold } else { fonts.regular }
+
+    let mut left_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if is_sel {
+        let e: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        list.push(mut left_kids, ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(ui_core.geom.hex(0x89B4FA))], take e))
+    } else {
+        let e: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        list.push(mut left_kids, ui_core.vnode.box_v([W(3.0), H(16.0)], take e))
+    }
+    list.push(mut left_kids, dot(7.0, dot_color))
+    list.push(mut left_kids, ui_core.vnode.text_v(take name, [FontSize(13.0), FontId(label_font), TextColor(text_col)]))
+
+    let mut row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut row_kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take left_kids))
+    list.push(mut row_kids, badge(take count_label, ui_core.geom.hex(0x9399B2), ui_core.geom.hex(0x1E1E2E), fonts.mono))
+
+    let k = ui_core.vnode.key_indexed("nav", int.widen(idx))
+    ui_core.vnode.clickable(
+        k,
+        [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 7.0), Radius(8.0), Bg(row_bg)],
+        [Bg(hover_bg)],
+        SelectPackage(idx),
+        take row_kids,
+    )
+}
+
+fn tab_pill(
+    idx: u32,
+    active: u32,
+    take label: String,
+    fonts: FontSet,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let is_on = idx == active
+    let bg = if is_on { ui_core.geom.hex(0x313244) } else { ui_core.geom.transparent() }
+    let fg = if is_on { ui_core.geom.hex(0xCDD6F4) } else { ui_core.geom.hex(0x9399B2) }
+    let f = if is_on { fonts.bold } else { fonts.regular }
+    ui_core.vnode.button(
+        ui_core.vnode.key_indexed("tab", int.widen(idx)),
+        take label,
+        [PadXY(x: 12.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(12.0), FontId(f)],
+        [Bg(ui_core.geom.hex(0x3B3D52))],
+        SelectTab(idx),
+    )
+}
+
+fn kpi_card(
+    take title: String,
+    take big_val: String,
+    take sub: String,
+    accent: ui_core.geom.Color,
+    frac: f32,
+    squircle: bool,
+    fonts: FontSet,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut header_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut header_kids, ui_core.vnode.text_v(take title, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x9399B2))]))
+    list.push(mut header_kids, dot(8.0, accent))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take header_kids))
+    list.push(mut kids, ui_core.vnode.text_v(take big_val, [FontSize(24.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    list.push(mut kids, ui_core.vnode.text_v(take sub, [FontSize(11.5), FontId(fonts.regular), TextColor(ui_core.geom.hex(0xA6ADC8))]))
+    list.push(mut kids, progress_bar(196.0, frac, accent))
+
+    let corner_op: ui_core.style.StyleOp = if squircle { Squircle(14.0) } else { Radius(10.0) }
+    ui_core.vnode.col(
+        [
+            WGrow(1.0),
+            Pad(16.0),
+            Gap(8.0),
+            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x25253A)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
+            corner_op,
+            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
+        ],
+        take kids,
+    )
+}
+
+fn code_line(
+    take ln: String,
+    take tok1: String,
+    col1: ui_core.geom.Color,
+    take tok2: String,
+    col2: ui_core.geom.Color,
+    take tok3: String,
+    col3: ui_core.geom.Color,
+    mono_id: u32,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(take ln, [W(28.0), FontSize(12.0), FontId(mono_id), TextColor(ui_core.geom.hex(0x585B70))]))
+    if string.byte_len(tok1) > 0 {
+        list.push(mut kids, ui_core.vnode.text_v(take tok1, [FontSize(12.0), FontId(mono_id), TextColor(col1)]))
+    }
+    if string.byte_len(tok2) > 0 {
+        list.push(mut kids, ui_core.vnode.text_v(take tok2, [FontSize(12.0), FontId(mono_id), TextColor(col2)]))
+    }
+    if string.byte_len(tok3) > 0 {
+        list.push(mut kids, ui_core.vnode.text_v(take tok3, [FontSize(12.0), FontId(mono_id), TextColor(col3)]))
+    }
+    ui_core.vnode.row([AlignItems(AlignCenter)], take kids)
+}
+
+fn toggle_row(
+    key_name: String,
+    take label: String,
+    on: bool,
+    take msg: WorkbenchMsg,
+    fonts: FontSet,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let track_bg = if on { ui_core.geom.hex(0x89B4FA) } else { ui_core.geom.hex(0x45475A) }
+    let thumb_col = if on { ui_core.geom.hex(0x11111B) } else { ui_core.geom.hex(0xBAC2DE) }
+    let justify: ui_core.style.Justify = if on { JustifyEnd } else { JustifyStart }
+
+    let mut track_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut track_kids, dot(12.0, thumb_col))
+    let track = ui_core.vnode.row(
+        [W(34.0), H(18.0), PadXY(x: 3.0, y: 3.0), JustifyContent(justify), AlignItems(AlignCenter), Radius(9.0), Bg(track_bg)],
+        take track_kids,
+    )
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(take label, [FontSize(12.5), FontId(fonts.regular), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    list.push(mut kids, take track)
+
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_str(key_name),
+        [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 5.0), Radius(7.0)],
+        [Bg(ui_core.geom.hex(0x28293D))],
+        take msg,
+        take kids,
+    )
+}
+
+fn timeline_entry(
+    take stage: String,
+    take detail: String,
+    take pill: String,
+    pill_fg: ui_core.geom.Color,
+    pill_bg: ui_core.geom.Color,
+    fonts: FontSet,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut left_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut left_kids, ui_core.vnode.text_v(take stage, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    list.push(mut left_kids, ui_core.vnode.text_v(take detail, [FontSize(11.0), FontId(fonts.regular), TextColor(ui_core.geom.hex(0x9399B2))]))
+
+    let mut row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut row_kids, ui_core.vnode.col([Gap(2.0)], take left_kids))
+    list.push(mut row_kids, badge(take pill, pill_fg, pill_bg, fonts.mono))
+
+    ui_core.vnode.row(
+        [
+            JustifyContent(JustifyBetween),
+            AlignItems(AlignCenter),
+            PadXY(x: 10.0, y: 8.0),
+            Radius(8.0),
+            Bg(ui_core.geom.hex(0x181825)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
+        ],
+        take row_kids,
+    )
+}
+
+fn pkg_name(idx: u32) -> String {
+    if idx == 0u32 { string.from("ui_text") }
+    else if idx == 1u32 { string.from("ui_core") }
+    else if idx == 2u32 { string.from("ui_test") }
+    else if idx == 3u32 { string.from("ui_host_linux") }
+    else if idx == 4u32 { string.from("ui_host_darwin") }
+    else { string.from("ui_host_fuchsia") }
+}
+
+fn build_code_panel(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let kw = ui_core.geom.hex(0xCBA6F7)
+    let fn_col = ui_core.geom.hex(0x89B4FA)
+    let ty = ui_core.geom.hex(0xF9E2AF)
+    let str_c = ui_core.geom.hex(0xA6E3A1)
+    let num = ui_core.geom.hex(0xFAB387)
+    let txt = ui_core.geom.hex(0xCDD6F4)
+    let cmt = ui_core.geom.hex(0x6C7086)
+
+    let mut fname = pkg_name(st.selected_pkg)
+    if st.selected_pkg == 0u32 { string.push(mut fname, "/outline.hirsel") }
+    else if st.selected_pkg == 1u32 { string.push(mut fname, "/scene.hirsel") }
+    else if st.selected_pkg == 2u32 { string.push(mut fname, "/raster.hirsel") }
+    else { string.push(mut fname, "/host.hirsel") }
+
+    let mut header_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut header_left, dot(8.0, ui_core.geom.hex(0x89B4FA)))
+    list.push(mut header_left, ui_core.vnode.text_v(take fname, [FontSize(12.5), FontId(fonts.mono), TextColor(txt)]))
+
+    let mut header_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut header_kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take header_left))
+    list.push(mut header_kids, badge(string.from("Hirsel 0.4.4"), ui_core.geom.hex(0xB4BEFE), ui_core.geom.hex(0x2A2B3D), fonts.mono))
+
+    let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut lines, code_line(string.from("01"), string.from("// 128 B Instance + 8-lane Simd BoundsTree"), cmt, string.new(), txt, string.new(), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("02"), string.from("pub const "), kw, string.from("INSTANCE_WORDS"), ty, string.from(": u64 = 32"), num, fonts.mono))
+    list.push(mut lines, code_line(string.from("03"), string.from("pub fn "), kw, string.from("bounds_insert"), fn_col, string.from("(mut bt: Tree, r: Rect) -> u32 {"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("04"), string.from("    let "), kw, string.from("v_rx0: Simd[f32, 8]"), ty, string.from(" = simd.splat(r.x)"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("05"), string.from("    let "), kw, string.from("v_ry0: Simd[f32, 8]"), ty, string.from(" = simd.splat(r.y)"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("06"), string.from("    let "), kw, string.from("v_rx1: Simd[f32, 8]"), ty, string.from(" = simd.splat(r.x+r.w)"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("07"), string.from("    // Early-Z opaque interior split (GPUI)"), cmt, string.new(), txt, string.new(), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("08"), string.from("    if "), kw, string.from("can_split_opaque"), fn_col, string.from("(r, radii, fill) {"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("09"), string.from("        push_raw"), fn_col, string.from("(mut sc, inner, FLAG_OPAQUE)"), num, string.new(), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("10"), string.from("    }"), txt, string.from(" else "), kw, string.from("{ push_sdf_quad(mut sc, r) }"), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("11"), string.from("    let "), kw, string.from("cov = "), txt, string.from("eval_outline(texels, em_x, em_y)"), str_c, fonts.mono))
+    list.push(mut lines, code_line(string.from("12"), string.from("    max_order"), txt, string.new(), txt, string.new(), txt, fonts.mono))
+    list.push(mut lines, code_line(string.from("13"), string.from("}"), txt, string.new(), txt, string.new(), txt, fonts.mono))
+
+    let code_well = ui_core.vnode.col(
+        [
+            HGrow(1.0),
+            Clip,
+            Pad(14.0),
+            Gap(7.0),
+            Radius(10.0),
+            Bg(ui_core.geom.hex(0x11111B)),
+            InsetShadow(blur: 8.0, color: ui_core.geom.rgba_u8(0, 0, 0, 145)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
+        ],
+        take lines,
+    )
+
+    let mut panel_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut panel_kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take header_kids))
+    list.push(mut panel_kids, take code_well)
+
+    let corner_op: ui_core.style.StyleOp = if st.squircle_cards { Squircle(14.0) } else { Radius(10.0) }
+    ui_core.vnode.col(
+        [
+            WGrow(1.42),
+            Pad(16.0),
+            Gap(12.0),
+            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x232336)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
+            corner_op,
+            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
+        ],
+        take panel_kids,
+    )
+}
+
+fn filter_chip(idx: u32, cur: u32, take label: String, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let on = idx == cur
+    let bg = if on { ui_core.geom.hex(0x89B4FA) } else { ui_core.geom.hex(0x2A2B3D) }
+    let fg = if on { ui_core.geom.hex(0x11111B) } else { ui_core.geom.hex(0xBAC2DE) }
+    let f = if on { fonts.bold } else { fonts.regular }
+    ui_core.vnode.button(
+        ui_core.vnode.key_indexed("flt", int.widen(idx)),
+        take label,
+        [PadXY(x: 10.0, y: 4.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(11.5), FontId(f)],
+        [Bg(if on { ui_core.geom.hex(0xB4BEFE) } else { ui_core.geom.hex(0x383A4E) })],
+        SelectFilter(idx),
+    )
+}
+
+fn build_pipeline_panel(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut filter_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut filter_kids, filter_chip(0u32, st.filter_mode, string.from("All"), fonts))
+    list.push(mut filter_kids, filter_chip(1u32, st.filter_mode, string.from("Passed"), fonts))
+    list.push(mut filter_kids, filter_chip(2u32, st.filter_mode, string.from("Cached"), fonts))
+
+    let mut hdr_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr_kids, ui_core.vnode.text_v(string.from("Pipeline"), [FontSize(13.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    list.push(mut hdr_kids, ui_core.vnode.row([Gap(6.0)], take filter_kids))
+
+    let mut toggles: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut toggles, toggle_row(string.from("tog_ez"), string.from("Early-Z opaque split"), st.early_z, ToggleEarlyZ, fonts))
+    list.push(mut toggles, toggle_row(string.from("tog_sq"), string.from("Continuous squircle SDF"), st.squircle_cards, ToggleSquircle, fonts))
+    list.push(mut toggles, toggle_row(string.from("tog_mm"), string.from("MemoNode O(1) skip"), st.memo_enabled, ToggleMemo, fonts))
+
+    let mut log_items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut log_items, timeline_entry(
+        string.from("ui_text::ttf"),
+        string.from("3 TrueType faces -> 8 bands"),
+        string.from("cached"),
+        ui_core.geom.hex(0xA6E3A1),
+        ui_core.geom.hex(0x1E2F26),
+        fonts,
+    ))
+    list.push(mut log_items, timeline_entry(
+        string.from("ui_core::layout"),
+        string.from("Flexbox + 4-slot MeasureCache"),
+        string.from("0.08 ms"),
+        ui_core.geom.hex(0x89B4FA),
+        ui_core.geom.hex(0x1E283B),
+        fonts,
+    ))
+    list.push(mut log_items, timeline_entry(
+        string.from("ui_core::compose"),
+        string.from("Zero-repaint scroll translation"),
+        string.from("0 paint"),
+        ui_core.geom.hex(0xCBA6F7),
+        ui_core.geom.hex(0x2B223B),
+        fonts,
+    ))
+    list.push(mut log_items, timeline_entry(
+        string.from("ui_core::scene"),
+        string.from("Simd[f32, 8] BoundsTree"),
+        string.from("2 orders"),
+        ui_core.geom.hex(0xF9E2AF),
+        ui_core.geom.hex(0x332D1F),
+        fonts,
+    ))
+    list.push(mut log_items, timeline_entry(
+        string.from("ui_host_linux"),
+        string.from("FFI-3 Wayland + Vulkan 1.3"),
+        string.from("admitted"),
+        ui_core.geom.hex(0xA6E3A1),
+        ui_core.geom.hex(0x1E2F26),
+        fonts,
+    ))
+
+    let log_col = ui_core.vnode.col([Gap(7.0)], take log_items)
+    let log_scroll = ui_core.vnode.scroll(
+        ui_core.vnode.key_str("timeline_scroll"),
+        [HGrow(1.0)],
+        0.0f32,
+        st.scroll_y,
+        take log_col,
+    )
+
+    let mut panel_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut panel_kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr_kids))
+    list.push(mut panel_kids, ui_core.vnode.col([Gap(2.0)], take toggles))
+    list.push(mut panel_kids, h_divider())
+    list.push(mut panel_kids, take log_scroll)
+
+    let corner_op: ui_core.style.StyleOp = if st.squircle_cards { Squircle(14.0) } else { Radius(10.0) }
+    ui_core.vnode.col(
+        [
+            WGrow(1.0),
+            Pad(16.0),
+            Gap(10.0),
+            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x232336)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
+            corner_op,
+            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
+        ],
+        take panel_kids,
+    )
+}
+
+pub fn render_workbench(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    // --- 1. Top titlebar ---
+    let mut lights: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xF38BA8)))
+    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xF9E2AF)))
+    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xA6E3A1)))
+
+    let mut title_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut title_left, ui_core.vnode.row([Gap(7.0), AlignItems(AlignCenter)], take lights))
+    list.push(mut title_left, ui_core.vnode.text_v(string.from("Hirsel Studio"), [FontSize(14.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    list.push(mut title_left, badge(string.from("Vulkan 1.3 · FFI-3"), ui_core.geom.hex(0x89B4FA), ui_core.geom.hex(0x1E283B), fonts.mono))
+
+    let mut tab_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tab_kids, tab_pill(0u32, st.active_tab, string.from("Overview"), fonts))
+    list.push(mut tab_kids, tab_pill(1u32, st.active_tab, string.from("Scene Tree"), fonts))
+    list.push(mut tab_kids, tab_pill(2u32, st.active_tab, string.from("Pass Metrics"), fonts))
+    let tabs_box = ui_core.vnode.row(
+        [Gap(4.0), Pad(3.0), Radius(8.0), Bg(ui_core.geom.hex(0x11111B)), Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D))],
+        take tab_kids,
+    )
+
+    let mut run_label = string.from("Run Suite")
+    if st.runs_completed > 0u64 {
+        string.push(mut run_label, " (")
+        string.push_u64(mut run_label, st.runs_completed)
+        string.push(mut run_label, ")")
+    }
+    let run_btn = ui_core.vnode.button(
+        ui_core.vnode.key_str("run_suite"),
+        take run_label,
+        [PadXY(x: 14.0, y: 6.0), Radius(7.0), Bg(ui_core.geom.hex(0x89B4FA)), TextColor(ui_core.geom.hex(0x11111B)), FontSize(12.5), FontId(fonts.bold)],
+        [Bg(ui_core.geom.hex(0xB4BEFE))],
+        RunSuite,
+    )
+
+    let mut top_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut top_kids, ui_core.vnode.row([Gap(14.0), AlignItems(AlignCenter)], take title_left))
+    list.push(mut top_kids, take tabs_box)
+    list.push(mut top_kids, take run_btn)
+
+    let titlebar = ui_core.vnode.row(
+        [
+            H(48.0),
+            PadXY(x: 18.0, y: 8.0),
+            JustifyContent(JustifyBetween),
+            AlignItems(AlignCenter),
+            Bg(ui_core.geom.hex(0x181825)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
+        ],
+        take top_kids,
+    )
+
+    // --- 2. Left Sidebar ---
+    let search_input = ui_core.vnode.text_input(
+        ui_core.vnode.key_str("pkg_search"),
+        string.from(st.search_query),
+        string.from("Filter packages..."),
+        [
+            H(32.0),
+            PadXY(x: 10.0, y: 6.0),
+            Radius(7.0),
+            Bg(ui_core.geom.hex(0x11111B)),
+            InsetShadow(blur: 5.0, color: ui_core.geom.rgba_u8(0, 0, 0, 130)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x313244)),
+            FontSize(12.0),
+            FontId(fonts.mono),
+            TextColor(ui_core.geom.hex(0xCDD6F4)),
+        ],
+        [
+            Border(width: 1.5, color: ui_core.geom.hex(0x89B4FA)),
+        ],
+        Some(RunSuite),
+    )
+
+    let mut nav_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut nav_kids, take search_input)
+    list.push(mut nav_kids, ui_core.vnode.text_v(string.from("PACKAGES"), [PadXY(x: 8.0, y: 6.0), FontSize(10.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x6C7086))]))
+    list.push(mut nav_kids, nav_item(0u32, st.selected_pkg, string.from("ui_text"), string.from("5"), ui_core.geom.hex(0xA6E3A1), fonts))
+    list.push(mut nav_kids, nav_item(1u32, st.selected_pkg, string.from("ui_core"), string.from("8"), ui_core.geom.hex(0xA6E3A1), fonts))
+    list.push(mut nav_kids, nav_item(2u32, st.selected_pkg, string.from("ui_test"), string.from("4"), ui_core.geom.hex(0xA6E3A1), fonts))
+    list.push(mut nav_kids, nav_item(3u32, st.selected_pkg, string.from("ui_host_linux"), string.from("VK"), ui_core.geom.hex(0x89B4FA), fonts))
+    list.push(mut nav_kids, nav_item(4u32, st.selected_pkg, string.from("ui_host_darwin"), string.from("MTL"), ui_core.geom.hex(0xCBA6F7), fonts))
+    list.push(mut nav_kids, nav_item(5u32, st.selected_pkg, string.from("ui_host_fuchsia"), string.from("VK"), ui_core.geom.hex(0xFAB387), fonts))
+
+    // Memoized static render-tier info card (exercises MemoNode O(1) skip + DashedBorder SDF!).
+    let mut tier_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("RENDER TIER"), [FontSize(10.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x6C7086))]))
+    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("128 B uber-quad stream"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0xBAC2DE))]))
+    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("Simd[f32, 8] BoundsTree"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0xBAC2DE))]))
+    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("GPOS kern + GSUB liga"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0x89B4FA))]))
+    let tier_card: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.col(
+        [Pad(12.0), Gap(6.0), Radius(10.0), Bg(ui_core.geom.hex(0x1E1E2E)), DashedBorder(width: 1.25, dash: 6.0, gap: 4.0, color: ui_core.geom.hex(0x585B70))],
+        take tier_kids,
+    )
+    let memo_tier = ui_core.vnode.memo(ui_core.vnode.key_str("tier_memo"), 0xA1B2C3D4u64, take tier_card)
+
+    let mut side_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut side_kids, ui_core.vnode.col([Gap(3.0)], take nav_kids))
+    list.push(mut side_kids, take memo_tier)
+
+    let sidebar = ui_core.vnode.col(
+        [
+            W(228.0),
+            Pad(14.0),
+            JustifyContent(JustifyBetween),
+            Bg(ui_core.geom.hex(0x181825)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
+        ],
+        take side_kids,
+    )
+
+    // --- 3. Main Content Column ---
+    let mut kpi_row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kpi_row_kids, kpi_card(
+        string.from("TESTS PASSING"),
+        string.from("20 / 20"),
+        string.from("100% cached pass reuse (FFI-8)"),
+        ui_core.geom.hex(0xA6E3A1),
+        1.0f32,
+        st.squircle_cards,
+        fonts,
+    ))
+    list.push(mut kpi_row_kids, kpi_card(
+        string.from("FRAME PIPELINE"),
+        string.from("0.34 ms"),
+        string.from("Vulkan 1.3 · early-Z + inset SDF"),
+        ui_core.geom.hex(0x89B4FA),
+        0.78f32,
+        st.squircle_cards,
+        fonts,
+    ))
+    list.push(mut kpi_row_kids, kpi_card(
+        string.from("TEXT SHAPING"),
+        string.from("GPOS + GSUB"),
+        string.from("Profile workflow · fi/fl ligatures"),
+        ui_core.geom.hex(0xCBA6F7),
+        0.86f32,
+        st.squircle_cards,
+        fonts,
+    ))
+    let kpi_row = ui_core.vnode.row([Gap(16.0)], take kpi_row_kids)
+
+    let mut lower_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut lower_kids, build_code_panel(st, fonts))
+    list.push(mut lower_kids, build_pipeline_panel(st, fonts))
+    let lower_row = ui_core.vnode.row([HGrow(1.0), Gap(16.0)], take lower_kids)
+
+    let mut main_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut main_kids, take kpi_row)
+    list.push(mut main_kids, take lower_row)
+
+    let main_col = ui_core.vnode.col([WGrow(1.0), Pad(20.0), Gap(16.0)], take main_kids)
+
+    // --- 4. Body row ---
+    let mut body_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut body_kids, take sidebar)
+    list.push(mut body_kids, take main_col)
+    let body = ui_core.vnode.row([HGrow(1.0)], take body_kids)
+
+    // --- 5. Floating Overlay Status Toast (exercises vnode.overlay + AnchorBottomRight) ---
+    let mut toast_msg = string.from("Selected ")
+    string.push(mut toast_msg, pkg_name(st.selected_pkg))
+    if string.byte_len(st.search_query) > 0 {
+        string.push(mut toast_msg, " · query \"")
+        string.push(mut toast_msg, st.search_query)
+        string.push(mut toast_msg, "\"")
+    }
+    string.push(mut toast_msg, " · 20/20 cached · ")
+    if st.filter_mode == 0u32 { string.push(mut toast_msg, "All") }
+    else if st.filter_mode == 1u32 { string.push(mut toast_msg, "Passed") }
+    else { string.push(mut toast_msg, "Cached") }
+
+    let mut toast_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut toast_kids, dot(8.0, ui_core.geom.hex(0xA6E3A1)))
+    list.push(mut toast_kids, ui_core.vnode.text_v(take toast_msg, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    let toast_inner: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take toast_kids)
+
+    let toast_overlay = ui_core.vnode.overlay(
+        ui_core.vnode.key_str("status_toast"),
+        ui_core.vnode.OverlaySpec(
+            target_anchor: AnchorBottomRight,
+            self_anchor: AnchorBottomRight,
+            offset_x: -24.0f32,
+            offset_y: -20.0f32,
+            z_index: 10,
+            capture_pointer: false,
+        ),
+        [
+            PadXY(x: 14.0, y: 9.0),
+            Squircle(10.0),
+            Bg(ui_core.geom.hex(0x1E1E2E)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x45475A)),
+            Shadow(blur: 22.0, dy: 10.0, color: ui_core.geom.rgba_u8(0, 0, 0, 175)),
+        ],
+        take toast_inner,
+    )
+
+    let mut root_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut root_kids, take titlebar)
+    list.push(mut root_kids, take body)
+    list.push(mut root_kids, take toast_overlay)
+
+    let root_box = ui_core.vnode.col([W(1040.0), H(640.0), Bg(ui_core.geom.hex(0x11111B))], take root_kids)
+    ui_core.vnode.focusable(
+        ui_core.vnode.key_str("workbench_scope"),
+        0,
+        ui_core.keymap.context_id("Workbench"),
+        take root_box,
+    )
+}
+
+pub fn load_font_or_zero(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], fonts_root: Dir, path: String) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(fonts_root, mut raw, path) {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => 0u32,
+        },
+        Error(_) => 0u32,
+    }
+}
+
+pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
+    match msg {
+        SelectPackage(i) => { st.selected_pkg = i },
+        SelectTab(i) => { st.active_tab = i },
+        SelectFilter(i) => { st.filter_mode = i },
+        ToggleEarlyZ => { st.early_z = !st.early_z },
+        ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
+        ToggleMemo => { st.memo_enabled = !st.memo_enabled },
+        RunSuite => { st.runs_completed += 1u64 },
+    }
+}
+
+pub fn initial_state() -> WorkbenchState {
+    WorkbenchState(
+        selected_pkg: 0u32,
+        active_tab: 0u32,
+        filter_mode: 0u32,
+        early_z: true,
+        squircle_cards: true,
+        memo_enabled: true,
+        runs_completed: 0u64,
+        scroll_y: 0.0f32,
+        search_query: string.new(),
+    )
+}

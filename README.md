@@ -12,6 +12,7 @@ Cross-platform, custom-rendered UI framework written in Hirsel for Linux (Waylan
 - **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland / Flatland2 + `zx_port_wait` + off-by-one release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` (plus linear VMO `zx_cache_flush` fallback) + `zx_port_queue` on `thread: Any`.
 - **`examples/demo_linux`**: Native Linux desktop counter app demonstrating `View[AppMsg]`, `RenderRoot`, and `ui_host_linux`.
 - **`examples/demo_darwin`**: The same counter app on `ui_host_darwin` (AppKit window, Metal renderer) plus a text field and a layout that follows the window size, with text from the system `Arial.ttf` through a read-only `Dir` grant. Needs a Hirsel toolchain whose runtime runs `thread: Initial` calls on the main thread.
+- **`examples/workbench_darwin`**: The Hirsel Studio workbench on `ui_host_darwin`. It reuses the view in `examples/workbench/app.hirsel`; `examples/workbench/main.hirsel` is the Linux entry.
 
 ## Shaders and host protocol
 
@@ -42,4 +43,6 @@ Build and admit the macOS native host archives (needs the toolchain's Darwin for
 hirsel check ui_host_darwin
 hirsel build examples/demo_darwin -o target/demo_darwin
 ./target/demo_darwin
+hirsel build examples/workbench_darwin -o target/workbench_darwin
+./target/workbench_darwin
 ```

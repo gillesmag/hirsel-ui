@@ -1,0 +1,71 @@
+// Hirsel Studio on macOS: the shared workbench view (examples/workbench/app.hirsel) on
+// ui_host_darwin (AppKit + CADisplayLink + Metal), with system TrueType fonts.
+
+fn load_fonts(mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg], fonts_root: Dir) -> workbench.app.FontSet waits {
+    let reg = workbench.app.load_font_or_zero(mut rr, fonts_root, string.from("Arial.ttf"))
+    let bold = workbench.app.load_font_or_zero(mut rr, fonts_root, string.from("Arial Bold.ttf"))
+    let mono = workbench.app.load_font_or_zero(mut rr, fonts_root, string.from("Courier New.ttf"))
+    workbench.app.FontSet(regular: reg, bold: bold, mono: mono)
+}
+
+pub fn main(
+    win_cap: Foreign[ui_host_darwin.host.DarwinWin],
+    gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
+    fonts_root: Dir,
+) -> Result[(), ui_host_darwin.host.HostError] waits {
+    // No precompiled metallib is passed: the host compiles its embedded copy of shaders/uber.metal.
+    let no_metallib: Bytes = list.new()
+    let mut win = ui_host_darwin.host.open_window(
+        win_cap, gpu_cap, "Hirsel Studio", 1040u32, 640u32, no_metallib,
+    )?
+
+    let mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, ui_host_darwin.host.scale_factor(win))
+    // Ctrl+R runs the suite from anywhere in the Workbench focus scope.
+    ui_core.root.bind_key(mut rr, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, workbench.app.ACTION_RUN_SUITE)
+    let fonts = load_fonts(mut rr, fonts_root)
+    let mut st = workbench.app.initial_state()
+    ui_core.root.set_view(mut rr, workbench.app.render_workbench(st, fonts))
+    let bg = ui_core.geom.hex(0x11111B)
+    ui_host_darwin.host.present_root(mut win, mut rr, bg)?
+
+    while !ui_host_darwin.host.should_close(win) {
+        let redraw = ui_host_darwin.host.pump_into_root(mut win, mut rr, 16u32)
+        let sigs = ui_core.root.drain_signals(mut rr)
+        let mut changed = false
+        for take s in take sigs {
+            match take s {
+                SigAction(m) => { workbench.app.apply_msg(mut st, m); changed = true },
+                SigKeyAction(aid) => {
+                    if aid == workbench.app.ACTION_RUN_SUITE {
+                        st.runs_completed += 1u64
+                        changed = true
+                    }
+                },
+                SigTextChanged(key: _, value: take v) => {
+                    st.search_query = take v
+                    changed = true
+                },
+                _ => {},
+            }
+        }
+        if changed {
+            ui_core.root.set_view(mut rr, workbench.app.render_workbench(st, fonts))
+        }
+        if redraw || changed {
+            ui_host_darwin.host.present_root(mut win, mut rr, bg)?
+        }
+    }
+
+    ui_host_darwin.host.close_window(take win)
+    Ok(())
+}
+
+@test
+fn workbench_view_renders_headlessly() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = workbench.app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32)
+    ui_core.root.set_view(mut rr, workbench.app.render_workbench(workbench.app.initial_state(), fonts))
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 40u32)
+    Ok(())
+}

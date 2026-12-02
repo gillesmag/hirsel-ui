@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "hdarw_abi.h"
 
@@ -45,6 +46,7 @@ extern void objc_autoreleasePoolPop(void *pool);
 // FFI-3 system library list for aarch64-apple-darwin; anything else is refused at admission.
 extern id NSApp;
 extern const void *NSDefaultRunLoopMode;
+extern const void *NSRunLoopCommonModes;
 extern const void *NSWindowWillCloseNotification;
 extern const void *kCGColorSpaceSRGB;
 extern void *CGColorSpaceCreateWithName(const void *name);
@@ -97,6 +99,92 @@ typedef struct {
 static DarwinWinState *g_active_win = NULL;
 static Class g_view_cls = NULL;
 
+// ============================================================================
+// Event fiber
+// ============================================================================
+// AppKit handles a live resize, a window drag and menu tracking inside -[NSApp sendEvent:],
+// in a nested run loop that returns only when the mouse is released. No callback may enter
+// Hirsel (FFI-1), so a pump that called sendEvent on its own stack could not hand control
+// back to the app until then, and nothing would repaint during the resize.
+//
+// The pump therefore runs AppKit on a second stack of the same (initial) thread. While
+// sendEvent is inside such a nested loop, every display-link tick switches back to
+// hdarw_poll_events, which returns the pending events to Hirsel; the next poll switches
+// into the nested loop again where it left off.
+
+#define FIBER_STACK_BYTES (4u << 20)
+#define FIBER_FRAME_WORDS 22u // x19..x30, d8..d15, padded to 176 bytes
+
+static void *g_fiber_stack = NULL;
+static void *g_fiber_sp = NULL;
+static void *g_main_sp = NULL;
+static int g_on_fiber = 0;       // the fiber's stack is the running one
+static int g_dispatching = 0;    // depth of sendEvent calls in progress on the fiber
+static uint32_t g_poll_timeout_ms = 0;
+
+// Saves the callee-saved registers on the current stack, stores its sp in *save_sp, then
+// loads the registers saved at load_sp and returns on that stack.
+__attribute__((naked, noinline)) static void ctx_switch(void **save_sp, void *load_sp) {
+    __asm__(
+        "sub sp, sp, #176\n"
+        "stp x19, x20, [sp, #0]\n"
+        "stp x21, x22, [sp, #16]\n"
+        "stp x23, x24, [sp, #32]\n"
+        "stp x25, x26, [sp, #48]\n"
+        "stp x27, x28, [sp, #64]\n"
+        "stp x29, x30, [sp, #80]\n"
+        "stp d8, d9, [sp, #96]\n"
+        "stp d10, d11, [sp, #112]\n"
+        "stp d12, d13, [sp, #128]\n"
+        "stp d14, d15, [sp, #144]\n"
+        "mov x9, sp\n"
+        "str x9, [x0]\n"
+        "mov sp, x1\n"
+        "ldp x19, x20, [sp, #0]\n"
+        "ldp x21, x22, [sp, #16]\n"
+        "ldp x23, x24, [sp, #32]\n"
+        "ldp x25, x26, [sp, #48]\n"
+        "ldp x27, x28, [sp, #64]\n"
+        "ldp x29, x30, [sp, #80]\n"
+        "ldp d8, d9, [sp, #96]\n"
+        "ldp d10, d11, [sp, #112]\n"
+        "ldp d12, d13, [sp, #128]\n"
+        "ldp d14, d15, [sp, #144]\n"
+        "add sp, sp, #176\n"
+        "ret\n");
+}
+
+static void pump_once(void);
+
+// Fiber side: hand control back to hdarw_poll_events until the next poll.
+static void fiber_yield(void) {
+    g_on_fiber = 0;
+    ctx_switch(&g_fiber_sp, g_main_sp);
+}
+
+static void fiber_main(void) {
+    for (;;) {
+        pump_once();
+        fiber_yield();
+    }
+}
+
+// Main side: run the fiber until it yields. Returns 0 if there is no fiber to run.
+static int fiber_resume(void) {
+    if (!g_fiber_stack) {
+        void *stack = mmap(NULL, FIBER_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (stack == MAP_FAILED) return 0;
+        uint64_t *sp = (uint64_t *)((uintptr_t)stack + FIBER_STACK_BYTES) - FIBER_FRAME_WORDS;
+        memset(sp, 0, FIBER_FRAME_WORDS * sizeof(uint64_t));
+        sp[11] = (uint64_t)(uintptr_t)fiber_main; // the x30 slot: the first switch returns into it
+        g_fiber_stack = stack;
+        g_fiber_sp = sp;
+    }
+    g_on_fiber = 1;
+    ctx_switch(&g_main_sp, g_fiber_sp);
+    return 1;
+}
+
 static inline uint32_t f32_bits(float v) {
     uint32_t b = 0;
     memcpy(&b, &v, sizeof(b));
@@ -132,10 +220,35 @@ static BOOL view_is_flipped(id self, SEL _cmd) {
     return 1;
 }
 
+// Reports live resizes and display changes so layout, hit-testing and the drawable follow.
+static void note_geometry(DarwinWinState *st) {
+    if (!st->view || st->closed) return;
+    CGRect b = MSG0(CGRect, st->view, sel_registerName("bounds"));
+    uint32_t bw = b.size.width >= 1.0 ? (uint32_t)b.size.width : 1u;
+    uint32_t bh = b.size.height >= 1.0 ? (uint32_t)b.size.height : 1u;
+    CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
+    if (backing > 0.0 && (float)backing != st->scale) {
+        st->scale = (float)backing;
+        MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, backing);
+        push_event(st, EV_SCALE, (uint32_t)(st->scale * 120.0f), 0, 0, 0);
+    }
+    if (bw != st->width || bh != st->height) {
+        st->width = bw;
+        st->height = bh;
+        push_event(st, EV_RESIZE, bw, bh, 0, 0);
+    }
+}
+
 static void view_on_display_link(id self, SEL _cmd, id link) {
     (void)self; (void)_cmd; (void)link;
-    if (g_active_win) {
-        push_event(g_active_win, EV_FRAME_TICK, 0, 0, 0, 0);
+    DarwinWinState *st = g_active_win;
+    if (!st) return;
+    push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
+    // A tick inside sendEvent means AppKit is in a nested tracking loop (live resize, drag,
+    // menu): let the app lay out and draw this frame, then come back here.
+    if (g_on_fiber && g_dispatching > 0) {
+        note_geometry(st);
+        fiber_yield();
     }
 }
 
@@ -262,8 +375,9 @@ void *hdarw_open(
     if (st->display_link) {
         Class rl_cls = objc_getClass("NSRunLoop");
         id main_rl = MSG0(id, rl_cls, sel_registerName("mainRunLoop"));
+        // Common modes include the event-tracking mode, so ticks keep coming during a live resize.
         MSG2(void, st->display_link, sel_registerName("addToRunLoop:forMode:"),
-             id, main_rl, id, (id)NSDefaultRunLoopMode);
+             id, main_rl, id, (id)NSRunLoopCommonModes);
     }
 
     hdarw_set_title(st, title_ptr, title_len);
@@ -304,18 +418,19 @@ void hdarw_close(void *win) {
         }
         if (st->view) MSG0(void, st->view, sel_registerName("release"));
         if (g_active_win == st) g_active_win = NULL;
-        free(st);
+        // A fiber suspended inside a tracking loop still has frames that point at `st`.
+        if (g_dispatching == 0) free(st);
     }
     objc_autoreleasePoolPop(pool);
 }
 
-uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_ptr, uint64_t ring_out_len) {
+// One pass of the AppKit event pump for the active window. Runs on the fiber, so it may be
+// suspended inside sendEvent and resumed by a later poll.
+static void pump_once(void) {
+    DarwinWinState *st = g_active_win;
+    if (!st) return;
+    uint32_t timeout_ms = g_poll_timeout_ms;
     void *pool = objc_autoreleasePoolPush();
-    DarwinWinState *st = (DarwinWinState *)win;
-    if (!st) {
-        objc_autoreleasePoolPop(pool);
-        return 0u;
-    }
 
     Class ns_date = objc_getClass("NSDate");
     double secs = (double)timeout_ms / 1000.0;
@@ -344,7 +459,14 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         } else if (etype == 22u) { // ScrollWheel
             CGFloat dx = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaX"));
             CGFloat dy = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaY"));
-            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)-dy));
+            // scrollingDelta already follows the system's scroll direction setting, and ui_core
+            // moves content by the delta, so it passes through as it is. A wheel that
+            // reports lines instead of points is scaled to a comparable step.
+            if (!MSG0(BOOL, ev, sel_registerName("hasPreciseScrollingDeltas"))) {
+                dx *= 10.0;
+                dy *= 10.0;
+            }
+            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)dy));
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
             uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
@@ -362,27 +484,24 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         // Key events stay out of the responder chain: the view implements no keyDown:, so
         // AppKit would beep on every key.
         if (etype != 10u && etype != 11u) {
+            g_dispatching += 1;
             MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
+            g_dispatching -= 1;
+            // The window may have been closed and its state freed while this was suspended.
+            if (g_active_win != st) break;
         }
     }
 
-    // Report live resizes and display changes so layout, hit-testing and the drawable follow.
-    if (st->view && !st->closed) {
-        CGRect b = MSG0(CGRect, st->view, sel_registerName("bounds"));
-        uint32_t bw = b.size.width >= 1.0 ? (uint32_t)b.size.width : 1u;
-        uint32_t bh = b.size.height >= 1.0 ? (uint32_t)b.size.height : 1u;
-        CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
-        if (backing > 0.0 && (float)backing != st->scale) {
-            st->scale = (float)backing;
-            MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, backing);
-            push_event(st, EV_SCALE, (uint32_t)(st->scale * 120.0f), 0, 0, 0);
-        }
-        if (bw != st->width || bh != st->height) {
-            st->width = bw;
-            st->height = bh;
-            push_event(st, EV_RESIZE, bw, bh, 0, 0);
-        }
-    }
+    if (g_active_win == st) note_geometry(st);
+    objc_autoreleasePoolPop(pool);
+}
+
+uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_ptr, uint64_t ring_out_len) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st) return 0u;
+    g_poll_timeout_ms = timeout_ms;
+    // No pool is held on this stack across the switch: the fiber's pools must nest on their own.
+    if (!fiber_resume()) pump_once();
 
     uint64_t max_ev = ring_out_len / EV_WORDS;
     uint32_t emitted = 0u;
@@ -394,7 +513,6 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         emitted += 1u;
     }
 
-    objc_autoreleasePoolPop(pool);
     return emitted;
 }
 
