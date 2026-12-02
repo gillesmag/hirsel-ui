@@ -69,6 +69,8 @@ pub type RenderRoot[Msg] {
     mouse_inside: bool,
     last_input_was_keyboard: bool,
     hovered_node: u32,
+    // Nearest ancestor of `hovered_node` (inclusive) that declares hover visuals; it carries `flags.hovered`.
+    hover_styled_node: u32,
     captured_node: u32,
     focused_node: u32,
     hitboxes: List[Hitbox],
@@ -95,6 +97,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         mouse_inside: false,
         last_input_was_keyboard: false,
         hovered_node: arena.NONE_NODE,
+        hover_styled_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
         focused_node: arena.NONE_NODE,
         hitboxes: take hitboxes,
@@ -301,23 +304,36 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     }
 
     rr.hover_hitbox_count = hover_count
-    if new_hover != rr.hovered_node {
-        if rr.hovered_node != arena.NONE_NODE {
-            let old_idx: u64 = int.widen(rr.hovered_node)
-            if old_idx < list.len(rr.tree.flags) {
-                rr.tree.flags[old_idx].hovered = false
-                if let Some(_) = rr.tree.hover_visuals[old_idx] {
-                    arena.mark_dirty_paint_only(mut rr.tree, rr.hovered_node)
-                }
+    rr.hovered_node = new_hover
+
+    // The topmost hit node is often a label inside a button, so the hover visuals shown are those
+    // of the nearest ancestor that declares any, the way a click walks up to the nearest handler.
+    let mut styled = new_hover
+    let mut searching = true
+    while searching && styled != arena.NONE_NODE {
+        let idx: u64 = int.widen(styled)
+        if idx >= list.len(rr.tree.links) {
+            styled = arena.NONE_NODE
+        } else {
+            match rr.tree.hover_visuals[idx] {
+                Some(_) => { searching = false },
+                None => { styled = rr.tree.links[idx].parent },
             }
         }
-        rr.hovered_node = new_hover
-        if new_hover != arena.NONE_NODE {
-            let new_idx: u64 = int.widen(new_hover)
-            rr.tree.flags[new_idx].hovered = true
-            if let Some(_) = rr.tree.hover_visuals[new_idx] {
-                arena.mark_dirty_paint_only(mut rr.tree, new_hover)
+    }
+    if styled != rr.hover_styled_node {
+        if rr.hover_styled_node != arena.NONE_NODE {
+            let old_idx: u64 = int.widen(rr.hover_styled_node)
+            if old_idx < list.len(rr.tree.flags) {
+                rr.tree.flags[old_idx].hovered = false
+                arena.mark_dirty_paint_only(mut rr.tree, rr.hover_styled_node)
             }
+        }
+        rr.hover_styled_node = styled
+        if styled != arena.NONE_NODE {
+            let new_idx: u64 = int.widen(styled)
+            rr.tree.flags[new_idx].hovered = true
+            arena.mark_dirty_paint_only(mut rr.tree, styled)
         }
     }
 }

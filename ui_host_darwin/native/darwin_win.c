@@ -168,6 +168,39 @@ static id make_nsstring(const uint8_t *ptr, uint64_t len) {
                 const void *, ptr, size_t, (size_t)len, uint64_t, 4ull /* NSUTF8StringEncoding */);
 }
 
+// First Unicode scalar of an NSString, or 0.
+static uint32_t first_scalar(id str) {
+    if (!str) return 0u;
+    uint64_t len = MSG0(uint64_t, str, sel_registerName("length"));
+    if (len == 0u) return 0u;
+    uint32_t hi = MSG1(uint16_t, str, sel_registerName("characterAtIndex:"), uint64_t, 0ull);
+    if (hi >= 0xd800u && hi <= 0xdbffu && len > 1u) {
+        uint32_t lo = MSG1(uint16_t, str, sel_registerName("characterAtIndex:"), uint64_t, 1ull);
+        if (lo >= 0xdc00u && lo <= 0xdfffu) return 0x10000u + ((hi - 0xd800u) << 10) + (lo - 0xdc00u);
+    }
+    return hi;
+}
+
+// ui_core.root key codes (KEY_TAB = 9, KEY_ENTER = 13, KEY_A = 65, ...) from a macOS virtual
+// key code and the key's unmodified character. Unmapped keys land above the ASCII range.
+static uint32_t virtual_key(uint16_t kc, uint32_t base) {
+    switch (kc) {
+        case 51: return 8u;   // Delete (backspace)
+        case 48: return 9u;   // Tab
+        case 36: case 76: return 13u; // Return, keypad Enter
+        case 53: return 27u;  // Escape
+        case 123: return 37u; // Left
+        case 126: return 38u; // Up
+        case 124: return 39u; // Right
+        case 125: return 40u; // Down
+        case 117: return 46u; // Forward delete
+        default: break;
+    }
+    if (base >= 'a' && base <= 'z') return base - 'a' + 'A';
+    if (base >= 0x20u && base < 0x7fu) return base;
+    return 0x100u + (uint32_t)kc;
+}
+
 void *hdarw_open(
     const uint8_t *title_ptr, uint64_t title_len,
     uint32_t width, uint32_t height,
@@ -314,13 +347,17 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)-dy));
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
+            uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
+            uint32_t base = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
             uint64_t flags = MSG0(uint64_t, ev, sel_registerName("modifierFlags"));
             uint32_t mods = 0u;
             if (flags & (1ull << 17)) mods |= 1u;
             if (flags & (1ull << 18)) mods |= 2u;
             if (flags & (1ull << 19)) mods |= 4u;
             if (flags & (1ull << 20)) mods |= 8u;
-            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, 0u, (uint32_t)kc, mods, 0);
+            // Text comes from printable characters typed without Control or Command.
+            if (cp < 0x20u || cp == 0x7fu || (cp >= 0xf700u && cp <= 0xf8ffu) || (mods & (2u | 8u))) cp = 0u;
+            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, virtual_key(kc, base), mods, 0);
         }
         // Key events stay out of the responder chain: the view implements no keyDown:, so
         // AppKit would beep on every key.
