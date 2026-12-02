@@ -1,10 +1,35 @@
 # hirsel-ui
 
-Cross-platform, custom-rendered UI framework written in Hirsel.
+Cross-platform, custom-rendered UI framework written in Hirsel for Linux (Wayland + Vulkan 1.3), macOS (AppKit + Metal), and Fuchsia (Flatland + Vulkan/Sysmem2).
 
-## Architecture
+## Packages
 
-- **`ui_text`** (pure Hirsel): TrueType/OpenType parser, Windfoil xy-monotone quadratic Bezier band encoder (`Rgba32Uint` outline store), shaper, line breaker with `BrushIndex` runs, `TextEdit` buffer, and IME composition state machine.
-- **`ui_core`** (pure Hirsel): Xilem-style pure `View[Msg]` value trees diffing into a retained SoA `RenderRoot` arena, 2-phase Flexbox layout with debug `MeasurementCache` verification, between-prepaint-and-paint two-tier `Hitbox` hit-testing, `DispatchTree` keymaps, retained `MotionScene`, 128-byte scalar `Instance` uber-quad stream, `Simd[f32, 8]` `BoundsTree` batching, and `VisualLayerPlan` for native compositor layers (`CALayer`, `wl_subsurface`, Fuchsia Flatland).
-- **`ui_test`** (pure Hirsel): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` `List[u32]` buffers, per-pixel provenance, pure-Hirsel PNG encoder, virtual-clock `TestHarness`, pass `Recorder`, and `motion_gate`.
-- **`ui_host_{linux,darwin,fuchsia}`** (thin native `FFI-5`/`FFI-7` archives, Phase 3+): `Initial`-thread window/input pump paired with an `Any`-thread direct Metal or Vulkan 1.3 renderer and non-blocking `wake_pump`.
+- **`ui_text`** (pure Hirsel, `authority: []`): SFNT/TrueType parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound, `kern` format 0), Windfoil xy-monotone quadratic Bezier band encoder (`Rgba32Uint` outline store), shaper, word wrapper with `BrushIndex` runs, `TextEdit` buffer, and IME composition state machine.
+- **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `View[Msg]` value trees (including `MemoNode` O(1) subtree skip) diffing into a retained SoA `RenderRoot` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative Flexbox layout with 4-slot `MeasureCache`, between-prepaint-and-paint two-tier `Hitbox` hit-testing, contextual focus-path `Keymap`, sub-stepped analytic `SpringState`, 128-byte scalar `Instance` uber-quad stream (`32 x u32`), 8-lane `Simd[f32, 8]` `BoundsTree` batching, CPU opaque interior/edge splitting, 3-fragment paint caching, and `VisualLayerPlan` for native compositor sublayers.
+- **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` `List[u32]` buffers, per-pixel `owners` provenance, pure-Hirsel RGBA8 PNG encoder (`std.flate` + `std.crc32`), `TestHarness`, and `motion_gate` snap detector.
+- **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`) + XKB + `eventfd` pump on `thread: Initial`, paired with Vulkan 1.3 + `eventfd` `wake_pump` on `thread: Any`.
+- **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink` via `[NSView displayLinkWithTarget:selector:]`, `CALayer` sublayers, `NSAccessibilityPostNotification`) on `thread: Initial`, paired with Metal + `CFRunLoopWakeUp` on `thread: Any`.
+- **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland / Flatland2 + `zx_port_wait` + off-by-one release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` (plus linear VMO `zx_cache_flush` fallback) + `zx_port_queue` on `thread: Any`.
+- **`examples/demo_linux`**: Native Linux desktop counter app demonstrating `View[AppMsg]`, `RenderRoot`, and `ui_host_linux`.
+
+## Shaders and host protocol
+
+- `shaders/uber.metal`: Metal early-Z opaque pre-pass + alpha pass + Windfoil band evaluator.
+- `shaders/uber.vert`, `shaders/uber.frag`: Vulkan 1.3 GLSL 450 shaders shared by Linux and Fuchsia.
+- `hosts/PROTOCOL.md`: Two-module `Initial`/`Any` `FFI-7` split and 8-word scalar event ring specification.
+
+## Commands
+
+Run all pure-Hirsel tests (100% deterministic, cached pass reuse):
+
+```bash
+hirsel test --workspace .
+```
+
+Build and admit the Linux native host archives and link the desktop demo:
+
+```bash
+./ui_host_linux/native/build.sh
+hirsel check ui_host_linux
+hirsel build examples/demo_linux
+```

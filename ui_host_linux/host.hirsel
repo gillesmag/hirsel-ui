@@ -1,0 +1,288 @@
+// Safe Hirsel wrapper for Linux (Wayland + XKB + Vulkan 1.3).
+// Decodes the 8-word scalar event ring (hosts/PROTOCOL.md) directly into ui_core.root events
+// and submits ui_core.scene.Scene + ui_text.outline.OutlineStore zero-copy via FFI-5 loans.
+
+pub opaque type LinuxWin {}
+pub opaque type LinuxWinHandle {}
+pub opaque type LinuxGpu {}
+pub opaque type LinuxGpuHandle {}
+
+// Event kind tags matching hosts/PROTOCOL.md
+pub const EV_NONE: u32 = 0u32
+pub const EV_POINTER_MOVE: u32 = 1u32
+pub const EV_POINTER_DOWN: u32 = 2u32
+pub const EV_POINTER_UP: u32 = 3u32
+pub const EV_POINTER_WHEEL: u32 = 4u32
+pub const EV_POINTER_LEAVE: u32 = 5u32
+pub const EV_KEY_DOWN: u32 = 6u32
+pub const EV_KEY_UP: u32 = 7u32
+pub const EV_RESIZE: u32 = 8u32
+pub const EV_SCALE: u32 = 9u32
+pub const EV_FRAME_TICK: u32 = 10u32
+pub const EV_CLOSE_REQ: u32 = 11u32
+pub const EV_FOCUS: u32 = 12u32
+
+pub const EVENT_WORDS: u64 = 8u64
+pub const RING_CAP_EVENTS: u64 = 128u64
+
+pub type HostError =
+    WindowOpenFailed
+    | GpuInitFailed
+    | FrameSubmitFailed(i32)
+
+pub opaque resource type LinuxWindow {
+    win_cap: Foreign[LinuxWin],
+    gpu_cap: Foreign[LinuxGpu],
+    win: foreign.Ptr[LinuxWinHandle],
+    gpu: foreign.Ptr[LinuxGpuHandle],
+    wl_display_ptr: u64,
+    wl_surface_ptr: u64,
+    wake_fd: u64,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    ring_buf: List[u32],
+    sublayer_buf: List[u32],
+    uploaded_outline_gen: u64,
+    should_close: bool,
+}
+    drop(w) {
+        gpu_native.destroy(w.gpu_cap, take w.gpu)
+        win_native.close(w.win_cap, take w.win)
+    }
+
+pub fn should_close(w: LinuxWindow) -> bool noalloc {
+    w.should_close
+}
+
+pub fn scale_factor(w: LinuxWindow) -> f32 noalloc {
+    w.scale_factor
+}
+
+pub fn wake_fd(w: LinuxWindow) -> u64 noalloc {
+    w.wake_fd
+}
+
+pub fn open_window(
+    win_cap: Foreign[LinuxWin],
+    gpu_cap: Foreign[LinuxGpu],
+    title: String,
+    width: u32,
+    height: u32,
+    vert_spv: Bytes,
+    frag_spv: Bytes,
+) -> Result[LinuxWindow, HostError] waits {
+    // out_meta receives [wl_display_ptr, wl_surface_ptr, wake_fd, initial_scale_x120].
+    let mut meta: List[u64] = list.with_capacity(4)
+    list.fill(mut meta, 4, 0u64)
+    let win_opt = win_native.open(win_cap, string.as_bytes(title), width, height, mut meta)
+    let win = match win_opt {
+        Some(w) => w,
+        None => return Error(WindowOpenFailed),
+    }
+
+    let wl_display = meta[0]
+    let wl_surface = meta[1]
+    let wfd = meta[2]
+    let scale120: f32 = float.from_int(if meta[3] == 0u64 { 120u64 } else { meta[3] })
+    let scale = scale120 / 120.0f32
+
+    let gpu_opt = gpu_native.create(gpu_cap, wl_display, wl_surface, width, height, vert_spv, frag_spv)
+    let gpu = match gpu_opt {
+        Some(g) => g,
+        None => {
+            win_native.close(win_cap, take win)
+            return Error(GpuInitFailed)
+        },
+    }
+
+    let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
+    list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
+    let sublayer_buf: List[u32] = list.new()
+
+    match LinuxWindow(
+        win_cap: win_cap,
+        gpu_cap: gpu_cap,
+        win: take win,
+        gpu: take gpu,
+        wl_display_ptr: wl_display,
+        wl_surface_ptr: wl_surface,
+        wake_fd: wfd,
+        width: width,
+        height: height,
+        scale_factor: scale,
+        ring_buf: take ring_buf,
+        sublayer_buf: take sublayer_buf,
+        uploaded_outline_gen: 0,
+        should_close: false,
+    ) {
+        Ok(take w) => Ok(take w),
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _))) => {
+            gpu_native.destroy(gc, take gh)
+            win_native.close(wc, take wh)
+            Error(WindowOpenFailed)
+        },
+    }
+}
+
+pub fn close_window(take w: LinuxWindow) {
+    let _ = take w
+}
+
+// Safe to call from any Hirsel task/lane because gpu_native has `thread: Any`.
+pub fn wake(gpu_cap: Foreign[LinuxGpu], fd: u64) {
+    let _ = gpu_native.wake_pump(gpu_cap, fd)
+}
+
+pub fn set_title(w: LinuxWindow, title: String) waits {
+    win_native.set_title(w.win_cap, w.win, string.as_bytes(title))
+}
+
+pub fn set_ime_rect(w: LinuxWindow, r: ui_core.geom.Rect) waits {
+    let x_res: Result[i32, FloatError] = float.to_int(float.round(r.x))
+    let y_res: Result[i32, FloatError] = float.to_int(float.round(r.y))
+    let w_res: Result[i32, FloatError] = float.to_int(float.round(r.w))
+    let h_res: Result[i32, FloatError] = float.to_int(float.round(r.h))
+    let ix = match x_res { Ok(v) => v, Error(_) => 0i32 }
+    let iy = match y_res { Ok(v) => v, Error(_) => 0i32 }
+    let iw = match w_res { Ok(v) => v, Error(_) => 0i32 }
+    let ih = match h_res { Ok(v) => v, Error(_) => 0i32 }
+    win_native.set_ime_rect(w.win_cap, w.win, ix, iy, iw, ih)
+}
+
+// Polls Wayland + eventfd, decodes events into `rr`, and returns true if a frame tick or
+// UI invalidation requests a redraw.
+pub fn pump_into_root[Msg: plain](
+    mut w: LinuxWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    timeout_ms: u32,
+) -> bool waits {
+    let count = win_native.poll_events(w.win_cap, w.win, timeout_ms, mut w.ring_buf)
+    let n: u64 = int.widen(count)
+    let mut needs_redraw = false
+
+    for i in 0u64 .. n {
+        let base = i * EVENT_WORDS
+        let kind = w.ring_buf[base]
+        let a0 = w.ring_buf[base + 1]
+        let a1 = w.ring_buf[base + 2]
+        let a2 = w.ring_buf[base + 3]
+        let a3 = w.ring_buf[base + 4]
+
+        if kind == EV_POINTER_MOVE {
+            let x = float.from_bits32(a0)
+            let y = float.from_bits32(a1)
+            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+            needs_redraw = true
+        } else if kind == EV_POINTER_DOWN {
+            let x = float.from_bits32(a0)
+            let y = float.from_bits32(a1)
+            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: a2))
+            needs_redraw = true
+        } else if kind == EV_POINTER_UP {
+            let x = float.from_bits32(a0)
+            let y = float.from_bits32(a1)
+            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: a2))
+            needs_redraw = true
+        } else if kind == EV_POINTER_WHEEL {
+            let x = float.from_bits32(a0)
+            let y = float.from_bits32(a1)
+            let dx = float.from_bits32(a2)
+            let dy = float.from_bits32(a3)
+            ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+            needs_redraw = true
+        } else if kind == EV_POINTER_LEAVE {
+            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+            needs_redraw = true
+        } else if kind == EV_KEY_DOWN {
+            ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
+            needs_redraw = true
+        } else if kind == EV_KEY_UP {
+            ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
+            needs_redraw = true
+        } else if kind == EV_RESIZE {
+            if a0 > 0u32 && a1 > 0u32 {
+                w.width = a0
+                w.height = a1
+                let wf: f32 = float.from_int(a0)
+                let hf: f32 = float.from_int(a1)
+                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+                let _ = gpu_native.resize(w.gpu_cap, w.gpu, a0, a1)
+                needs_redraw = true
+            }
+        } else if kind == EV_SCALE {
+            if a0 > 0u32 {
+                let s120: f32 = float.from_int(a0)
+                w.scale_factor = s120 / 120.0f32
+                let wf: f32 = float.from_int(w.width)
+                let hf: f32 = float.from_int(w.height)
+                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+                needs_redraw = true
+            }
+        } else if kind == EV_FRAME_TICK {
+            needs_redraw = true
+        } else if kind == EV_CLOSE_REQ {
+            w.should_close = true
+        }
+    }
+    needs_redraw
+}
+
+// Uploads changed Windfoil outlines, syncs wl_subsurface layers from VisualLayerPlan,
+// and submits the 128-byte uber-quad Instance stream to Vulkan 1.3.
+pub fn present_root[Msg](
+    mut w: LinuxWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+) -> Result[(), HostError] waits {
+    ui_core.root.redraw(mut rr)
+
+    let gen = rr.fonts.outlines.generation
+    if gen != w.uploaded_outline_gen {
+        let rc = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels, gen)
+        if rc != 0i32 {
+            return Error(FrameSubmitFailed(rc))
+        }
+        w.uploaded_outline_gen = gen
+    }
+
+    // Pack VisualLayerPlan into scalar u32 words (8 words per layer) for wl_subsurface sync.
+    list.clear(mut w.sublayer_buf)
+    let mut layer_idx: u32 = 0
+    for lyr in rr.scene.layers {
+        list.push(mut w.sublayer_buf, layer_idx)
+        list.push(mut w.sublayer_buf, float.to_bits32(lyr.bounds.x))
+        list.push(mut w.sublayer_buf, float.to_bits32(lyr.bounds.y))
+        list.push(mut w.sublayer_buf, float.to_bits32(lyr.bounds.w))
+        list.push(mut w.sublayer_buf, float.to_bits32(lyr.bounds.h))
+        list.push(mut w.sublayer_buf, float.to_bits32(lyr.opacity))
+        list.push(mut w.sublayer_buf, lyr.instance_start)
+        list.push(mut w.sublayer_buf, lyr.instance_count)
+        layer_idx += 1
+    }
+    let _ = win_native.sync_sublayers(w.win_cap, w.win, w.sublayer_buf)
+
+    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.r, 0.0f32, 1.0f32) * 255.0f32))
+    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.g, 0.0f32, 1.0f32) * 255.0f32))
+    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.b, 0.0f32, 1.0f32) * 255.0f32))
+    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.a, 0.0f32, 1.0f32) * 255.0f32))
+    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
+    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
+    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
+    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
+    let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
+
+    let rc = gpu_native.submit_frame(
+        w.gpu_cap,
+        w.gpu,
+        rr.scene.words,
+        rr.viewport.w,
+        rr.viewport.h,
+        rr.scale_factor,
+        bg_rgba,
+    )
+    if rc != 0i32 {
+        return Error(FrameSubmitFailed(rc))
+    }
+    Ok(())
+}

@@ -1,0 +1,391 @@
+// Single-TU macOS AppKit + CADisplayLink + CALayer sublayers window pump (`thread: Initial`).
+// Strictly FFI-3 compliant for aarch64-apple-darwin:
+// - Pure C + objc_msgSend + objc_allocateClassPair under `hdarw_` prefix (zero __objc_classlist!).
+// - Compiled with `-fno-objc-msgsend-selector-stubs -fno-autolink` (no selector stubs, no LC_LINKER_OPTION).
+// - Explicit objc_autoreleasePoolPush / objc_autoreleasePoolPop on every entry.
+// - Uses [NSView displayLinkWithTarget:selector:] (macOS 14+ CADisplayLink) instead of CVDisplayLink.
+// - Imports directly from AppKit, CoreFoundation, CoreGraphics, Foundation, QuartzCore, objc.
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hdarw_abi.h"
+
+HIRSEL_ABI_TEXT
+
+// ============================================================================
+// Frozen Apple Objective-C / CoreFoundation / CoreGraphics C ABI declarations
+// ============================================================================
+
+typedef void *id;
+typedef void *Class;
+typedef void *SEL;
+typedef void (*IMP)(void);
+typedef signed char BOOL;
+typedef double CGFloat;
+
+typedef struct { CGFloat x; CGFloat y; } CGPoint;
+typedef struct { CGFloat width; CGFloat height; } CGSize;
+typedef struct { CGPoint origin; CGSize size; } CGRect;
+
+// objc
+extern Class objc_getClass(const char *name);
+extern SEL sel_registerName(const char *name);
+extern Class objc_allocateClassPair(Class superclass, const char *name, size_t extraBytes);
+extern void objc_registerClassPair(Class cls);
+extern BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types);
+extern id objc_msgSend(id self, SEL op, ...);
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+
+// AppKit / Foundation / QuartzCore direct symbol refs (guarantees every declared system library is imported)
+extern id NSApp;
+extern void NSAccessibilityPostNotification(id element, id notification);
+extern const void *NSDefaultRunLoopMode;
+extern const void *NSWindowWillCloseNotification;
+extern void *CFRunLoopGetMain(void);
+extern void CFRunLoopWakeUp(void *rl);
+extern void *CGColorSpaceCreateDeviceRGB(void);
+extern void CGColorSpaceRelease(void *cs);
+
+// Helper typed msgSend casts (arm64 ABI requires exact signature casts for objc_msgSend!)
+#define MSG0(ret, obj, sel) ((ret (*)(id, SEL))(void *)objc_msgSend)((obj), (sel))
+#define MSG1(ret, obj, sel, t1, a1) ((ret (*)(id, SEL, t1))(void *)objc_msgSend)((obj), (sel), (a1))
+#define MSG2(ret, obj, sel, t1, a1, t2, a2) ((ret (*)(id, SEL, t1, t2))(void *)objc_msgSend)((obj), (sel), (a1), (a2))
+#define MSG3(ret, obj, sel, t1, a1, t2, a2, t3, a3) ((ret (*)(id, SEL, t1, t2, t3))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3))
+#define MSG4(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4) ((ret (*)(id, SEL, t1, t2, t3, t4))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4))
+
+enum {
+    EV_POINTER_MOVE  = 1,
+    EV_POINTER_DOWN  = 2,
+    EV_POINTER_UP    = 3,
+    EV_POINTER_WHEEL = 4,
+    EV_POINTER_LEAVE = 5,
+    EV_KEY_DOWN      = 6,
+    EV_KEY_UP        = 7,
+    EV_RESIZE        = 8,
+    EV_SCALE         = 9,
+    EV_FRAME_TICK    = 10,
+    EV_CLOSE_REQ     = 11,
+};
+
+#define RING_CAP 256u
+#define EV_WORDS 8u
+#define MAX_SUBLAYERS 32u
+
+typedef struct {
+    id window;
+    id view;
+    id metal_layer;
+    id display_link;
+    id sublayers[MAX_SUBLAYERS];
+    uint32_t sublayer_count;
+
+    uint32_t width;
+    uint32_t height;
+    float scale;
+    CGRect ime_rect;
+
+    uint32_t ring[RING_CAP * EV_WORDS];
+    uint32_t ring_head;
+    uint32_t ring_count;
+} DarwinWinState;
+
+static DarwinWinState *g_active_win = NULL;
+static Class g_view_cls = NULL;
+
+static inline uint32_t f32_bits(float v) {
+    uint32_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    if (!st) return;
+    if (st->ring_count >= RING_CAP) {
+        st->ring_head = (st->ring_head + 1u) % RING_CAP;
+        st->ring_count -= 1u;
+    }
+    uint32_t slot = (st->ring_head + st->ring_count) % RING_CAP;
+    uint32_t *dst = &st->ring[slot * EV_WORDS];
+    dst[0] = kind;
+    dst[1] = a0;
+    dst[2] = a1;
+    dst[3] = a2;
+    dst[4] = a3;
+    dst[5] = 0;
+    dst[6] = 0;
+    dst[7] = 0;
+    st->ring_count += 1u;
+}
+
+static BOOL view_accepts_first_responder(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 1;
+}
+
+static BOOL view_is_flipped(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 1;
+}
+
+static void view_on_display_link(id self, SEL _cmd, id link) {
+    (void)self; (void)_cmd; (void)link;
+    if (g_active_win) {
+        push_event(g_active_win, EV_FRAME_TICK, 0, 0, 0, 0);
+    }
+}
+
+static void view_on_window_close(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    if (g_active_win) {
+        push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
+    }
+}
+
+static void ensure_view_class(void) {
+    if (g_view_cls) return;
+    Class ns_view = objc_getClass("NSView");
+    // Prefix matches module symbol prefix `hdarw_` (FFI-3 Objective-C naming rule).
+    Class cls = objc_allocateClassPair(ns_view, "hdarw_HirselView", 0);
+    if (!cls) return;
+    class_addMethod(cls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first_responder, "B@:");
+    class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
+    class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
+    objc_registerClassPair(cls);
+    g_view_cls = cls;
+}
+
+static id make_nsstring(const uint8_t *ptr, uint64_t len) {
+    Class ns_str = objc_getClass("NSString");
+    id alloc = MSG0(id, ns_str, sel_registerName("alloc"));
+    return MSG3(id, alloc, sel_registerName("initWithBytes:length:encoding:"),
+                const void *, ptr, size_t, (size_t)len, uint64_t, 4ull /* NSUTF8StringEncoding */);
+}
+
+void *hdarw_open(
+    const uint8_t *title_ptr, uint64_t title_len,
+    uint32_t width, uint32_t height,
+    uint64_t *out_meta_ptr, uint64_t out_meta_len)
+{
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)calloc(1, sizeof(DarwinWinState));
+    if (!st) {
+        objc_autoreleasePoolPop(pool);
+        return NULL;
+    }
+    st->width = width ? width : 800u;
+    st->height = height ? height : 600u;
+    st->scale = 2.0f;
+
+    Class ns_app_cls = objc_getClass("NSApplication");
+    id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
+    if (!app) app = NSApp;
+    MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 0);
+
+    ensure_view_class();
+    CGRect frame = { { 120.0, 120.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
+    uint64_t style_mask = 1u | 2u | 4u | 8u; // titled | closable | miniaturizable | resizable
+
+    Class ns_win_cls = objc_getClass("NSWindow");
+    id win_alloc = MSG0(id, ns_win_cls, sel_registerName("alloc"));
+    st->window = MSG4(id, win_alloc, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+                      CGRect, frame, uint64_t, style_mask, uint64_t, 2ull /* NSBackingStoreBuffered */, BOOL, 0);
+
+    CGRect bounds = { { 0.0, 0.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
+    id view_alloc = MSG0(id, g_view_cls ? g_view_cls : objc_getClass("NSView"), sel_registerName("alloc"));
+    st->view = MSG1(id, view_alloc, sel_registerName("initWithFrame:"), CGRect, bounds);
+    MSG1(void, st->view, sel_registerName("setWantsLayer:"), BOOL, 1);
+
+    Class metal_layer_cls = objc_getClass("CAMetalLayer");
+    st->metal_layer = MSG0(id, metal_layer_cls, sel_registerName("layer"));
+    void *cs = CGColorSpaceCreateDeviceRGB();
+    if (cs) {
+        MSG1(void, st->metal_layer, sel_registerName("setColorspace:"), void *, cs);
+        CGColorSpaceRelease(cs);
+    }
+    MSG1(void, st->view, sel_registerName("setLayer:"), id, st->metal_layer);
+    MSG1(void, st->window, sel_registerName("setContentView:"), id, st->view);
+    MSG1(void, st->window, sel_registerName("setAcceptsMouseMovedEvents:"), BOOL, 1);
+
+    // Subscribe to window close notification.
+    Class nc_cls = objc_getClass("NSNotificationCenter");
+    id nc = MSG0(id, nc_cls, sel_registerName("defaultCenter"));
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnClose:"), id, (id)NSWindowWillCloseNotification, id, st->window);
+
+    // Attach macOS 14+ CADisplayLink directly to NSView (avoids CVDisplayLink teardown races).
+    st->display_link = MSG2(id, st->view, sel_registerName("displayLinkWithTarget:selector:"),
+                            id, st->view, SEL, sel_registerName("hdarwOnTick:"));
+    if (st->display_link) {
+        Class rl_cls = objc_getClass("NSRunLoop");
+        id main_rl = MSG0(id, rl_cls, sel_registerName("mainRunLoop"));
+        MSG2(void, st->display_link, sel_registerName("addToRunLoop:forMode:"),
+             id, main_rl, id, (id)NSDefaultRunLoopMode);
+    }
+
+    hdarw_set_title(st, title_ptr, title_len);
+    MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
+    MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
+    CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
+    if (backing > 0.0) st->scale = (float)backing;
+
+    g_active_win = st;
+    void *cf_rl = CFRunLoopGetMain();
+    if (out_meta_ptr && out_meta_len >= 4u) {
+        out_meta_ptr[0] = (uint64_t)(uintptr_t)st->metal_layer;
+        out_meta_ptr[1] = (uint64_t)(uintptr_t)cf_rl;
+        out_meta_ptr[2] = (uint64_t)(uint32_t)(st->scale * 120.0f);
+        out_meta_ptr[3] = 0u;
+    }
+
+    objc_autoreleasePoolPop(pool);
+    return st;
+}
+
+void hdarw_close(void *win) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (st) {
+        if (st->display_link) {
+            MSG0(void, st->display_link, sel_registerName("invalidate"));
+        }
+        if (st->window) {
+            MSG0(void, st->window, sel_registerName("close"));
+        }
+        if (g_active_win == st) g_active_win = NULL;
+        free(st);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_ptr, uint64_t ring_out_len) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st) {
+        objc_autoreleasePoolPop(pool);
+        return 0u;
+    }
+
+    Class ns_date = objc_getClass("NSDate");
+    double secs = (double)timeout_ms / 1000.0;
+    id until = (st->ring_count > 0u || timeout_ms == 0u)
+        ? MSG0(id, ns_date, sel_registerName("distantPast"))
+        : MSG1(id, ns_date, sel_registerName("dateWithTimeIntervalSinceNow:"), double, secs);
+
+    Class ns_app_cls = objc_getClass("NSApplication");
+    id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
+    for (int i = 0; i < 64; i++) {
+        id ev = MSG4(id, app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                     uint64_t, ~0ull, id, until, id, (id)NSDefaultRunLoopMode, BOOL, 1);
+        if (!ev) break;
+        until = MSG0(id, ns_date, sel_registerName("distantPast"));
+
+        uint64_t etype = MSG0(uint64_t, ev, sel_registerName("type"));
+        CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
+        float fx = (float)loc.x;
+        float fy = (float)((double)st->height - loc.y);
+        if (etype == 5u || etype == 6u || etype == 7u) { // MouseMoved / LeftMouseDragged / RightMouseDragged
+            push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
+        } else if (etype == 1u || etype == 3u) { // LeftMouseDown / RightMouseDown
+            push_event(st, EV_POINTER_DOWN, f32_bits(fx), f32_bits(fy), (etype == 1u) ? 0u : 1u, 0);
+        } else if (etype == 2u || etype == 4u) { // LeftMouseUp / RightMouseUp
+            push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), (etype == 2u) ? 0u : 1u, 0);
+        } else if (etype == 22u) { // ScrollWheel
+            CGFloat dx = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaX"));
+            CGFloat dy = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaY"));
+            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)-dy));
+        } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
+            uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
+            uint64_t flags = MSG0(uint64_t, ev, sel_registerName("modifierFlags"));
+            uint32_t mods = 0u;
+            if (flags & (1ull << 17)) mods |= 1u;
+            if (flags & (1ull << 18)) mods |= 2u;
+            if (flags & (1ull << 19)) mods |= 4u;
+            if (flags & (1ull << 20)) mods |= 8u;
+            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, 0u, (uint32_t)kc, mods, 0);
+        }
+        MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
+    }
+
+    uint64_t max_ev = ring_out_len / EV_WORDS;
+    uint32_t emitted = 0u;
+    while (st->ring_count > 0u && (uint64_t)emitted < max_ev) {
+        uint32_t slot = st->ring_head;
+        memcpy(&ring_out_ptr[(uint64_t)emitted * EV_WORDS], &st->ring[slot * EV_WORDS], EV_WORDS * sizeof(uint32_t));
+        st->ring_head = (st->ring_head + 1u) % RING_CAP;
+        st->ring_count -= 1u;
+        emitted += 1u;
+    }
+
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    objc_autoreleasePoolPop(pool);
+    return emitted;
+}
+
+void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (st && st->window) {
+        id title = make_nsstring(title_ptr, title_len);
+        MSG1(void, st->window, sel_registerName("setTitle:"), id, title);
+        MSG0(void, title, sel_registerName("release"));
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+void hdarw_set_ime_rect(void *win, float x, float y, float w, float h) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st) return;
+    st->ime_rect.origin.x = (CGFloat)x;
+    st->ime_rect.origin.y = (CGFloat)y;
+    st->ime_rect.size.width = (CGFloat)w;
+    st->ime_rect.size.height = (CGFloat)h;
+    if (st->view) {
+        // Notify VoiceOver/IME observers via AppKit NSAccessibility.
+        id note = make_nsstring((const uint8_t *)"AXLayoutChanged", 15u);
+        NSAccessibilityPostNotification(st->view, note);
+        MSG0(void, note, sel_registerName("release"));
+    }
+}
+
+uint32_t hdarw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t layers_len) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || !st->metal_layer) {
+        objc_autoreleasePoolPop(pool);
+        return 0u;
+    }
+    uint64_t want = layers_len / 8u;
+    if (want > MAX_SUBLAYERS) want = MAX_SUBLAYERS;
+    while (st->sublayer_count > (uint32_t)want) {
+        st->sublayer_count -= 1u;
+        id lyr = st->sublayers[st->sublayer_count];
+        if (lyr) MSG0(void, lyr, sel_registerName("removeFromSuperlayer"));
+        st->sublayers[st->sublayer_count] = NULL;
+    }
+    Class ca_layer_cls = objc_getClass("CALayer");
+    while (st->sublayer_count < (uint32_t)want) {
+        id lyr = MSG0(id, ca_layer_cls, sel_registerName("layer"));
+        MSG1(void, st->metal_layer, sel_registerName("addSublayer:"), id, lyr);
+        st->sublayers[st->sublayer_count] = lyr;
+        st->sublayer_count += 1u;
+    }
+    for (uint32_t i = 0; i < st->sublayer_count; i++) {
+        const uint32_t *w = &layers_ptr[(uint64_t)i * 8u];
+        float x = 0, y = 0, bw = 0, bh = 0, op = 1.0f;
+        memcpy(&x, &w[1], 4);
+        memcpy(&y, &w[2], 4);
+        memcpy(&bw, &w[3], 4);
+        memcpy(&bh, &w[4], 4);
+        memcpy(&op, &w[5], 4);
+        CGRect f = { { x, y }, { bw, bh } };
+        MSG1(void, st->sublayers[i], sel_registerName("setFrame:"), CGRect, f);
+        MSG1(void, st->sublayers[i], sel_registerName("setOpacity:"), float, op);
+    }
+    objc_autoreleasePoolPop(pool);
+    return st->sublayer_count;
+}
