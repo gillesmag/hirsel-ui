@@ -34,6 +34,16 @@ echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
 "$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
 "$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_darwin@0/gpu_native > "$stage/hdarg_abi.h"
 
+# Embed shaders/uber.metal so the GPU archive compiles it itself: no file or Xcode at run time.
+python3 -c '
+import sys
+data = open(sys.argv[1], "rb").read() + b"\0"
+print("static const unsigned char UBER_METAL_SRC[] = {")
+for i in range(0, len(data), 16):
+    print("    " + "".join(f"{byte}," for byte in data[i:i + 16]))
+print("};")
+' "$ROOT/../shaders/uber.metal" > "$stage/uber_metal_src.h"
+
 CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unterminated-string-initialization -I$stage"
 
 echo "== Compiling darwin_win.c -> libhirsel_darwin_win.a =="

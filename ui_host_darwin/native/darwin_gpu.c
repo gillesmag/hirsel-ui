@@ -2,14 +2,19 @@
 // Strictly FFI-3 compliant for aarch64-apple-darwin:
 // - Pure C + objc_msgSend + MTLCreateSystemDefaultDevice (zero selector stubs, zero __objc_classlist).
 // - Explicit objc_autoreleasePoolPush / Pop on every call.
-// - Uploads 128-byte uber-quad Instance SSBO + RGBA32Uint OutlineStore texel buffer to shaders/uber.metal.
+// - Draws the 128-byte uber-quad Instance stream + RGBA32Uint OutlineStore texels with shaders/uber.metal:
+//   an early-Z opaque pre-pass, then a premultiplied alpha pass over a Depth32Float buffer.
+// - The shader is compiled at start-up from the copy build.sh embeds (uber_metal_src.h), unless the
+//   caller supplies a precompiled metallib.
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "hdarg_abi.h"
+#include "uber_metal_src.h"
 
 HIRSEL_ABI_TEXT
 
@@ -35,12 +40,44 @@ extern void dispatch_release(void *object);
 #define MSG1(ret, obj, sel, t1, a1) ((ret (*)(id, SEL, t1))(void *)objc_msgSend)((obj), (sel), (a1))
 #define MSG2(ret, obj, sel, t1, a1, t2, a2) ((ret (*)(id, SEL, t1, t2))(void *)objc_msgSend)((obj), (sel), (a1), (a2))
 #define MSG3(ret, obj, sel, t1, a1, t2, a2, t3, a3) ((ret (*)(id, SEL, t1, t2, t3))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3))
+#define MSG4(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4) ((ret (*)(id, SEL, t1, t2, t3, t4))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4))
+#define SEL_(name) sel_registerName(name)
+
+enum {
+    PIXEL_BGRA8_UNORM = 80,
+    PIXEL_DEPTH32_FLOAT = 252,
+    LOAD_CLEAR = 2,
+    STORE_DONT_CARE = 0,
+    STORE_STORE = 1,
+    COMPARE_LESS = 1,
+    COMPARE_LESS_EQUAL = 3,
+    BLEND_ONE = 1,
+    BLEND_ONE_MINUS_SRC_ALPHA = 5,
+    PRIMITIVE_TRIANGLE_STRIP = 4,
+    TEXTURE_USAGE_RENDER_TARGET = 4,
+    STORAGE_PRIVATE = 2,
+};
+
+// Matches `struct Globals` in shaders/uber.metal.
+typedef struct {
+    float viewport_w;
+    float viewport_h;
+    float scale_factor;
+    float depth_scale;
+} Globals;
 
 typedef struct {
     id device;
     id queue;
     id layer;
     id library;
+    id pipe_opaque;
+    id pipe_alpha;
+    id depth_opaque;
+    id depth_alpha;
+    id depth_tex;
+    uint64_t depth_w;
+    uint64_t depth_h;
     id outline_buf;
     uint64_t outline_gen;
     uint32_t width;
@@ -48,6 +85,124 @@ typedef struct {
     float scale;
     uint64_t frames_submitted;
 } DarwinGpuState;
+
+static id ns_string(const char *utf8) {
+    return MSG1(id, (id)objc_getClass("NSString"), SEL_("stringWithUTF8String:"), const char *, utf8);
+}
+
+static void report(const char *what, id err) {
+    const char *why = "unknown error";
+    if (err) {
+        id desc = MSG0(id, err, SEL_("localizedDescription"));
+        if (desc) why = MSG0(const char *, desc, SEL_("UTF8String"));
+    }
+    fprintf(stderr, "ui_host_darwin: %s: %s\n", what, why);
+}
+
+static void release(id *obj) {
+    if (*obj) MSG0(void, *obj, SEL_("release"));
+    *obj = NULL;
+}
+
+static id make_pipeline(DarwinGpuState *st, const char *vs, const char *fs, BOOL blend) {
+    id vfn = MSG1(id, st->library, SEL_("newFunctionWithName:"), id, ns_string(vs));
+    id ffn = MSG1(id, st->library, SEL_("newFunctionWithName:"), id, ns_string(fs));
+    id pipe = NULL;
+    if (vfn && ffn) {
+        id desc = MSG0(id, MSG0(id, (id)objc_getClass("MTLRenderPipelineDescriptor"), SEL_("alloc")), SEL_("init"));
+        MSG1(void, desc, SEL_("setVertexFunction:"), id, vfn);
+        MSG1(void, desc, SEL_("setFragmentFunction:"), id, ffn);
+        MSG1(void, desc, SEL_("setDepthAttachmentPixelFormat:"), uint64_t, (uint64_t)PIXEL_DEPTH32_FLOAT);
+        id att = MSG1(id, MSG0(id, desc, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
+        MSG1(void, att, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
+        if (blend) {
+            // Instance colours are premultiplied.
+            MSG1(void, att, SEL_("setBlendingEnabled:"), BOOL, 1);
+            MSG1(void, att, SEL_("setSourceRGBBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE);
+            MSG1(void, att, SEL_("setSourceAlphaBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE);
+            MSG1(void, att, SEL_("setDestinationRGBBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE_MINUS_SRC_ALPHA);
+            MSG1(void, att, SEL_("setDestinationAlphaBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE_MINUS_SRC_ALPHA);
+        }
+        id err = NULL;
+        pipe = MSG2(id, st->device, SEL_("newRenderPipelineStateWithDescriptor:error:"), id, desc, id *, &err);
+        if (!pipe) report(vs, err);
+        MSG0(void, desc, SEL_("release"));
+    } else {
+        fprintf(stderr, "ui_host_darwin: shader function %s or %s is missing\n", vs, fs);
+    }
+    if (vfn) MSG0(void, vfn, SEL_("release"));
+    if (ffn) MSG0(void, ffn, SEL_("release"));
+    return pipe;
+}
+
+static id make_depth_state(DarwinGpuState *st, uint64_t compare, BOOL write) {
+    id desc = MSG0(id, MSG0(id, (id)objc_getClass("MTLDepthStencilDescriptor"), SEL_("alloc")), SEL_("init"));
+    MSG1(void, desc, SEL_("setDepthCompareFunction:"), uint64_t, compare);
+    MSG1(void, desc, SEL_("setDepthWriteEnabled:"), BOOL, write);
+    id state = MSG1(id, st->device, SEL_("newDepthStencilStateWithDescriptor:"), id, desc);
+    MSG0(void, desc, SEL_("release"));
+    return state;
+}
+
+// Builds the library, both pipelines and both depth states. Leaves `pipe_opaque` NULL on failure,
+// which makes hdarg_create fail.
+static void build_pipelines(DarwinGpuState *st, const uint8_t *metallib_ptr, uint64_t metallib_len) {
+    id err = NULL;
+    if (metallib_ptr && metallib_len > 0u) {
+        void *dd = dispatch_data_create(metallib_ptr, (size_t)metallib_len, NULL, NULL);
+        if (dd) {
+            st->library = MSG2(id, st->device, SEL_("newLibraryWithData:error:"), void *, dd, id *, &err);
+            dispatch_release(dd);
+        }
+        if (!st->library) report("metallib", err);
+    } else {
+        st->library = MSG3(id, st->device, SEL_("newLibraryWithSource:options:error:"),
+                           id, ns_string((const char *)UBER_METAL_SRC), id, NULL, id *, &err);
+        if (!st->library) report("shaders/uber.metal", err);
+    }
+    if (!st->library) return;
+    st->pipe_opaque = make_pipeline(st, "vs_opaque", "fs_opaque", 0);
+    st->pipe_alpha = make_pipeline(st, "vs_main", "fs_main", 1);
+    st->depth_opaque = make_depth_state(st, COMPARE_LESS, 1);
+    st->depth_alpha = make_depth_state(st, COMPARE_LESS_EQUAL, 0);
+    if (!st->pipe_alpha || !st->depth_opaque || !st->depth_alpha) release(&st->pipe_opaque);
+}
+
+static void set_drawable_size(DarwinGpuState *st) {
+    if (!st->layer) return;
+    CGSize sz = { (CGFloat)st->width * st->scale, (CGFloat)st->height * st->scale };
+    MSG1(void, st->layer, SEL_("setDrawableSize:"), CGSize, sz);
+}
+
+// The depth buffer always matches the drawable it is paired with.
+static id depth_texture_for(DarwinGpuState *st, id color_tex) {
+    uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
+    uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
+    if (st->depth_tex && st->depth_w == w && st->depth_h == h) return st->depth_tex;
+    release(&st->depth_tex);
+    id desc = MSG4(id, (id)objc_getClass("MTLTextureDescriptor"),
+                   SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                   uint64_t, (uint64_t)PIXEL_DEPTH32_FLOAT, uint64_t, w, uint64_t, h, BOOL, 0);
+    MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)TEXTURE_USAGE_RENDER_TARGET);
+    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_PRIVATE);
+    st->depth_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+    st->depth_w = w;
+    st->depth_h = h;
+    return st->depth_tex;
+}
+
+static void destroy_state(DarwinGpuState *st) {
+    release(&st->outline_buf);
+    release(&st->depth_tex);
+    release(&st->depth_alpha);
+    release(&st->depth_opaque);
+    release(&st->pipe_alpha);
+    release(&st->pipe_opaque);
+    release(&st->library);
+    release(&st->queue);
+    release(&st->device);
+    free(st);
+}
 
 void *hdarg_create(
     uint64_t metal_layer_ptr,
@@ -67,33 +222,23 @@ void *hdarg_create(
         objc_autoreleasePoolPop(pool);
         return NULL;
     }
-    st->queue = MSG0(id, st->device, sel_registerName("newCommandQueue"));
+    st->queue = MSG0(id, st->device, SEL_("newCommandQueue"));
     st->layer = (id)(uintptr_t)metal_layer_ptr;
     st->width = width ? width : 800u;
     st->height = height ? height : 600u;
     st->scale = 2.0f;
 
     if (st->layer) {
-        MSG1(void, st->layer, sel_registerName("setDevice:"), id, st->device);
-        // MTLPixelFormatBGRA8Unorm = 80
-        MSG1(void, st->layer, sel_registerName("setPixelFormat:"), uint64_t, 80ull);
-        CGSize sz = { (CGFloat)st->width * st->scale, (CGFloat)st->height * st->scale };
-        MSG1(void, st->layer, sel_registerName("setDrawableSize:"), CGSize, sz);
+        MSG1(void, st->layer, SEL_("setDevice:"), id, st->device);
+        MSG1(void, st->layer, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
+        set_drawable_size(st);
     }
-
-    if (metallib_ptr && metallib_len > 0u) {
-        void *dd = dispatch_data_create(metallib_ptr, (size_t)metallib_len, NULL, NULL);
-        if (dd) {
-            id err = NULL;
-            st->library = MSG2(id, st->device, sel_registerName("newLibraryWithData:error:"), void *, dd, id *, &err);
-            dispatch_release(dd);
-        }
+    build_pipelines(st, metallib_ptr, metallib_len);
+    if (!st->queue || !st->pipe_opaque) {
+        // The reason is already on stderr; the host reports GpuInitFailed.
+        destroy_state(st);
+        st = NULL;
     }
-
-    // Touch Foundation class so Foundation system library import is exercised.
-    (void)objc_getClass("NSObject");
-    // Touch QuartzCore class so QuartzCore system library import is exercised.
-    (void)objc_getClass("CAMetalLayer");
 
     objc_autoreleasePoolPop(pool);
     return st;
@@ -102,13 +247,7 @@ void *hdarg_create(
 void hdarg_destroy(void *gpu) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (st) {
-        if (st->outline_buf) MSG0(void, st->outline_buf, sel_registerName("release"));
-        if (st->library) MSG0(void, st->library, sel_registerName("release"));
-        if (st->queue) MSG0(void, st->queue, sel_registerName("release"));
-        if (st->device) MSG0(void, st->device, sel_registerName("release"));
-        free(st);
-    }
+    if (st) destroy_state(st);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -122,10 +261,7 @@ int32_t hdarg_resize(void *gpu, uint32_t width, uint32_t height, float scale_fac
     st->width = width ? width : 1u;
     st->height = height ? height : 1u;
     st->scale = scale_factor > 0.0f ? scale_factor : 1.0f;
-    if (st->layer) {
-        CGSize sz = { (CGFloat)st->width * st->scale, (CGFloat)st->height * st->scale };
-        MSG1(void, st->layer, sel_registerName("setDrawableSize:"), CGSize, sz);
-    }
+    set_drawable_size(st);
     objc_autoreleasePoolPop(pool);
     return 0;
 }
@@ -137,13 +273,11 @@ int32_t hdarg_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t te
         objc_autoreleasePoolPop(pool);
         return -1;
     }
-    if (st->outline_buf) {
-        MSG0(void, st->outline_buf, sel_registerName("release"));
-        st->outline_buf = NULL;
-    }
+    // A frame still in flight keeps its own reference to the previous buffer.
+    release(&st->outline_buf);
     if (texels_len > 0u) {
         // MTLResourceStorageModeShared = 0
-        st->outline_buf = MSG3(id, st->device, sel_registerName("newBufferWithBytes:length:options:"),
+        st->outline_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
                                const void *, texels_ptr, size_t, (size_t)(texels_len * sizeof(uint32_t)), uint64_t, 0ull);
     }
     st->outline_gen = generation;
@@ -159,37 +293,91 @@ int32_t hdarg_submit_frame(
 {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (!st || !st->queue) {
+    if (!st || !st->queue || !st->layer || !st->pipe_opaque) {
         objc_autoreleasePoolPop(pool);
         return -1;
     }
-    // The uber-quad pipeline is not wired up yet: the frame is cleared to `bg_rgba` and presented.
-    (void)instances_ptr; (void)instances_len;
-    (void)viewport_w; (void)viewport_h; (void)scale_factor;
 
-    if (st->layer) {
-        id drawable = MSG0(id, st->layer, sel_registerName("nextDrawable"));
-        id cmd = drawable ? MSG0(id, st->queue, sel_registerName("commandBuffer")) : NULL;
-        if (cmd) {
-            id pass = MSG0(id, objc_getClass("MTLRenderPassDescriptor"), sel_registerName("renderPassDescriptor"));
-            id atts = MSG0(id, pass, sel_registerName("colorAttachments"));
-            id att = MSG1(id, atts, sel_registerName("objectAtIndexedSubscript:"), uint64_t, 0ull);
-            MTLClearColor clear = {
-                (double)((bg_rgba >> 24) & 0xffu) / 255.0,
-                (double)((bg_rgba >> 16) & 0xffu) / 255.0,
-                (double)((bg_rgba >> 8) & 0xffu) / 255.0,
-                (double)(bg_rgba & 0xffu) / 255.0,
-            };
-            MSG1(void, att, sel_registerName("setTexture:"), id, MSG0(id, drawable, sel_registerName("texture")));
-            MSG1(void, att, sel_registerName("setLoadAction:"), uint64_t, 2ull /* MTLLoadActionClear */);
-            MSG1(void, att, sel_registerName("setStoreAction:"), uint64_t, 1ull /* MTLStoreActionStore */);
-            MSG1(void, att, sel_registerName("setClearColor:"), MTLClearColor, clear);
-            id enc = MSG1(id, cmd, sel_registerName("renderCommandEncoderWithDescriptor:"), id, pass);
-            if (enc) MSG0(void, enc, sel_registerName("endEncoding"));
-            MSG1(void, cmd, sel_registerName("presentDrawable:"), id, drawable);
-            MSG0(void, cmd, sel_registerName("commit"));
-        }
+    // The window opens before its backing scale is known here, so follow what the frame says.
+    uint32_t vw = viewport_w >= 1.0f ? (uint32_t)viewport_w : 1u;
+    uint32_t vh = viewport_h >= 1.0f ? (uint32_t)viewport_h : 1u;
+    if (scale_factor > 0.0f && (scale_factor != st->scale || vw != st->width || vh != st->height)) {
+        st->scale = scale_factor;
+        st->width = vw;
+        st->height = vh;
+        set_drawable_size(st);
     }
+
+    id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
+    id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
+    if (!cmd) {
+        // No drawable (window occluded or closing): skip the frame.
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    id color_tex = MSG0(id, drawable, SEL_("texture"));
+    id depth_tex = depth_texture_for(st, color_tex);
+
+    id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+    id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
+    MTLClearColor clear = {
+        (double)((bg_rgba >> 24) & 0xffu) / 255.0,
+        (double)((bg_rgba >> 16) & 0xffu) / 255.0,
+        (double)((bg_rgba >> 8) & 0xffu) / 255.0,
+        (double)(bg_rgba & 0xffu) / 255.0,
+    };
+    MSG1(void, color, SEL_("setTexture:"), id, color_tex);
+    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)LOAD_CLEAR);
+    MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
+    MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, clear);
+    id depth = MSG0(id, pass, SEL_("depthAttachment"));
+    MSG1(void, depth, SEL_("setTexture:"), id, depth_tex);
+    MSG1(void, depth, SEL_("setLoadAction:"), uint64_t, (uint64_t)LOAD_CLEAR);
+    MSG1(void, depth, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_DONT_CARE);
+    MSG1(void, depth, SEL_("setClearDepth:"), double, 1.0);
+
+    id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
+    uint64_t inst_count = instances_len / 32u;
+    if (enc && inst_count > 0u) {
+        // MTLResourceStorageModeShared = 0. The command buffer retains both buffers until it completes.
+        id inst_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
+                           const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
+        id outline_buf = st->outline_buf;
+        id placeholder = NULL;
+        if (!outline_buf) {
+            // fs_main always binds buffer 2, even for a scene without glyphs.
+            static const uint32_t zero[4] = { 0u, 0u, 0u, 0u };
+            placeholder = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
+                               const void *, zero, size_t, sizeof(zero), uint64_t, 0ull);
+            outline_buf = placeholder;
+        }
+        if (inst_buf && outline_buf) {
+            Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
+            MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
+            MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
+            MSG3(void, enc, SEL_("setVertexBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
+            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
+            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, outline_buf, uint64_t, 0ull, uint64_t, 2ull);
+
+            // Pass 1: early-Z opaque pre-pass.
+            MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_opaque);
+            MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_opaque);
+            MSG4(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+                 uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, inst_count);
+
+            // Pass 2: premultiplied alpha pass, in instance order.
+            MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_alpha);
+            MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_alpha);
+            MSG4(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+                 uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, inst_count);
+        }
+        if (inst_buf) MSG0(void, inst_buf, SEL_("release"));
+        if (placeholder) MSG0(void, placeholder, SEL_("release"));
+    }
+    if (enc) MSG0(void, enc, SEL_("endEncoding"));
+    MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);
+    MSG0(void, cmd, SEL_("commit"));
+
     st->frames_submitted += 1u;
     objc_autoreleasePoolPop(pool);
     return 0;
