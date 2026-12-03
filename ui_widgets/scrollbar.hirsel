@@ -1,0 +1,375 @@
+// Scroll bars: where the thumb sits, when an overlay bar shows, and what a press does.
+//
+// An overlay bar is hidden at rest. A scroll shows it for HOLD seconds and fades it over
+// FADE_TAIL; the pointer near its edge, or a press on it, holds it up, and it fades the same
+// way once both let go. A press on the thumb drags it from where it was caught. A press on the
+// track pages toward the pointer, 90% of the viewport at a time, again after PAGE_DELAY and
+// then every PAGE_EVERY until the thumb reaches the pointer.
+//
+// The app keeps a `Bar` in its state next to the scroll offset. It hands drags to `dragged`,
+// calls `sync` after each batch of input and on each frame while `animating`, applies the offsets they return, and shows the bar with `scrollbar_v`.
+//
+// Thumb geometry, the visibility phases and the press rules are ported from anomalyco/rune
+// (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/scroll_bar/{bar,visibility,reach,press}.rs.
+
+// Seconds a pulse's fade-out runs after its hold.
+pub const FADE_TAIL: f64 = 0.35f64
+// Seconds an overlay bar stays up after a scroll or after being let go.
+pub const HOLD: f64 = 0.75f64
+// Seconds a held track press waits before it pages again, and between pages after that.
+pub const PAGE_DELAY: f64 = 0.3f64
+pub const PAGE_EVERY: f64 = 0.06f64
+// The thumb is never shorter than this.
+pub const MIN_THUMB: f32 = 24.0f32
+// The pointer this close to the bar's outer edge reveals an overlay bar.
+pub const REVEAL: f32 = 20.0f32
+// Thumb width at rest, and under the pointer or a press.
+pub const THUMB: f32 = 6.0f32
+pub const THUMB_HOVER: f32 = 10.0f32
+// Width of the strip that takes presses.
+pub const STRIP: f32 = 14.0f32
+// Share of the viewport a track press pages by.
+pub const PAGE_SHARE: f32 = 0.9f32
+
+// One axis of a scrolled viewport: how much shows, how far it can scroll, where it is.
+pub type ScrollPos {
+    viewport: f32,
+    max: f32,
+    offset: f32,
+}
+
+pub fn scroll_pos(viewport: f32, content: f32, offset: f32) -> ScrollPos noalloc {
+    let max = std.float.max_f32(0.0f32, content - viewport)
+    ScrollPos(viewport: viewport, max: max, offset: std.float.clamp_f32(offset, 0.0f32, max))
+}
+
+// Whether there is a bar at all: the content overflows and the track can hold a thumb.
+pub fn shows(at: ScrollPos, track: f32) -> bool noalloc {
+    float.gt(at.max, 0.5f32) && float.gt(track, MIN_THUMB)
+}
+
+pub type Thumb {
+    top: f32,
+    len: f32,
+}
+
+// The thumb on a track `track` long, never shorter than `min` nor longer than the track.
+pub fn thumb(at: ScrollPos, track: f32, min: f32) -> Thumb noalloc {
+    let whole = std.float.max_f32(at.viewport + at.max, 1.0f32)
+    let len = std.float.min_f32(std.float.max_f32(track * at.viewport / whole, min), track)
+    let top = if float.gt(at.max, 0.0f32) {
+        (track - len) * std.float.clamp_f32(at.offset / at.max, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    Thumb(top: top, len: len)
+}
+
+// The offset that puts the thumb's top at `top` on the track, clamped to the ends.
+pub fn offset_at(at: ScrollPos, track: f32, top: f32, min: f32) -> f32 noalloc {
+    let travel = track - thumb(at, track, min).len
+    if float.le(travel, 0.0f32) {
+        return at.offset
+    }
+    std.float.clamp_f32(top / travel * at.max, 0.0f32, at.max)
+}
+
+// How far one page goes. With rows `pitch` high it lands a quarter row into a row, so a page
+// never stops on a row boundary where the reader loses their place; `pitch` 0 pages linearly.
+pub fn page_step(visible: f32, pitch: f32) -> f32 noalloc {
+    let raw = visible * PAGE_SHARE
+    if float.gt(pitch, 0.0f32) && float.ge(raw, pitch) {
+        (float.round(raw / pitch - 0.25f32) + 0.25f32) * pitch
+    } else {
+        std.float.max_f32(raw, 1.0f32)
+    }
+}
+
+// The offset one page from `at`, toward the end or the start.
+pub fn paged(at: ScrollPos, toward_end: bool, pitch: f32) -> f32 noalloc {
+    let step = page_step(at.viewport, pitch)
+    let to = if toward_end { at.offset + step } else { at.offset - step }
+    std.float.clamp_f32(to, 0.0f32, at.max)
+}
+
+// Where the pointer stands against the bar.
+pub type Reach: key =
+    ReachAway
+    // Near the bar's edge, where it reveals an overlay bar.
+    | ReachEdge
+    // On the thumb, which widens.
+    | ReachThumb
+
+pub fn reach_of(near: bool, on_thumb: bool) -> Reach noalloc {
+    if !near { ReachAway } else if on_thumb { ReachThumb } else { ReachEdge }
+}
+
+// What a bar shows. Times are seconds on the app's monotonic clock; they are deadlines read
+// against the `now` of whatever happens next, not timers.
+pub type BarVis =
+    // Not followed yet.
+    VisUninit
+    // The content fits, or the track is too short.
+    | VisNoOverflow
+    // Not an overlay: up whenever there is overflow.
+    | VisAlways
+    // An overlay faded out at rest.
+    | VisHidden
+    // An overlay up until `until`, the last FADE_TAIL of it fading.
+    | VisPulsing(until: f64)
+    // An overlay held up by the pointer or a press.
+    | VisHeld
+    // The same while a scroll's hold lasts until `hold_until`.
+    | VisHeldScrolled(hold_until: f64)
+
+fn pulse(now: f64) -> BarVis noalloc {
+    VisPulsing(until: now + HOLD + FADE_TAIL)
+}
+
+// The bar's next phase. `scrolled`: the offset moved since the last follow. `held`: the
+// pointer is at its edge or a press is on it.
+pub fn vis_follow(prev: BarVis, up: bool, overlay: bool, scrolled: bool, held: bool, now: f64) -> BarVis noalloc {
+    if !up { return VisNoOverflow }
+    if !overlay { return VisAlways }
+    if held {
+        if scrolled { return VisHeldScrolled(hold_until: now + HOLD) }
+        return match prev {
+            VisHeldScrolled(hold_until) => if float.lt(now, hold_until) { VisHeldScrolled(hold_until: hold_until) } else { VisHeld },
+            VisPulsing(until) => if float.lt(now, until - FADE_TAIL) { VisHeldScrolled(hold_until: until - FADE_TAIL) } else { VisHeld },
+            _ => VisHeld,
+        }
+    }
+    if scrolled { return pulse(now) }
+    match prev {
+        // Let go: it stays a moment, then fades.
+        VisHeld => pulse(now),
+        VisHeldScrolled(..) => pulse(now),
+        VisPulsing(until) => if float.lt(now, until) { VisPulsing(until: until) } else { VisHidden },
+        _ => VisHidden,
+    }
+}
+
+// How opaque the bar is at `now`, 0 to 1.
+pub fn vis_opacity(vis: BarVis, now: f64) -> f32 noalloc {
+    match vis {
+        VisUninit => 0.0f32,
+        VisNoOverflow => 0.0f32,
+        VisHidden => 0.0f32,
+        VisAlways => 1.0f32,
+        VisHeld => 1.0f32,
+        VisHeldScrolled(..) => 1.0f32,
+        VisPulsing(until) => {
+            if float.ge(now, until) {
+                0.0f32
+            } else if float.le(now, until - FADE_TAIL) {
+                1.0f32
+            } else {
+                float.narrow((until - now) / FADE_TAIL)
+            }
+        },
+    }
+}
+
+fn vis_code(vis: BarVis) -> u32 noalloc {
+    match vis {
+        VisUninit => 0u32,
+        VisNoOverflow => 1u32,
+        VisAlways => 2u32,
+        VisHidden => 3u32,
+        VisPulsing(..) => 4u32,
+        VisHeld => 5u32,
+        VisHeldScrolled(..) => 6u32,
+    }
+}
+
+// What a press on the bar is doing.
+pub type BarPress =
+    PressNone
+    // The thumb is held `grab` below its top.
+    | PressThumb(grab: f32)
+    // The track is held: it pages toward the pointer, next at `repeat_at`.
+    | PressPages(toward_end: bool, repeat_at: f64)
+
+pub type Bar {
+    // Hidden at rest; otherwise up whenever the content overflows.
+    overlay: bool,
+    // Row height the bar pages by (`page_step`); 0 for none.
+    pitch: f32,
+    vis: BarVis,
+    reach: Reach,
+    press: BarPress,
+    // Where along the track the pointer last was during a press.
+    along: f32,
+    // The offset at the last follow, to tell a scroll from a still frame.
+    seen_offset: f32,
+    // How opaque it was at the last follow, 0 to 1: what the view draws.
+    alpha: f32,
+}
+
+pub fn bar_new(overlay: bool, pitch: f32) -> Bar noalloc {
+    Bar(overlay: overlay, pitch: pitch, vis: VisUninit, reach: ReachAway, press: PressNone, along: 0.0f32, seen_offset: 0.0f32, alpha: 0.0f32)
+}
+
+pub fn pressed(bar: Bar) -> bool noalloc {
+    match bar.press {
+        PressNone => false,
+        _ => true,
+    }
+}
+
+// The thumb is wide: the pointer is on it or it is pressed.
+pub fn widened(bar: Bar) -> bool noalloc {
+    pressed(bar) || bar.reach == ReachThumb
+}
+
+// The bar is changing on its own: it is fading, or a held track press is paging. The app
+// keeps drawing frames and calling `sync` while this holds.
+pub fn animating(bar: Bar, now: f64) -> bool noalloc {
+    let fading = match bar.vis {
+        VisPulsing(until) => float.lt(now, until),
+        _ => false,
+    }
+    let paging = match bar.press {
+        PressPages(toward_end: _, repeat_at: _) => true,
+        _ => false,
+    }
+    fading || paging
+}
+
+// The pointer went down on the bar, or moved with the press held, `along` pixels down the
+// track (a `SigPointerDrag` on the bar's node, `rel_y` times the track). `jump`: the
+// platform's modifier for jumping to the spot instead of paging (Option/Alt, Shift on
+// Windows). Returns the offset to scroll to, if it changes.
+pub fn dragged(mut bar: Bar, at: ScrollPos, track: f32, along: f32, jump: bool, now: f64) -> Option[f32] noalloc {
+    if !shows(at, track) {
+        bar.press = PressNone
+        return None
+    }
+    bar.along = along
+    let t = thumb(at, track, MIN_THUMB)
+    match bar.press {
+        PressNone => {
+            let on_thumb = float.ge(along, t.top) && float.le(along, t.top + t.len)
+            if !on_thumb && !jump {
+                let toward_end = float.gt(along, t.top)
+                bar.press = PressPages(toward_end: toward_end, repeat_at: now + PAGE_DELAY)
+                return Some(paged(at, toward_end, bar.pitch))
+            }
+            // A press on the thumb holds it where it was caught; a jump centres it there.
+            let grab = if on_thumb { along - t.top } else { t.len / 2.0f32 }
+            bar.press = PressThumb(grab: grab)
+            Some(offset_at(at, track, along - grab, MIN_THUMB))
+        },
+        PressThumb(grab) => Some(offset_at(at, track, along - grab, MIN_THUMB)),
+        PressPages(toward_end: _, repeat_at: _) => None,
+    }
+}
+
+// The press ended.
+pub fn released(mut bar: Bar) noalloc {
+    bar.press = PressNone
+}
+
+// A held track press pages again when its time has come, until the thumb reaches the pointer.
+// Returns the offset to scroll to.
+pub fn page_tick(mut bar: Bar, at: ScrollPos, track: f32, now: f64) -> Option[f32] noalloc {
+    match bar.press {
+        PressPages(toward_end, repeat_at) => {
+            if float.lt(now, repeat_at) { return None }
+            bar.press = PressPages(toward_end: toward_end, repeat_at: now + PAGE_EVERY)
+            let t = thumb(at, track, MIN_THUMB)
+            let short = if toward_end { float.gt(bar.along, t.top + t.len) } else { float.lt(bar.along, t.top) }
+            if short { Some(paged(at, toward_end, bar.pitch)) } else { None }
+        },
+        _ => None,
+    }
+}
+
+// The bar follows its viewport: `near` and `on_thumb` say where the pointer is. Returns true
+// when what it shows changed and the view must be rebuilt.
+pub fn follow(mut bar: Bar, at: ScrollPos, track: f32, near: bool, on_thumb: bool, now: f64) -> bool noalloc {
+    let first = vis_code(bar.vis) == 0u32
+    let scrolled = !first && float.gt(float.abs(at.offset - bar.seen_offset), 0.01f32)
+    bar.seen_offset = at.offset
+    let up = shows(at, track)
+    let reach = if up { reach_of(near, on_thumb) } else { ReachAway }
+    let held = pressed(bar) || reach != ReachAway
+    let was = vis_code(bar.vis)
+    let was_wide = widened(bar)
+    bar.vis = vis_follow(bar.vis, up, bar.overlay, scrolled, held, now)
+    bar.reach = reach
+    let alpha = vis_opacity(bar.vis, now)
+    let faded = float.gt(float.abs(alpha - bar.alpha), 0.001f32)
+    bar.alpha = alpha
+    was != vis_code(bar.vis) || was_wide != widened(bar) || scrolled || faded
+}
+
+pub type Synced {
+    // The view must be rebuilt.
+    changed: bool,
+    // A held track press paged: scroll to this offset.
+    scroll_to: Option[f32],
+}
+
+// Reads the pointer and the press from the retained tree and follows. `key` is the bar's own
+// node (`scrollbar_v`). Call it after each batch of input and on every frame while
+// `animating`.
+pub fn sync[Msg](mut bar: Bar, rr: ui_core.root.RenderRoot[Msg], key: u64, at: ScrollPos, now: f64) -> Synced {
+    let mut track = at.viewport
+    let mut near = false
+    let mut on_thumb = false
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => {
+            if float.gt(r.h, 0.0f32) { track = r.h }
+            let p = rr.mouse_pos
+            let right = r.x + r.w
+            near = rr.mouse_inside && float.ge(p.x, right - REVEAL) && float.le(p.x, right) && float.ge(p.y, r.y) && float.le(p.y, r.y + r.h)
+            let t = thumb(at, track, MIN_THUMB)
+            let along = p.y - r.y
+            on_thumb = near && float.ge(p.x, r.x) && float.ge(along, t.top) && float.le(along, t.top + t.len)
+        },
+        None => {},
+    }
+    if pressed(bar) && !ui_core.root.press_within(rr, key) {
+        released(mut bar)
+    }
+    let scroll_to = page_tick(mut bar, at, track, now)
+    let changed = follow(mut bar, at, track, near, on_thumb, now)
+    Synced(changed: changed, scroll_to: scroll_to)
+}
+
+// A vertical bar `track` high for the viewport at `at`. Hang it on the scrolled area's far
+// edge; the node with `key` takes the presses (`dragged`).
+pub fn scrollbar_v[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let alpha = bar.alpha
+    if !shows(at, track) {
+        return ui_core.vnode.keyed_box(key, [Col, W(STRIP), H(track)], take kids)
+    }
+    if float.gt(alpha, 0.0f32) {
+        let t = thumb(at, track, MIN_THUMB)
+        let w = if widened(bar) { THUMB_HOVER } else { THUMB }
+        if float.gt(t.top, 0.0f32) {
+            let gap: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut kids, ui_core.vnode.box_v([W(w), H(t.top)], take gap))
+        }
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.box_v(
+            [W(w), H(t.len), Radius(w / 2.0f32), Bg(th.text_muted), Opacity(alpha)],
+            take none,
+        ))
+    }
+    if bar.overlay {
+        ui_core.vnode.keyed_box(
+            key,
+            [Col, W(STRIP), H(track), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0), Draggable, Clip],
+            take kids,
+        )
+    } else {
+        ui_core.vnode.keyed_box(
+            key,
+            [Col, W(STRIP), H(track), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0), Bg(th.surface_alt), Draggable, Clip],
+            take kids,
+        )
+    }
+}

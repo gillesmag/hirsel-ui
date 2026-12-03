@@ -136,7 +136,7 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
     let k_sp = ui_core.vnode.key_str("pane_split")
 
     let left = controls.slider(dark, k_sl, string.new(), 50.0f32, 0.0f32, 100.0f32, 156.0f32, SliderDec, SliderInc)
-    let right: ui_core.vnode.View[WidgetMsg] = controls.scrollbar_v(dark, k_sb, 200.0f32, 1000.0f32, 200.0f32)
+    let right: ui_core.vnode.View[WidgetMsg] = scrollbar.scrollbar_v(dark, k_sb, scrollbar.bar_new(false, 0.0f32), scrollbar.scroll_pos(200.0f32, 1000.0f32, 200.0f32), 200.0f32)
     let split = controls.split_pane_draggable(dark, k_sp, true, 180.0f32, take left, take right)
     ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(240.0)], [take split]))
     let _ = ui_core.root.drain_signals(mut rr)
@@ -158,9 +158,8 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
     }
     assert(saw_split_drag)
 
-    // Verify slider and scrollbar normalized helpers.
+    // Verify the slider's normalized helper.
     assert(float.lt(float.abs(controls.slider_value_from_rel(0.25f32, 0.0f32, 200.0f32) - 50.0f32), 0.01f32))
-    assert(float.lt(float.abs(controls.scroll_y_from_rel(0.5f32, 200.0f32, 1000.0f32) - 400.0f32), 0.01f32))
 
     // Verify interactive TextArea keyboard dispatch + click positioning.
     let mut ta = textarea.textarea_from_string(string.from("hello\nworld"))
@@ -455,5 +454,121 @@ fn toast_stack_expands_when_the_pointer_enters_its_view() -> Result[(), ()] {
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 100.0f32, y: 100.0f32))
     assert(toast.sync_pointer(mut st, rr, key, 0.3f64))
     assert(!toast.is_expanded(st))
+    Ok(())
+}
+
+fn close(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+fn some_close(got: Option[f32], want: f32) -> bool {
+    match got {
+        Some(v) => close(v, want),
+        None => false,
+    }
+}
+
+fn is_none_f32(got: Option[f32]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn scrollbar_thumb_follows_the_offset_and_back() -> Result[(), ()] {
+    // 200 of 1000 shows: a fifth of the track, placed by the share of the way scrolled.
+    let at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 400.0f32)
+    let t = scrollbar.thumb(at, 200.0f32, scrollbar.MIN_THUMB)
+    assert(close(t.len, 40.0f32) && close(t.top, 80.0f32))
+    assert(close(scrollbar.offset_at(at, 200.0f32, t.top, scrollbar.MIN_THUMB), 400.0f32))
+    // Past either end clamps.
+    assert(close(scrollbar.offset_at(at, 200.0f32, -30.0f32, scrollbar.MIN_THUMB), 0.0f32))
+    assert(close(scrollbar.offset_at(at, 200.0f32, 500.0f32, scrollbar.MIN_THUMB), 800.0f32))
+    // A long document keeps a thumb that can be caught, and it still reaches the end.
+    let long = scrollbar.scroll_pos(200.0f32, 100000.0f32, 99800.0f32)
+    let lt = scrollbar.thumb(long, 200.0f32, scrollbar.MIN_THUMB)
+    assert(close(lt.len, scrollbar.MIN_THUMB) && close(lt.top + lt.len, 200.0f32))
+    // Content that fits has no bar.
+    assert(!scrollbar.shows(scrollbar.scroll_pos(200.0f32, 150.0f32, 0.0f32), 200.0f32))
+    // Pages land a quarter row in when rows are known.
+    assert(close(scrollbar.page_step(200.0f32, 0.0f32), 180.0f32))
+    assert(close(scrollbar.page_step(200.0f32, 24.0f32), 174.0f32))
+    Ok(())
+}
+
+@test
+fn scrollbar_overlay_pulses_on_scroll_and_holds_under_the_pointer() -> Result[(), ()] {
+    let mut bar = scrollbar.bar_new(true, 0.0f32)
+    let mut at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 0.0f32)
+    // At rest it is hidden.
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, false, false, 0.0f64)
+    assert(close(scrollbar.vis_opacity(bar.vis, 0.0f64), 0.0f32))
+    assert(!scrollbar.animating(bar, 0.0f64))
+    // A scroll shows it, holds it, then fades it out.
+    at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 50.0f32)
+    assert(scrollbar.follow(mut bar, at, 200.0f32, false, false, 1.0f64))
+    assert(close(scrollbar.vis_opacity(bar.vis, 1.0f64), 1.0f32))
+    assert(close(scrollbar.vis_opacity(bar.vis, 1.7f64), 1.0f32))
+    let mid = scrollbar.vis_opacity(bar.vis, 1.0f64 + scrollbar.HOLD + scrollbar.FADE_TAIL / 2.0f64)
+    assert(close(mid, 0.5f32))
+    assert(scrollbar.animating(bar, 1.9f64))
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, false, false, 2.2f64)
+    assert(close(scrollbar.vis_opacity(bar.vis, 2.2f64), 0.0f32))
+    assert(!scrollbar.animating(bar, 2.2f64))
+    // A still frame changes nothing.
+    assert(!scrollbar.follow(mut bar, at, 200.0f32, false, false, 2.3f64))
+    // The pointer at its edge brings it up and keeps it up, with no frames wanted.
+    assert(scrollbar.follow(mut bar, at, 200.0f32, true, false, 3.0f64))
+    assert(close(scrollbar.vis_opacity(bar.vis, 60.0f64), 1.0f32))
+    assert(!scrollbar.animating(bar, 60.0f64))
+    assert(!scrollbar.widened(bar))
+    // On the thumb it widens.
+    assert(scrollbar.follow(mut bar, at, 200.0f32, true, true, 60.0f64))
+    assert(scrollbar.widened(bar))
+    // Let go, it stays for the hold and fades.
+    assert(scrollbar.follow(mut bar, at, 200.0f32, false, false, 61.0f64))
+    assert(close(scrollbar.vis_opacity(bar.vis, 61.5f64), 1.0f32))
+    assert(close(scrollbar.vis_opacity(bar.vis, 62.2f64), 0.0f32))
+    // A bar that is not an overlay is simply up.
+    let mut fixed = scrollbar.bar_new(false, 0.0f32)
+    let _ = scrollbar.follow(mut fixed, at, 200.0f32, false, false, 0.0f64)
+    assert(close(scrollbar.vis_opacity(fixed.vis, 99.0f64), 1.0f32))
+    Ok(())
+}
+
+@test
+fn scrollbar_thumb_drags_from_its_grab_and_the_track_pages() -> Result[(), ()] {
+    // Thumb at 80..120 on a 200 track.
+    let mut at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 400.0f32)
+    let mut bar = scrollbar.bar_new(true, 0.0f32)
+    // Caught 10 below its top, it does not move; dragged 20 down, it scrolls a share of 800 over 160.
+    assert(some_close(scrollbar.dragged(mut bar, at, 200.0f32, 90.0f32, false, 0.0f64), 400.0f32))
+    assert(scrollbar.pressed(bar) && scrollbar.widened(bar))
+    assert(some_close(scrollbar.dragged(mut bar, at, 200.0f32, 110.0f32, false, 0.1f64), 500.0f32))
+    scrollbar.released(mut bar)
+    assert(!scrollbar.pressed(bar))
+
+    // A press below the thumb pages toward it at once, 90% of the viewport.
+    assert(some_close(scrollbar.dragged(mut bar, at, 200.0f32, 190.0f32, false, 1.0f64), 580.0f32))
+    at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 580.0f32)
+    // Moving the pointer does not scroll, and nothing repeats before the delay.
+    assert(is_none_f32(scrollbar.dragged(mut bar, at, 200.0f32, 190.0f32, false, 1.1f64)))
+    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0f32, 1.2f64)))
+    assert(scrollbar.animating(bar, 1.2f64))
+    assert(some_close(scrollbar.page_tick(mut bar, at, 200.0f32, 1.31f64), 760.0f32))
+    at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 760.0f32)
+    // The thumb (152..192) is now under the pointer: paging stops while the press is held.
+    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0f32, 1.38f64)))
+    // The pointer moves further down, past the thumb: it pages again, PAGE_EVERY later.
+    assert(is_none_f32(scrollbar.dragged(mut bar, at, 200.0f32, 198.0f32, false, 1.4f64)))
+    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0f32, 1.41f64)))
+    assert(some_close(scrollbar.page_tick(mut bar, at, 200.0f32, 1.45f64), 800.0f32))
+    scrollbar.released(mut bar)
+    assert(!scrollbar.animating(bar, 1.5f64))
+
+    // With the jump modifier a track press centres the thumb on the spot.
+    at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 0.0f32)
+    assert(some_close(scrollbar.dragged(mut bar, at, 200.0f32, 100.0f32, true, 2.0f64), 400.0f32))
     Ok(())
 }

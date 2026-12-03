@@ -109,6 +109,8 @@ pub type WorkbenchState {
     // Viewport heights of the two virtual lists, read back from layout.
     list_h: f32,
     tree_h: f32,
+    list_bar: ui_widgets.scrollbar.Bar,
+    tree_bar: ui_widgets.scrollbar.Bar,
     // The node outlined from the Scene Tree tab.
     inspect_on: bool,
     inspect_rect: ui_core.geom.Rect,
@@ -930,14 +932,15 @@ fn pipeline_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.v
 
 // A ui_widgets scrollbar for a virtual list, pinned to the right edge of the list's wrapper as
 // an overlay, so the scroll node stays a main-axis child of a column and layout bounds its
-// height (in a row its cross size would be its whole content). `handle_drag` scrolls from it.
-fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+// height (in a row its cross size would be its whole content). `handle_drag` scrolls from it;
+// `sync_from_root` shows it on a scroll or with the pointer at its edge and fades it after.
+fn scrollbar(key_name: String, p: Pal, bar: ui_widgets.scrollbar.Bar, viewport_h: f32, total_h: f32, scroll: f32) -> ui_core.vnode.View[WorkbenchMsg] {
     let vh = std.float.max_f32(viewport_h, 1.0f32)
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
         ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0f32, 0.0f32),
         [],
-        ui_widgets.controls.scrollbar_v(p.th, ui_core.vnode.key_str(key_name), vh, total_h, scroll),
+        ui_widgets.scrollbar.scrollbar_v(p.th, ui_core.vnode.key_str(key_name), bar, ui_widgets.scrollbar.scroll_pos(vh, total_h, scroll), vh),
     )
 }
 
@@ -1001,7 +1004,7 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, memos: MountedMemo
     )
     let mut list_box: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut list_box, take list_scroll)
-    list.push(mut list_box, scrollbar(string.from("list_track"), p, st.list_h, vr.total_height, st.scroll_y))
+    list.push(mut list_box, scrollbar(string.from("list_track"), p, st.list_bar, st.list_h, vr.total_height, st.scroll_y))
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
@@ -1309,7 +1312,7 @@ fn tree_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_c
     )
     let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut body, take tree_scroll)
-    list.push(mut body, scrollbar(string.from("tree_track"), p, st.tree_h, vr.total_height, st.tree_scroll))
+    list.push(mut body, scrollbar(string.from("tree_track"), p, st.tree_bar, st.tree_h, vr.total_height, st.tree_scroll))
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
@@ -1762,6 +1765,17 @@ fn ancestor_with_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], node: u32, key: 
     ui_core.arena.NONE_NODE
 }
 
+// Where the two virtual lists are scrolled, for their scrollbars.
+fn list_pos(st: WorkbenchState) -> ui_widgets.scrollbar.ScrollPos {
+    let total_f: f32 = float.from_int(list_total(st))
+    ui_widgets.scrollbar.scroll_pos(st.list_h, total_f * row_height(st), st.scroll_y)
+}
+
+fn tree_pos(st: WorkbenchState, live: Live) -> ui_widgets.scrollbar.ScrollPos {
+    let total_f: f32 = float.from_int(list.len(live.tree_rows))
+    ui_widgets.scrollbar.scroll_pos(st.tree_h, total_f * tree_row_height(st), st.tree_scroll)
+}
+
 fn differs(a: f32, b: f32) -> bool {
     float.gt(float.abs(a - b), 0.01f32)
 }
@@ -1792,8 +1806,13 @@ pub fn handle_drag(
         return true
     }
     if key == ui_core.vnode.key_str("list_track") {
-        let total_f: f32 = float.from_int(list_total(st))
-        let next = ui_widgets.controls.scroll_y_from_rel(rel_y, st.list_h, total_f * row_height(st))
+        let at = list_pos(st)
+        let track = st.list_h
+        let now = st.now_s
+        let next = match ui_widgets.scrollbar.dragged(mut st.list_bar, at, track, rel_y * track, false, now) {
+            Some(to) => to,
+            None => return false,
+        }
         if !differs(next, st.scroll_y) { return false }
         // The retained scroll node moves too, or `sync_from_root` would read the old offset back.
         ui_core.root.set_scroll(mut rr, find_key(rr, ui_core.vnode.key_str("timeline_scroll")), 0.0f32, next)
@@ -1801,8 +1820,13 @@ pub fn handle_drag(
         return true
     }
     if key == ui_core.vnode.key_str("tree_track") {
-        let total_f: f32 = float.from_int(list.len(live.tree_rows))
-        let next = ui_widgets.controls.scroll_y_from_rel(rel_y, st.tree_h, total_f * tree_row_height(st))
+        let at = tree_pos(st, live)
+        let track = st.tree_h
+        let now = st.now_s
+        let next = match ui_widgets.scrollbar.dragged(mut st.tree_bar, at, track, rel_y * track, false, now) {
+            Some(to) => to,
+            None => return false,
+        }
         if !differs(next, st.tree_scroll) { return false }
         ui_core.root.set_scroll(mut rr, find_key(rr, ui_core.vnode.key_str("tree_scroll")), 0.0f32, next)
         st.tree_scroll = next
@@ -1850,6 +1874,21 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
         if differs(bounded, st.list_h) { st.list_h = bounded; changed = true }
     }
+    // The scrollbars: shown by a scroll or the pointer at their edge, and a held track press
+    // keeps paging.
+    st.list_bar.pitch = row_height(st)
+    let now = st.now_s
+    let list_at = list_pos(st)
+    let list_synced = ui_widgets.scrollbar.sync(mut st.list_bar, rr, ui_core.vnode.key_str("list_track"), list_at, now)
+    if list_synced.changed { changed = true }
+    match list_synced.scroll_to {
+        Some(to) => {
+            if list_node != ui_core.arena.NONE_NODE { ui_core.root.set_scroll(mut rr, list_node, 0.0f32, to) }
+            st.scroll_y = to
+            changed = true
+        },
+        None => {},
+    }
     let tree_node = find_key(rr, ui_core.vnode.key_str("tree_scroll"))
     if tree_node != ui_core.arena.NONE_NODE {
         let idx: u64 = int.widen(tree_node)
@@ -1858,6 +1897,18 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         if differs(off, st.tree_scroll) { st.tree_scroll = off; changed = true }
         let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
         if differs(bounded, st.tree_h) { st.tree_h = bounded; changed = true }
+    }
+    st.tree_bar.pitch = tree_row_height(st)
+    let tree_at = tree_pos(st, live)
+    let tree_synced = ui_widgets.scrollbar.sync(mut st.tree_bar, rr, ui_core.vnode.key_str("tree_track"), tree_at, now)
+    if tree_synced.changed { changed = true }
+    match tree_synced.scroll_to {
+        Some(to) => {
+            if tree_node != ui_core.arena.NONE_NODE { ui_core.root.set_scroll(mut rr, tree_node, 0.0f32, to) }
+            st.tree_scroll = to
+            changed = true
+        },
+        None => {},
     }
 
     // Hover: tooltips and the Scene Tree outline.
@@ -1965,7 +2016,9 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         Some(_) => true,
         None => false,
     }
-    st.modal == MODAL_RUNNING || toast_due
+    // So does a scrollbar fading out or paging under a held press.
+    let bars = ui_widgets.scrollbar.animating(st.list_bar, st.now_s) || ui_widgets.scrollbar.animating(st.tree_bar, st.now_s)
+    st.modal == MODAL_RUNNING || toast_due || bars
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
@@ -2217,6 +2270,8 @@ pub fn initial_state() -> WorkbenchState {
         tree_scroll: 0.0f32,
         list_h: 230.0f32,
         tree_h: 420.0f32,
+        list_bar: ui_widgets.scrollbar.bar_new(true, 0.0f32),
+        tree_bar: ui_widgets.scrollbar.bar_new(true, 0.0f32),
         inspect_on: false,
         inspect_rect: ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
         inspect_row: 0u64,
