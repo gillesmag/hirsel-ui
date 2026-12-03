@@ -664,8 +664,6 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("hdarwOnFullScreen:"), (IMP)view_on_fullscreen_change, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnBecomeKey:"), (IMP)view_on_become_key, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResignKey:"), (IMP)view_on_resign_key, "v@:@");
-    class_addMethod(cls, sel_registerName("hdarwOnQuit:"), (IMP)view_on_quit, "v@:@");
-    class_addMethod(cls, sel_registerName("hdarwOnEdit:"), (IMP)view_on_edit, "v@:@");
     class_addMethod(cls, sel_registerName("mouseExited:"), (IMP)view_mouse_exited, "v@:@");
     class_addMethod(cls, sel_registerName("mouseEntered:"), (IMP)view_mouse_entered, "v@:@");
     class_addMethod(cls, sel_registerName("insertText:replacementRange:"), (IMP)view_insert_text, "v@:@{_NSRange=QQ}");
@@ -789,9 +787,18 @@ static id add_submenu(id bar, const char *title) {
 }
 
 // The menu bar every Mac app is expected to have: the app menu (Hide, Quit), Edit and Window.
-// Edit items and Quit go to the view, which turns them into events for the app; the rest are
-// AppKit's own actions.
-static void install_main_menu(DarwinWinState *st, id app) {
+// Edit items and Quit go to a target object of their own, which turns them into events for
+// the active window's app; the rest are AppKit's own actions. The key equivalents are shown
+// in the menu, and the event pump acts on them (menu_shortcut).
+static void install_main_menu(id app) {
+    Class target_cls = objc_allocateClassPair(objc_getClass("NSObject"), "hdarw_MenuTarget", 0);
+    if (!target_cls) return;
+    class_addMethod(target_cls, sel_registerName("hdarwOnQuit:"), (IMP)view_on_quit, "v@:@");
+    class_addMethod(target_cls, sel_registerName("hdarwOnEdit:"), (IMP)view_on_edit, "v@:@");
+    objc_registerClassPair(target_cls);
+    // Lives as long as the process, like the menu that points at it.
+    id target = MSG0(id, MSG0(id, (id)target_cls, sel_registerName("alloc")), sel_registerName("init"));
+
     id bar = MSG0(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")), sel_registerName("init"));
 
     id info = MSG0(id, (id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
@@ -807,16 +814,16 @@ static void install_main_menu(DarwinWinState *st, id app) {
     add_menu_item(app_menu, "Hide Others", "hideOtherApplications:", "h", NS_COMMAND | NS_OPTION, app, 0);
     add_menu_item(app_menu, "Show All", "unhideAllApplications:", "", 0u, app, 0);
     add_menu_separator(app_menu);
-    add_menu_item(app_menu, quit_title, "hdarwOnQuit:", "q", NS_COMMAND, st->view, 0);
+    add_menu_item(app_menu, quit_title, "hdarwOnQuit:", "q", NS_COMMAND, target, 0);
 
     id edit_menu = add_submenu(bar, "Edit");
-    add_menu_item(edit_menu, "Undo", "hdarwOnEdit:", "z", NS_COMMAND, st->view, 'Z');
-    add_menu_item(edit_menu, "Redo", "hdarwOnEdit:", "z", NS_COMMAND | NS_SHIFT, st->view, 'Z' | ((int64_t)MOD_SHIFT << 16));
+    add_menu_item(edit_menu, "Undo", "hdarwOnEdit:", "z", NS_COMMAND, target, 'Z');
+    add_menu_item(edit_menu, "Redo", "hdarwOnEdit:", "z", NS_COMMAND | NS_SHIFT, target, 'Z' | ((int64_t)MOD_SHIFT << 16));
     add_menu_separator(edit_menu);
-    add_menu_item(edit_menu, "Cut", "hdarwOnEdit:", "x", NS_COMMAND, st->view, 'X');
-    add_menu_item(edit_menu, "Copy", "hdarwOnEdit:", "c", NS_COMMAND, st->view, 'C');
-    add_menu_item(edit_menu, "Paste", "hdarwOnEdit:", "v", NS_COMMAND, st->view, 'V');
-    add_menu_item(edit_menu, "Select All", "hdarwOnEdit:", "a", NS_COMMAND, st->view, 'A');
+    add_menu_item(edit_menu, "Cut", "hdarwOnEdit:", "x", NS_COMMAND, target, 'X');
+    add_menu_item(edit_menu, "Copy", "hdarwOnEdit:", "c", NS_COMMAND, target, 'C');
+    add_menu_item(edit_menu, "Paste", "hdarwOnEdit:", "v", NS_COMMAND, target, 'V');
+    add_menu_item(edit_menu, "Select All", "hdarwOnEdit:", "a", NS_COMMAND, target, 'A');
 
     // A nil target sends these up the responder chain, where the key window answers them.
     id window_menu = add_submenu(bar, "Window");
@@ -850,6 +857,13 @@ void *hdarw_open(
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     if (!app) app = NSApp;
     MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 0);
+    // The menu bar has to exist before the app finishes launching, or macOS shows only the
+    // app's name there.
+    static BOOL menu_installed = 0;
+    if (!menu_installed) {
+        menu_installed = 1;
+        install_main_menu(app);
+    }
     // The pump drives events itself instead of [NSApp run], so finish launching by hand.
     MSG0(void, app, sel_registerName("finishLaunching"));
 
@@ -919,13 +933,6 @@ void *hdarw_open(
          id, st->view, SEL, sel_registerName("hdarwOnResignKey:"), id, resign_note, id, st->window);
     MSG0(void, resign_note, sel_registerName("release"));
 
-    // Once per process. Not keyed on [NSApp mainMenu] being nil: AppKit may have put a
-    // placeholder menu there already.
-    static BOOL menu_installed = 0;
-    if (!menu_installed) {
-        menu_installed = 1;
-        install_main_menu(st, app);
-    }
 
     pin_contents_top_left(st);
 
@@ -1030,6 +1037,36 @@ static void run_window_drag(DarwinWinState *st) {
     }
 }
 
+// The shortcuts of the app and Window menus (install_main_menu). The Edit menu's shortcuts
+// are not here: they reach the app as the key presses they are.
+static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
+    uint32_t ch = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
+    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+    if (ch == 'q' && mods == MOD_META) {
+        push_event(st, EV_CLOSE_REQ, 0, 0, 0, 0);
+        return 1;
+    }
+    const char *action = NULL;
+    id receiver = st->window;
+    if (ch == 'h' && mods == MOD_META) {
+        action = "hide:";
+        receiver = app;
+    } else if (ch == 'h' && mods == (MOD_META | MOD_ALT)) {
+        action = "hideOtherApplications:";
+        receiver = app;
+    } else if (ch == 'm' && mods == MOD_META) {
+        action = "performMiniaturize:";
+    } else if (ch == 'f' && mods == (MOD_META | MOD_CTRL)) {
+        action = "toggleFullScreen:";
+    }
+    if (!action) return 0;
+    g_dispatching += 1;
+    MSG1(void, receiver, sel_registerName(action), id, NULL);
+    g_dispatching -= 1;
+    end_tracking(st);
+    return 1;
+}
+
 // One pass of the AppKit event pump for the active window. Runs on the fiber, so it may be
 // suspended inside sendEvent and resumed by a later poll.
 static void pump_once(void) {
@@ -1131,12 +1168,8 @@ static void pump_once(void) {
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint32_t mods = event_mods(ev);
             if (etype == 10u && (mods & MOD_META)) {
-                // Keys never reach sendEvent, so the menu bar gets its shortcuts from here.
-                id menu = MSG0(id, app, sel_registerName("mainMenu"));
-                g_dispatching += 1;
-                BOOL taken = menu ? MSG1(BOOL, menu, sel_registerName("performKeyEquivalent:"), id, ev) : 0;
-                g_dispatching -= 1;
-                end_tracking(st);
+                // Keys never reach sendEvent, so the menu bar's shortcuts are acted on here.
+                BOOL taken = menu_shortcut(st, app, ev, mods);
                 if (g_active_win != st) break;
                 if (taken) continue;
             }
