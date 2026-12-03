@@ -1,0 +1,642 @@
+// A colour picked by hue, saturation and value: a square for saturation and value, a strip
+// for hue, an optional strip for alpha, a field for the hex code, and swatches.
+//
+// The colour is kept as HSV, so a gray keeps the hue and black the saturation the square
+// shows while the pointer drags through them. Hex codes round-trip exactly.
+//
+// The square and the strips are dragged, and each takes the keyboard: on the square Left and
+// Right change saturation and Up and Down the value, by 1% (Shift, or the Page keys, 10%); on
+// the hue strip the arrows turn the hue a degree (Shift ten) and Home and End go to its
+// ends; the alpha strip steps by 1%. Escape during a drag puts back the colour it started
+// from. Typing a whole hex code (3, 4, 6 or 8 digits, `#` optional) changes the colour at
+// once and leaves the text as typed; Enter rewrites it in full.
+//
+// The app keeps a `ColorPicker`, hands it drags (`dragged`, `drag_ended`), keys
+// (`key_pressed`) and the hex field's text (`hex_changed`, `hex_commit`), and shows it with
+// `color_picker_view`.
+//
+// The square is drawn as columns, each a gradient from its saturation at full value down to
+// black, and the strips as stacked gradients: the styles have a vertical two-colour gradient
+// and nothing else, which is why the strips stand upright.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/controls/color_picker/{hsv,mod}.rs. Alpha is this module's own.
+
+// One keyboard step of saturation, value and alpha.
+pub const STEP: f32 = 0.01f32
+// Columns the square is drawn in.
+const COLUMNS: u32 = 32
+
+pub type Hsv {
+    // Hue in degrees: 0 red, 120 green, 240 blue, 360 red again.
+    h: f32,
+    // Saturation, 0 (gray) to 1 (the pure hue).
+    s: f32,
+    // Value, 0 (black) to 1.
+    v: f32,
+}
+
+// sRGB-encoded channels, 0 to 1.
+pub type Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+// 8-bit sRGB channels.
+pub type Rgb8: key {
+    r: u32,
+    g: u32,
+    b: u32,
+}
+
+// `x` kept in 0..1; NaN is 0.
+pub fn unit(x: f32) -> f32 noalloc {
+    if !float.eq(x, x) { return 0.0f32 }
+    std.float.clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+fn rem(x: f64, m: f64) -> f64 noalloc {
+    x - m * float.floor(x / m)
+}
+
+fn finite(x: f32) -> bool noalloc {
+    float.eq(x, x) && float.lt(float.abs(x), 1.0e30f32)
+}
+
+// `h` wraps into 0..360, `s` and `v` are kept in 0..1.
+pub fn hsv_new(h: f32, s: f32, v: f32) -> Hsv noalloc {
+    let hue = if finite(h) { float.narrow(rem(float.widen(h), 360.0f64)) } else { 0.0f32 }
+    Hsv(h: hue, s: unit(s), v: unit(v))
+}
+
+fn max3(a: f64, b: f64, c: f64) -> f64 noalloc {
+    let ab = if float.gt(a, b) { a } else { b }
+    if float.gt(ab, c) { ab } else { c }
+}
+
+fn min3(a: f64, b: f64, c: f64) -> f64 noalloc {
+    let ab = if float.lt(a, b) { a } else { b }
+    if float.lt(ab, c) { ab } else { c }
+}
+
+// A gray gets hue 0 and black saturation 0.
+pub fn from_srgb(c: Rgb) -> Hsv noalloc {
+    let r: f64 = float.widen(unit(c.r))
+    let g: f64 = float.widen(unit(c.g))
+    let b: f64 = float.widen(unit(c.b))
+    let max = max3(r, g, b)
+    let d = max - min3(r, g, b)
+    let s = if float.gt(max, 0.0f64) { d / max } else { 0.0f64 }
+    let h = if !float.gt(d, 0.0f64) {
+        0.0f64
+    } else if float.eq(max, r) {
+        60.0f64 * rem((g - b) / d, 6.0f64)
+    } else if float.eq(max, g) {
+        60.0f64 * ((b - r) / d + 2.0f64)
+    } else {
+        60.0f64 * ((r - g) / d + 4.0f64)
+    }
+    Hsv(h: float.narrow(h), s: float.narrow(s), v: float.narrow(max))
+}
+
+fn unit64(x: f64) -> f32 noalloc {
+    if float.lt(x, 0.0f64) { 0.0f32 } else if float.gt(x, 1.0f64) { 1.0f32 } else { float.narrow(x) }
+}
+
+pub fn to_srgb(c: Hsv) -> Rgb noalloc {
+    let h = if finite(c.h) { rem(float.widen(c.h), 360.0f64) / 60.0f64 } else { 0.0f64 }
+    let s: f64 = float.widen(unit(c.s))
+    let v: f64 = float.widen(unit(c.v))
+    let chroma = v * s
+    let x = chroma * (1.0f64 - float.abs(rem(h, 2.0f64) - 1.0f64))
+    let m = v - chroma
+    let (r, g, b) = if float.lt(h, 1.0f64) {
+        (chroma, x, 0.0f64)
+    } else if float.lt(h, 2.0f64) {
+        (x, chroma, 0.0f64)
+    } else if float.lt(h, 3.0f64) {
+        (0.0f64, chroma, x)
+    } else if float.lt(h, 4.0f64) {
+        (0.0f64, x, chroma)
+    } else if float.lt(h, 5.0f64) {
+        (x, 0.0f64, chroma)
+    } else {
+        (chroma, 0.0f64, x)
+    }
+    Rgb(r: unit64(r + m), g: unit64(g + m), b: unit64(b + m))
+}
+
+fn channel(n: u32) -> f32 noalloc {
+    let f: f32 = float.from_int(if n > 255u32 { 255u32 } else { n })
+    f / 255.0f32
+}
+
+fn channel8(x: f32) -> u32 noalloc {
+    let res: Result[u32, FloatError] = float.to_int(float.round(unit(x) * 255.0f32))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u32,
+    }
+}
+
+pub fn from_rgb8(c: Rgb8) -> Hsv noalloc {
+    from_srgb(Rgb(r: channel(c.r), g: channel(c.g), b: channel(c.b)))
+}
+
+// The nearest 8-bit channels; exact for a colour made by `from_rgb8`.
+pub fn to_rgb8(c: Hsv) -> Rgb8 noalloc {
+    let rgb = to_srgb(c)
+    Rgb8(r: channel8(rgb.r), g: channel8(rgb.g), b: channel8(rgb.b))
+}
+
+// `c` with `from`'s hue when it is a gray or black, and `from`'s saturation too when it is
+// black. The colour itself does not change.
+pub fn keep_hue(c: Hsv, from: Hsv) -> Hsv noalloc {
+    let mut out = c
+    if !float.gt(c.s, 0.0f32) || !float.gt(c.v, 0.0f32) { out.h = from.h }
+    if !float.gt(c.v, 0.0f32) { out.s = from.s }
+    out
+}
+
+// The colour for the styles, with `alpha` 0 to 1.
+pub fn to_color(c: Hsv, alpha: f32) -> ui_core.geom.Color noalloc {
+    let rgb = to_srgb(c)
+    ui_core.geom.rgba(rgb.r, rgb.g, rgb.b, unit(alpha))
+}
+
+// A hex code read: the colour and its alpha, 255 where the code had none.
+pub type HexColor: key {
+    rgb: Rgb8,
+    alpha: u32,
+    has_alpha: bool,
+}
+
+fn hex_digit(b: u8) -> Option[u32] noalloc {
+    if b >= 48u8 && b <= 57u8 { return Some(int.widen(b - 48u8)) }
+    if b >= 97u8 && b <= 102u8 { return Some(int.widen(b - 87u8)) }
+    if b >= 65u8 && b <= 70u8 { return Some(int.widen(b - 55u8)) }
+    None
+}
+
+// Reads `rgb`, `rgba`, `rrggbb` or `rrggbbaa`, the `#` optional, in either case, spaces
+// around it ignored.
+pub fn parse_hex(text: String) -> Option[HexColor] noalloc {
+    let raw = string.as_bytes(text)
+    let mut lo = 0u64
+    let mut hi = list.len(raw)
+    while lo < hi && raw[lo] == 32u8 { lo += 1u64 }
+    while hi > lo && raw[hi - 1u64] == 32u8 { hi -= 1u64 }
+    if lo < hi && raw[lo] == 35u8 { lo += 1u64 }
+    let n = hi - lo
+    if n != 3u64 && n != 4u64 && n != 6u64 && n != 8u64 { return None }
+    let mut vals = [0u32, 0u32, 0u32, 255u32]
+    let short = n <= 4u64
+    let count = if short { n } else { n / 2u64 }
+    for i in 0u64 .. count {
+        if short {
+            let d = hex_digit(raw[lo + i])?
+            vals[i] = d * 17u32
+        } else {
+            let a = hex_digit(raw[lo + i * 2u64])?
+            let b = hex_digit(raw[lo + i * 2u64 + 1u64])?
+            vals[i] = a * 16u32 + b
+        }
+    }
+    Some(HexColor(rgb: Rgb8(r: vals[0], g: vals[1], b: vals[2]), alpha: vals[3], has_alpha: count == 4u64))
+}
+
+fn push_hex2(mut s: String, n: u32) {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let v = if n > 255u32 { 255u32 } else { n }
+    string.push(mut s, digits[int.widen(v / 16u32)])
+    string.push(mut s, digits[int.widen(v % 16u32)])
+}
+
+// The colour's `#rrggbb` code, in lower case.
+pub fn hex(c: Hsv) -> String {
+    let rgb = to_rgb8(c)
+    let mut s = string.from("#")
+    push_hex2(mut s, rgb.r)
+    push_hex2(mut s, rgb.g)
+    push_hex2(mut s, rgb.b)
+    s
+}
+
+fn alpha8(alpha: f32) -> u32 noalloc { channel8(alpha) }
+
+// `#rrggbbaa`.
+pub fn hex_alpha(c: Hsv, alpha: f32) -> String {
+    let mut s = hex(c)
+    push_hex2(mut s, alpha8(alpha))
+    s
+}
+
+// The colour a hex code names; None when it is no code.
+pub fn from_hex(text: String) -> Option[Hsv] noalloc {
+    match parse_hex(text) {
+        Some(c) => Some(from_rgb8(c.rgb)),
+        None => None,
+    }
+}
+
+// Rounds to the keyboard's 1% grid.
+pub fn snap(x: f32) -> f32 noalloc {
+    unit(float.round(x / STEP) * STEP)
+}
+
+pub type Part: key =
+    PartSquare
+    | PartHue
+    | PartAlpha
+
+pub type ColorPicker {
+    hsv: Hsv,
+    // 0 to 1; stays 1 without an alpha strip.
+    alpha: f32,
+    with_alpha: bool,
+    // The text in the hex field.
+    hex_text: String,
+    // The text is no hex code.
+    hex_invalid: bool,
+    // A drag is on: what Escape puts back.
+    dragging: bool,
+    drag_hsv: Hsv,
+    drag_alpha: f32,
+}
+
+fn code_of(p: ColorPicker) -> String {
+    if p.with_alpha { hex_alpha(p.hsv, p.alpha) } else { hex(p.hsv) }
+}
+
+pub fn picker_new(hsv: Hsv, alpha: f32, with_alpha: bool) -> ColorPicker {
+    let a = if with_alpha { unit(alpha) } else { 1.0f32 }
+    let mut p = ColorPicker(
+        hsv: hsv_new(hsv.h, hsv.s, hsv.v), alpha: a, with_alpha: with_alpha, hex_text: string.new(), hex_invalid: false,
+        dragging: false, drag_hsv: hsv, drag_alpha: a,
+    )
+    p.hex_text = code_of(p)
+    p
+}
+
+// A picker on the colour a hex code names, black when it is no code.
+pub fn picker_from_hex(text: String, with_alpha: bool) -> ColorPicker {
+    match parse_hex(text) {
+        Some(c) => picker_new(from_rgb8(c.rgb), channel(c.alpha), with_alpha),
+        None => picker_new(Hsv(h: 0.0f32, s: 0.0f32, v: 0.0f32), 1.0f32, with_alpha),
+    }
+}
+
+// The hex field follows the colour, unless what is typed there already names it.
+fn sync_hex(mut p: ColorPicker) {
+    let typed_same = match parse_hex(p.hex_text) {
+        Some(c) => c.rgb == to_rgb8(p.hsv) && (!p.with_alpha || c.alpha == alpha8(p.alpha)),
+        None => false,
+    }
+    if !typed_same { p.hex_text = code_of(p) }
+    p.hex_invalid = false
+}
+
+fn differs(a: f32, b: f32) -> bool noalloc {
+    float.gt(float.abs(a - b), 0.000001f32)
+}
+
+fn apply(mut p: ColorPicker, next: Hsv, alpha: f32) -> bool {
+    let changed = differs(p.hsv.h, next.h) || differs(p.hsv.s, next.s) || differs(p.hsv.v, next.v) || differs(p.alpha, alpha)
+    p.hsv = next
+    p.alpha = if p.with_alpha { unit(alpha) } else { 1.0f32 }
+    sync_hex(mut p)
+    changed
+}
+
+// Sets the colour from the app.
+pub fn set_color(mut p: ColorPicker, hsv: Hsv, alpha: f32) {
+    let _ = apply(mut p, hsv_new(hsv.h, hsv.s, hsv.v), alpha)
+}
+
+// One step of a drag on `part`: `rel_x`, `rel_y` are the pointer across the part, 0 to 1.
+// The square reads saturation across and value upwards; the hue strip runs from 0 at the top
+// to 360 at the bottom; the alpha strip from opaque at the top. Returns true when the colour
+// changed.
+pub fn dragged(mut p: ColorPicker, part: Part, rel_x: f32, rel_y: f32) -> bool {
+    if !p.dragging {
+        p.dragging = true
+        p.drag_hsv = p.hsv
+        p.drag_alpha = p.alpha
+    }
+    let cur = p.hsv
+    let a = p.alpha
+    match part {
+        PartSquare => apply(mut p, Hsv(h: cur.h, s: unit(rel_x), v: 1.0f32 - unit(rel_y)), a),
+        PartHue => apply(mut p, Hsv(h: unit(rel_y) * 360.0f32, s: cur.s, v: cur.v), a),
+        PartAlpha => apply(mut p, cur, 1.0f32 - unit(rel_y)),
+    }
+}
+
+// The drag ended; a cancelled one puts back the colour it started from. Returns true when
+// that changed the colour.
+pub fn drag_ended(mut p: ColorPicker, cancelled: bool) -> bool {
+    if !p.dragging { return false }
+    p.dragging = false
+    if !cancelled { return false }
+    let back = p.drag_hsv
+    let back_alpha = p.drag_alpha
+    apply(mut p, back, back_alpha)
+}
+
+fn clamp_hue(h: f32) -> f32 noalloc {
+    if !float.eq(h, h) { 0.0f32 } else { std.float.clamp_f32(h, 0.0f32, 360.0f32) }
+}
+
+// A key press with `part` focused. Returns true when the key was the picker's.
+pub fn key_pressed(mut p: ColorPicker, part: Part, key_code: u32, mods: u32) -> bool {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 { return false }
+    let shift = (mods & ui_core.root.MOD_SHIFT) != 0u32
+    let cur = p.hsv
+    let a = p.alpha
+    match part {
+        PartSquare => {
+            let step = if shift { STEP * 10.0f32 } else { STEP }
+            let mut ds = 0.0f32
+            let mut dv = 0.0f32
+            if key_code == ui_core.root.KEY_LEFT { ds = 0.0f32 - step }
+            else if key_code == ui_core.root.KEY_RIGHT { ds = step }
+            else if key_code == ui_core.root.KEY_UP { dv = step }
+            else if key_code == ui_core.root.KEY_DOWN { dv = 0.0f32 - step }
+            else if key_code == ui_core.root.KEY_PAGE_UP { dv = STEP * 10.0f32 }
+            else if key_code == ui_core.root.KEY_PAGE_DOWN { dv = 0.0f32 - STEP * 10.0f32 }
+            else { return false }
+            let _ = apply(mut p, Hsv(h: cur.h, s: snap(cur.s + ds), v: snap(cur.v + dv)), a)
+            true
+        },
+        PartHue => {
+            let step = if shift { 10.0f32 } else { 1.0f32 }
+            let mut next = cur.h
+            if key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_LEFT { next = clamp_hue(float.round(cur.h) - step) }
+            else if key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_RIGHT { next = clamp_hue(float.round(cur.h) + step) }
+            else if key_code == ui_core.root.KEY_PAGE_UP { next = clamp_hue(float.round(cur.h) - 10.0f32) }
+            else if key_code == ui_core.root.KEY_PAGE_DOWN { next = clamp_hue(float.round(cur.h) + 10.0f32) }
+            else if key_code == ui_core.root.KEY_HOME { next = 0.0f32 }
+            else if key_code == ui_core.root.KEY_END { next = 360.0f32 }
+            else { return false }
+            let _ = apply(mut p, Hsv(h: next, s: cur.s, v: cur.v), a)
+            true
+        },
+        PartAlpha => {
+            let step = if shift { STEP * 10.0f32 } else { STEP }
+            let mut next = a
+            if key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_RIGHT { next = snap(a + step) }
+            else if key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_LEFT { next = snap(a - step) }
+            else if key_code == ui_core.root.KEY_PAGE_UP { next = snap(a + STEP * 10.0f32) }
+            else if key_code == ui_core.root.KEY_PAGE_DOWN { next = snap(a - STEP * 10.0f32) }
+            else if key_code == ui_core.root.KEY_HOME { next = 0.0f32 }
+            else if key_code == ui_core.root.KEY_END { next = 1.0f32 }
+            else { return false }
+            let _ = apply(mut p, cur, next)
+            true
+        },
+    }
+}
+
+// The user edited the hex field. A whole code changes the colour and the text stays as
+// typed; anything else marks the field and leaves the colour. Returns true when the colour
+// changed.
+pub fn hex_changed(mut p: ColorPicker, take text: String) -> bool {
+    p.hex_text = take text
+    match parse_hex(p.hex_text) {
+        Some(c) => {
+            let next = keep_hue(from_rgb8(c.rgb), p.hsv)
+            let alpha = if c.has_alpha && p.with_alpha { channel(c.alpha) } else { p.alpha }
+            let changed = to_rgb8(next) != to_rgb8(p.hsv) || alpha8(alpha) != alpha8(p.alpha)
+            if changed {
+                p.hsv = next
+                p.alpha = alpha
+            }
+            p.hex_invalid = false
+            changed
+        },
+        None => {
+            p.hex_invalid = true
+            false
+        },
+    }
+}
+
+// Enter or a blur of the hex field: the text becomes the colour's full code.
+pub fn hex_commit(mut p: ColorPicker) {
+    p.hex_text = code_of(p)
+    p.hex_invalid = false
+}
+
+// A swatch was chosen. Returns true when the colour changed.
+pub fn pick_swatch(mut p: ColorPicker, color: Hsv) -> bool {
+    let a = p.alpha
+    apply(mut p, hsv_new(color.h, color.s, color.v), a)
+}
+
+fn part_index(part: Part) -> u64 noalloc {
+    match part {
+        PartSquare => 0u64,
+        PartHue => 1u64,
+        PartAlpha => 2u64,
+    }
+}
+
+// Key of the `Draggable` node of `part` in the picker with `key`.
+pub fn part_key(key: u64, part: Part) -> u64 noalloc {
+    ui_core.vnode.key_indexed("color_part", int.wrapping_add(int.wrapping_mul(key, 4u64), part_index(part)))
+}
+
+// Key of the node that takes the keyboard for `part`.
+pub fn part_focus_key(key: u64, part: Part) -> u64 noalloc {
+    ui_core.vnode.key_indexed("color_focus", int.wrapping_add(int.wrapping_mul(key, 4u64), part_index(part)))
+}
+
+// The part a dragged or focused key belongs to.
+pub fn part_of_key(key: u64, node_key: u64) -> Option[Part] noalloc {
+    if node_key == part_key(key, PartSquare) || node_key == part_focus_key(key, PartSquare) { return Some(PartSquare) }
+    if node_key == part_key(key, PartHue) || node_key == part_focus_key(key, PartHue) { return Some(PartHue) }
+    if node_key == part_key(key, PartAlpha) || node_key == part_focus_key(key, PartAlpha) { return Some(PartAlpha) }
+    None
+}
+
+pub fn swatch_key(key: u64, index: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("color_swatch", int.wrapping_add(int.wrapping_mul(key, 64u64), index))
+}
+
+// Key of the hex field's text input.
+pub fn hex_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("color_hex", key) }
+
+// The width the square is drawn at for a wanted `width`: a whole number of pixels per column.
+pub fn square_width(width: f32) -> f32 noalloc {
+    let cols: f32 = float.from_int(COLUMNS)
+    std.float.max_f32(float.floor(width / cols), 1.0f32) * cols
+}
+
+const STRIP_W: f32 = 16.0f32
+
+fn ring[Msg](x: f32, y: f32, key: u64) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let dot = ui_core.vnode.box_v(
+        [
+            W(12.0), H(12.0), Radius(6.0), Border(width: 2.0, color: ui_core.geom.hex(0xFFFFFF)),
+            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.6)),
+        ],
+        take none,
+    )
+    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopLeft, AnchorCenter, x, y), [], take dot)
+}
+
+fn bar[Msg](y: f32, key: u64) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let line = ui_core.vnode.box_v(
+        [
+            W(STRIP_W + 4.0f32), H(5.0), Radius(2.5), Border(width: 1.5, color: ui_core.geom.hex(0xFFFFFF)),
+            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.6)),
+        ],
+        take none,
+    )
+    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopCenter, AnchorCenter, 0.0f32, y), [], take line)
+}
+
+fn focus_ring(th: theme.Theme, focused: bool) -> ui_core.geom.Color noalloc {
+    if focused { th.border_focus } else { th.border }
+}
+
+// The picker. `width` and `height` size the square (the width is rounded as `square_width`
+// says). `focus`: the part with the keyboard. `swatches` are offered under it; choosing one
+// sends `on_swatch` with its index. The hex field has `hex_key(key)` and sends `on_hex_submit`
+// on Enter.
+pub fn color_picker_view[Msg: plain](
+    th: theme.Theme,
+    key: u64,
+    p: ColorPicker,
+    width: f32,
+    height: f32,
+    focus: Option[Part],
+    swatches: List[Hsv],
+    on_swatch: fn(u32) -> Msg,
+    on_hex_submit: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let sq_w = square_width(width)
+    let cols: f32 = float.from_int(COLUMNS)
+    let col_w = sq_w / cols
+    let black = ui_core.geom.hex(0x000000)
+    let on_square = match focus { Some(f) => f == PartSquare, None => false }
+    let on_hue = match focus { Some(f) => f == PartHue, None => false }
+    let on_alpha = match focus { Some(f) => f == PartAlpha, None => false }
+
+    // The square: saturation across, value upwards.
+    let mut columns: List[ui_core.vnode.View[Msg]] = list.new()
+    for i in 0u32 .. COLUMNS {
+        let fi: f32 = float.from_int(i)
+        let sat = fi / (cols - 1.0f32)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut columns, ui_core.vnode.box_v(
+            [W(col_w), H(height), BgGradient(top: to_color(Hsv(h: p.hsv.h, s: sat, v: 1.0f32), 1.0f32), bottom: black)],
+            take none,
+        ))
+    }
+    list.push(mut columns, ring(p.hsv.s * sq_w, (1.0f32 - p.hsv.v) * height, ui_core.vnode.key_indexed("color_thumb", key)))
+    let square = ui_core.vnode.focusable(
+        part_focus_key(key, PartSquare), 0, 0u64,
+        ui_core.vnode.keyed_box(
+            part_key(key, PartSquare),
+            [W(sq_w), H(height), Row, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_square))],
+            take columns,
+        ),
+    )
+
+    // The hue strip: six gradients, one per sixth of the wheel.
+    let mut bands: List[ui_core.vnode.View[Msg]] = list.new()
+    for i in 0u32 .. 6u32 {
+        let fi: f32 = float.from_int(i)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut bands, ui_core.vnode.box_v(
+            [
+                W(STRIP_W), H(height / 6.0f32),
+                BgGradient(
+                    top: to_color(Hsv(h: fi * 60.0f32, s: 1.0f32, v: 1.0f32), 1.0f32),
+                    bottom: to_color(Hsv(h: std.float.min_f32(fi * 60.0f32 + 60.0f32, 359.999f32), s: 1.0f32, v: 1.0f32), 1.0f32),
+                ),
+            ],
+            take none,
+        ))
+    }
+    list.push(mut bands, bar(p.hsv.h / 360.0f32 * height, ui_core.vnode.key_indexed("color_hue_thumb", key)))
+    let hue = ui_core.vnode.focusable(
+        part_focus_key(key, PartHue), 0, 0u64,
+        ui_core.vnode.keyed_box(
+            part_key(key, PartHue),
+            [W(STRIP_W), H(height), Col, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_hue))],
+            take bands,
+        ),
+    )
+
+    let mut top: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut top, take square)
+    list.push(mut top, take hue)
+    if p.with_alpha {
+        let mut fill: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut fill, bar((1.0f32 - p.alpha) * height, ui_core.vnode.key_indexed("color_alpha_thumb", key)))
+        list.push(mut top, ui_core.vnode.focusable(
+            part_focus_key(key, PartAlpha), 0, 0u64,
+            ui_core.vnode.keyed_box(
+                part_key(key, PartAlpha),
+                [
+                    W(STRIP_W), H(height), Draggable, Cursor(CursorPointer),
+                    BgGradient(top: to_color(p.hsv, 1.0f32), bottom: to_color(p.hsv, 0.0f32)),
+                    Border(width: 1.0, color: focus_ring(th, on_alpha)),
+                ],
+                take fill,
+            ),
+        ))
+    }
+
+    // The colour as it is, and its code.
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut code: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut code, ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("color_preview", key),
+        [W(28.0), H(28.0), Radius(th.radius_sm), Bg(to_color(p.hsv, p.alpha)), Border(width: 1.0, color: th.border)],
+        take none,
+    ))
+    list.push(mut code, ui_core.vnode.text_input(
+        hex_key(key),
+        string.from(p.hex_text),
+        string.from(if p.with_alpha { "#rrggbbaa" } else { "#rrggbb" }),
+        [
+            W(104.0), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
+            Border(width: 1.0, color: if p.hex_invalid { th.danger } else { th.border }),
+            FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
+        ],
+        [Border(width: 1.5, color: if p.hex_invalid { th.danger } else { th.border_focus })],
+        Some(on_hex_submit),
+    ))
+
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([Gap(10.0)], take top))
+    list.push(mut kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take code))
+    let n = list.len(swatches)
+    if n > 0u64 {
+        let now = to_rgb8(p.hsv)
+        let mut chips: List[ui_core.vnode.View[Msg]] = list.new()
+        for i in 0u64 .. n {
+            let chosen = to_rgb8(swatches[i]) == now
+            let empty: List[ui_core.vnode.View[Msg]] = list.new()
+            let index: u32 = int.narrow(i)
+            list.push(mut chips, ui_core.vnode.clickable(
+                swatch_key(key, i),
+                [
+                    W(20.0), H(20.0), Radius(10.0), Bg(to_color(swatches[i], 1.0f32)), Cursor(CursorPointer),
+                    Border(width: 2.0, color: if chosen { th.border_focus } else { th.border }),
+                ],
+                [Border(width: 2.0, color: th.text)],
+                on_swatch(index),
+                take empty,
+            ))
+        }
+        list.push(mut kids, ui_core.vnode.row([Gap(6.0), Wrap], take chips))
+    }
+    ui_core.vnode.keyed_box(key, [Col, Gap(10.0)], take kids)
+}

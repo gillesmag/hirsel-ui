@@ -1,0 +1,910 @@
+// The input widgets on show: number fields, date fields with their calendars, time fields
+// and a colour picker, each on a card with its value written under it.
+//
+// The module keeps its own state and messages; the app maps them in (`demo_view`, `update`
+// and the `on_*` functions, `sync` after layout).
+
+// Which field a message is for.
+pub const NUM_INTERVAL: u32 = 0u32
+pub const NUM_GAIN: u32 = 1u32
+pub const DATE_DAY: u32 = 0u32
+pub const DATE_SPAN: u32 = 1u32
+
+pub type DemoMsg =
+    // A number field's minus and plus buttons, and Enter in its input.
+    NumDec(u32)
+    | NumInc(u32)
+    | NumSubmit(u32)
+    // A date field's calendar button, a dismissal of its calendar, Enter in its input, a
+    // day of its calendar and one of its four paging buttons.
+    | DateToggle(u32)
+    | DateDismiss(u32)
+    | DateSubmit(u32)
+    | DateDay(field: u32, day: u32)
+    | DatePage(field: u32, which: u32)
+    | Swatch(u32)
+    | HexSubmit
+
+pub type Demo {
+    // Seconds, whole, 1 to 60.
+    interval: ui_widgets.number_field.NumberField,
+    // Decibels in halves, -12 to 12, and it may be empty.
+    gain: ui_widgets.number_field.NumberField,
+    // A working day of 2026.
+    day: ui_widgets.date_picker.DateField,
+    span: ui_widgets.date_picker.DateField,
+    // 24 hours with seconds.
+    alarm: ui_widgets.time_field.TimeField,
+    // 12 hours in quarters, inside office hours.
+    meeting: ui_widgets.time_field.TimeField,
+    color: ui_widgets.color_picker.ColorPicker,
+    // Key of the node with the keyboard, as `sync` last read it.
+    focus_key: u64,
+    // A node to give the keyboard to once it is laid out, and how often that was tried.
+    focus_want: Option[u64],
+    focus_tries: u32,
+    scroll: f32,
+}
+
+fn k(name: String) -> u64 { ui_core.vnode.key_str(name) }
+
+pub fn interval_key() -> u64 { k("inputs_interval") }
+pub fn gain_key() -> u64 { k("inputs_gain") }
+pub fn day_key() -> u64 { k("inputs_day") }
+pub fn span_key() -> u64 { k("inputs_span") }
+pub fn alarm_key() -> u64 { k("inputs_alarm") }
+pub fn meeting_key() -> u64 { k("inputs_meeting") }
+pub fn color_key() -> u64 { k("inputs_color") }
+
+pub fn interval_spec() -> ui_widgets.number_field.NumberSpec {
+    ui_widgets.number_field.spec_integer(1.0f64, 60.0f64)
+}
+
+pub fn gain_spec() -> ui_widgets.number_field.NumberSpec {
+    ui_widgets.number_field.spec_new(Some(-12.0f64), Some(12.0f64), 0.5f64, Some(3.0f64), Some(2u32), true, true)
+}
+
+fn ymd(y: i32, m: u32, d: u32) -> ui_widgets.date_picker.Date {
+    ui_widgets.date_picker.Date(year: y, month: m, day: d)
+}
+
+// Working days of 2026.
+pub fn day_limits() -> ui_widgets.date_picker.Limits {
+    let mut l = ui_widgets.date_picker.limits_between(Some(ymd(2026, 1u32, 1u32)), Some(ymd(2026, 12u32, 31u32)))
+    l.off_weekdays = ui_widgets.date_picker.OFF_WEEKENDS
+    l
+}
+
+pub fn span_limits() -> ui_widgets.date_picker.Limits {
+    ui_widgets.date_picker.no_limits()
+}
+
+pub fn alarm_spec() -> ui_widgets.time_field.TimeSpec {
+    ui_widgets.time_field.spec_new(false, true, 1u32, 1u32, None, None, true)
+}
+
+pub fn meeting_spec() -> ui_widgets.time_field.TimeSpec {
+    ui_widgets.time_field.spec_new(
+        true, false, 15u32, 1u32,
+        Some(ui_widgets.time_field.Time(hour: 9u32, minute: 0u32, second: 0u32)),
+        Some(ui_widgets.time_field.Time(hour: 17u32, minute: 0u32, second: 0u32)),
+        false,
+    )
+}
+
+pub fn demo_new() -> Demo {
+    let today = Some(ymd(2026, 12u32, 3u32))
+    let range = ui_widgets.date_picker.DateRange(from: ymd(2026, 12u32, 7u32), to: ymd(2026, 12u32, 11u32))
+    Demo(
+        interval: ui_widgets.number_field.field_new(interval_spec(), Some(15.0f64)),
+        gain: ui_widgets.number_field.field_new(gain_spec(), Some(-1.5f64)),
+        day: ui_widgets.date_picker.field_new(Some(ymd(2026, 12u32, 3u32)), today, ui_widgets.date_picker.MONDAY),
+        span: ui_widgets.date_picker.field_new_range(Some(range), today, ui_widgets.date_picker.MONDAY),
+        alarm: ui_widgets.time_field.field_new(Some(ui_widgets.time_field.Time(hour: 7u32, minute: 30u32, second: 0u32))),
+        meeting: ui_widgets.time_field.field_new(Some(ui_widgets.time_field.Time(hour: 14u32, minute: 15u32, second: 0u32))),
+        color: ui_widgets.color_picker.picker_from_hex("#3366ffcc", true),
+        focus_key: 0u64,
+        focus_want: None,
+        focus_tries: 0u32,
+        scroll: 0.0f32,
+    )
+}
+
+fn swatch_colors() -> List[ui_widgets.color_picker.Hsv] {
+    let mut out: List[ui_widgets.color_picker.Hsv] = list.new()
+    for code in ["#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#89b4fa", "#cba6f7", "#ffffff", "#000000"] {
+        match ui_widgets.color_picker.from_hex(code) {
+            Some(c) => list.push(mut out, c),
+            None => {},
+        }
+    }
+    out
+}
+
+fn want_focus(mut d: Demo, key: u64) {
+    d.focus_want = Some(key)
+    d.focus_tries = 0u32
+}
+
+fn date_field_key(field: u32) -> u64 {
+    if field == DATE_DAY { day_key() } else { span_key() }
+}
+
+// Key of the grid of the open calendar of a date field.
+pub fn date_grid_key(field: u32) -> u64 {
+    ui_widgets.date_picker.grid_key(ui_widgets.date_picker.field_calendar_key(date_field_key(field)))
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    let _ = now
+    match msg {
+        NumDec(field) => {
+            if field == NUM_INTERVAL {
+                let _ = ui_widgets.number_field.step_by(mut d.interval, interval_spec(), -1i32)
+            } else {
+                let _ = ui_widgets.number_field.step_by(mut d.gain, gain_spec(), -1i32)
+            }
+        },
+        NumInc(field) => {
+            if field == NUM_INTERVAL {
+                let _ = ui_widgets.number_field.step_by(mut d.interval, interval_spec(), 1i32)
+            } else {
+                let _ = ui_widgets.number_field.step_by(mut d.gain, gain_spec(), 1i32)
+            }
+        },
+        NumSubmit(field) => {
+            if field == NUM_INTERVAL {
+                let _ = ui_widgets.number_field.commit(mut d.interval, interval_spec(), true)
+            } else {
+                let _ = ui_widgets.number_field.commit(mut d.gain, gain_spec(), true)
+            }
+        },
+        DateToggle(field) => {
+            let open = if field == DATE_DAY {
+                ui_widgets.date_picker.field_toggle(mut d.day, day_limits())
+                d.day.open
+            } else {
+                ui_widgets.date_picker.field_toggle(mut d.span, span_limits())
+                d.span.open
+            }
+            // The keyboard goes to the calendar when it opens, back to the input when it shuts.
+            want_focus(mut d, if open { date_grid_key(field) } else { date_field_key(field) })
+        },
+        DateDismiss(field) => {
+            if field == DATE_DAY { ui_widgets.date_picker.field_close(mut d.day) } else { ui_widgets.date_picker.field_close(mut d.span) }
+            want_focus(mut d, date_field_key(field))
+        },
+        DateSubmit(field) => {
+            if field == DATE_DAY { ui_widgets.date_picker.field_commit(mut d.day) } else { ui_widgets.date_picker.field_commit(mut d.span) }
+        },
+        DateDay(field, day) => {
+            let Some(date) = ui_widgets.date_picker.unpack(day) else { return }
+            let open = if field == DATE_DAY {
+                let _ = ui_widgets.date_picker.field_pick(mut d.day, day_limits(), date)
+                d.day.open
+            } else {
+                let _ = ui_widgets.date_picker.field_pick(mut d.span, span_limits(), date)
+                d.span.open
+            }
+            want_focus(mut d, if open { date_grid_key(field) } else { date_field_key(field) })
+        },
+        DatePage(field, which) => {
+            let months = if which == 0u32 { -12i32 } else if which == 1u32 { -1i32 } else if which == 2u32 { 1i32 } else { 12i32 }
+            if field == DATE_DAY {
+                ui_widgets.date_picker.field_page(mut d.day, day_limits(), months)
+            } else {
+                ui_widgets.date_picker.field_page(mut d.span, span_limits(), months)
+            }
+        },
+        Swatch(index) => {
+            let colors = swatch_colors()
+            let i: u64 = int.widen(index)
+            if i < list.len(colors) {
+                let _ = ui_widgets.color_picker.pick_swatch(mut d.color, colors[i])
+            }
+        },
+        HexSubmit => { ui_widgets.color_picker.hex_commit(mut d.color) },
+    }
+}
+
+fn time_key_in(mut f: ui_widgets.time_field.TimeField, spec: ui_widgets.time_field.TimeSpec, key: u64, codepoint: u32, key_code: u32, mods: u32) -> (bool, Option[u64]) {
+    let r = ui_widgets.time_field.key_pressed(mut f, spec, codepoint, key_code, mods)
+    let focus = match r.focus {
+        Some(seg) => Some(ui_widgets.time_field.segment_key(key, seg)),
+        None => None,
+    }
+    (r.used, focus)
+}
+
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    let _ = now
+    // Number fields: Escape puts the text back, the rest steps.
+    if focus_key == interval_key() {
+        if key_code == ui_core.root.KEY_ESCAPE {
+            ui_widgets.number_field.revert(mut d.interval, interval_spec())
+            return true
+        }
+        return ui_widgets.number_field.key_pressed(mut d.interval, interval_spec(), key_code, mods)
+    }
+    if focus_key == gain_key() {
+        if key_code == ui_core.root.KEY_ESCAPE {
+            ui_widgets.number_field.revert(mut d.gain, gain_spec())
+            return true
+        }
+        return ui_widgets.number_field.key_pressed(mut d.gain, gain_spec(), key_code, mods)
+    }
+    // Date fields: from the input, Down opens the calendar; the open calendar has the rest.
+    for field in [DATE_DAY, DATE_SPAN] {
+        let on_input = focus_key == date_field_key(field)
+        let on_grid = focus_key == date_grid_key(field)
+        if on_input || on_grid {
+            let was_open = if field == DATE_DAY { d.day.open } else { d.span.open }
+            if was_open && on_input { return false }
+            let used = if field == DATE_DAY {
+                ui_widgets.date_picker.field_key(mut d.day, day_limits(), key_code, mods)
+            } else {
+                ui_widgets.date_picker.field_key(mut d.span, span_limits(), key_code, mods)
+            }
+            let open = if field == DATE_DAY { d.day.open } else { d.span.open }
+            if open != was_open {
+                want_focus(mut d, if open { date_grid_key(field) } else { date_field_key(field) })
+            }
+            return used
+        }
+    }
+    // Time fields.
+    if let Some(_) = ui_widgets.time_field.segment_of_key(alarm_key(), alarm_spec(), focus_key) {
+        let (used, focus) = time_key_in(mut d.alarm, alarm_spec(), alarm_key(), codepoint, key_code, mods)
+        if let Some(key) = focus { want_focus(mut d, key) }
+        return used
+    }
+    if let Some(_) = ui_widgets.time_field.segment_of_key(meeting_key(), meeting_spec(), focus_key) {
+        let (used, focus) = time_key_in(mut d.meeting, meeting_spec(), meeting_key(), codepoint, key_code, mods)
+        if let Some(key) = focus { want_focus(mut d, key) }
+        return used
+    }
+    // The colour picker's square and strips.
+    if let Some(part) = ui_widgets.color_picker.part_of_key(color_key(), focus_key) {
+        return ui_widgets.color_picker.key_pressed(mut d.color, part, key_code, mods)
+    }
+    false
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let _ = now
+    if drag.key == ui_widgets.number_field.scrub_key(interval_key()) {
+        let phase = ui_widgets.number_field.scrub_dragged(mut d.interval, interval_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, drag.mods)
+        return phase != ScrubQuiet
+    }
+    if drag.key == ui_widgets.number_field.scrub_key(gain_key()) {
+        let phase = ui_widgets.number_field.scrub_dragged(mut d.gain, gain_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, drag.mods)
+        return phase != ScrubQuiet
+    }
+    if let Some(part) = ui_widgets.color_picker.part_of_key(color_key(), drag.key) {
+        return ui_widgets.color_picker.dragged(mut d.color, part, drag.rel_x, drag.rel_y)
+    }
+    false
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    if key == ui_widgets.number_field.scrub_key(interval_key()) {
+        let phase = ui_widgets.number_field.scrub_ended(mut d.interval, cancelled)
+        // A click on the label puts the caret in the input.
+        if phase == ScrubClicked { want_focus(mut d, interval_key()) }
+        return phase != ScrubQuiet
+    }
+    if key == ui_widgets.number_field.scrub_key(gain_key()) {
+        let phase = ui_widgets.number_field.scrub_ended(mut d.gain, cancelled)
+        if phase == ScrubClicked { want_focus(mut d, gain_key()) }
+        return phase != ScrubQuiet
+    }
+    if let Some(_) = ui_widgets.color_picker.part_of_key(color_key(), key) {
+        let _ = ui_widgets.color_picker.drag_ended(mut d.color, cancelled)
+        return true
+    }
+    false
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    if key == interval_key() {
+        let _ = ui_widgets.number_field.text_changed(mut d.interval, interval_spec(), string.from(value))
+        return true
+    }
+    if key == gain_key() {
+        let _ = ui_widgets.number_field.text_changed(mut d.gain, gain_spec(), string.from(value))
+        return true
+    }
+    if key == day_key() {
+        let _ = ui_widgets.date_picker.field_text_changed(mut d.day, day_limits(), string.from(value))
+        return true
+    }
+    if key == span_key() {
+        let _ = ui_widgets.date_picker.field_text_changed(mut d.span, span_limits(), string.from(value))
+        return true
+    }
+    if key == ui_widgets.color_picker.hex_key(color_key()) {
+        let _ = ui_widgets.color_picker.hex_changed(mut d.color, string.from(value))
+        return true
+    }
+    false
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    let _ = d.focus_key
+    let _ = key
+    let _ = x
+    let _ = y
+    false
+}
+
+// The keyboard moved from `old` to `new`: what was being edited is committed.
+fn focus_moved(mut d: Demo, old: u64, new: u64) {
+    if old == interval_key() { let _ = ui_widgets.number_field.commit(mut d.interval, interval_spec(), false) }
+    if old == gain_key() { let _ = ui_widgets.number_field.commit(mut d.gain, gain_spec(), false) }
+    if old == day_key() && !d.day.open { ui_widgets.date_picker.field_commit(mut d.day) }
+    if old == span_key() && !d.span.open { ui_widgets.date_picker.field_commit(mut d.span) }
+    if old == ui_widgets.color_picker.hex_key(color_key()) { ui_widgets.color_picker.hex_commit(mut d.color) }
+    match ui_widgets.time_field.segment_of_key(alarm_key(), alarm_spec(), new) {
+        Some(seg) => { ui_widgets.time_field.focus_segment(mut d.alarm, seg) },
+        None => { let _ = ui_widgets.time_field.blur(mut d.alarm, alarm_spec()) },
+    }
+    match ui_widgets.time_field.segment_of_key(meeting_key(), meeting_spec(), new) {
+        Some(seg) => { ui_widgets.time_field.focus_segment(mut d.meeting, seg) },
+        None => { let _ = ui_widgets.time_field.blur(mut d.meeting, meeting_spec()) },
+    }
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let _ = now
+    let mut changed = false
+    if let Some(key) = d.focus_want {
+        if ui_core.root.focus_key(mut rr, key) || d.focus_tries >= 2u32 {
+            d.focus_want = None
+        } else {
+            // Not laid out yet: once more after the next frame.
+            d.focus_tries += 1u32
+        }
+        changed = true
+    }
+    let focus = ui_core.root.focused_key(rr)
+    if focus != d.focus_key {
+        let old = d.focus_key
+        d.focus_key = focus
+        focus_moved(mut d, old, focus)
+        changed = true
+    }
+    let node = ui_core.root.node_of_key(rr, k("inputs_scroll"))
+    if node != ui_core.arena.NONE_NODE {
+        let off = rr.tree.scrolls[int.widen(node)].offset_y
+        if float.gt(float.abs(off - d.scroll), 0.01f32) {
+            d.scroll = off
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let _ = d.focus_key
+    let _ = now
+    let _ = dt_s
+    false
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    let _ = now
+    match d.focus_want {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, strong: bool) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
+}
+
+fn mono(th: ui_widgets.theme.Theme, take s: String) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(12.0), FontId(th.font_mono), TextColor(th.accent)])
+}
+
+fn card(th: ui_widgets.theme.Theme, key_name: String, width: f32, title: String, hint: String, take body: List[ui_core.vnode.View[DemoMsg]]) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, text(th, string.from(title), 13.5f32, true))
+    list.push(mut kids, text(th, string.from(hint), 11.5f32, false))
+    for take v in take body {
+        list.push(mut kids, take v)
+    }
+    ui_core.vnode.keyed_box(
+        k(key_name),
+        [Col, W(width), Pad(14.0), Gap(10.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+fn number_text(nf: ui_widgets.number_field.NumberField, spec: ui_widgets.number_field.NumberSpec, unit_name: String) -> String {
+    let mut s = string.from("value: ")
+    match nf.value {
+        Some(v) => {
+            string.push(mut s, ui_widgets.number_field.format(spec, v))
+            string.push(mut s, " ")
+            string.push(mut s, unit_name)
+        },
+        None => string.push(mut s, "empty"),
+    }
+    if ui_widgets.number_field.is_invalid(nf) { string.push(mut s, "  (text not accepted)") }
+    s
+}
+
+fn swatch_msg(index: u32) -> DemoMsg { Swatch(index) }
+fn day_msg(day: u32) -> DemoMsg { DateDay(field: DATE_DAY, day: day) }
+fn span_msg(day: u32) -> DemoMsg { DateDay(field: DATE_SPAN, day: day) }
+
+fn calendar_msgs(field: u32) -> ui_widgets.date_picker.CalendarMsgs[DemoMsg] {
+    ui_widgets.date_picker.CalendarMsgs(
+        prev_year: DatePage(field: field, which: 0u32),
+        prev_month: DatePage(field: field, which: 1u32),
+        next_month: DatePage(field: field, which: 2u32),
+        next_year: DatePage(field: field, which: 3u32),
+        day: if field == DATE_DAY { day_msg } else { span_msg },
+    )
+}
+
+fn weekday_name(day: u32) -> String {
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    string.from(names[int.widen(day % 7u32)])
+}
+
+fn day_text(f: ui_widgets.date_picker.DateField) -> String {
+    let mut s = string.from("picked: ")
+    match f.value {
+        Some(date) => {
+            string.push(mut s, weekday_name(ui_widgets.date_picker.weekday(date)))
+            string.push(mut s, ", ")
+            string.push_u64(mut s, int.widen(date.day))
+            string.push(mut s, " ")
+            string.push(mut s, ui_widgets.date_picker.month_name(date.month))
+        },
+        None => string.push(mut s, "none"),
+    }
+    if f.invalid { string.push(mut s, "  (not a working day of 2026)") }
+    s
+}
+
+fn span_text(f: ui_widgets.date_picker.DateField) -> String {
+    let mut s = string.from("picked: ")
+    match ui_widgets.date_picker.field_range(f) {
+        Some(r) => {
+            let days = ui_widgets.date_picker.days_from_civil(r.to) - ui_widgets.date_picker.days_from_civil(r.from) + 1i64
+            let n: u64 = int.narrow(days)
+            string.push_u64(mut s, n)
+            string.push(mut s, if n == 1u64 { " day" } else { " days" })
+        },
+        None => string.push(mut s, if ui_widgets.date_picker.range_pending(f.cal) && f.open { "choose the other end" } else { "none" }),
+    }
+    if f.invalid { string.push(mut s, "  (not a range)") }
+    s
+}
+
+fn time_text(f: ui_widgets.time_field.TimeField, spec: ui_widgets.time_field.TimeSpec) -> String {
+    let mut s = string.from("value: ")
+    match f.value {
+        Some(t) => string.push(mut s, ui_widgets.time_field.format_time(t, spec.h12, spec.show_seconds)),
+        None => string.push(mut s, "incomplete"),
+    }
+    if ui_widgets.time_field.is_invalid(f) { string.push(mut s, "  (outside 9 AM to 5 PM)") }
+    s
+}
+
+fn percent(x: f32) -> u64 {
+    let res: Result[u64, FloatError] = float.to_int(float.round(ui_widgets.color_picker.unit(x) * 100.0f32))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+}
+
+fn color_text(p: ui_widgets.color_picker.ColorPicker) -> String {
+    let mut s = string.from("hsv ")
+    let hue_res: Result[u64, FloatError] = float.to_int(float.round(p.hsv.h))
+    string.push_u64(mut s, match hue_res {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    })
+    string.push(mut s, ", ")
+    string.push_u64(mut s, percent(p.hsv.s))
+    string.push(mut s, "%, ")
+    string.push_u64(mut s, percent(p.hsv.v))
+    string.push(mut s, "%  alpha ")
+    string.push_u64(mut s, percent(p.alpha))
+    string.push(mut s, "%")
+    s
+}
+
+// The cards, in a `w` by `h` area that scrolls when they do not fit.
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let gap = 14.0f32
+    let cols = if float.ge(w, 940.0f32) { 3.0f32 } else if float.ge(w, 620.0f32) { 2.0f32 } else { 1.0f32 }
+    let card_w = float.floor((w - gap * (cols - 1.0f32) - 2.0f32) / cols)
+    let inner = card_w - 28.0f32
+
+    let mut numbers: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut numbers, ui_widgets.number_field.number_field_view(
+        th, interval_key(), d.interval, interval_spec(), string.from("Interval"), 72.0f32,
+        NumDec(NUM_INTERVAL), NumInc(NUM_INTERVAL), NumSubmit(NUM_INTERVAL),
+    ))
+    list.push(mut numbers, mono(th, number_text(d.interval, interval_spec(), "s")))
+    list.push(mut numbers, ui_widgets.number_field.number_field_view(
+        th, gain_key(), d.gain, gain_spec(), string.from("Gain"), 72.0f32,
+        NumDec(NUM_GAIN), NumInc(NUM_GAIN), NumSubmit(NUM_GAIN),
+    ))
+    list.push(mut numbers, mono(th, number_text(d.gain, gain_spec(), "dB")))
+
+    let mut dates: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut dates, ui_widgets.date_picker.date_field_view(
+        th, day_key(), d.day, day_limits(), 132.0f32, d.focus_key == date_grid_key(DATE_DAY),
+        DateToggle(DATE_DAY), DateDismiss(DATE_DAY), DateSubmit(DATE_DAY), calendar_msgs(DATE_DAY),
+    ))
+    list.push(mut dates, mono(th, day_text(d.day)))
+    list.push(mut dates, ui_widgets.date_picker.date_field_view(
+        th, span_key(), d.span, span_limits(), std.float.min_f32(inner - 34.0f32, 232.0f32), d.focus_key == date_grid_key(DATE_SPAN),
+        DateToggle(DATE_SPAN), DateDismiss(DATE_SPAN), DateSubmit(DATE_SPAN), calendar_msgs(DATE_SPAN),
+    ))
+    list.push(mut dates, mono(th, span_text(d.span)))
+
+    let mut times: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let mut alarm_row: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut alarm_row, text(th, string.from("Alarm"), 12.5f32, false))
+    list.push(mut alarm_row, ui_widgets.time_field.time_field_view(th, alarm_key(), d.alarm, alarm_spec()))
+    list.push(mut times, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take alarm_row))
+    list.push(mut times, mono(th, time_text(d.alarm, alarm_spec())))
+    let mut meeting_row: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut meeting_row, text(th, string.from("Meeting"), 12.5f32, false))
+    list.push(mut meeting_row, ui_widgets.time_field.time_field_view(th, meeting_key(), d.meeting, meeting_spec()))
+    list.push(mut times, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take meeting_row))
+    list.push(mut times, mono(th, time_text(d.meeting, meeting_spec())))
+
+    let mut colors: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let focus = match ui_widgets.color_picker.part_of_key(color_key(), d.focus_key) {
+        Some(part) => if d.focus_key == ui_widgets.color_picker.part_focus_key(color_key(), part) { Some(part) } else { None },
+        None => None,
+    }
+    list.push(mut colors, ui_widgets.color_picker.color_picker_view(
+        th, color_key(), d.color, std.float.min_f32(inner - 52.0f32, 224.0f32), 120.0f32, focus, swatch_colors(), swatch_msg, HexSubmit,
+    ))
+    list.push(mut colors, mono(th, color_text(d.color)))
+
+    let mut cards: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut cards, card(th, "inputs_card_number", card_w, "Number field",
+        "Type, use the arrows (Shift x10, Alt x0.1), or drag the label.", take numbers))
+    list.push(mut cards, card(th, "inputs_card_date", card_w, "Date picker",
+        "Type a date or open the calendar: arrows, Page keys, Enter.", take dates))
+    list.push(mut cards, card(th, "inputs_card_time", card_w, "Time field",
+        "Click a segment, type digits, step with the arrows.", take times))
+    list.push(mut cards, card(th, "inputs_card_color", card_w, "Colour picker",
+        "Drag the square and strips, or focus them and use the arrows.", take colors))
+    let content = ui_core.vnode.row([W(w), Wrap, Gap(gap), AlignItems(AlignStart)], take cards)
+    ui_core.vnode.scroll(k("inputs_scroll"), [W(w), H(h)], 0.0f32, d.scroll, take content)
+}
+
+// ============================================================================
+// Tests: the cards mounted in a root and driven with pointer and key events.
+// ============================================================================
+
+fn settle(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    for _ in 0u64 .. 3u64 {
+        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_dark(), d, 1000.0f32, 600.0f32))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+}
+
+// Hands every queued signal to the demo as the app does, then lays out again.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    for _ in 0u64 .. 2u64 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match take s {
+                SigAction(m) => { update(mut d, m, 0.0f64) },
+                SigEscape => { let _ = on_key(mut d, ui_core.root.focused_key(rr), 0u32, ui_core.root.KEY_ESCAPE, 0u32, 0.0f64) },
+                SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                    if kc != ui_core.root.KEY_ESCAPE { let _ = on_key(mut d, ui_core.root.focused_key(rr), cp, kc, m, 0.0f64) }
+                },
+                SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, 0.0f64) },
+                SigPointerDragEnd(key: key, cancelled: c) => { let _ = on_drag_end(mut d, key, c) },
+                SigTextChanged(key: key, value: take v) => { let _ = on_text(mut d, key, v) },
+                _ => {},
+            }
+        }
+        settle(mut rr, mut d)
+    }
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn drag_to(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+// A click at (`fx`, `fy`) across the node with `key`, each 0 to 1.
+fn click(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, fx: f32, fy: f32) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 0.0f32))
+    let x = r.x + r.w * fx
+    let y = r.y + r.h * fy
+    press(mut rr, x, y)
+    route(mut rr, mut d)
+    release(mut rr, x, y)
+    route(mut rr, mut d)
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, codepoint: u32, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+    route(mut rr, mut d)
+}
+
+fn type_text(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, s: String) {
+    for b in string.as_bytes(s) {
+        let cp: u32 = int.widen(b)
+        key_down(mut rr, mut d, cp, 0u32, 0u32)
+    }
+}
+
+fn number_is(v: Option[f64], want: f64) -> bool {
+    match v {
+        Some(x) => float.lt(float.abs(x - want), 0.000001f64),
+        None => false,
+    }
+}
+
+@test
+fn number_field_card_types_steps_scrubs_and_commits_on_blur() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    // The buttons step, and the keys do once the input has the keyboard.
+    click(mut rr, mut d, ui_widgets.number_field.inc_key(interval_key()), 0.5f32, 0.5f32)
+    assert(number_is(d.interval.value, 16.0f64) && d.interval.text == "16")
+    click(mut rr, mut d, interval_key(), 0.9f32, 0.5f32)
+    assert(d.focus_key == interval_key())
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT)
+    assert(number_is(d.interval.value, 26.0f64))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_PAGE_DOWN, 0u32)
+    assert(number_is(d.interval.value, 16.0f64))
+    // Typing past the bound marks the field; Enter clamps it.
+    type_text(mut rr, mut d, "0")
+    assert(d.interval.text == "160" && ui_widgets.number_field.is_invalid(d.interval))
+    assert(number_is(d.interval.value, 16.0f64))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    assert(number_is(d.interval.value, 60.0f64) && d.interval.text == "60")
+    // Escape throws away a draft that was not accepted.
+    type_text(mut rr, mut d, "5")
+    assert(d.interval.text == "605" && ui_widgets.number_field.is_invalid(d.interval))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(d.interval.text == "60")
+    // A draft left behind is committed when the keyboard moves on.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    type_text(mut rr, mut d, "7")
+    click(mut rr, mut d, gain_key(), 0.9f32, 0.5f32)
+    assert(d.focus_key == gain_key())
+    assert(number_is(d.interval.value, 7.0f64) && d.interval.text == "7")
+
+    // Dragging the Gain label 40 pixels right is ten half steps up, to the bound at most.
+    let label = rect_of(rr, ui_widgets.number_field.scrub_key(gain_key()))
+    let y = label.y + label.h * 0.5f32
+    let x = label.x + 4.0f32
+    press(mut rr, x, y)
+    route(mut rr, mut d)
+    drag_to(mut rr, x + 20.0f32, y)
+    route(mut rr, mut d)
+    assert(ui_widgets.number_field.is_scrubbing(d.gain) && number_is(d.gain.value, 1.0f64))
+    drag_to(mut rr, x + 40.0f32, y)
+    route(mut rr, mut d)
+    assert(number_is(d.gain.value, 3.5f64) && d.gain.text == "3.50")
+    // Escape mid-drag puts the value back.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(number_is(d.gain.value, -1.5f64) && d.gain.text == "-1.50" && !ui_widgets.number_field.is_scrubbing(d.gain))
+    release(mut rr, x + 40.0f32, y)
+    route(mut rr, mut d)
+    // A plain click on the label puts the keyboard in the input.
+    click(mut rr, mut d, ui_widgets.number_field.scrub_key(interval_key()), 0.5f32, 0.5f32)
+    assert(d.focus_key == interval_key())
+    Ok(())
+}
+
+@test
+fn date_card_opens_its_calendar_and_picks_by_pointer_and_keys() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    assert(d.day.text == "2026-12-03")
+    // The button opens the calendar under the field and the grid takes the keyboard.
+    click(mut rr, mut d, ui_widgets.date_picker.toggle_key(day_key()), 0.5f32, 0.5f32)
+    assert(d.day.open && d.focus_key == date_grid_key(DATE_DAY))
+    let cal = ui_widgets.date_picker.field_calendar_key(day_key())
+    let field = rect_of(rr, day_key())
+    let cell = rect_of(rr, ui_widgets.date_picker.day_key(cal, ymd(2026, 12u32, 9u32)))
+    assert(float.gt(cell.w, 0.0f32) && float.gt(cell.y, field.y + field.h))
+    // A closed day does nothing; a working day is picked and the calendar shuts.
+    click(mut rr, mut d, ui_widgets.date_picker.day_key(cal, ymd(2026, 12u32, 5u32)), 0.5f32, 0.5f32)
+    assert(d.day.open && d.day.text == "2026-12-03")
+    click(mut rr, mut d, ui_widgets.date_picker.day_key(cal, ymd(2026, 12u32, 9u32)), 0.5f32, 0.5f32)
+    assert(!d.day.open && d.day.text == "2026-12-09" && d.focus_key == day_key())
+    assert(float.lt(rect_of(rr, ui_widgets.date_picker.day_key(cal, ymd(2026, 12u32, 9u32))).w, 0.5f32))
+
+    // From the input, Down opens it; the arrows and Page Up move, Enter picks.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(d.day.open && d.focus_key == date_grid_key(DATE_DAY))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_PAGE_UP, 0u32)
+    assert(d.day.cal.focused == ymd(2026, 11u32, 10u32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    assert(!d.day.open && d.day.text == "2026-11-10" && d.focus_key == day_key())
+    // The paging buttons turn the months; Escape shuts the calendar and keeps the date.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    click(mut rr, mut d, ui_widgets.date_picker.nav_key(cal, 2u64), 0.5f32, 0.5f32)
+    assert(d.day.cal.shown == ui_widgets.date_picker.Month(year: 2026, month: 12u32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(!d.day.open && d.day.text == "2026-11-10")
+
+    // A typed date is taken as soon as it is whole; a weekend is refused.
+    assert(d.focus_key == day_key())
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    type_text(mut rr, mut d, "2026-03-07")
+    assert(d.day.invalid && d.day.value == Some(ymd(2026, 11u32, 10u32)))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    type_text(mut rr, mut d, "9")
+    assert(!d.day.invalid && d.day.value == Some(ymd(2026, 3u32, 9u32)))
+
+    // The range field wants two days and keeps its calendar open in between.
+    click(mut rr, mut d, ui_widgets.date_picker.toggle_key(span_key()), 0.5f32, 0.5f32)
+    let span_cal = ui_widgets.date_picker.field_calendar_key(span_key())
+    click(mut rr, mut d, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 18u32)), 0.5f32, 0.5f32)
+    assert(d.span.open)
+    click(mut rr, mut d, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 14u32)), 0.5f32, 0.5f32)
+    assert(!d.span.open && d.span.text == "2026-12-14 to 2026-12-18")
+    Ok(())
+}
+
+@test
+fn time_card_segments_take_focus_digits_and_arrows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    let seg_hour: ui_widgets.time_field.Segment = SegHour
+    let seg_minute: ui_widgets.time_field.Segment = SegMinute
+    // A click on the hour gives it the keyboard; two digits move on to the minutes.
+    click(mut rr, mut d, ui_widgets.time_field.segment_key(alarm_key(), SegHour), 0.5f32, 0.5f32)
+    assert(d.alarm.active == Some(seg_hour))
+    type_text(mut rr, mut d, "21")
+    assert(d.focus_key == ui_widgets.time_field.segment_key(alarm_key(), SegMinute))
+    assert(d.alarm.active == Some(seg_minute))
+    type_text(mut rr, mut d, "45")
+    assert(d.focus_key == ui_widgets.time_field.segment_key(alarm_key(), SegSecond))
+    assert(d.alarm.value == Some(ui_widgets.time_field.Time(hour: 21u32, minute: 45u32, second: 0u32)))
+    // Left goes back a segment; Up steps it.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_LEFT, 0u32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_UP, 0u32)
+    assert(d.alarm.value == Some(ui_widgets.time_field.Time(hour: 21u32, minute: 46u32, second: 0u32)))
+    // Backspace empties the segment: the field has no value until it is filled again.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    assert(d.alarm.value == None)
+    type_text(mut rr, mut d, "5")
+    assert(d.alarm.value == Some(ui_widgets.time_field.Time(hour: 21u32, minute: 5u32, second: 0u32)))
+
+    // The meeting keeps office hours in quarters: `p` then 8 is out of range until the
+    // keyboard leaves, which brings it back to five o'clock.
+    click(mut rr, mut d, ui_widgets.time_field.segment_key(meeting_key(), SegMinute), 0.5f32, 0.5f32)
+    assert(d.alarm.active == None && d.meeting.active == Some(seg_minute))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_UP, 0u32)
+    assert(d.meeting.value == Some(ui_widgets.time_field.Time(hour: 14u32, minute: 30u32, second: 0u32)))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_LEFT, 0u32)
+    type_text(mut rr, mut d, "8")
+    assert(ui_widgets.time_field.is_invalid(d.meeting))
+    assert(d.meeting.value == Some(ui_widgets.time_field.Time(hour: 14u32, minute: 30u32, second: 0u32)))
+    click(mut rr, mut d, interval_key(), 0.9f32, 0.5f32)
+    assert(!ui_widgets.time_field.is_invalid(d.meeting) && d.meeting.active == None)
+    assert(d.meeting.value == Some(ui_widgets.time_field.Time(hour: 17u32, minute: 0u32, second: 0u32)))
+    Ok(())
+}
+
+fn close(a: f32, b: f32, by: f32) -> bool {
+    float.lt(float.abs(a - b), by)
+}
+
+@test
+fn colour_card_square_strips_hex_field_and_swatches_set_the_colour() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    assert(d.color.hex_text == "#3366ffcc")
+    let hue = d.color.hsv.h
+    // A press in the square picks saturation and value there and gives it the keyboard.
+    click(mut rr, mut d, ui_widgets.color_picker.part_key(color_key(), PartSquare), 0.5f32, 0.25f32)
+    assert(close(d.color.hsv.s, 0.5f32, 0.03f32) && close(d.color.hsv.v, 0.75f32, 0.03f32) && close(d.color.hsv.h, hue, 0.01f32))
+    assert(d.focus_key == ui_widgets.color_picker.part_focus_key(color_key(), PartSquare))
+    assert(d.color.hex_text == ui_widgets.color_picker.hex_alpha(d.color.hsv, d.color.alpha))
+    let s0 = ui_widgets.color_picker.snap(d.color.hsv.s)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    assert(close(d.color.hsv.s, s0 + 0.01f32, 0.006f32))
+    // The thumb sits where the colour is.
+    let square = rect_of(rr, ui_widgets.color_picker.part_key(color_key(), PartSquare))
+    let thumb = rect_of(rr, ui_core.vnode.key_indexed("color_thumb", color_key()))
+    assert(close(thumb.x + thumb.w * 0.5f32, square.x + square.w * d.color.hsv.s, 1.5f32))
+
+    // Dragging down the hue strip turns the hue; Escape during the drag puts it back.
+    let strip = rect_of(rr, ui_widgets.color_picker.part_key(color_key(), PartHue))
+    let x = strip.x + strip.w * 0.5f32
+    let before = d.color.hsv.h
+    press(mut rr, x, strip.y + strip.h * 0.1f32)
+    route(mut rr, mut d)
+    assert(close(d.color.hsv.h, 36.0f32, 4.0f32))
+    drag_to(mut rr, x, strip.y + strip.h * 0.5f32)
+    route(mut rr, mut d)
+    assert(close(d.color.hsv.h, 180.0f32, 4.0f32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(close(d.color.hsv.h, before, 0.01f32))
+    release(mut rr, x, strip.y + strip.h * 0.5f32)
+    route(mut rr, mut d)
+    assert(close(d.color.hsv.h, before, 0.01f32))
+
+    // The alpha strip is opaque at its top.
+    click(mut rr, mut d, ui_widgets.color_picker.part_key(color_key(), PartAlpha), 0.5f32, 0.5f32)
+    assert(close(d.color.alpha, 0.5f32, 0.03f32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_END, 0u32)
+    assert(close(d.color.alpha, 1.0f32, 0.001f32))
+
+    // A swatch sets the colour; a whole code typed in the field does too.
+    click(mut rr, mut d, ui_widgets.color_picker.swatch_key(color_key(), 3u64), 0.5f32, 0.5f32)
+    assert(d.color.hex_text == "#a6e3a1ff")
+    click(mut rr, mut d, ui_widgets.color_picker.hex_key(color_key()), 0.9f32, 0.5f32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    type_text(mut rr, mut d, "#f0")
+    assert(d.color.hex_invalid && ui_widgets.color_picker.hex(d.color.hsv) == "#a6e3a1")
+    type_text(mut rr, mut d, "0")
+    assert(!d.color.hex_invalid && ui_widgets.color_picker.hex(d.color.hsv) == "#ff0000" && d.color.hex_text == "#f00")
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    assert(d.color.hex_text == "#ff0000ff")
+    Ok(())
+}
+
+@test
+fn input_cards_fit_a_small_pane_and_scroll_the_rest() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
+    let mut d = demo_new()
+    for _ in 0u64 .. 2u64 {
+        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_light(), d, 700.0f32, 420.0f32))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+    // Two cards across, none wider than the pane, and every widget inside its card.
+    let first = rect_of(rr, k("inputs_card_number"))
+    let second = rect_of(rr, k("inputs_card_date"))
+    let third = rect_of(rr, k("inputs_card_time"))
+    assert(float.gt(second.x, first.x + first.w) && float.le(second.x + second.w, 700.0f32))
+    assert(float.gt(third.y, first.y) && float.lt(third.x, second.x))
+    let span = rect_of(rr, ui_widgets.date_picker.toggle_key(span_key()))
+    assert(float.le(span.x + span.w, second.x + second.w))
+    let fourth = rect_of(rr, k("inputs_card_color"))
+    let alpha = rect_of(rr, ui_widgets.color_picker.part_key(color_key(), PartAlpha))
+    assert(float.le(alpha.x + alpha.w, fourth.x + fourth.w))
+    // The wheel scrolls what is below the fold into view.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 300.0f32, y: 200.0f32, dx: 0.0f32, dy: 120.0f32))
+    let _ = sync(mut d, mut rr, 0.0f64)
+    let _ = ui_core.root.drain_signals(mut rr)
+    Ok(())
+}
