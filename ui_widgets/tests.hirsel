@@ -16,6 +16,7 @@ type WidgetMsg =
     | SortColumn(u32)
     | SelectTree(u32)
     | MenuAction(u32)
+    | Noop
 
 fn sample_row(i: u64) -> ui_core.vnode.View[WidgetMsg] {
     let mut kids: List[ui_core.vnode.View[WidgetMsg]] = list.new()
@@ -110,7 +111,7 @@ fn theme_dark_and_light_controls_layout_and_click_routing() -> Result[(), ()] {
         string.from("Multi-line editor"),
         tips,
         TipAbove,
-        textarea.textarea_view(dark, ui_core.vnode.key_str("ta"), ta, true, true, 360.0f32, 160.0f32),
+        textarea.textarea_view(ui_core.vnode.key_str("ta"), ta, true, textarea.look_of(dark), [W(360.0), H(160.0)], textarea.plain_spans, Noop),
     ))
     let right_pane = ui_core.vnode.col([Pad(12.0), Gap(10.0)], take right_kids)
 
@@ -167,7 +168,7 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
 
     // Verify interactive TextArea keyboard dispatch + click positioning.
     let mut ta = textarea.textarea_from_string(string.from("hello\nworld"))
-    textarea.textarea_click(mut ta, 16.0f32, 22.0f32, 8.0f32, 20.0f32, false)
+    textarea.textarea_place(mut ta, 1u64, 2u64, false)
     assert(ta.cursor_line == 1u64 && ta.cursor_col == 2u64)
     assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32).edited)
     assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_HOME, 0u32).handled)
@@ -991,7 +992,7 @@ fn textarea_selects_copies_cuts_pastes_and_undoes() -> Result[(), ()] {
     let shift = ui_core.root.MOD_SHIFT
     let mut ta = textarea.textarea_from_string(string.from("one two\nthree"))
     // Click before "two", then Shift+End and Shift+Down: "two" and "three" are selected.
-    textarea.textarea_click(mut ta, 32.0f32, 5.0f32, 8.0f32, 20.0f32, false)
+    textarea.textarea_place(mut ta, 0u64, 4u64, false)
     assert(ta.cursor_col == 4u64 && !textarea.textarea_has_selection(ta))
     let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_END, shift)
     assert(textarea.textarea_selected_text(ta) == "two")
@@ -1094,9 +1095,9 @@ fn textarea_counts_characters_not_bytes_when_typing_moving_selecting_and_undoing
     let _ = textarea.textarea_handle_key(mut tb, 0x4E2Du32, 0u32, 0u32)
     assert(textarea.textarea_to_string(tb) == "中")
 
-    // A click lands on a character boundary: one cell per character.
+    // A placed cursor counts characters, not bytes.
     let mut tc = textarea.textarea_from_string(string.from("héllo wörld\nñ\nabcdefgh"))
-    textarea.textarea_click(mut tc, 24.0f32, 5.0f32, 8.0f32, 20.0f32, false)
+    textarea.textarea_place(mut tc, 0u64, 3u64, false)
     assert(tc.cursor_line == 0u64 && tc.cursor_col == 3u64)
     assert(textarea.textarea_byte_of_col(tc.lines[0], 3u64) == 4u64)
     assert(textarea.textarea_col_of_byte(tc.lines[0], 4u64) == 3u64 && textarea.textarea_col_of_byte(tc.lines[0], 2u64) == 1u64)
@@ -1327,5 +1328,122 @@ fn divider_is_a_hairline_as_wide_as_its_column() -> Result[(), ()] {
     }
     assert(close(r.w, 240.0f32))
     assert(close(r.h, 1.0f32))
+    Ok(())
+}
+
+@test
+fn textarea_view_is_hit_where_the_font_draws_and_up_and_down_keep_their_place() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WidgetMsg] = ui_core.root.root_new(600.0f32, 300.0f32, 1.0f32)
+    // A font whose 'A' is wider than its other characters.
+    let font = match ui_text.text.register_ttf(mut rr.fonts, ui_text.testfont.minimal_ttf()) {
+        Ok(id) => id,
+        Error(_) => return Error(()),
+    }
+    let mut look = textarea.look_of(theme.theme_dark())
+    look.font_id = font
+    look.font_size = 20.0f32
+    let key = ui_core.vnode.key_str("ta_measured")
+    let mut ta = textarea.textarea_from_string(string.from("AAAAAAAA\nbbbbbbbbbbbb\nb\u{1F1EB}\u{1F1F7}b"))
+    let v = ui_core.vnode.col([W(600.0), H(300.0)], [
+        textarea.textarea_view(key, ta, true, look, [W(500.0), H(200.0)], textarea.plain_spans, Noop),
+    ])
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let r = match ui_core.root.rect_of_key(rr, key) {
+        Some(found) => found,
+        None => return Error(()),
+    }
+    let left = r.x + textarea.textarea_text_left(look)
+    let row = look.line_h + look.line_gap
+    let top = r.y + look.pad
+
+    // Five 'A's are wider than five ordinary characters, and a press just past them lands
+    // after the fifth: the root reports the press as a drag on the view.
+    let x5 = textarea.textarea_col_x(mut rr, ta.lines[0], 5u64, look)
+    assert(float.gt(x5, 52.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: left + x5 + 1.0f32, y: top + 5.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: left + x5 + 1.0f32, y: top + 5.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    let mut pressed = false
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        match s {
+            SigPointerDrag(d) => {
+                if d.key == key {
+                    textarea.textarea_press(mut rr, mut ta, key, look, d.x, d.y, false)
+                    pressed = true
+                }
+            },
+            _ => {},
+        }
+    }
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: left + x5 + 1.0f32, y: top + 5.0f32, button: 0u32, mods: 0u32))
+    assert(pressed && ta.cursor_line == 0u64 && ta.cursor_col == 5u64)
+    // One cell per character at a guessed width would have put it further along.
+    assert(textarea.textarea_col_at(mut rr, ta.lines[1], x5, look) > 5u64)
+
+    // End, then Down: the caret lands under where it was, which is further along the
+    // narrower line than column 8.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_END, 0u32)
+    let x8 = textarea.textarea_col_x(mut rr, ta.lines[0], 8u64, look)
+    let under = textarea.textarea_col_at(mut rr, ta.lines[1], x8, look)
+    assert(under > 8u64)
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(ta.cursor_line == 1u64 && ta.cursor_col == 8u64)
+    assert(textarea.textarea_sync(mut ta, mut rr, look))
+    assert(ta.cursor_col == under && !textarea.textarea_has_selection(ta))
+    // Down to the short line and back up: the place is kept across it.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    let _ = textarea.textarea_sync(mut ta, mut rr, look)
+    assert(ta.cursor_line == 2u64 && ta.cursor_col == 4u64)
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_UP, 0u32)
+    let _ = textarea.textarea_sync(mut ta, mut rr, look)
+    assert(ta.cursor_line == 1u64 && ta.cursor_col == under)
+    // Shift+Up selects back to the same place on the first line.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT)
+    let _ = textarea.textarea_sync(mut ta, mut rr, look)
+    assert(ta.cursor_line == 0u64 && ta.cursor_col == 8u64 && textarea.textarea_has_selection(ta))
+
+    // A press inside the flag on the third line lands on one side of it, never between its
+    // two halves.
+    let x_mid = textarea.textarea_col_x(mut rr, ta.lines[2], 2u64, look)
+    textarea.textarea_press(mut rr, mut ta, key, look, left + x_mid - 2.0f32, top + row * 2.0f32 + 5.0f32, false)
+    assert(ta.cursor_line == 2u64 && ta.cursor_col == 1u64)
+    textarea.textarea_press(mut rr, mut ta, key, look, left + x_mid + 2.0f32, top + row * 2.0f32 + 5.0f32, false)
+    assert(ta.cursor_col == 3u64)
+    Ok(())
+}
+
+@test
+fn textarea_steps_and_deletes_whole_clusters() -> Result[(), ()] {
+    // e with a combining acute, a flag, a family joined from three people, a waving hand
+    // with a skin tone, then z.
+    let text = "e\u{301}\u{1F1EB}\u{1F1F7}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{1F44B}\u{1F3FD}z"
+    let mut ta = textarea.textarea_from_string(string.from(text))
+    assert(ta.cursor_col == 12u64)
+    // Left walks back one cluster at a time: z, the hand, the family, the flag, the letter.
+    let stops = [11u64, 9u64, 4u64, 2u64, 0u64]
+    for i in 0u64 .. 5 {
+        let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_LEFT, 0u32)
+        assert(ta.cursor_col == stops[i])
+    }
+    // Right goes forward over the accented letter in one step; Shift+Right selects the flag.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    assert(ta.cursor_col == 2u64)
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_RIGHT, ui_core.root.MOD_SHIFT)
+    assert(textarea.textarea_selected_text(ta) == "\u{1F1EB}\u{1F1F7}")
+    // Delete removes the selection; Delete again the whole family; Backspace the letter with
+    // its accent.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32)
+    assert(textarea.textarea_to_string(ta) == "e\u{301}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{1F44B}\u{1F3FD}z")
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32)
+    assert(textarea.textarea_to_string(ta) == "e\u{301}\u{1F44B}\u{1F3FD}z")
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    assert(textarea.textarea_to_string(ta) == "\u{1F44B}\u{1F3FD}z" && ta.cursor_col == 0u64)
+    // A cursor placed inside a cluster is moved to its start.
+    textarea.textarea_place(mut ta, 0u64, 1u64, false)
+    assert(ta.cursor_col == 0u64)
+    // Undo brings the clusters back whole.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
+    assert(textarea.textarea_to_string(ta) == "e\u{301}\u{1F44B}\u{1F3FD}z")
     Ok(())
 }

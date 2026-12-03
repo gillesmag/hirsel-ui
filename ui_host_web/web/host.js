@@ -39,7 +39,9 @@ function mapKey(e) {
     case 'Delete':    return { cp: 0, kc: 127, mods };
     default: break;
   }
-  if (e.key.length === 1) {
+  // One character, which is two UTF-16 units outside the basic plane; named keys ("Dead",
+  // "Shift", "F1") are longer.
+  if ([...e.key].length === 1) {
     const cp = e.key.codePointAt(0) >>> 0;
     const upper = e.key.toUpperCase();
     const ucp = upper.codePointAt(0) >>> 0;
@@ -326,7 +328,9 @@ export async function mountHirselApp({
   }
 
   window.addEventListener('keydown', (e) => {
-    if (composing || e.isComposing) return;
+    // Key code 229 is a key the input method took: Safari sends the one that ends a
+    // composition after compositionend, with isComposing already false.
+    if (composing || e.isComposing || e.keyCode === 229) return;
     const cmd = e.ctrlKey || e.metaKey;
     // Allow browser native paste event to fire so we receive clipboard text cleanly.
     if (cmd && e.key.toLowerCase() === 'v') return;

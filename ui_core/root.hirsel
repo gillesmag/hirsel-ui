@@ -195,6 +195,8 @@ pub type RenderRoot[Msg] {
     signals: List[RenderRootSignal[Msg]],
     keymap: keymap.Keymap,
     last_ime_rect: Option[geom.Rect],
+    // The app takes typed text itself (`set_text_entry`).
+    text_entry: bool,
     verify_cache_purity: bool,
     panic_on_saturation: bool,
     needs_redraw: bool,
@@ -239,6 +241,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         signals: take signals,
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
+        text_entry: false,
         verify_cache_purity: true,
         panic_on_saturation: true,
         needs_redraw: true,
@@ -1026,7 +1029,8 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
         let oidx: u64 = int.widen(old)
         if oidx < list.len(rr.tree.flags) {
             rr.tree.flags[oidx].focused = false
-            if rr.tree.links[oidx].kind == KindTextInput {
+            // The input method stays on when the app takes text itself.
+            if rr.tree.links[oidx].kind == KindTextInput && !rr.text_entry {
                 list.push(mut rr.signals, SigEndIme)
             }
             arena.mark_dirty_paint_only(mut rr.tree, old)
@@ -1235,15 +1239,45 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     sync_text_input_ime(mut rr, id)
 }
 
+// Says whether the app takes typed text itself, in a widget of its own that is not a text
+// input (an editor it draws and steps). While it does, the host's input method is on as it
+// is for a focused text input, and text it commits (a dead-key pair, a composed word, a
+// picked emoji) comes as one `SigKey` per character, with no key code. Place the input
+// method's window with `set_ime_rect`. The composition itself is not shown.
+pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
+    if rr.text_entry == on { return }
+    rr.text_entry = on
+    // A focused text input has the input method on already, and keeps it.
+    if focused_is_text_input(rr) { return }
+    list.push(mut rr.signals, if on { SigStartIme } else { SigEndIme })
+}
+
+fn focused_is_text_input[Msg](rr: RenderRoot[Msg]) -> bool {
+    if rr.focused_node == arena.NONE_NODE { return false }
+    let idx: u64 = int.widen(rr.focused_node)
+    idx < list.len(rr.tree.links) && rr.tree.links[idx].alive && rr.tree.links[idx].kind == KindTextInput
+}
+
 pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeEvent) {
     let fid = rr.focused_node
-    if fid == arena.NONE_NODE {
+    if !focused_is_text_input(rr) {
+        if !rr.text_entry { return }
+        match take ev {
+            ImeCommit(text: take s) => {
+                let mut at: u64 = 0
+                while let Some((ch, next_at)) = string.next_scalar(s, at) {
+                    let cp = char.to_u32(ch)
+                    if cp >= 32u32 && cp != 127u32 {
+                        list.push(mut rr.signals, SigKey(codepoint: cp, key_code: 0u32, mods: 0u32))
+                    }
+                    at = next_at
+                }
+            },
+            _ => {},
+        }
         return
     }
     let idx: u64 = int.widen(fid)
-    if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
-        return
-    }
     if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {
         let mut ed = take ed0
         let changed = ui_text.text.edit_step_ime(mut ed, take ev)
@@ -1823,8 +1857,9 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
             }
 
-            // Keyboard activation: Enter or Space activates a keyboard-focused clickable element.
-            if !consumed && rr.focused_via_keyboard && (key_code == KEY_ENTER || key_code == KEY_SPACE) && rr.focused_node != arena.NONE_NODE {
+            // Keyboard activation: Enter or Space activates a keyboard-focused clickable element,
+            // unless the app takes text itself: then they are a new line and a space.
+            if !consumed && !rr.text_entry && rr.focused_via_keyboard && (key_code == KEY_ENTER || key_code == KEY_SPACE) && rr.focused_node != arena.NONE_NODE {
                 let mut cur = rr.focused_node
                 while cur != arena.NONE_NODE {
                     let idx: u64 = int.widen(cur)

@@ -7,12 +7,18 @@
 //
 // With the grid focused: the arrows move a day or a week, Page Up and Page Down a month
 // (with Shift a year), Home and End go to the ends of the week, Enter or Space picks the
-// focused day and Escape asks to close. Moves stop at the `Limits`; days outside them, on a
-// closed weekday or listed as closed cannot be picked. In range mode the first pick starts a
-// range and the second ends it, in either order.
+// focused day and Escape asks to close. Moves stop at the `Limits` and pass over closed days:
+// a move that would land on one goes on to the next open day the way it was heading. Days
+// outside the limits, on a closed weekday or listed as closed cannot be picked. In range
+// mode the first pick starts a range and the second ends it, in either order; until then the
+// days from the first pick to the hovered day (`calendar_hover`), or to the focused day
+// once a key has moved it, are shown as the range to be.
 //
-// A `DateField` holds the picked date (or range) with the text typed for it, `YYYY-MM-DD`
-// (a range as `YYYY-MM-DD to YYYY-MM-DD`), and the calendar while it is open.
+// A `DateField` holds the picked date (or range) with the text typed for it and the calendar
+// while it is open. It writes dates as `YYYY-MM-DD` (a range as two of them joined by
+// ` to `) and reads that form and a few more: `3/12/2026` and `3.12.2026`, day or month
+// first as the field's `DateOrder` says, and a month by its English name or its first
+// three letters, as in `3 Dec 2026` or `December 3, 2026`.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/controls/date_picker/{calendar,state}.rs and
@@ -198,6 +204,112 @@ fn parse_iso_in(raw: Bytes, from: u64, to: u64) -> Option[Date] noalloc {
 pub fn parse_iso(text: String) -> Option[Date] noalloc {
     let raw = string.as_bytes(text)
     parse_iso_in(raw, 0u64, list.len(raw))
+}
+
+// Which of a date's two leading numbers is the day, in a form such as `3/12/2026`.
+pub type DateOrder: key =
+    DayFirst
+    | MonthFirst
+
+fn is_digit(b: u8) -> bool noalloc { b >= 48u8 && b <= 57u8 }
+
+fn lower(b: u8) -> u8 noalloc { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+fn is_letter(b: u8) -> bool noalloc {
+    let c = lower(b)
+    c >= 97u8 && c <= 122u8
+}
+
+// The month that raw[lo..hi] names: its English name in full, or the first three or more
+// letters of it, in any case.
+fn month_from_name(raw: Bytes, lo: u64, hi: u64) -> Option[u32] {
+    if hi < lo + 3u64 { return None }
+    for m in 1u32 .. 13u32 {
+        let name = string.as_bytes(month_name(m))
+        if hi - lo <= list.len(name) {
+            let mut same = true
+            for i in lo .. hi {
+                if lower(raw[i]) != lower(name[i - lo]) { same = false }
+            }
+            if same { return Some(m) }
+        }
+    }
+    None
+}
+
+// One word or number of a typed date.
+type Piece {
+    lo: u64,
+    hi: u64,
+    number: bool,
+}
+
+// Reads a date from raw[from..to]: `YYYY-MM-DD`; three numbers parted by `/`, `.` or `-`
+// with the year last, the first two in `order`; or a day, a named month and a year, the
+// month before or after the day, parted by spaces, commas, dots or dashes.
+fn parse_date_in(raw: Bytes, from: u64, to: u64, order: DateOrder) -> Option[Date] {
+    if let Some(d) = parse_iso_in(raw, from, to) { return Some(d) }
+    let mut pieces: List[Piece] = list.new()
+    let mut at = from
+    while at < to {
+        let b = raw[at]
+        if is_digit(b) || is_letter(b) {
+            let number = is_digit(b)
+            let mut end = at
+            while end < to && ((number && is_digit(raw[end])) || (!number && is_letter(raw[end]))) { end += 1u64 }
+            list.push(mut pieces, Piece(lo: at, hi: end, number: number))
+            at = end
+        } else if is_space(b) || b == 47u8 || b == 46u8 || b == 45u8 || b == 44u8 {
+            at += 1u64
+        } else {
+            return None
+        }
+    }
+    if list.len(pieces) != 3u64 { return None }
+    let a = pieces[0]
+    let b = pieces[1]
+    let c = pieces[2]
+    // The year comes last and is written in full.
+    if !c.number { return None }
+    let year = digits(raw, c.lo, c.hi, 4u64, 4u64)?
+    if a.number && b.number {
+        let first = digits(raw, a.lo, a.hi, 1u64, 2u64)?
+        let second = digits(raw, b.lo, b.hi, 1u64, 2u64)?
+        return if order == DayFirst { date_new(int.narrow(year), second, first) } else { date_new(int.narrow(year), first, second) }
+    }
+    if a.number && !b.number {
+        let day = digits(raw, a.lo, a.hi, 1u64, 2u64)?
+        let month = month_from_name(raw, b.lo, b.hi)?
+        return date_new(int.narrow(year), month, day)
+    }
+    if !a.number && b.number {
+        let month = month_from_name(raw, a.lo, a.hi)?
+        let day = digits(raw, b.lo, b.hi, 1u64, 2u64)?
+        return date_new(int.narrow(year), month, day)
+    }
+    None
+}
+
+// Reads a date in any of the forms a field accepts (see the top of this file).
+pub fn parse_date(text: String, order: DateOrder) -> Option[Date] {
+    let raw = string.as_bytes(text)
+    parse_date_in(raw, 0u64, list.len(raw), order)
+}
+
+// Reads two dates joined by ` to `, each in any accepted form, in either order.
+pub fn parse_date_range(text: String, order: DateOrder) -> Option[DateRange] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut at = 0u64
+    while at + 4u64 <= n {
+        if is_space(raw[at]) && raw[at + 1u64] == 116u8 && raw[at + 2u64] == 111u8 && is_space(raw[at + 3u64]) {
+            let a = parse_date_in(raw, 0u64, at, order)?
+            let b = parse_date_in(raw, at + 4u64, n, order)?
+            return Some(range_of(a, b))
+        }
+        at += 1u64
+    }
+    None
 }
 
 pub type DateRange: key {
@@ -412,6 +524,30 @@ pub fn can_go_next_year(l: Limits, m: Month) -> bool noalloc {
 }
 
 // Where an empty calendar opens when it is given no `today`.
+// The open day a move towards `to` lands on: `to` itself, else the next open day further
+// the way the move was heading (`dir` is -1 or 1), else the last open day short of `to`.
+// `stay`, where the move began, when there is none.
+fn seek_open(l: Limits, to: Date, dir: i32, stay: Date) -> Date noalloc {
+    let mut d = to
+    let mut steps = 0u32
+    while steps < 400u32 {
+        if !is_disabled(l, d) { return d }
+        let Some(next) = add_days(d, dir) else { break }
+        if !in_bounds(l, next) { break }
+        d = next
+        steps += 1u32
+    }
+    d = to
+    steps = 0u32
+    while steps < 400u32 && d != stay {
+        if !is_disabled(l, d) { return d }
+        let Some(back) = add_days(d, 0i32 - dir) else { break }
+        d = back
+        steps += 1u32
+    }
+    stay
+}
+
 pub fn default_anchor() -> Date noalloc {
     Date(year: 2026, month: 1u32, day: 1u32)
 }
@@ -429,6 +565,10 @@ pub type Calendar {
     today: Option[Date],
     // Weekday the weeks start on, 0 for Sunday.
     week_start: u32,
+    // The day under the pointer, as `calendar_hover` last found it, and whether it is what
+    // a range being chosen is shown up to (a key move takes that over).
+    hover: Option[Date],
+    hover_leads: bool,
 }
 
 // What a step of the calendar did.
@@ -455,7 +595,7 @@ pub fn calendar_new(selected: Option[Date], today: Option[Date], week_start: u32
             None => default_anchor(),
         },
     }
-    Calendar(shown: month_of(anchor), focused: anchor, selected: selected, range_end: None, ranged: false, today: today, week_start: week_start % 7u32)
+    Calendar(shown: month_of(anchor), focused: anchor, selected: selected, range_end: None, ranged: false, today: today, week_start: week_start % 7u32, hover: None, hover_leads: false)
 }
 
 // A calendar picking a range of days.
@@ -499,13 +639,16 @@ fn focus_on(mut c: Calendar, d: Date) noalloc {
     c.shown = month_of(d)
 }
 
-// Moves the focused day by `days`, stopping at the limits.
+fn heading(n: i32) -> i32 noalloc { if n < 0i32 { -1i32 } else { 1i32 } }
+
+// Moves the focused day by `days`, stopping at the limits and passing over closed days.
 pub fn move_days(mut c: Calendar, l: Limits, days: i32) noalloc {
     let raw = match add_days(c.focused, days) {
         Some(d) => d,
         None => if days < 0i32 { first_date() } else { last_date() },
     }
-    focus_on(mut c, clamp(l, raw))
+    let to = seek_open(l, clamp(l, raw), heading(days), c.focused)
+    focus_on(mut c, to)
 }
 
 // The focused day as it falls in the month shown: the two differ after the month was paged
@@ -521,7 +664,8 @@ pub fn move_months(mut c: Calendar, l: Limits, months: i32) noalloc {
         Some(d) => d,
         None => if months < 0i32 { first_date() } else { last_date() },
     }
-    focus_on(mut c, clamp(l, raw))
+    let to = seek_open(l, clamp(l, raw), heading(months), c.focused)
+    focus_on(mut c, to)
 }
 
 pub fn move_years(mut c: Calendar, l: Limits, years: i32) noalloc {
@@ -529,16 +673,19 @@ pub fn move_years(mut c: Calendar, l: Limits, years: i32) noalloc {
         Some(d) => d,
         None => if years < 0i32 { first_date() } else { last_date() },
     }
-    focus_on(mut c, clamp(l, raw))
+    let to = seek_open(l, clamp(l, raw), heading(years), c.focused)
+    focus_on(mut c, to)
 }
 
 pub fn to_week_start(mut c: Calendar, l: Limits) noalloc {
-    let to = clamp(l, start_of_week(c.focused, c.week_start))
+    // The first open day of the week.
+    let to = seek_open(l, clamp(l, start_of_week(c.focused, c.week_start)), 1i32, c.focused)
     focus_on(mut c, to)
 }
 
 pub fn to_week_end(mut c: Calendar, l: Limits) noalloc {
-    let to = clamp(l, end_of_week(c.focused, c.week_start))
+    // The last open day of the week.
+    let to = seek_open(l, clamp(l, end_of_week(c.focused, c.week_start)), -1i32, c.focused)
     focus_on(mut c, to)
 }
 
@@ -567,6 +714,8 @@ pub fn select(mut c: Calendar, l: Limits, d: Date) -> CalEffect noalloc {
 pub fn key_pressed(mut c: Calendar, l: Limits, key_code: u32, mods: u32) -> Option[CalEffect] noalloc {
     if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 { return None }
     let shift = (mods & ui_core.root.MOD_SHIFT) != 0u32
+    // From here on a range being chosen is shown up to the focused day, not the hovered one.
+    c.hover_leads = false
     if key_code == ui_core.root.KEY_LEFT { move_days(mut c, l, -1i32); return Some(CalMoved) }
     if key_code == ui_core.root.KEY_RIGHT { move_days(mut c, l, 1i32); return Some(CalMoved) }
     if key_code == ui_core.root.KEY_UP { move_days(mut c, l, -7i32); return Some(CalMoved) }
@@ -600,6 +749,53 @@ pub type DayLook {
     disabled: bool,
 }
 
+// Where a range being chosen is shown up to: the hovered day while the pointer leads and it
+// may be picked, else the focused day.
+fn preview_end(c: Calendar, l: Limits) -> Date noalloc {
+    if c.hover_leads {
+        if let Some(h) = c.hover {
+            if !is_disabled(l, h) { return h }
+        }
+    }
+    c.focused
+}
+
+// The range being chosen as it is shown: from the first pick to the hovered or focused
+// day. None unless a range was started and waits for its other end.
+pub fn range_preview(c: Calendar, l: Limits) -> Option[DateRange] noalloc {
+    if !range_pending(c) { return None }
+    let a = c.selected?
+    Some(range_of(a, preview_end(c, l)))
+}
+
+// Reads which day of the calendar with `key` the pointer is over, after layout. True when
+// what is shown changed: only while a range waits for its other end.
+pub fn calendar_hover[Msg](mut c: Calendar, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    let mut over: Option[Date] = None
+    for cell in month_grid(c.shown, c.week_start) {
+        if let Some(day) = cell {
+            if ui_core.root.hover_within(rr, day_key(key, day.date)) { over = Some(day.date) }
+        }
+    }
+    let same = match over {
+        Some(a) => match c.hover {
+            Some(b) => a == b,
+            None => false,
+        },
+        None => match c.hover {
+            Some(_) => false,
+            None => true,
+        },
+    }
+    if same { return false }
+    c.hover = over
+    c.hover_leads = match over {
+        Some(_) => true,
+        None => false,
+    }
+    range_pending(c)
+}
+
 pub fn day_look(c: Calendar, l: Limits, d: Date) -> DayLook noalloc {
     let is_start = match c.selected {
         Some(s) => s == d,
@@ -614,7 +810,7 @@ pub fn day_look(c: Calendar, l: Limits, d: Date) -> DayLook noalloc {
         if let Some(a) = c.selected {
             let other = match c.range_end {
                 Some(e) => e,
-                None => c.focused,
+                None => preview_end(c, l),
             }
             let r = range_of(a, other)
             in_range = !before(d, r.from) && !before(r.to, d)
@@ -777,6 +973,8 @@ pub type DateField {
     open: bool,
     // The calendar; kept while closed so the field always has one to show.
     cal: Calendar,
+    // How a typed `3/12/2026` is read.
+    order: DateOrder,
 }
 
 fn field_text(value: Option[Date], end: Option[Date], ranged: bool) -> String {
@@ -792,6 +990,7 @@ pub fn field_new(value: Option[Date], today: Option[Date], week_start: u32) -> D
     DateField(
         value: value, end: None, ranged: false, text: field_text(value, None, false), invalid: false, open: false,
         cal: calendar_new(value, today, week_start),
+        order: DayFirst,
     )
 }
 
@@ -800,6 +999,7 @@ pub fn field_new_range(range: Option[DateRange], today: Option[Date], week_start
     DateField(
         value: cal.selected, end: cal.range_end, ranged: true, text: field_text(cal.selected, cal.range_end, true), invalid: false, open: false,
         cal: cal,
+        order: DayFirst,
     )
 }
 
@@ -843,7 +1043,7 @@ pub fn field_text_changed(mut f: DateField, l: Limits, take text: String) -> boo
         f.end = None
         f.invalid = false
     } else if f.ranged {
-        match parse_range(f.text) {
+        match parse_date_range(f.text, f.order) {
             Some(r) => if is_disabled(l, r.from) || is_disabled(l, r.to) {
                 f.invalid = true
             } else {
@@ -854,7 +1054,7 @@ pub fn field_text_changed(mut f: DateField, l: Limits, take text: String) -> boo
             None => { f.invalid = true },
         }
     } else {
-        match parse_iso(f.text) {
+        match parse_date(f.text, f.order) {
             Some(d) => if is_disabled(l, d) {
                 f.invalid = true
             } else {
@@ -952,6 +1152,13 @@ pub fn field_key(mut f: DateField, l: Limits, key_code: u32, mods: u32) -> bool 
         },
         None => false,
     }
+}
+
+// Reads the day under the pointer in the field's open calendar, after layout. True when
+// what is shown changed.
+pub fn field_hover[Msg](mut f: DateField, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    if !f.open { return false }
+    calendar_hover(mut f.cal, rr, field_calendar_key(key))
 }
 
 // Key of the button that opens the calendar of the field with `key`.

@@ -899,8 +899,9 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
     uint32_t xkb_key = key + 8u;
     if (st->xkb_state) {
         sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
-        if (state && st->compose_st) {
-            xkb_compose_state_feed(st->compose_st, sym);
+        // A modifier key is not part of a sequence: the compose state ignores it (feed
+        // returns 0) and keeps the status of the key before, which is not this key's.
+        if (state && st->compose_st && xkb_compose_state_feed(st->compose_st, sym) == 1) {
             int cst = xkb_compose_state_get_status(st->compose_st);
             if (cst == 2) { // XKB_COMPOSE_COMPOSED
                 uint32_t csym = xkb_compose_state_get_one_sym(st->compose_st);

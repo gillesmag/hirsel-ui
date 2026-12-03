@@ -5,15 +5,20 @@
 // and the allowed decimals is accepted at once, anything else marks the field invalid and
 // keeps the old value. Enter or losing focus commits: the number is rounded, clamped and
 // written back in the field's form, and text that is no number goes back to the accepted
-// value. Escape does the same without reading the text.
+// value. Escape undoes the visit: the field goes back to the number it had when it took the
+// keyboard (`focus_gained`) or when Enter last committed, whatever was typed or stepped
+// since.
 //
 // Up and Down step by `step` (Shift ten steps, Alt a tenth), Page Up and Page Down by
-// `page_step`, Home and End go to the bounds. Dragging the label scrubs: every `rate` pixels
-// of sideways travel is one step, scaled by the modifiers held at the press; a press released
-// inside the dead zone is a click, and Escape during a scrub puts the value back.
+// `page_step`. As in Rune, Home and End are left to the text, where they move the caret;
+// with Ctrl or Cmd they go to the bounds. Dragging the label scrubs: every `rate` pixels of
+// sideways travel is one step, scaled by the modifiers passed with each step of the drag,
+// so pressing or letting go of Shift or Alt part way changes the rate from there on; a
+// press released inside the dead zone is a click, and Escape during a scrub puts the value
+// back.
 //
 // The app keeps a `NumberField` and a `NumberSpec`, hands text changes to `text_changed`,
-// Enter and blur to `commit`, keys to `key_pressed`, the label's drag to `scrub_dragged` and
+// focus arriving to `focus_gained`, Enter and blur to `commit`, Escape to `revert`, keys to `key_pressed`, the label's drag to `scrub_dragged` and
 // `scrub_ended`, and shows it with `number_field_view`. Numbers are exact to 15 significant
 // digits; longer ones are refused.
 //
@@ -388,6 +393,9 @@ pub type NumberField {
     // What a cancelled scrub puts back.
     restore_text: String,
     restore_value: Option[f64],
+    // What Escape goes back to: the value when the field took the keyboard, or as Enter last
+    // committed it.
+    anchor: Option[f64],
 }
 
 pub fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
@@ -396,17 +404,23 @@ pub fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
         Some(x) => format(spec, x),
         None => string.new(),
     }
-    NumberField(text: take text, value: v, draft: DraftSynced, scrub: ScrubIdle, restore_text: string.new(), restore_value: None)
+    NumberField(text: take text, value: v, draft: DraftSynced, scrub: ScrubIdle, restore_text: string.new(), restore_value: None, anchor: v)
 }
 
 // Sets the value from the app and writes it in the field's form.
 pub fn set_value(mut nf: NumberField, spec: NumberSpec, value: Option[f64]) {
     nf.value = sane(value)
+    nf.anchor = nf.value
     nf.text = match nf.value {
         Some(x) => format(spec, x),
         None => string.new(),
     }
     nf.draft = DraftSynced
+}
+
+// The field took the keyboard: Escape will come back to the value it has now.
+pub fn focus_gained(mut nf: NumberField) noalloc {
+    nf.anchor = nf.value
 }
 
 pub fn is_invalid(nf: NumberField) -> bool noalloc {
@@ -484,6 +498,7 @@ pub type Commit: key {
 // value when the text is no number.
 pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
     if !force && nf.draft == DraftSynced {
+        nf.anchor = nf.value
         return Commit(ran: false, changed: false)
     }
     let kept: Option[f64] = match nf.value {
@@ -499,6 +514,7 @@ pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
     }
     let changed = !same(nf.value, next)
     nf.value = next
+    nf.anchor = next
     nf.text = match next {
         Some(v) => format(spec, v),
         None => string.new(),
@@ -507,13 +523,17 @@ pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
     Commit(ran: true, changed: changed)
 }
 
-// Escape: the text goes back to the accepted value.
-pub fn revert(mut nf: NumberField, spec: NumberSpec) {
+// Escape: the field goes back to the value it had when it took the keyboard or when Enter
+// last committed, and shows it. True when that changed the value.
+pub fn revert(mut nf: NumberField, spec: NumberSpec) -> bool {
+    let changed = !same(nf.value, nf.anchor)
+    nf.value = nf.anchor
     nf.text = match nf.value {
         Some(v) => format(spec, v),
         None => string.new(),
     }
     nf.draft = DraftSynced
+    changed
 }
 
 fn settle_at(mut nf: NumberField, spec: NumberSpec, next: f64) -> bool {
@@ -592,11 +612,13 @@ pub fn key_pressed(mut nf: NumberField, spec: NumberSpec, key_code: u32, mods: u
         let _ = page_by(mut nf, spec, false)
         return true
     }
-    if key_code == ui_core.root.KEY_HOME {
+    // Plain Home and End belong to the text; with Ctrl or Cmd they go to the bounds.
+    let jump = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32
+    if jump && key_code == ui_core.root.KEY_HOME {
         let _ = to_bound(mut nf, spec, false)
         return true
     }
-    if key_code == ui_core.root.KEY_END {
+    if jump && key_code == ui_core.root.KEY_END {
         let _ = to_bound(mut nf, spec, true)
         return true
     }

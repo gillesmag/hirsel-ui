@@ -44,6 +44,8 @@ pub type Demo {
     focus_want: Option[u64],
     focus_tries: u32,
     scroll: f32,
+    // The modifiers held, as `sync` last read them: a scrub takes its rate from them.
+    held_mods: u32,
 }
 
 fn k(name: String) -> u64 { ui_core.vnode.key_str(name) }
@@ -107,6 +109,7 @@ pub fn demo_new() -> Demo {
         focus_want: None,
         focus_tries: 0u32,
         scroll: 0.0f32,
+        held_mods: 0u32,
     )
 }
 
@@ -221,14 +224,14 @@ pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: 
     // Number fields: Escape puts the text back, the rest steps.
     if focus_key == interval_key() {
         if key_code == ui_core.root.KEY_ESCAPE {
-            ui_widgets.number_field.revert(mut d.interval, interval_spec())
+            let _ = ui_widgets.number_field.revert(mut d.interval, interval_spec())
             return true
         }
         return ui_widgets.number_field.key_pressed(mut d.interval, interval_spec(), key_code, mods)
     }
     if focus_key == gain_key() {
         if key_code == ui_core.root.KEY_ESCAPE {
-            ui_widgets.number_field.revert(mut d.gain, gain_spec())
+            let _ = ui_widgets.number_field.revert(mut d.gain, gain_spec())
             return true
         }
         return ui_widgets.number_field.key_pressed(mut d.gain, gain_spec(), key_code, mods)
@@ -270,14 +273,22 @@ pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: 
     false
 }
 
+// The modifiers a scrub step goes by: those held at the press until the scrub is under way,
+// then those held now, so Shift or Alt pressed part way changes the rate.
+fn scrub_mods(d: Demo, under_way: bool, press_mods: u32) -> u32 noalloc {
+    if under_way { d.held_mods } else { press_mods }
+}
+
 pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
     let _ = now
     if drag.key == ui_widgets.number_field.scrub_key(interval_key()) {
-        let phase = ui_widgets.number_field.scrub_dragged(mut d.interval, interval_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, drag.mods)
+        let mods = scrub_mods(d, ui_widgets.number_field.is_scrubbing(d.interval), drag.mods)
+        let phase = ui_widgets.number_field.scrub_dragged(mut d.interval, interval_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, mods)
         return phase != ScrubQuiet
     }
     if drag.key == ui_widgets.number_field.scrub_key(gain_key()) {
-        let phase = ui_widgets.number_field.scrub_dragged(mut d.gain, gain_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, drag.mods)
+        let mods = scrub_mods(d, ui_widgets.number_field.is_scrubbing(d.gain), drag.mods)
+        let phase = ui_widgets.number_field.scrub_dragged(mut d.gain, gain_spec(), ui_widgets.number_field.SCRUB_RATE, drag.x, drag.y, drag.dx, mods)
         return phase != ScrubQuiet
     }
     if let Some(part) = ui_widgets.color_picker.part_of_key(color_key(), drag.key) {
@@ -341,6 +352,8 @@ pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
 fn focus_moved(mut d: Demo, old: u64, new: u64) {
     if old == interval_key() { let _ = ui_widgets.number_field.commit(mut d.interval, interval_spec(), false) }
     if old == gain_key() { let _ = ui_widgets.number_field.commit(mut d.gain, gain_spec(), false) }
+    if new == interval_key() { ui_widgets.number_field.focus_gained(mut d.interval) }
+    if new == gain_key() { ui_widgets.number_field.focus_gained(mut d.gain) }
     if old == day_key() && !d.day.open { ui_widgets.date_picker.field_commit(mut d.day) }
     if old == span_key() && !d.span.open { ui_widgets.date_picker.field_commit(mut d.span) }
     if old == ui_widgets.color_picker.hex_key(color_key()) { ui_widgets.color_picker.hex_commit(mut d.color) }
@@ -366,6 +379,7 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         }
         changed = true
     }
+    d.held_mods = ui_core.root.held_mods(rr)
     let focus = ui_core.root.focused_key(rr)
     if focus != d.focus_key {
         let old = d.focus_key
@@ -373,6 +387,9 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         focus_moved(mut d, old, focus)
         changed = true
     }
+    // The day under the pointer leads the range an open calendar is choosing.
+    if ui_widgets.date_picker.field_hover(mut d.day, rr, day_key()) { changed = true }
+    if ui_widgets.date_picker.field_hover(mut d.span, rr, span_key()) { changed = true }
     let node = ui_core.root.node_of_key(rr, k("inputs_scroll"))
     if node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(node)].offset_y
@@ -727,6 +744,56 @@ fn number_field_card_types_steps_scrubs_and_commits_on_blur() -> Result[(), ()] 
 }
 
 @test
+fn number_field_card_escape_undoes_the_visit_and_shift_speeds_a_scrub_part_way() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    // A number typed and accepted, then stepped: Escape goes back to what the field held
+    // when it took the keyboard.
+    click(mut rr, mut d, interval_key(), 0.9f32, 0.5f32)
+    assert(d.focus_key == interval_key())
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    type_text(mut rr, mut d, "42")
+    assert(number_is(d.interval.value, 42.0f64))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_UP, 0u32)
+    assert(number_is(d.interval.value, 43.0f64))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(number_is(d.interval.value, 15.0f64) && d.interval.text == "15")
+    // Plain Home and End move the caret and leave the number; with Ctrl, End is the bound.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_HOME, 0u32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_END, 0u32)
+    assert(number_is(d.interval.value, 15.0f64))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_END, ui_core.root.MOD_CTRL)
+    assert(number_is(d.interval.value, 60.0f64))
+
+    // A scrub of the Gain label: 20 pixels is five half steps. Shift pressed part way makes
+    // the next four pixels ten half steps.
+    let label = rect_of(rr, ui_widgets.number_field.scrub_key(gain_key()))
+    let y = label.y + label.h * 0.5f32
+    let x = label.x + 4.0f32
+    press(mut rr, x, y)
+    route(mut rr, mut d)
+    drag_to(mut rr, x + 20.0f32, y)
+    route(mut rr, mut d)
+    assert(number_is(d.gain.value, 1.0f64))
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_SHIFT)
+    route(mut rr, mut d)
+    drag_to(mut rr, x + 24.0f32, y)
+    route(mut rr, mut d)
+    assert(number_is(d.gain.value, 6.0f64))
+    // Let go of Shift: back to half steps.
+    ui_core.root.set_held_mods(mut rr, 0u32)
+    route(mut rr, mut d)
+    drag_to(mut rr, x + 28.0f32, y)
+    route(mut rr, mut d)
+    assert(number_is(d.gain.value, 6.5f64))
+    release(mut rr, x + 28.0f32, y)
+    route(mut rr, mut d)
+    Ok(())
+}
+
+@test
 fn date_card_opens_its_calendar_and_picks_by_pointer_and_keys() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
     let mut d = demo_new()
@@ -777,6 +844,58 @@ fn date_card_opens_its_calendar_and_picks_by_pointer_and_keys() -> Result[(), ()
     assert(d.span.open)
     click(mut rr, mut d, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 14u32)), 0.5f32, 0.5f32)
     assert(!d.span.open && d.span.text == "2026-12-14 to 2026-12-18")
+    Ok(())
+}
+
+@test
+fn date_card_previews_a_range_under_the_pointer_skips_closed_days_and_reads_typed_forms() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    // The first pick of a range, then the pointer over a later day: the days between show
+    // as the range to be, and follow the pointer.
+    click(mut rr, mut d, ui_widgets.date_picker.toggle_key(span_key()), 0.5f32, 0.5f32)
+    let span_cal = ui_widgets.date_picker.field_calendar_key(span_key())
+    click(mut rr, mut d, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 8u32)), 0.5f32, 0.5f32)
+    let over = rect_of(rr, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 17u32)))
+    drag_to(mut rr, over.x + over.w * 0.5f32, over.y + over.h * 0.5f32)
+    route(mut rr, mut d)
+    let want = ui_widgets.date_picker.DateRange(from: ymd(2026, 12u32, 8u32), to: ymd(2026, 12u32, 17u32))
+    assert(ui_widgets.date_picker.range_preview(d.span.cal, span_limits()) == Some(want))
+    assert(ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 12u32)).in_range)
+    assert(!ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 18u32)).in_range)
+    let back = rect_of(rr, ui_widgets.date_picker.day_key(span_cal, ymd(2026, 12u32, 2u32)))
+    drag_to(mut rr, back.x + back.w * 0.5f32, back.y + back.h * 0.5f32)
+    route(mut rr, mut d)
+    assert(ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 4u32)).in_range)
+    assert(!ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 12u32)).in_range)
+    // A key move takes the preview over from the pointer, which has not moved.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    assert(d.span.cal.focused == ymd(2026, 12u32, 9u32))
+    assert(!ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 4u32)).in_range)
+    assert(ui_widgets.date_picker.day_look(d.span.cal, span_limits(), ymd(2026, 12u32, 9u32)).in_range)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+
+    // The day field is shut at weekends: Right from Friday lands on Monday, Left goes back.
+    click(mut rr, mut d, day_key(), 0.5f32, 0.5f32)
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    type_text(mut rr, mut d, "4.12.2026")
+    assert(!d.day.invalid && d.day.value == Some(ymd(2026, 12u32, 4u32)))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(d.day.open && d.day.cal.focused == ymd(2026, 12u32, 4u32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    assert(d.day.cal.focused == ymd(2026, 12u32, 7u32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_LEFT, 0u32)
+    assert(d.day.cal.focused == ymd(2026, 12u32, 4u32))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+
+    // A month by name is read too, and the field still writes the date its own way.
+    assert(d.focus_key == day_key())
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    type_text(mut rr, mut d, "9 Mar 2026")
+    assert(!d.day.invalid && d.day.value == Some(ymd(2026, 3u32, 9u32)))
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    assert(d.day.text == "2026-03-09")
     Ok(())
 }
 
