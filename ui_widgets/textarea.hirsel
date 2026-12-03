@@ -1,10 +1,35 @@
-// Multi-line TextArea state + cursor navigation + themed View[Msg] renderer.
+// A multi-line text area the app owns: its lines, cursor and selection, editing with undo,
+// the clipboard commands, and a themed view.
+//
+// Columns are byte offsets and the text is taken to be ASCII: pasted text has anything else
+// replaced by `?`.
+//
+// The app hands key presses to `textarea_handle_key` and carries out what the outcome asks:
+// `clipboard` goes to the system clipboard, `wants_paste` asks for it, and the text that
+// comes back goes to `textarea_paste`.
+
+// The text and cursor at one moment, for undo.
+pub type TextSnapshot {
+    lines: List[String],
+    cursor_line: u64,
+    cursor_col: u64,
+}
 
 pub type TextAreaState {
     lines: List[String],
     cursor_line: u64,
     cursor_col: u64,
+    // The other end of the selection; equal to the cursor when nothing is selected.
+    anchor_line: u64,
+    anchor_col: u64,
+    undo: List[TextSnapshot],
+    redo: List[TextSnapshot],
+    // The last edit was a typed character: the next one joins its undo step.
+    typing: bool,
 }
+
+// Undo steps kept.
+pub const UNDO_DEPTH: u64 = 200u64
 
 fn slice_utf8(s: String, start: u64, end: u64) -> String {
     let raw = string.as_bytes(s)
@@ -48,7 +73,16 @@ pub fn textarea_from_string(s: String) -> TextAreaState {
     list.push(mut lines, slice_utf8(s, start, n))
     let last_line = list.len(lines) - 1
     let last_col = string.byte_len(lines[last_line])
-    TextAreaState(lines: take lines, cursor_line: last_line, cursor_col: last_col)
+    TextAreaState(
+        lines: take lines,
+        cursor_line: last_line,
+        cursor_col: last_col,
+        anchor_line: last_line,
+        anchor_col: last_col,
+        undo: list.new(),
+        redo: list.new(),
+        typing: false,
+    )
 }
 
 pub fn textarea_to_string(st: TextAreaState) -> String {
@@ -216,46 +250,292 @@ pub fn textarea_delete_forward(mut st: TextAreaState) {
     }
 }
 
-pub fn textarea_handle_key(mut st: TextAreaState, codepoint: u32, key_code: u32, mods: u32) -> bool {
-    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
-        return false
-    }
-    if key_code == ui_core.root.KEY_ENTER {
-        textarea_newline(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_BACKSPACE {
-        textarea_backspace(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_DELETE {
-        textarea_delete_forward(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_UP {
-        textarea_move_up(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_DOWN {
-        textarea_move_down(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_LEFT {
-        textarea_move_left(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_RIGHT {
-        textarea_move_right(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_HOME {
-        textarea_move_home(mut st)
-        return true
-    } else if key_code == ui_core.root.KEY_END {
-        textarea_move_end(mut st)
-        return true
-    } else if codepoint >= 32u32 && codepoint < 127u32 {
-        let ch: u8 = int.narrow(codepoint)
-        textarea_insert_ascii(mut st, ch)
-        return true
-    }
-    false
+// A selection, start before end.
+pub type TextRange: key {
+    start_line: u64,
+    start_col: u64,
+    end_line: u64,
+    end_col: u64,
 }
 
-pub fn textarea_click(mut st: TextAreaState, local_x: f32, local_y: f32, char_w: f32, line_h: f32) noalloc {
+pub fn textarea_has_selection(st: TextAreaState) -> bool noalloc {
+    st.anchor_line != st.cursor_line || st.anchor_col != st.cursor_col
+}
+
+pub fn textarea_selection(st: TextAreaState) -> TextRange noalloc {
+    let cursor_first = st.cursor_line < st.anchor_line || (st.cursor_line == st.anchor_line && st.cursor_col <= st.anchor_col)
+    if cursor_first {
+        TextRange(start_line: st.cursor_line, start_col: st.cursor_col, end_line: st.anchor_line, end_col: st.anchor_col)
+    } else {
+        TextRange(start_line: st.anchor_line, start_col: st.anchor_col, end_line: st.cursor_line, end_col: st.cursor_col)
+    }
+}
+
+// The selected columns of `line`, as (from, to); `to` is one past the line's end when the
+// selection runs on to the next line. None when the line has none of it.
+pub fn textarea_selected_cols(st: TextAreaState, line: u64) -> Option[TextRange] noalloc {
+    if !textarea_has_selection(st) || line >= list.len(st.lines) { return None }
+    let r = textarea_selection(st)
+    if line < r.start_line || line > r.end_line { return None }
+    let len = string.byte_len(st.lines[line])
+    let from = if line == r.start_line { r.start_col } else { 0u64 }
+    let to = if line == r.end_line { r.end_col } else { len + 1u64 }
+    Some(TextRange(start_line: line, start_col: from, end_line: line, end_col: to))
+}
+
+pub fn textarea_selected_text(st: TextAreaState) -> String {
+    if !textarea_has_selection(st) { return string.new() }
+    let r = textarea_selection(st)
+    let mut out = string.new()
+    for i in r.start_line .. r.end_line + 1u64 {
+        let len = string.byte_len(st.lines[i])
+        let from = if i == r.start_line { r.start_col } else { 0u64 }
+        let to = if i == r.end_line { r.end_col } else { len }
+        string.push(mut out, slice_utf8(st.lines[i], from, to))
+        if i < r.end_line { string.push(mut out, "\n") }
+    }
+    out
+}
+
+fn drop_selection(mut st: TextAreaState) noalloc {
+    st.anchor_line = st.cursor_line
+    st.anchor_col = st.cursor_col
+}
+
+fn snapshot_of(st: TextAreaState) -> TextSnapshot {
+    let mut lines: List[String] = list.with_capacity(list.len(st.lines))
+    for i in 0u64 .. list.len(st.lines) {
+        list.push(mut lines, string.from(st.lines[i]))
+    }
+    TextSnapshot(lines: take lines, cursor_line: st.cursor_line, cursor_col: st.cursor_col)
+}
+
+// Call before an edit: what is there now becomes an undo step.
+fn remember(mut st: TextAreaState) {
+    let snap = snapshot_of(st)
+    list.push(mut st.undo, take snap)
+    if list.len(st.undo) > UNDO_DEPTH {
+        let _ = list.remove(mut st.undo, 0u64)
+    }
+    st.redo = list.new()
+}
+
+fn restore(mut st: TextAreaState, take snap: TextSnapshot) {
+    let TextSnapshot(lines: take lines, cursor_line, cursor_col) = take snap
+    st.cursor_line = cursor_line
+    st.cursor_col = cursor_col
+    st.lines = take lines
+    drop_selection(mut st)
+    st.typing = false
+}
+
+// Takes back the last edit. False when there is none.
+pub fn textarea_undo(mut st: TextAreaState) -> bool {
+    let n = list.len(st.undo)
+    if n == 0u64 { return false }
+    let now = snapshot_of(st)
+    list.push(mut st.redo, take now)
+    let snap = list.remove(mut st.undo, n - 1u64)
+    restore(mut st, take snap)
+    true
+}
+
+pub fn textarea_redo(mut st: TextAreaState) -> bool {
+    let n = list.len(st.redo)
+    if n == 0u64 { return false }
+    let now = snapshot_of(st)
+    list.push(mut st.undo, take now)
+    let snap = list.remove(mut st.redo, n - 1u64)
+    restore(mut st, take snap)
+    true
+}
+
+// Removes the selected text, leaving the cursor where it began. False when nothing is
+// selected. Not an undo step by itself: the caller remembers first.
+fn delete_selection(mut st: TextAreaState) -> bool {
+    if !textarea_has_selection(st) { return false }
+    let r = textarea_selection(st)
+    let left = slice_utf8(st.lines[r.start_line], 0u64, r.start_col)
+    let right = slice_utf8(st.lines[r.end_line], r.end_col, string.byte_len(st.lines[r.end_line]))
+    let mut next: List[String] = list.new()
+    for i in 0u64 .. list.len(st.lines) {
+        if i == r.start_line {
+            list.push(mut next, join_two(left, right))
+        } else if i < r.start_line || i > r.end_line {
+            list.push(mut next, string.from(st.lines[i]))
+        }
+    }
+    st.lines = take next
+    st.cursor_line = r.start_line
+    st.cursor_col = r.start_col
+    drop_selection(mut st)
+    true
+}
+
+// Puts `text` at the cursor, in place of the selection, as one undo step.
+pub fn textarea_paste(mut st: TextAreaState, text: String) {
+    if string.byte_len(text) == 0u64 { return }
+    remember(mut st)
+    st.typing = false
+    let _ = delete_selection(mut st)
+    let raw = string.as_bytes(text)
+    for i in 0u64 .. list.len(raw) {
+        let b = raw[i]
+        if b == 10u8 {
+            textarea_newline(mut st)
+        } else if b == 9u8 {
+            for _ in 0u64 .. 4 {
+                textarea_insert_ascii(mut st, 32u8)
+            }
+        } else if b >= 32u8 && b < 127u8 {
+            textarea_insert_ascii(mut st, b)
+        } else if b >= 0xC0u8 {
+            // The first byte of a character outside ASCII.
+            textarea_insert_ascii(mut st, 63u8)
+        }
+    }
+    drop_selection(mut st)
+}
+
+pub fn textarea_select_all(mut st: TextAreaState) noalloc {
+    let n = list.len(st.lines)
+    if n == 0u64 { return }
+    st.anchor_line = 0u64
+    st.anchor_col = 0u64
+    st.cursor_line = n - 1u64
+    st.cursor_col = string.byte_len(st.lines[n - 1u64])
+}
+
+// What a key press did, and what it asks of the app.
+pub type TextAreaOutcome {
+    // The key was the text area's.
+    handled: bool,
+    // The text changed.
+    edited: bool,
+    // Copy or cut: put this on the system clipboard.
+    clipboard: Option[String],
+    // Paste: fetch the clipboard and hand it to `textarea_paste`.
+    wants_paste: bool,
+}
+
+fn outcome(handled: bool, edited: bool) -> TextAreaOutcome {
+    TextAreaOutcome(handled: handled, edited: edited, clipboard: None, wants_paste: false)
+}
+
+const KEY_A: u32 = 65u32
+const KEY_C: u32 = 67u32
+const KEY_V: u32 = 86u32
+const KEY_X: u32 = 88u32
+const KEY_Y: u32 = 89u32
+const KEY_Z: u32 = 90u32
+
+// A key press, as `SigKey` carries it. Ctrl or Cmd with A, C, X, V, Z (Shift+Z or Y to redo)
+// are the selection, clipboard and undo commands; Shift with a movement key selects.
+pub fn textarea_handle_key(mut st: TextAreaState, codepoint: u32, key_code: u32, mods: u32) -> TextAreaOutcome {
+    let shift = (mods & ui_core.root.MOD_SHIFT) != 0u32
+    if (mods & ui_core.root.MOD_ALT) != 0u32 {
+        return outcome(false, false)
+    }
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
+        if key_code == KEY_A {
+            textarea_select_all(mut st)
+            return outcome(true, false)
+        }
+        if key_code == KEY_C {
+            let mut out = outcome(true, false)
+            if textarea_has_selection(st) { out.clipboard = Some(textarea_selected_text(st)) }
+            return out
+        }
+        if key_code == KEY_X {
+            if !textarea_has_selection(st) { return outcome(true, false) }
+            let mut out = outcome(true, true)
+            out.clipboard = Some(textarea_selected_text(st))
+            remember(mut st)
+            st.typing = false
+            let _ = delete_selection(mut st)
+            return out
+        }
+        if key_code == KEY_V {
+            let mut out = outcome(true, false)
+            out.wants_paste = true
+            return out
+        }
+        if key_code == KEY_Z && !shift {
+            return outcome(true, textarea_undo(mut st))
+        }
+        if key_code == KEY_Y || (key_code == KEY_Z && shift) {
+            return outcome(true, textarea_redo(mut st))
+        }
+        return outcome(false, false)
+    }
+
+    let moves = key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_LEFT
+        || key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
+    if moves {
+        st.typing = false
+        // Without Shift, Left and Right first go to that end of the selection.
+        if !shift && textarea_has_selection(st) && (key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT) {
+            let r = textarea_selection(st)
+            if key_code == ui_core.root.KEY_LEFT {
+                st.cursor_line = r.start_line
+                st.cursor_col = r.start_col
+            } else {
+                st.cursor_line = r.end_line
+                st.cursor_col = r.end_col
+            }
+            drop_selection(mut st)
+            return outcome(true, false)
+        }
+        if key_code == ui_core.root.KEY_UP {
+            textarea_move_up(mut st)
+        } else if key_code == ui_core.root.KEY_DOWN {
+            textarea_move_down(mut st)
+        } else if key_code == ui_core.root.KEY_LEFT {
+            textarea_move_left(mut st)
+        } else if key_code == ui_core.root.KEY_RIGHT {
+            textarea_move_right(mut st)
+        } else if key_code == ui_core.root.KEY_HOME {
+            textarea_move_home(mut st)
+        } else {
+            textarea_move_end(mut st)
+        }
+        if !shift { drop_selection(mut st) }
+        return outcome(true, false)
+    }
+
+    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_BACKSPACE || key_code == ui_core.root.KEY_DELETE {
+        remember(mut st)
+        st.typing = false
+        if delete_selection(mut st) {
+            if key_code == ui_core.root.KEY_ENTER { textarea_newline(mut st) }
+        } else if key_code == ui_core.root.KEY_ENTER {
+            textarea_newline(mut st)
+        } else if key_code == ui_core.root.KEY_BACKSPACE {
+            textarea_backspace(mut st)
+        } else {
+            textarea_delete_forward(mut st)
+        }
+        drop_selection(mut st)
+        return outcome(true, true)
+    }
+    if codepoint >= 32u32 && codepoint < 127u32 {
+        // A run of typed characters is one undo step; a space starts the next.
+        let had_selection = textarea_has_selection(st)
+        if !st.typing || had_selection || codepoint == 32u32 { remember(mut st) }
+        let _ = delete_selection(mut st)
+        let ch: u8 = int.narrow(codepoint)
+        textarea_insert_ascii(mut st, ch)
+        drop_selection(mut st)
+        st.typing = true
+        return outcome(true, true)
+    }
+    outcome(false, false)
+}
+
+// A press at (`local_x`, `local_y`) of the text, in characters `char_w` wide and lines `line_h`
+// high: the cursor goes there. `extend`: Shift is held, or the press is being dragged, so the
+// selection runs from where it was anchored.
+pub fn textarea_click(mut st: TextAreaState, local_x: f32, local_y: f32, char_w: f32, line_h: f32, extend: bool) noalloc {
     let n = list.len(st.lines)
     if n == 0 {
         return
@@ -271,6 +551,8 @@ pub fn textarea_click(mut st: TextAreaState, local_x: f32, local_y: f32, char_w:
     let col = match c_res { Ok(v) => if v <= max_c { v } else { max_c }, Error(_) => 0u64 }
     st.cursor_line = row
     st.cursor_col = col
+    st.typing = false
+    if !extend { drop_selection(mut st) }
 }
 
 pub fn textarea_view[Msg](
@@ -295,10 +577,28 @@ pub fn textarea_view[Msg](
             ))
         }
         let line_text = if string.byte_len(st.lines[i]) > 0 { string.from(st.lines[i]) } else { string.from(" ") }
-        list.push(mut r_kids, ui_core.vnode.text_v(
+        // The selected part of the line, behind its text. The mono font is taken to advance
+        // 0.6 of its size.
+        let mut cell: List[ui_core.vnode.View[Msg]] = list.new()
+        match textarea_selected_cols(st, i) {
+            Some(r) => {
+                let from_f: f32 = float.from_int(r.start_col)
+                let to_f: f32 = float.from_int(r.end_col)
+                let none: List[ui_core.vnode.View[Msg]] = list.new()
+                list.push(mut cell, ui_core.vnode.overlay(
+                    ui_core.vnode.key_indexed("ta_sel", key ^ i),
+                    ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, from_f * 7.8f32, 0.0f32),
+                    [],
+                    ui_core.vnode.box_v([W(std.float.max_f32((to_f - from_f) * 7.8f32, 3.0f32)), H(17.0), Radius(2.0), Bg(ui_core.geom.color_scale_alpha(th.accent, 0.35f32))], take none),
+                ))
+            },
+            None => {},
+        }
+        list.push(mut cell, ui_core.vnode.text_v(
             take line_text,
             [FontSize(13.0), FontId(th.font_mono), TextColor(th.text)],
         ))
+        list.push(mut r_kids, ui_core.vnode.box_v([], take cell))
         let row_bg = if is_cur {
             ui_core.geom.color_scale_alpha(th.accent, 0.10f32)
         } else {

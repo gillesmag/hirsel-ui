@@ -31,30 +31,15 @@ fn drain_and_apply_headless(
     let sigs = ui_core.root.drain_signals(mut rr)
     let mut changed = false
     for take s in take sigs {
-        match take s {
-            SigAction(m) => { workbench.app.apply_msg(mut st, m); changed = true },
-            SigKeyAction(aid) => {
+        match workbench.app.on_signal(mut rr, mut st, live, take s) {
+            RoutedApp(changed: c) => { if c { changed = true } },
+            RoutedHost(SigKeyAction(aid)) => {
                 if aid == workbench.app.ACTION_RUN_SUITE {
                     st.runs_completed += 1u64
                     changed = true
                 }
             },
-            SigEscape => {
-                if workbench.app.handle_key(mut st, 0u32, ui_core.root.KEY_ESCAPE, 0u32) { changed = true }
-            },
-            SigKey(codepoint: cp, key_code: kc, mods: m) => {
-                if kc != ui_core.root.KEY_ESCAPE && workbench.app.handle_key(mut st, cp, kc, m) { changed = true }
-            },
-            SigRightClick(key: k, x: rx, y: ry) => {
-                if workbench.app.handle_right_click(mut st, live, k, rx, ry) { changed = true }
-            },
-            SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
-                if workbench.app.handle_drag(mut rr, mut st, live, k, x, y, rx, ry) { changed = true }
-            },
-            SigTextChanged(key: k, value: take v) => {
-                if workbench.app.handle_text_changed(mut st, k, take v) { changed = true }
-            },
-            _ => {},
+            RoutedHost(_) => {},
         }
     }
     if workbench.app.sync_from_root(mut rr, mut st, live) { changed = true }
@@ -146,6 +131,29 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
     }
     let wfb = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, 2080u32, 1280u32, scale, bg)
     match std.file.write(out_dir, "workbench_widgets.png", ui_test.png.encode_rgba(wfb)) {
+        Ok(()) => {},
+        Error(_) => { return Error(FrameSubmitFailed(-10i32)) },
+    }
+
+    // The Lists tab, caught with a card of the board in mid drag and two files selected.
+    let mut lst = workbench.app.initial_state()
+    workbench.app.apply_msg(mut lst, SelectTab(workbench.app.TAB_LISTS))
+    workbench.app.apply_msg(mut lst, FilePick(7u64))
+    lst.press_mods = ui_core.root.MOD_SHIFT
+    workbench.app.apply_msg(mut lst, FilePick(9u64))
+    for step in 0u64 .. 4 {
+        ui_core.root.set_view(mut rr, workbench.app.render(lst, fonts, live, workbench.app.settled_anim(lst)))
+        ui_core.root.redraw(mut rr)
+        let _ = workbench.app.sync_from_root(mut rr, mut lst, live)
+        if step == 1u64 || step == 2u64 {
+            // The press, then 70 points down: past the card below it.
+            let dy = if step == 1u64 { 0.0f32 } else { 70.0f32 }
+            let card = ui_core.root.PointerDrag(key: ui_core.vnode.key_indexed("board_item", 1u64), x: 500.0f32, y: 300.0f32 + dy, dx: 0.0f32, dy: dy, rel_x: 0.5f32, rel_y: 0.5f32, mods: 0u32)
+            let _ = workbench.app.handle_drag(mut rr, mut lst, live, card)
+        }
+    }
+    let lfb = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, 2080u32, 1280u32, scale, bg)
+    match std.file.write(out_dir, "workbench_lists.png", ui_test.png.encode_rgba(lfb)) {
         Ok(()) => Ok(()),
         Error(_) => Error(FrameSubmitFailed(-10i32)),
     }
@@ -208,9 +216,9 @@ pub fn main(
         dirty = false
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
-            match take s {
-                SigAction(m) => { workbench.app.apply_msg(mut st, m); changed = true },
-                SigKeyAction(aid) => {
+            match workbench.app.on_signal(mut sess.root, mut st, live, take s) {
+                RoutedApp(changed: c) => { if c { changed = true } },
+                RoutedHost(SigKeyAction(aid)) => {
                     if aid == workbench.app.ACTION_RUN_SUITE {
                         workbench.app.apply_msg(mut st, RunSuite)
                         changed = true
@@ -218,22 +226,7 @@ pub fn main(
                         changed = true
                     }
                 },
-                SigEscape => {
-                    if workbench.app.handle_key(mut st, 0u32, ui_core.root.KEY_ESCAPE, 0u32) { changed = true }
-                },
-                SigKey(codepoint: cp, key_code: kc, mods: m) => {
-                    if kc != ui_core.root.KEY_ESCAPE && workbench.app.handle_key(mut st, cp, kc, m) { changed = true }
-                },
-                SigRightClick(key: k, x: rx, y: ry) => {
-                    if workbench.app.handle_right_click(mut st, live, k, rx, ry) { changed = true }
-                },
-                SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
-                    if workbench.app.handle_drag(mut sess.root, mut st, live, k, x, y, rx, ry) { changed = true }
-                },
-                SigTextChanged(key: k, value: take v) => {
-                    if workbench.app.handle_text_changed(mut st, k, take v) { changed = true }
-                },
-                other => {
+                RoutedHost(other) => {
                     ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
                 },
             }

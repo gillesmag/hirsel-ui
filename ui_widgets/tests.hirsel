@@ -163,11 +163,11 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
 
     // Verify interactive TextArea keyboard dispatch + click positioning.
     let mut ta = textarea.textarea_from_string(string.from("hello\nworld"))
-    textarea.textarea_click(mut ta, 16.0f32, 22.0f32, 8.0f32, 20.0f32)
+    textarea.textarea_click(mut ta, 16.0f32, 22.0f32, 8.0f32, 20.0f32, false)
     assert(ta.cursor_line == 1u64 && ta.cursor_col == 2u64)
-    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32))
-    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_HOME, 0u32))
-    assert(textarea.textarea_handle_key(mut ta, 33u32, 33u32, 0u32))
+    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32).edited)
+    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_HOME, 0u32).handled)
+    assert(textarea.textarea_handle_key(mut ta, 33u32, 33u32, 0u32).edited)
     assert(textarea.textarea_to_string(ta) == "hello\n!wold")
     Ok(())
 }
@@ -525,12 +525,21 @@ fn scrollbar_overlay_pulses_on_scroll_and_holds_under_the_pointer() -> Result[()
     assert(!scrollbar.follow(mut bar, at, 200.0f32, false, false, 2.3f64))
     // The pointer at its edge brings it up and keeps it up, with no frames wanted.
     assert(scrollbar.follow(mut bar, at, 200.0f32, true, false, 3.0f64))
+    // It comes up over FADE_IN, not at once.
+    assert(float.gt(bar.alpha, 0.0f32) && float.lt(bar.alpha, 1.0f32) && scrollbar.animating(bar, 3.0f64))
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, true, false, 3.05f64)
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, true, false, 3.1f64)
+    assert(close(bar.alpha, 1.0f32))
     assert(close(scrollbar.vis_opacity(bar.vis, 60.0f64), 1.0f32))
     assert(!scrollbar.animating(bar, 60.0f64))
-    assert(!scrollbar.widened(bar))
-    // On the thumb it widens.
+    assert(!scrollbar.widened(bar) && close(bar.width, scrollbar.THUMB))
+    // On the thumb it widens, over a few frames.
     assert(scrollbar.follow(mut bar, at, 200.0f32, true, true, 60.0f64))
-    assert(scrollbar.widened(bar))
+    assert(scrollbar.widened(bar) && scrollbar.animating(bar, 60.0f64))
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, true, true, 60.05f64)
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, true, true, 60.1f64)
+    let _ = scrollbar.follow(mut bar, at, 200.0f32, true, true, 60.15f64)
+    assert(close(bar.width, scrollbar.THUMB_HOVER) && !scrollbar.animating(bar, 60.15f64))
     // Let go, it stays for the hold and fades.
     assert(scrollbar.follow(mut bar, at, 200.0f32, false, false, 61.0f64))
     assert(close(scrollbar.vis_opacity(bar.vis, 61.5f64), 1.0f32))
@@ -884,5 +893,97 @@ fn tree_filter_keeps_paths_to_matches_and_shift_selects_a_range() -> Result[(), 
     let _ = tree.key_pressed(mut t, 0u32, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT, 1.0f64, labels, 10u64)
     let ranged = tree.selected(t)
     assert(list.len(ranged) == 2u64 && ranged[0] == 2u64 && ranged[1] == 3u64)
+    Ok(())
+}
+
+@test
+fn toasts_slide_to_their_places_and_a_new_one_fades_in_from_below() -> Result[(), ()] {
+    let mut st = toast.stack_new()
+    let _ = toast.step(mut st, ToastShown(key: string.from("a"), item: toast.toast_item(string.from("First"), string.new(), ToastInfo), secs: None), 0.0f64)
+    // New: below its place and clear.
+    assert(close(st.entries[0].shown_lift, 0.0f32 - toast.ENTER_DROP) && close(st.entries[0].shown_alpha, 0.0f32))
+    assert(toast.animating(st))
+    let _ = toast.settle(mut st, 0.0f64)
+    assert(toast.settle(mut st, 0.016f64))
+    assert(float.gt(st.entries[0].shown_lift, 0.0f32 - toast.ENTER_DROP) && float.lt(st.entries[0].shown_lift, 0.0f32))
+    assert(float.gt(st.entries[0].shown_alpha, 0.0f32) && float.lt(st.entries[0].shown_alpha, 1.0f32))
+    // A second or so of frames later it has arrived, and nothing asks for more.
+    let mut now = 0.016f64
+    for _ in 0u64 .. 80 {
+        now = now + 0.016f64
+        let _ = toast.settle(mut st, now)
+    }
+    assert(close(st.entries[0].shown_lift, 0.0f32) && close(st.entries[0].shown_alpha, 1.0f32))
+    assert(!toast.animating(st) && !toast.settle(mut st, now + 0.016f64))
+    // A second toast sends the first one up behind it, narrower, by degrees.
+    let _ = toast.step(mut st, ToastShown(key: string.from("b"), item: toast.toast_item(string.from("Second"), string.new(), ToastInfo), secs: None), now)
+    assert(toast.animating(st))
+    let _ = toast.settle(mut st, now + 0.032f64)
+    assert(float.gt(st.entries[0].shown_lift, 0.0f32) && float.lt(st.entries[0].shown_lift, toast.PEEK))
+    assert(float.lt(st.entries[0].shown_scale, 1.0f32))
+    Ok(())
+}
+
+fn clip_of(o: textarea.TextAreaOutcome) -> String {
+    match o.clipboard {
+        Some(t) => string.from(t),
+        None => string.from("<none>"),
+    }
+}
+
+@test
+fn textarea_selects_copies_cuts_pastes_and_undoes() -> Result[(), ()] {
+    let ctrl = ui_core.root.MOD_CTRL
+    let shift = ui_core.root.MOD_SHIFT
+    let mut ta = textarea.textarea_from_string(string.from("one two\nthree"))
+    // Click before "two", then Shift+End and Shift+Down: "two" and "three" are selected.
+    textarea.textarea_click(mut ta, 32.0f32, 5.0f32, 8.0f32, 20.0f32, false)
+    assert(ta.cursor_col == 4u64 && !textarea.textarea_has_selection(ta))
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_END, shift)
+    assert(textarea.textarea_selected_text(ta) == "two")
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DOWN, shift)
+    assert(textarea.textarea_selected_text(ta) == "two\nthree")
+    // The first line is selected from column 4 past its end, the second up to the cursor.
+    let first = match textarea.textarea_selected_cols(ta, 0u64) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    assert(first.start_col == 4u64 && first.end_col == 8u64)
+
+    // Copy leaves the text; cut takes it; undo brings it back; redo takes it again.
+    let copied = textarea.textarea_handle_key(mut ta, 0u32, 67u32, ctrl)
+    assert(copied.handled && !copied.edited && clip_of(copied) == "two\nthree")
+    let cut = textarea.textarea_handle_key(mut ta, 0u32, 88u32, ctrl)
+    assert(cut.edited && clip_of(cut) == "two\nthree")
+    assert(textarea.textarea_to_string(ta) == "one ")
+    assert(textarea.textarea_handle_key(mut ta, 0u32, 90u32, ctrl).edited)
+    assert(textarea.textarea_to_string(ta) == "one two\nthree")
+    assert(textarea.textarea_handle_key(mut ta, 0u32, 90u32, ctrl | shift).edited)
+    assert(textarea.textarea_to_string(ta) == "one ")
+
+    // Paste asks the app for the clipboard; what comes back goes in at the cursor, tabs as
+    // spaces, and is one undo step.
+    assert(textarea.textarea_handle_key(mut ta, 0u32, 86u32, ui_core.root.MOD_META).wants_paste)
+    textarea.textarea_paste(mut ta, string.from("a\n\tb"))
+    assert(textarea.textarea_to_string(ta) == "one a\n    b")
+    assert(ta.cursor_line == 1u64 && ta.cursor_col == 5u64)
+    let _ = textarea.textarea_undo(mut ta)
+    assert(textarea.textarea_to_string(ta) == "one ")
+
+    // A word typed is one undo step; typing over a selection replaces it.
+    let _ = textarea.textarea_handle_key(mut ta, 104u32, 72u32, 0u32)
+    let _ = textarea.textarea_handle_key(mut ta, 105u32, 73u32, 0u32)
+    assert(textarea.textarea_to_string(ta) == "one hi")
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, 65u32, ctrl)
+    assert(textarea.textarea_selected_text(ta) == "one hi")
+    let _ = textarea.textarea_handle_key(mut ta, 120u32, 88u32, 0u32)
+    assert(textarea.textarea_to_string(ta) == "x")
+    let _ = textarea.textarea_undo(mut ta)
+    assert(textarea.textarea_to_string(ta) == "one hi")
+    let _ = textarea.textarea_undo(mut ta)
+    assert(textarea.textarea_to_string(ta) == "one ")
+    // Nothing left to undo past the first edit.
+    let _ = textarea.textarea_undo(mut ta)
+    assert(!textarea.textarea_undo(mut ta) || textarea.textarea_to_string(ta) == "one two\nthree")
     Ok(())
 }

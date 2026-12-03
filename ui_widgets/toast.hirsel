@@ -22,6 +22,10 @@ pub const SHRINK: f32 = 0.05f32
 pub const VISIBLE: u64 = 3u64
 // Height assumed for a toast the view has not measured yet.
 pub const DEFAULT_HEIGHT: f32 = 56.0f32
+// Pixels below its place a new toast starts from.
+pub const ENTER_DROP: f32 = 24.0f32
+// How fast a toast closes on its place: the share of the way left that it covers a second.
+pub const MOTION_RATE: f32 = 16.0f32
 
 pub type ToastLevel: key =
     ToastInfo
@@ -55,6 +59,11 @@ pub type ToastEntry {
     timer: ToastTimer,
     // Its own height as last laid out (`sync_pointer`); 0 until measured.
     height: f32,
+    // Where it is drawn right now, on its way to where `place` puts it: its lift, its width
+    // as a share of the stack's, and how opaque it is. A new toast starts below, clear.
+    shown_lift: f32,
+    shown_scale: f32,
+    shown_alpha: f32,
 }
 
 pub type ToastStackState: key =
@@ -74,10 +83,12 @@ pub type ToastStack {
     stack: ToastStackState,
     // The window is minimised or otherwise off screen: no toast's time runs.
     page_hidden: bool,
+    // When the toasts last moved toward their places (`sync_pointer`).
+    moved_at: f64,
 }
 
 pub fn stack_new() -> ToastStack {
-    ToastStack(issued: 0u64, entries: list.new(), stack: StackCollapsed, page_hidden: false)
+    ToastStack(issued: 0u64, entries: list.new(), stack: StackCollapsed, page_hidden: false, moved_at: 0.0f64)
 }
 
 pub type ToastEvent =
@@ -167,7 +178,7 @@ fn shown(mut st: ToastStack, take key: String, take item: ToastItem, secs: Optio
     }
     retain(mut st, keep)
     st.issued += 1u64
-    list.push(mut st.entries, ToastEntry(id: st.issued, key: take key, item: take item, timer: timer, height: 0.0f32))
+    list.push(mut st.entries, ToastEntry(id: st.issued, key: take key, item: take item, timer: timer, height: 0.0f32, shown_lift: 0.0f32 - ENTER_DROP, shown_scale: 1.0f32, shown_alpha: 0.0f32))
     None
 }
 
@@ -294,6 +305,41 @@ pub fn place(st: ToastStack, at: u64) -> ToastPlacement noalloc {
     ToastPlacement(lift: k * PEEK, scale: 1.0f32 - k * SHRINK, height: height_of(st.entries[n - 1u64]), content: false, visible: visible, index: index)
 }
 
+fn toward(cur: f32, target: f32, share: f32, snap: f32) -> f32 noalloc {
+    let next = cur + (target - cur) * share
+    if float.lt(float.abs(target - next), snap) { target } else { next }
+}
+
+// The toasts are still on their way to their places: keep drawing frames.
+pub fn animating(st: ToastStack) -> bool noalloc {
+    for at in 0u64 .. list.len(st.entries) {
+        let p = place(st, at)
+        let e = st.entries[at]
+        let alpha = if p.visible { 1.0f32 } else { 0.0f32 }
+        if float.gt(float.abs(e.shown_lift - p.lift), 0.01f32) || float.gt(float.abs(e.shown_scale - p.scale), 0.0005f32) || float.gt(float.abs(e.shown_alpha - alpha), 0.005f32) {
+            return true
+        }
+    }
+    false
+}
+
+// Moves each toast part of the way to its place, for the time since the last call. True when
+// any moved.
+pub fn settle(mut st: ToastStack, now: f64) -> bool noalloc {
+    let dt = std.float.clamp_f32(float.narrow(now - st.moved_at), 0.0f32, 0.05f32)
+    st.moved_at = now
+    if !animating(st) { return false }
+    let share = std.float.clamp_f32(dt * MOTION_RATE, 0.0f32, 1.0f32)
+    for at in 0u64 .. list.len(st.entries) {
+        let p = place(st, at)
+        let alpha = if p.visible { 1.0f32 } else { 0.0f32 }
+        st.entries[at].shown_lift = toward(st.entries[at].shown_lift, p.lift, share, 0.25f32)
+        st.entries[at].shown_scale = toward(st.entries[at].shown_scale, p.scale, share, 0.001f32)
+        st.entries[at].shown_alpha = toward(st.entries[at].shown_alpha, alpha, share, 0.01f32)
+    }
+    true
+}
+
 // Height of the whole stack as `place` lays it out.
 pub fn stack_height(st: ToastStack) -> f32 noalloc {
     let n = list.len(st.entries)
@@ -312,7 +358,7 @@ pub fn stack_height(st: ToastStack) -> f32 noalloc {
 // toast's own height. `key` is the one given to `toast_stack`. True when the view must be
 // rebuilt.
 pub fn sync_pointer[Msg](mut st: ToastStack, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
-    let mut changed = false
+    let mut changed = settle(mut st, now)
     let n = list.len(st.entries)
     for at in 0u64 .. n {
         // A toast behind the front one in a collapsed stack is drawn at the front one's
@@ -377,8 +423,9 @@ pub fn toast_stack[Msg](
     // Oldest first, so the front toast is drawn last, over the ones behind it.
     for at in 0u64 .. n {
         let p = place(st, at)
-        if p.visible {
-            let e = st.entries[at]
+        let e = st.entries[at]
+        // One that has just gone behind the last visible toast fades out where it is.
+        if p.visible || float.gt(e.shown_alpha, 0.0f32) {
             let mut card_kids: List[ui_core.vnode.View[Msg]] = list.new()
             if p.content {
                 let mut body_kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -408,7 +455,8 @@ pub fn toast_stack[Msg](
                 Row,
                 AlignItems(AlignCenter),
                 Gap(10.0),
-                W(width * p.scale),
+                W(width * e.shown_scale),
+                Opacity(e.shown_alpha),
                 PadXY(x: 12.0, y: 10.0),
                 Radius(th.radius_md),
                 Bg(ui_core.geom.color_scale_alpha(th.surface, 0.92f32)),
@@ -423,7 +471,7 @@ pub fn toast_stack[Msg](
             let card = ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("toast_card", key ^ e.id), take ops, take card_kids)
             list.push(mut cards, ui_core.vnode.overlay(
                 ui_core.vnode.key_indexed("toast_slot", key ^ e.id),
-                ui_core.vnode.spec_inline(AnchorBottomCenter, AnchorBottomCenter, 0.0f32, 0.0f32 - p.lift),
+                ui_core.vnode.spec_inline(AnchorBottomCenter, AnchorBottomCenter, 0.0f32, 0.0f32 - e.shown_lift),
                 [],
                 take card,
             ))

@@ -28,6 +28,9 @@ pub type RenderRootSignal[Msg] =
     | SigImeMoved(geom.Rect)
     | SigClipboardStore(String)
     | SigClipboardRequest
+    // Clipboard text arrived while no text input has the focus: for a view that keeps its own
+    // editing state.
+    | SigPaste(String)
     | SigSyncCompositorLayer(layer_id: u64, bounds: geom.Rect, opacity: f32)
     // A primary press on a `WindowDrag` region (an app-drawn title bar): the host starts a
     // window move, or on a double click applies the platform's title-bar action.
@@ -338,6 +341,37 @@ pub fn set_scroll[Msg](mut rr: RenderRoot[Msg], node_id: u32, offset_x: f32, off
         rr.needs_redraw = true
         run_rewrite_passes(mut rr)
     }
+}
+
+// Scrolls the scroll node with `scroll_key` just far enough that the node with `item_key`
+// inside it shows whole. True when it scrolled.
+pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key: u64) -> bool {
+    let sid = node_of_key(rr, scroll_key)
+    let iid = node_of_key(rr, item_key)
+    if sid == arena.NONE_NODE || iid == arena.NONE_NODE { return false }
+    let v = rr.tree.window_rects[int.widen(sid)]
+    let r = rr.tree.window_rects[int.widen(iid)]
+    let sc = rr.tree.scrolls[int.widen(sid)]
+    let mut dy: f32 = 0.0
+    if float.lt(r.y, v.y) {
+        dy = r.y - v.y
+    } else if float.gt(r.y + r.h, v.y + v.h) {
+        dy = std.float.min_f32(r.y + r.h - (v.y + v.h), r.y - v.y)
+    }
+    if !float.gt(float.abs(dy), 0.01f32) { return false }
+    set_scroll(mut rr, sid, sc.offset_x, sc.offset_y + dy)
+    float.gt(float.abs(rr.tree.scrolls[int.widen(sid)].offset_y - sc.offset_y), 0.001f32)
+}
+
+// Puts `text` on the system clipboard (the host carries out `SigClipboardStore`), for a view
+// that keeps its own editing state.
+pub fn clipboard_store[Msg](mut rr: RenderRoot[Msg], take text: String) {
+    list.push(mut rr.signals, SigClipboardStore(take text))
+}
+
+// Asks the host for the clipboard; it answers through `handle_paste`.
+pub fn clipboard_request[Msg](mut rr: RenderRoot[Msg]) {
+    list.push(mut rr.signals, SigClipboardRequest)
 }
 
 // Returns the currently mounted memo_hash for a live KindMemo node with `key`, or 0 if not mounted.
@@ -1126,11 +1160,16 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
 
 pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
     let fid = rr.focused_node
-    if fid == arena.NONE_NODE || string.byte_len(text) == 0 {
+    if string.byte_len(text) == 0 {
+        return
+    }
+    if fid == arena.NONE_NODE {
+        list.push(mut rr.signals, SigPaste(string.from(text)))
         return
     }
     let idx: u64 = int.widen(fid)
     if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
+        list.push(mut rr.signals, SigPaste(string.from(text)))
         return
     }
     if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {

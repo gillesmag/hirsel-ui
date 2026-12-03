@@ -30,6 +30,9 @@ pub const THUMB_HOVER: f32 = 10.0f32
 pub const STRIP: f32 = 14.0f32
 // Share of the viewport a track press pages by.
 pub const PAGE_SHARE: f32 = 0.9f32
+// Seconds the bar takes to come up, and its thumb to change width.
+pub const FADE_IN: f32 = 0.12f32
+pub const WIDEN: f32 = 0.1f32
 
 // One axis of a scrolled viewport: how much shows, how far it can scroll, where it is.
 pub type ScrollPos {
@@ -202,12 +205,16 @@ pub type Bar {
     along: f32,
     // The offset at the last follow, to tell a scroll from a still frame.
     seen_offset: f32,
-    // How opaque it was at the last follow, 0 to 1: what the view draws.
+    // How opaque it was at the last follow, 0 to 1, and how wide its thumb: what the view
+    // draws. They ease in; fading out is the pulse's own.
     alpha: f32,
+    width: f32,
+    // When it last followed.
+    at: f64,
 }
 
 pub fn bar_new(overlay: bool, pitch: f32) -> Bar noalloc {
-    Bar(overlay: overlay, pitch: pitch, vis: VisUninit, reach: ReachAway, press: PressNone, along: 0.0f32, seen_offset: 0.0f32, alpha: 0.0f32)
+    Bar(overlay: overlay, pitch: pitch, vis: VisUninit, reach: ReachAway, press: PressNone, along: 0.0f32, seen_offset: 0.0f32, alpha: 0.0f32, width: THUMB, at: 0.0f64)
 }
 
 pub fn pressed(bar: Bar) -> bool noalloc {
@@ -233,7 +240,9 @@ pub fn animating(bar: Bar, now: f64) -> bool noalloc {
         PressPages(toward_end: _, repeat_at: _) => true,
         _ => false,
     }
-    fading || paging
+    let target_w = if widened(bar) { THUMB_HOVER } else { THUMB }
+    let easing = float.gt(vis_opacity(bar.vis, now), bar.alpha + 0.001f32) || float.gt(float.abs(target_w - bar.width), 0.01f32)
+    fading || paging || easing
 }
 
 // The pointer went down on the bar, or moved with the press held, `along` pixels down the
@@ -298,10 +307,18 @@ pub fn follow(mut bar: Bar, at: ScrollPos, track: f32, near: bool, on_thumb: boo
     let was_wide = widened(bar)
     bar.vis = vis_follow(bar.vis, up, bar.overlay, scrolled, held, now)
     bar.reach = reach
-    let alpha = vis_opacity(bar.vis, now)
+    let dt = if first { 1.0f32 } else { std.float.clamp_f32(float.narrow(now - bar.at), 0.0f32, 0.05f32) }
+    bar.at = now
+    let goal = vis_opacity(bar.vis, now)
+    let alpha = if float.gt(goal, bar.alpha) { std.float.min_f32(goal, bar.alpha + dt / FADE_IN) } else { goal }
     let faded = float.gt(float.abs(alpha - bar.alpha), 0.001f32)
     bar.alpha = alpha
-    was != vis_code(bar.vis) || was_wide != widened(bar) || scrolled || faded
+    let goal_w = if widened(bar) { THUMB_HOVER } else { THUMB }
+    let reach_w = (THUMB_HOVER - THUMB) * dt / WIDEN
+    let width = if float.gt(goal_w, bar.width) { std.float.min_f32(goal_w, bar.width + reach_w) } else { std.float.max_f32(goal_w, bar.width - reach_w) }
+    let widened_now = float.gt(float.abs(width - bar.width), 0.001f32)
+    bar.width = width
+    was != vis_code(bar.vis) || was_wide != widened(bar) || scrolled || faded || widened_now
 }
 
 pub type Synced {
@@ -348,7 +365,7 @@ pub fn scrollbar_v[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, trac
     }
     if float.gt(alpha, 0.0f32) {
         let t = thumb(at, track, MIN_THUMB)
-        let w = if widened(bar) { THUMB_HOVER } else { THUMB }
+        let w = bar.width
         if float.gt(t.top, 0.0f32) {
             let gap: List[ui_core.vnode.View[Msg]] = list.new()
             list.push(mut kids, ui_core.vnode.box_v([W(w), H(t.top)], take gap))
