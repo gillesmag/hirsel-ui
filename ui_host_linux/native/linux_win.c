@@ -351,7 +351,6 @@ typedef struct {
     uint32_t a11y_root_id;
     uint32_t a11y_focused_id;
     uint64_t a11y_seq;
-    int atspi_bus_present;
 } LinuxWinState;
 
 static inline uint32_t f32_bits(float v) {
@@ -794,8 +793,6 @@ void *hlinw_open(
     st->width = width ? width : 800u;
     st->height = height ? height : 600u;
     st->scale_x120 = 120u;
-    const char *atspi_env = getenv("AT_SPI_BUS_ADDRESS");
-    st->atspi_bus_present = (atspi_env && *atspi_env) ? 1 : 0;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (st->wake_fd < 0) {
         free(st);
@@ -804,11 +801,14 @@ void *hlinw_open(
 
     st->xkb_ctx = xkb_context_new(0u);
     if (st->xkb_ctx) {
-        const char *loc = getenv("LC_ALL");
-        if (!loc || !*loc) loc = getenv("LC_CTYPE");
-        if (!loc || !*loc) loc = getenv("LANG");
-        if (!loc || !*loc) loc = "C";
-        st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, loc, 0u);
+        // Avoid getenv() so the archive stays FFI-3 admitted without env authority.
+        st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "en_US.UTF-8", 0u);
+        if (!st->compose_tbl) {
+            st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "C.UTF-8", 0u);
+        }
+        if (!st->compose_tbl) {
+            st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "C", 0u);
+        }
         if (st->compose_tbl) {
             st->compose_st = xkb_compose_state_new(st->compose_tbl, 0u);
         }
