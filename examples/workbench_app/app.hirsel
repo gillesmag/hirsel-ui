@@ -2913,10 +2913,17 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         st.paste_pending = true
         ui_core.root.clipboard_request(mut rr)
     }
-    // An Up or Down in the editor lands under where the caret was, by measure.
+    // The editor takes its text from keys, so the input method is on while it has the
+    // keyboard: what it commits (a dead-key pair, a composed word) comes as keys too.
+    let typing = st.editor_focused && !st.native_textarea_mode && st.active_tab == TAB_OVERVIEW
+    ui_core.root.set_text_entry(mut rr, typing)
     if st.editor_focused && !st.native_textarea_mode {
         let look = editor_look_in(rr, st)
+        // An Up or Down in the editor lands under where the caret was, by measure.
         if ui_widgets.textarea.textarea_sync(mut st.editor, mut rr, look) { changed = true }
+        if let Some(at) = ui_widgets.textarea.textarea_caret_rect(mut rr, st.editor, ui_core.vnode.key_str("editor"), look) {
+            ui_core.root.set_ime_rect(mut rr, at)
+        }
     }
     if st.active_tab == TAB_LISTS && sync_lists(mut rr, mut st) { changed = true }
     if page_sync(mut rr, mut st) { changed = true }
@@ -4406,6 +4413,98 @@ fn editor_selects_by_drag_copies_pastes_and_undoes() -> Result[(), ()] {
 fn editor_col_x(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], text: String, col: u64) -> f32 {
     let lay = ui_text.text.layout_text(mut rr.fonts, text, 0u32, 12.0f32, 0u32, None)
     ui_text.text.caret_x_for_byte(lay, ui_widgets.textarea.textarea_byte_of_col(text, col))
+}
+
+@test
+fn editor_takes_accented_keys_dead_key_pairs_and_input_method_commits() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    settle(mut rr, mut st, fonts, live)
+    assert(!rr.text_entry)
+    let well = rect_of(rr, ui_core.vnode.key_str("editor"))
+    let left = well.x + EDITOR_PAD + EDITOR_GUTTER
+    let y0 = well.y + EDITOR_PAD + (EDITOR_LINE_H + 1.0f32) * 0.5f32
+    press(mut rr, left + 2.0f32, y0, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, left + 2.0f32, y0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    // With the keyboard, the editor has the input method on and its window at the caret.
+    assert(st.editor_focused && rr.text_entry)
+    let Some(ime_at) = rr.last_ime_rect else { return Error(()) }
+    assert(float.ge(ime_at.x, left - 0.5f32) && float.gt(ime_at.y, well.y) && float.lt(ime_at.y, well.y + well.h))
+
+    key_down(mut rr, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    // A key that types "é" outright: the hosts give it a key code of their own.
+    key_down(mut rr, 0xe9u32, 0x1010u32, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "é")
+    // A dead acute types nothing; the E after it carries the composed letter.
+    key_down(mut rr, 0u32, 0x1022u32, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "é")
+    key_down(mut rr, 0xe9u32, 69u32, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé")
+    // What an input method is composing is not text yet; what it commits is typed.
+    ui_core.root.handle_ime_event(mut rr, ImePreedit(text: string.from("ni"), cursor_start: 2u64, cursor_end: 2u64))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé")
+    ui_core.root.handle_ime_event(mut rr, ImeCommit(text: string.from("日本 😀")))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé日本 😀" && st.editor.cursor_col == 6u64)
+    // Backspace takes the emoji whole.
+    key_down(mut rr, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé日本 ")
+
+    // Escape gives the keyboard up and the input method goes off with it.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(!st.editor_focused && !rr.text_entry)
+    ui_core.root.handle_ime_event(mut rr, ImeCommit(text: string.from("x")))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé日本 ")
+    Ok(())
+}
+
+@test
+fn editor_reached_by_tab_opens_on_enter_and_then_types_spaces_and_new_lines() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    settle(mut rr, mut st, fonts, live)
+    let mut reached = false
+    for _ in 0u64 .. 80u64 {
+        if !reached {
+            key_down(mut rr, 0u32, ui_core.root.KEY_TAB, 0u32)
+            route(mut rr, mut st, fonts, live, mut clip, "")
+            reached = ui_core.root.focused_key(rr) == ui_core.vnode.key_str("editor")
+        }
+    }
+    assert(reached && !st.editor_focused)
+    // Enter on the editor's well starts editing; from then on Enter and Space are text.
+    let before = ui_widgets.textarea.textarea_to_string(st.editor)
+    key_down(mut rr, 13u32, ui_core.root.KEY_ENTER, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.editor_focused && ui_widgets.textarea.textarea_to_string(st.editor) == before)
+    key_down(mut rr, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 97u32, ui_core.root.KEY_A, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 32u32, ui_core.root.KEY_SPACE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 13u32, ui_core.root.KEY_ENTER, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 97u32, ui_core.root.KEY_A, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "a \na")
+    Ok(())
 }
 
 @test

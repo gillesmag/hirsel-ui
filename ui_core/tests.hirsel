@@ -1521,3 +1521,77 @@ fn a_wheel_over_a_taker_goes_to_the_app_with_the_held_modifiers_and_elsewhere_sc
     assert(float.gt(rr.tree.scrolls[lidx].offset_y, 39.0f32))
     Ok(())
 }
+
+fn count_ime(sigs: List[root.RenderRootSignal[TestMsg]]) -> (u64, u64) {
+    let mut starts: u64 = 0
+    let mut ends: u64 = 0
+    for s in sigs {
+        match s {
+            SigStartIme => { starts += 1u64 },
+            SigEndIme => { ends += 1u64 },
+            _ => {},
+        }
+    }
+    (starts, ends)
+}
+
+@test
+fn an_app_taking_text_itself_gets_the_input_method_and_its_commits_as_keys() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 200.0, 1.0)
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let pad: vnode.View[TestMsg] = vnode.focusable(vnode.key_str("pad"), 0, 0u64, vnode.keyed_box(vnode.key_str("pad_box"), [W(200.0), H(60.0)], take none))
+    let inp: vnode.View[TestMsg] = vnode.text_input(vnode.key_str("find"), string.new(), string.from("Find"), [W(240.0), H(36.0)], [], None)
+    root.set_view(mut rr, vnode.col([Grow], [take pad, take inp]))
+    root.redraw(mut rr)
+    assert(root.focus_key(mut rr, vnode.key_str("pad")))
+    let _ = root.drain_signals(mut rr)
+
+    // Nothing asked for text: a commit goes nowhere.
+    root.handle_ime_event(mut rr, ImeCommit(text: string.from("é")))
+    assert(list.len(root.drain_signals(mut rr)) == 0u64)
+
+    // Asked for once, the input method starts once.
+    root.set_text_entry(mut rr, true)
+    root.set_text_entry(mut rr, true)
+    assert(count_ime(root.drain_signals(mut rr)) == (1u64, 0u64))
+    // A composition is not text; a commit is one key per character, controls left out.
+    root.handle_ime_event(mut rr, ImePreedit(text: string.from("e"), cursor_start: 1u64, cursor_end: 1u64))
+    assert(list.len(root.drain_signals(mut rr)) == 0u64)
+    root.handle_ime_event(mut rr, ImeCommit(text: string.from("é\n😀")))
+    let mut typed: List[u32] = list.new()
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                assert(kc == 0u32 && m == 0u32)
+                list.push(mut typed, cp)
+            },
+            _ => assert(false),
+        }
+    }
+    assert(list.len(typed) == 2u64 && typed[0] == 0xe9u32 && typed[1] == 0x1f600u32)
+
+    // The keyboard goes to a text input and the app lets go: the input keeps the input
+    // method, and its commits are its own text again.
+    assert(root.focus_key(mut rr, vnode.key_str("find")))
+    root.set_text_entry(mut rr, false)
+    let (_, ends) = count_ime(root.drain_signals(mut rr))
+    assert(ends == 0u64)
+    root.handle_ime_event(mut rr, ImeCommit(text: string.from("né")))
+    let mut changed = false
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigTextChanged(key: _, value: v) => { changed = v == "né" },
+            SigKey(..) => assert(false),
+            _ => {},
+        }
+    }
+    assert(changed)
+    // Leaving the input ends it.
+    assert(root.focus_key(mut rr, vnode.key_str("pad")))
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 1u64))
+    // And letting go with no text input focused ends it too.
+    root.set_text_entry(mut rr, true)
+    root.set_text_entry(mut rr, false)
+    assert(count_ime(root.drain_signals(mut rr)) == (1u64, 1u64))
+    Ok(())
+}
