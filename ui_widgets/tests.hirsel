@@ -62,8 +62,8 @@ fn textarea_multiline_editing_newline_backspace_and_vertical_navigation() -> Res
     assert(ta.cursor_line == 1u64 && ta.cursor_col == 4u64)
 
     textarea.textarea_newline(mut ta)
-    textarea.textarea_insert_ascii(mut ta, b'g')
-    textarea.textarea_insert_ascii(mut ta, b'o')
+    let _ = textarea.textarea_insert_codepoint(mut ta, 103u32)
+    let _ = textarea.textarea_insert_codepoint(mut ta, 111u32)
     assert(list.len(ta.lines) == 3)
     assert(textarea.textarea_to_string(ta) == "alpha\nbeta\ngo")
 
@@ -403,7 +403,9 @@ fn toast_stack_peeks_collapsed_spreads_under_the_pointer_and_pauses_its_timers()
     assert(float.eq(running_due(st, 1u64), 14.0f64))
     let closed = toast.step(mut st, ToastTick, 13.0f64)
     assert(list.len(closed.closed) == 1u64 && closed.closed[0] == 1u64)
-    assert(list.len(st.entries) == 1u64 && st.entries[0].id == 2u64)
+    // The one whose time ran out is on its way out; the other is the stack now.
+    assert(toast.live_count(st) == 1u64 && toast.is_leaving(st.entries[0]) && st.entries[1].id == 2u64)
+    assert(toast.place(st, 1u64).index == 0u64)
     Ok(())
 }
 
@@ -432,9 +434,9 @@ fn toast_shown_again_updates_the_front_one_and_a_held_press_keeps_the_stack_open
     // With one toast left an expanded stack collapses by itself.
     let _ = toast.step(mut st, ToastPointerOver, 6.0f64)
     let _ = toast.step(mut st, ToastDismissed(id: Some(2u64)), 6.0f64)
-    assert(list.len(st.entries) == 1u64 && !toast.is_expanded(st))
+    assert(toast.live_count(st) == 1u64 && !toast.is_expanded(st))
     let _ = toast.step(mut st, ToastDismissed(id: None), 6.0f64)
-    assert(list.len(st.entries) == 0u64)
+    assert(toast.live_count(st) == 0u64)
     Ok(())
 }
 
@@ -985,5 +987,293 @@ fn textarea_selects_copies_cuts_pastes_and_undoes() -> Result[(), ()] {
     // Nothing left to undo past the first edit.
     let _ = textarea.textarea_undo(mut ta)
     assert(!textarea.textarea_undo(mut ta) || textarea.textarea_to_string(ta) == "one two\nthree")
+    Ok(())
+}
+
+@test
+fn textarea_counts_characters_not_bytes_when_typing_moving_selecting_and_undoing() -> Result[(), ()] {
+    let ctrl = ui_core.root.MOD_CTRL
+    let shift = ui_core.root.MOD_SHIFT
+    // Typed characters of two, three and four bytes each take one column.
+    let mut ta = textarea.textarea_from_string(string.new())
+    let _ = textarea.textarea_handle_key(mut ta, 0xE9u32, 0u32, 0u32)
+    let _ = textarea.textarea_handle_key(mut ta, 0x20ACu32, 0u32, 0u32)
+    let _ = textarea.textarea_handle_key(mut ta, 0x1F600u32, 0u32, 0u32)
+    assert(textarea.textarea_to_string(ta) == "é€😀")
+    assert(string.byte_len(ta.lines[0]) == 9u64 && ta.cursor_col == 3u64)
+    // A surrogate is not a character and is not typed.
+    assert(!textarea.textarea_handle_key(mut ta, 0xD800u32, 0u32, 0u32).handled)
+
+    // Left steps over a whole character; Backspace and Delete remove one each.
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_LEFT, 0u32)
+    assert(ta.cursor_col == 2u64)
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    assert(textarea.textarea_to_string(ta) == "é😀" && ta.cursor_col == 1u64)
+    let _ = textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32)
+    assert(textarea.textarea_to_string(ta) == "é" && ta.cursor_col == 1u64)
+    // Undo brings each back whole.
+    let _ = textarea.textarea_undo(mut ta)
+    let _ = textarea.textarea_undo(mut ta)
+    assert(textarea.textarea_to_string(ta) == "é€😀")
+
+    // Pasted text keeps its characters; CR LF is one line break and a tab four spaces.
+    let mut tb = textarea.textarea_from_string(string.from("ab"))
+    textarea.textarea_place(mut tb, 0u64, 1u64, false)
+    textarea.textarea_paste(mut tb, string.from("日本\r\n\tñ😀"))
+    assert(textarea.textarea_to_string(tb) == "a日本\n    ñ😀b")
+    assert(tb.cursor_line == 1u64 && tb.cursor_col == 6u64)
+
+    // Shift+Left selects by character, and copy and cut carry whole characters.
+    let _ = textarea.textarea_handle_key(mut tb, 0u32, ui_core.root.KEY_LEFT, shift)
+    let _ = textarea.textarea_handle_key(mut tb, 0u32, ui_core.root.KEY_LEFT, shift)
+    assert(textarea.textarea_selected_text(tb) == "ñ😀")
+    let cols = match textarea.textarea_selected_cols(tb, 1u64) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    assert(cols.start_col == 4u64 && cols.end_col == 6u64)
+    let cut = textarea.textarea_handle_key(mut tb, 0u32, 88u32, ctrl)
+    assert(clip_of(cut) == "ñ😀" && textarea.textarea_to_string(tb) == "a日本\n    b")
+    let _ = textarea.textarea_undo(mut tb)
+    assert(textarea.textarea_to_string(tb) == "a日本\n    ñ😀b")
+    // Select all and type over it.
+    let _ = textarea.textarea_handle_key(mut tb, 0u32, 65u32, ctrl)
+    assert(textarea.textarea_selected_text(tb) == "a日本\n    ñ😀b")
+    let _ = textarea.textarea_handle_key(mut tb, 0x4E2Du32, 0u32, 0u32)
+    assert(textarea.textarea_to_string(tb) == "中")
+
+    // A click lands on a character boundary: one cell per character.
+    let mut tc = textarea.textarea_from_string(string.from("héllo wörld\nñ\nabcdefgh"))
+    textarea.textarea_click(mut tc, 24.0f32, 5.0f32, 8.0f32, 20.0f32, false)
+    assert(tc.cursor_line == 0u64 && tc.cursor_col == 3u64)
+    assert(textarea.textarea_byte_of_col(tc.lines[0], 3u64) == 4u64)
+    assert(textarea.textarea_col_of_byte(tc.lines[0], 4u64) == 3u64 && textarea.textarea_col_of_byte(tc.lines[0], 2u64) == 1u64)
+    // Ctrl+Right and Ctrl+Left stop at word edges; an accented letter is part of its word.
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_RIGHT, ctrl)
+    assert(tc.cursor_col == 5u64)
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_RIGHT, ctrl | shift)
+    assert(textarea.textarea_selected_text(tc) == " wörld")
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_LEFT, ui_core.root.MOD_ALT)
+    assert(tc.cursor_col == 6u64 && !textarea.textarea_has_selection(tc))
+
+    // Down through a short line and on keeps the column it started from.
+    textarea.textarea_place(mut tc, 0u64, 7u64, false)
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(tc.cursor_line == 1u64 && tc.cursor_col == 1u64)
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(tc.cursor_line == 2u64 && tc.cursor_col == 7u64)
+    // A sideways move forgets it.
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_UP, 0u32)
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_LEFT, 0u32)
+    let _ = textarea.textarea_handle_key(mut tc, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    assert(tc.cursor_line == 2u64 && tc.cursor_col == 0u64)
+    Ok(())
+}
+
+// Runs the stack's motion for `frames` frames from `now`; the time it ends at.
+fn run_toasts(mut st: toast.ToastStack, now: f64, frames: u64) -> f64 {
+    let mut t = now
+    for _ in 0u64 .. frames {
+        t = t + 0.016f64
+        let _ = toast.settle(mut st, t)
+    }
+    t
+}
+
+@test
+fn a_dismissed_toast_fades_out_while_the_rest_close_the_gap_and_its_key_brings_it_back() -> Result[(), ()] {
+    let mut st = toast.stack_new()
+    let _ = show(mut st, "a", None, 0.0f64)
+    let _ = show(mut st, "b", None, 0.0f64)
+    let _ = show(mut st, "c", Some(5.0f64), 0.0f64)
+    let _ = toast.settle(mut st, 0.0f64)
+    let mut now = run_toasts(mut st, 0.0f64, 80u64)
+    assert(!toast.animating(st) && close(st.entries[0].shown_lift, toast.PEEK * 2.0f32))
+
+    // Dismissing the front one leaves it in the list, leaving, and the others move up a place.
+    let gone = toast.step(mut st, ToastDismissed(id: Some(3u64)), now)
+    assert(gone.changed && list.len(st.entries) == 3u64 && toast.live_count(st) == 2u64)
+    assert(toast.is_leaving(st.entries[2]) && is_none_f64(gone.wake_at))
+    assert(toast.place(st, 1u64).index == 0u64 && toast.place(st, 0u64).index == 1u64)
+    assert(close(toast.stack_height(st), toast.DEFAULT_HEIGHT + toast.PEEK))
+    assert(toast.animating(st))
+    // Part of the way: it has faded and dropped some; the one behind has come down some.
+    now = run_toasts(mut st, now, 3u64)
+    assert(float.lt(st.entries[2].shown_alpha, 1.0f32) && float.gt(st.entries[2].shown_alpha, 0.0f32))
+    assert(float.lt(st.entries[2].shown_lift, 0.0f32) && float.gt(st.entries[2].shown_lift, 0.0f32 - toast.ENTER_DROP))
+    assert(float.lt(st.entries[1].shown_lift, toast.PEEK) && float.gt(st.entries[1].shown_lift, 0.0f32))
+    let mid_alpha = st.entries[2].shown_alpha
+
+    // Shown again under its key it comes back from where it was, as the same toast.
+    let back = show(mut st, "c", Some(5.0f64), now)
+    assert(toast.live_count(st) == 3u64 && st.entries[2].id == 3u64 && !toast.is_leaving(st.entries[2]))
+    assert(close(st.entries[2].shown_alpha, mid_alpha) && float.eq(wake(back), now + 5.0f64))
+    now = run_toasts(mut st, now, 80u64)
+    assert(!toast.animating(st) && close(st.entries[2].shown_alpha, 1.0f32) && close(st.entries[2].shown_lift, 0.0f32))
+
+    // Its time running out starts the same exit, and the exit's end removes it.
+    let late = toast.step(mut st, ToastTick, now + 5.0f64)
+    assert(list.len(late.closed) == 1u64 && late.closed[0] == 3u64 && list.len(st.entries) == 3u64)
+    now = run_toasts(mut st, now + 5.0f64, 80u64)
+    assert(list.len(st.entries) == 2u64 && st.entries[1].id == 2u64 && !toast.animating(st))
+    assert(close(st.entries[1].shown_lift, 0.0f32) && close(st.entries[0].shown_lift, toast.PEEK))
+
+    // Dismissing everything empties the stack once the exits end.
+    let _ = toast.step(mut st, ToastDismissed(id: None), now)
+    assert(toast.live_count(st) == 0u64 && list.len(st.entries) == 2u64)
+    let _ = run_toasts(mut st, now, 80u64)
+    assert(list.len(st.entries) == 0u64)
+    Ok(())
+}
+
+fn is_none_f64(got: Option[f64]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn a_leaving_toast_is_drawn_but_takes_no_press() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WidgetMsg] = ui_core.root.root_new(640.0f32, 420.0f32, 1.0f32)
+    let dark = theme.theme_dark()
+    let key = ui_core.vnode.key_str("toasts")
+    let mut st = toast.stack_new()
+    let _ = show(mut st, "only", None, 0.0f64)
+    let _ = toast.settle(mut st, 0.0f64)
+    let now = run_toasts(mut st, 0.0f64, 80u64)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(420.0)], [toast.toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)]))
+    ui_core.root.redraw(mut rr)
+    let card = match ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("toast_card", key ^ 1u64)) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    let close_btn = match ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("toast_close", key ^ 1u64)) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+
+    // While it leaves it is still mounted, but its close button is gone and a press on it
+    // goes through to what is underneath.
+    let _ = toast.step(mut st, ToastDismissed(id: Some(1u64)), now)
+    let _ = toast.settle(mut st, now + 0.016f64)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(420.0)], [toast.toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)]))
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("toast_card", key ^ 1u64)) != ui_core.arena.NONE_NODE)
+    assert(ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("toast_close", key ^ 1u64)) == ui_core.arena.NONE_NODE)
+    let _ = ui_core.root.drain_signals(mut rr)
+    let cx = close_btn.x + close_btn.w / 2.0f32
+    let cy = close_btn.y + close_btn.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cx, y: cy))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: cx, y: cy, button: 0u32, mods: 0u32, clicks: 1u32))
+    assert(!ui_core.root.press_within(rr, key) && !ui_core.root.hover_within(rr, key))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: cx, y: cy, button: 0u32, mods: 0u32))
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        match take s {
+            SigAction(_) => return Error(()),
+            _ => {},
+        }
+    }
+    // The pointer over it does not open the stack either.
+    assert(float.gt(card.h, 0.0f32))
+    let _ = toast.sync_pointer(mut st, rr, key, now + 0.032f64)
+    assert(!toast.is_expanded(st))
+    Ok(())
+}
+
+@test
+fn reorder_keyboard_lifts_carries_to_the_ends_drops_and_escape_puts_back() -> Result[(), ()] {
+    let mut r = reorder.reorder_new(4.0f32)
+    let up = ui_core.root.KEY_UP
+    let down = ui_core.root.KEY_DOWN
+    let space = ui_core.root.KEY_SPACE
+    // With nothing lifted the arrows move the cursor and stop at the ends.
+    let first = reorder.key_pressed(mut r, None, 4u64, 30.0f32, down, 0u32)
+    assert(first.handled && first.cursor == Some(0u64) && first.moved == None)
+    assert(reorder.key_pressed(mut r, Some(0u64), 4u64, 30.0f32, up, 0u32).cursor == Some(0u64))
+    assert(reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, ui_core.root.KEY_END, 0u32).cursor == Some(3u64))
+    // Escape and modified keys are not the list's while nothing is lifted.
+    assert(!reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, ui_core.root.KEY_ESCAPE, 0u32).handled)
+    assert(!reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, down, ui_core.root.MOD_CTRL).handled)
+
+    // Space lifts row 1; Down twice carries it to 3: it is drawn two rows down and rows 2
+    // and 3 one row up.
+    assert(reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, space, 0u32).handled)
+    assert(reorder.carried(r) == Some(1u64) && reorder.lifted(r) == Some(1u64) && !reorder.held(r))
+    let _ = reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, down, 0u32)
+    let far = reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, down, 0u32)
+    assert(far.cursor == Some(3u64) && far.moved == None && reorder.target(r) == Some(3u64))
+    assert(close(reorder.shift(r, 1u64), 68.0f32) && close(reorder.shift(r, 2u64), -34.0f32) && close(reorder.shift(r, 3u64), -34.0f32))
+    assert(close(reorder.shift(r, 0u64), 0.0f32))
+    // It stops at the end; Home takes it to the top, where the rows above its old place
+    // step down instead.
+    assert(reorder.key_pressed(mut r, Some(3u64), 4u64, 30.0f32, down, 0u32).cursor == Some(3u64))
+    let _ = reorder.key_pressed(mut r, Some(3u64), 4u64, 30.0f32, ui_core.root.KEY_HOME, 0u32)
+    assert(close(reorder.shift(r, 1u64), -34.0f32) && close(reorder.shift(r, 0u64), 34.0f32) && close(reorder.shift(r, 2u64), 0.0f32))
+
+    // Enter drops it: one move, and the list is in the new order.
+    let dropped = reorder.key_pressed(mut r, Some(0u64), 4u64, 30.0f32, ui_core.root.KEY_ENTER, 0u32)
+    assert(dropped.moved == Some(reorder.ReorderMove(from: 1u64, to: 0u64)) && dropped.cursor == Some(0u64))
+    assert(reorder.lifted(r) == None)
+    let mut items: List[u32] = [10u32, 11u32, 12u32, 13u32]
+    match dropped.moved {
+        Some(mv) => { reorder.apply(mut items, mv) },
+        None => {},
+    }
+    assert(items[0] == 11u32 && items[1] == 10u32)
+
+    // Escape puts a carried row back, with the cursor on it; a drop in place is no move.
+    let _ = reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, space, 0u32)
+    let _ = reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, up, 0u32)
+    let back = reorder.key_pressed(mut r, Some(1u64), 4u64, 30.0f32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(back.handled && back.cursor == Some(2u64) && back.moved == None && reorder.lifted(r) == None)
+    let _ = reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, space, 0u32)
+    assert(reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, space, 0u32).moved == None)
+
+    // A press while a row is carried puts it back and starts a drag; the end of a drag that
+    // is not the keyboard's leaves a carried row alone.
+    let _ = reorder.key_pressed(mut r, Some(2u64), 4u64, 30.0f32, space, 0u32)
+    assert(reorder.ended(mut r, false) == None && reorder.carried(r) == Some(2u64))
+    assert(reorder.dragged(mut r, 0u64, 4u64, 0.0f32, 0.0f32, 30.0f32))
+    assert(reorder.carried(r) == None && reorder.held(r))
+    Ok(())
+}
+
+@test
+fn split_reset_in_mid_drag_carries_the_drag_on_from_the_default_place() -> Result[(), ()] {
+    let mut sp = split.split_new(0.5f32, 100.0f32, 100.0f32, true)
+    let _ = split.dragged(mut sp, 1000.0f32, 0.0f32)
+    let _ = split.dragged(mut sp, 1000.0f32, 200.0f32)
+    assert(close(sp.ratio, 0.7f32))
+    // A double click lands as a second press, so the reset comes with a drag under way.
+    split.reset(mut sp)
+    assert(close(sp.ratio, 0.5f32) && split.is_dragging(sp))
+    assert(split.dragged(mut sp, 1000.0f32, 10.0f32))
+    assert(close(sp.ratio, 0.51f32))
+    // Cancelling that drag goes back to the reset place, not to where the old drag began.
+    assert(split.drag_ended(mut sp, true))
+    assert(close(sp.ratio, 0.5f32))
+    Ok(())
+}
+
+@test
+fn divider_is_a_hairline_as_wide_as_its_column() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WidgetMsg] = ui_core.root.root_new(320.0f32, 200.0f32, 1.0f32)
+    let dark = theme.theme_dark()
+    let line: ui_core.vnode.View[WidgetMsg] = controls.divider(dark)
+    let mut kids: List[ui_core.vnode.View[WidgetMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v("above", [FontSize(12.0)]))
+    list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_str("div_wrap"), [], [take line]))
+    list.push(mut kids, ui_core.vnode.text_v("below", [FontSize(12.0)]))
+    // Inside a box: the root itself is given the whole window.
+    ui_core.root.set_view(mut rr, ui_core.vnode.box_v([], [ui_core.vnode.col([W(240.0), H(160.0), AlignItems(AlignStretch)], take kids)]))
+    ui_core.root.redraw(mut rr)
+    let r = match ui_core.root.rect_of_key(rr, ui_core.vnode.key_str("div_wrap")) {
+        Some(v) => v,
+        None => return Error(()),
+    }
+    assert(close(r.w, 240.0f32))
+    assert(close(r.h, 1.0f32))
     Ok(())
 }

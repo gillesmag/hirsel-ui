@@ -1145,3 +1145,179 @@ fn a_drag_carries_its_modifiers_and_escape_cancels_it() -> Result[(), ()] {
     assert(cancels == 1u64 && ends == 0u64 && escapes == 0u64)
     Ok(())
 }
+
+@test
+fn a_no_pointer_node_lets_hover_and_presses_through_with_all_it_holds() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    let k_under = vnode.key_str("np_under")
+    let k_cover = vnode.key_str("np_cover")
+    let k_inner = vnode.key_str("np_inner")
+    let none_a: List[vnode.View[LiftMsg]] = list.new()
+    let none_b: List[vnode.View[LiftMsg]] = list.new()
+    // A button, and over all of it a `NoPointer` overlay holding a button of its own.
+    let inner = vnode.clickable(k_inner, [W(200.0), H(100.0), BlockMouse], [], LiftHigh, take none_a)
+    let cover = vnode.overlay(
+        k_cover,
+        vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, 0.0f32),
+        [NoPointer],
+        vnode.box_v([W(200.0), H(100.0)], [take inner]),
+    )
+    let under = vnode.clickable(k_under, [W(200.0), H(100.0)], [], LiftLow, take none_b)
+    root.set_view(mut rr, vnode.box_v([W(200.0), H(100.0)], [take under, take cover]))
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 50.0f32, y: 50.0f32))
+    assert(root.hover_within(rr, k_under) && !root.hover_within(rr, k_cover))
+    root.handle_pointer_event(mut rr, PointerDown(x: 50.0f32, y: 50.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    assert(root.press_within(rr, k_under))
+    root.handle_pointer_event(mut rr, PointerUp(x: 50.0f32, y: 50.0f32, button: 0u32, mods: 0u32))
+    let sigs = root.drain_signals(mut rr)
+    let mut high: u64 = 0
+    let mut low: u64 = 0
+    for s in sigs {
+        match s {
+            SigAction(m) => { if m == LiftHigh { high += 1 } else { low += 1 } },
+            _ => {},
+        }
+    }
+    assert(high == 0u64 && low == 1u64)
+    // It is still laid out and drawn where it was.
+    assert(root.node_of_key(rr, k_inner) != arena.NONE_NODE)
+    Ok(())
+}
+
+fn double_clicks(mut rr: root.RenderRoot[LiftMsg]) -> List[u64] {
+    let mut keys: List[u64] = list.new()
+    let sigs = root.drain_signals(mut rr)
+    for s in sigs {
+        match s {
+            SigDoubleClick(key: k) => { list.push(mut keys, k) },
+            _ => {},
+        }
+    }
+    keys
+}
+
+fn press_at(mut rr: root.RenderRoot[LiftMsg], x: f32, y: f32, button: u32, clicks: u32) {
+    root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: button, mods: 0u32, clicks: clicks))
+    root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: button, mods: 0u32))
+}
+
+@test
+fn a_second_quick_press_on_the_same_keyed_node_is_a_double_click() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    let k_a = vnode.key_str("dbl_a")
+    let k_b = vnode.key_str("dbl_b")
+    let none_b: List[vnode.View[LiftMsg]] = list.new()
+    // A draggable, clickable row with an unkeyed label inside, and a plain keyed box below.
+    let label: vnode.View[LiftMsg] = vnode.text_v("row", [FontSize(12.0)])
+    let mut rows: List[vnode.View[LiftMsg]] = list.new()
+    list.push(mut rows, vnode.clickable(k_a, [H(40.0), Draggable], [], LiftHigh, [take label]))
+    list.push(mut rows, vnode.keyed_box(k_b, [H(40.0)], take none_b))
+    root.set_view(mut rr, vnode.col([W(200.0), H(80.0)], take rows))
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+
+    // One press is not a double click. The second is, and it still clicks and starts its
+    // drag first, as any press does.
+    press_at(mut rr, 20.0f32, 20.0f32, 0u32, 1u32)
+    assert(list.len(double_clicks(mut rr)) == 0u64)
+    root.handle_pointer_event(mut rr, PointerDown(x: 20.0f32, y: 20.0f32, button: 0u32, mods: 0u32, clicks: 2u32))
+    let sigs = root.drain_signals(mut rr)
+    let mut order: List[u32] = list.new()
+    for s in sigs {
+        match s {
+            SigAction(_) => { list.push(mut order, 1u32) },
+            SigPointerDrag(_) => { list.push(mut order, 2u32) },
+            SigDoubleClick(key: k) => { if k == k_a { list.push(mut order, 3u32) } },
+            _ => {},
+        }
+    }
+    assert(list.len(order) == 3u64 && order[0] == 1u32 && order[1] == 2u32 && order[2] == 3u32)
+    root.handle_pointer_event(mut rr, PointerUp(x: 20.0f32, y: 20.0f32, button: 0u32, mods: 0u32))
+    // A third press in the run is not another double click.
+    press_at(mut rr, 20.0f32, 20.0f32, 0u32, 3u32)
+    assert(list.len(double_clicks(mut rr)) == 0u64)
+
+    // The second press on a different node is not one, whatever the host counted; nor is a
+    // secondary press; and a fresh pair on the plain box is.
+    press_at(mut rr, 20.0f32, 20.0f32, 0u32, 1u32)
+    press_at(mut rr, 20.0f32, 60.0f32, 0u32, 2u32)
+    assert(list.len(double_clicks(mut rr)) == 0u64)
+    press_at(mut rr, 20.0f32, 60.0f32, 1u32, 2u32)
+    assert(list.len(double_clicks(mut rr)) == 0u64)
+    press_at(mut rr, 20.0f32, 60.0f32, 0u32, 1u32)
+    press_at(mut rr, 20.0f32, 60.0f32, 0u32, 2u32)
+    let got = double_clicks(mut rr)
+    assert(list.len(got) == 1u64 && got[0] == k_b)
+    Ok(())
+}
+
+fn rect_w(rr: root.RenderRoot[LiftMsg], key: u64) -> f32 {
+    match root.rect_of_key(rr, key) {
+        Some(r) => r.w,
+        None => -1.0f32,
+    }
+}
+
+fn shrink_row(ops_a: List[style.StyleOp], ops_b: List[style.StyleOp]) -> vnode.View[LiftMsg] {
+    let none_a: List[vnode.View[LiftMsg]] = list.new()
+    let none_b: List[vnode.View[LiftMsg]] = list.new()
+    let mut kids: List[vnode.View[LiftMsg]] = list.new()
+    list.push(mut kids, vnode.keyed_box(vnode.key_str("shr_a"), ops_a, take none_a))
+    list.push(mut kids, vnode.keyed_box(vnode.key_str("shr_b"), ops_b, take none_b))
+    // Inside a box: the root itself is given the whole window.
+    vnode.box_v([], [vnode.row([W(100.0), H(20.0)], take kids)])
+}
+
+@test
+fn shrink_shares_out_what_does_not_fit_by_weight_and_stops_at_minimums() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    let k_a = vnode.key_str("shr_a")
+    let k_b = vnode.key_str("shr_b")
+    // Without Shrink both keep their 80 and run past the 100 they have.
+    root.set_view(mut rr, shrink_row([W(80.0)], [W(80.0)]))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(rect_w(rr, k_a) - 80.0f32), 0.01f32) && float.lt(float.abs(rect_w(rr, k_b) - 80.0f32), 0.01f32))
+    // Weights 1 and 3 give up the 60 too many as 15 and 45.
+    root.set_view(mut rr, shrink_row([W(80.0), Shrink(1.0)], [W(80.0), Shrink(3.0)]))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(rect_w(rr, k_a) - 65.0f32), 0.01f32) && float.lt(float.abs(rect_w(rr, k_b) - 35.0f32), 0.01f32))
+    // Only the one that may shrink does.
+    root.set_view(mut rr, shrink_row([W(80.0)], [W(80.0), Shrink(1.0)]))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(rect_w(rr, k_a) - 80.0f32), 0.01f32) && float.lt(float.abs(rect_w(rr, k_b) - 20.0f32), 0.01f32))
+    // A minimum holds, and the other makes up for it.
+    root.set_view(mut rr, shrink_row([W(80.0), Shrink(1.0), MinW(70.0)], [W(80.0), Shrink(1.0)]))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(rect_w(rr, k_a) - 70.0f32), 0.01f32) && float.lt(float.abs(rect_w(rr, k_b) - 30.0f32), 0.01f32))
+    // With room to spare nothing shrinks.
+    root.set_view(mut rr, shrink_row([W(30.0), Shrink(1.0)], [W(40.0), Shrink(1.0)]))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(rect_w(rr, k_a) - 30.0f32), 0.01f32) && float.lt(float.abs(rect_w(rr, k_b) - 40.0f32), 0.01f32))
+    Ok(())
+}
+
+fn shadow_box(dy: f32) -> vnode.View[LiftMsg] {
+    let none: List[vnode.View[LiftMsg]] = list.new()
+    vnode.keyed_box(vnode.key_str("shadow_box"), [W(60.0), H(40.0), Bg(geom.hex(0x313244)), Shadow(blur: 8.0, dy: dy, color: geom.rgba(0.0, 0.0, 0.0, 0.5))], take none)
+}
+
+@test
+fn a_shadow_that_only_moves_is_repainted() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    root.set_view(mut rr, shadow_box(2.0f32))
+    root.redraw(mut rr)
+    // The same view again paints nothing.
+    root.reset_stats(mut rr)
+    root.set_view(mut rr, shadow_box(2.0f32))
+    root.redraw(mut rr)
+    assert(rr.stats.painted_nodes == 0)
+    // The shadow 6 down instead of 2: the node is painted again.
+    root.reset_stats(mut rr)
+    root.set_view(mut rr, shadow_box(6.0f32))
+    root.redraw(mut rr)
+    assert(rr.stats.painted_nodes > 0)
+    Ok(())
+}

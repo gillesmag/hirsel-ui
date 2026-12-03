@@ -1,6 +1,6 @@
 # Host FFI protocol (`FFI-5` / `FFI-7`)
 
-Every OS host (`ui_host_darwin`, `ui_host_linux`, `ui_host_fuchsia`) implements the same two-module split required by Hirsel `FFI-7`:
+The native hosts (`ui_host_darwin`, `ui_host_linux`) implement the same two-module split required by Hirsel `FFI-7`. `ui_host_fuchsia` has the same shape but is a skeleton: it writes no FIDL message yet, so what this file says about Fuchsia is the plan, not what runs. The web host has no FFI and no event ring; see the end of the next section.
 
 1. **`window` module (`thread: Some(Initial)`)**
    - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer`, `wl_subsurface`, Flatland `TransformId`).
@@ -15,7 +15,7 @@ Every OS host (`ui_host_darwin`, `ui_host_linux`, `ui_host_fuchsia`) implements 
 
 ## 8-word (`32 B`) scalar event record
 
-Word `0` is the tag, words `1`..`4` are `a0`..`a3`, words `5`..`7` are zero. Positions and sizes are logical pixels with the origin at the top left of the content. The web host (`ui_host_web/protocol.hirsel`) carries the same events as typed values over its own channel, with the same key codes, buttons and modifier bits.
+Word `0` is the tag, words `1`..`4` are `a0`..`a3`, words `5`..`7` are zero. Positions and sizes are logical pixels with the origin at the top left of the content. The web host (`ui_host_web/protocol.hirsel`) carries the same events as typed `WebEvent` values, with the same key codes, buttons, modifier bits and click counts. It has no FrameTick, CloseRequest, Focus or WindowState event, its resize carries the scale factor, its IME events carry their text, and clipboard text arrives as an `EvPaste` event.
 
 | Tag | Event | `a0` | `a1` | `a2` | `a3` |
 |---|---|---|---|---|---|

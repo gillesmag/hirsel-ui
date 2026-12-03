@@ -212,6 +212,8 @@ pub type WorkbenchState {
     files_scroll: f32,
     // A card was dropped in this batch of signals: the click that ends the drag is not a pick.
     board_moved: bool,
+    // The same for a Favourites row.
+    fav_moved: bool,
 }
 
 pub type TreeRow {
@@ -775,10 +777,11 @@ fn highlight(text: String, p: Pal, mono: u32) -> List[ui_core.vnode.RichSpan] {
     spans
 }
 
-// Appends columns `lo..hi` of a line, on the selection colour when `selected`.
-fn push_editor_run(mut kids: List[ui_core.vnode.View[WorkbenchMsg]], raw: Bytes, lo: u64, hi: u64, selected: bool, p: Pal, mono: u32) {
+// Appends columns `lo..hi` of a line (characters, as the text area counts them), on the
+// selection colour when `selected`.
+fn push_editor_run(mut kids: List[ui_core.vnode.View[WorkbenchMsg]], line: String, lo: u64, hi: u64, selected: bool, p: Pal, mono: u32) {
     if hi <= lo { return }
-    let run: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.rich_text(highlight(bytes_to_string(raw, lo, hi), p, mono), [])
+    let run: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.rich_text(highlight(ui_widgets.textarea.textarea_slice_cols(line, lo, hi), p, mono), [])
     if selected {
         list.push(mut kids, ui_core.vnode.box_v([Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.35f32)), Radius(2.0)], one_kid(take run)))
     } else {
@@ -791,12 +794,14 @@ fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.
     let is_cur = st.editor_focused && idx == st.editor.cursor_line
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     let ln = idx + 1
-    list.push(mut kids, ui_core.vnode.text_v(
-        "\(ln)",
-        [W(EDITOR_GUTTER - 6.0f32), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })],
-    ))
-    let raw = string.as_bytes(line)
-    let n = list.len(raw)
+    // Keyed so the pointer mapping can read the font the editor is drawn in.
+    let gutter: ui_core.vnode.View[WorkbenchMsg] = TextNode(
+        key: ui_core.vnode.key_indexed("editor_ln", idx),
+        content: "\(ln)",
+        style: ui_core.style.resolve_ops([W(EDITOR_GUTTER - 6.0f32), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })]),
+    )
+    list.push(mut kids, take gutter)
+    let n = ui_widgets.textarea.textarea_char_len(line)
     // The selected columns; one past the end when the selection runs on to the next line.
     let (sel_lo, sel_hi) = match ui_widgets.textarea.textarea_selected_cols(st.editor, idx) {
         Some(r) => (r.start_col, r.end_col),
@@ -807,22 +812,22 @@ fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.
     let caret = if !is_cur { n + 1u64 } else if st.editor.cursor_col < n { st.editor.cursor_col } else { n }
     // The caret sits at one end of the selection, so the line is at most three runs.
     if caret == sel_start {
-        push_editor_run(mut kids, raw, 0u64, sel_start, false, p, fonts.mono)
+        push_editor_run(mut kids, line, 0u64, sel_start, false, p, fonts.mono)
         list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
-        push_editor_run(mut kids, raw, sel_start, sel_end, true, p, fonts.mono)
-        push_editor_run(mut kids, raw, sel_end, n, false, p, fonts.mono)
+        push_editor_run(mut kids, line, sel_start, sel_end, true, p, fonts.mono)
+        push_editor_run(mut kids, line, sel_end, n, false, p, fonts.mono)
     } else if caret <= n && caret != sel_end {
         // No selection on this line: the text either side of the caret.
-        push_editor_run(mut kids, raw, 0u64, caret, false, p, fonts.mono)
+        push_editor_run(mut kids, line, 0u64, caret, false, p, fonts.mono)
         list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
-        push_editor_run(mut kids, raw, caret, n, false, p, fonts.mono)
+        push_editor_run(mut kids, line, caret, n, false, p, fonts.mono)
     } else {
-        push_editor_run(mut kids, raw, 0u64, sel_start, false, p, fonts.mono)
-        push_editor_run(mut kids, raw, sel_start, sel_end, true, p, fonts.mono)
+        push_editor_run(mut kids, line, 0u64, sel_start, false, p, fonts.mono)
+        push_editor_run(mut kids, line, sel_start, sel_end, true, p, fonts.mono)
         if caret == sel_end {
             list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
         }
-        push_editor_run(mut kids, raw, sel_end, n, false, p, fonts.mono)
+        push_editor_run(mut kids, line, sel_end, n, false, p, fonts.mono)
     }
     // A selected line break shows as a sliver past the text.
     if sel_hi > n {
@@ -1762,12 +1767,13 @@ fn grip(p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
 }
 
 fn fav_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.vnode.View[WorkbenchMsg] {
-    let lifted = match ui_widgets.reorder.dragging(st.fav_drag) {
+    let lifted = match ui_widgets.reorder.lifted(st.fav_drag) {
         Some(from) => from == i,
         None => false,
     }
-    let picked = match st.fav_at {
-        Some(at) => at == i,
+    // The cursor shows while the list has the keys; a carried row is the cursor.
+    let picked = st.lists_focus == LISTS_FAV && match st.fav_at {
+        Some(at) => at == i && ui_widgets.reorder.lifted(st.fav_drag) == None,
         None => false,
     }
     let mut ops = ui_widgets.reorder.row_ops(st.fav_drag, i)
@@ -1863,7 +1869,7 @@ fn lists_tab(st: WorkbenchState, p: Pal, fonts: FontSet) -> List[ui_core.vnode.V
     let fav_card = gal_card(
         st, p, fonts,
         string.from("Reorder"),
-        string.from("Drag a row to a new place; the others make room. Escape, or dragging well off to the side, puts it back."),
+        string.from("Drag a row to a new place; the others make room. Or click one, lift it with Space, carry it with the arrows and drop it with Space. Escape puts it back."),
         take fav_body,
         true,
     )
@@ -2414,6 +2420,26 @@ fn differs(a: f32, b: f32) -> bool {
     float.gt(float.abs(a - b), 0.01f32)
 }
 
+// The editor line and column under a point of its text, the column found by measuring the
+// line in the editor's font, so characters of any width are hit where they are drawn.
+fn editor_point(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, local_x: f32, local_y: f32) -> (u64, u64) {
+    let n = list.len(st.editor.lines)
+    if n == 0u64 { return (0u64, 0u64) }
+    let row_res: Result[u64, FloatError] = float.to_int(float.floor(std.float.max_f32(local_y, 0.0f32) / (EDITOR_LINE_H + 1.0f32)))
+    let line = match row_res { Ok(v) => if v < n { v } else { n - 1u64 }, Error(_) => 0u64 }
+    let gutter = find_key(rr, ui_core.vnode.key_indexed("editor_ln", line))
+    if gutter == ui_core.arena.NONE_NODE {
+        // The line is not mounted: one cell per character.
+        let col_res: Result[u64, FloatError] = float.to_int(float.round(std.float.max_f32(local_x, 0.0f32) / EDITOR_CHAR_W))
+        return (line, match col_res { Ok(v) => v, Error(_) => 0u64 })
+    }
+    let font_id = rr.tree.visuals[int.widen(gutter)].font_id
+    let text = st.editor.lines[line]
+    let lay = ui_text.text.layout_text(mut rr.fonts, text, font_id, 12.0f32, 0u32, None)
+    let byte = ui_text.text.hit_test_byte_index(lay, string.byte_len(text), local_x)
+    (line, ui_widgets.textarea.textarea_col_of_byte(text, byte))
+}
+
 // What became of a signal from the root (`on_signal`).
 pub type Routed =
     // The app took it; `changed` when the view must be rebuilt.
@@ -2443,6 +2469,7 @@ pub fn on_signal(
         SigPointerDragEnd(key: k, cancelled: c) => RoutedApp(changed: handle_drag_end(mut st, k, c)),
         SigTextChanged(key: k, value: take v) => RoutedApp(changed: handle_text_changed(mut st, k, take v)),
         SigPaste(take t) => RoutedApp(changed: handle_paste(mut st, t)),
+        SigDoubleClick(key: k) => RoutedApp(changed: handle_double_click(mut st, k)),
         other => RoutedHost(other),
     }
 }
@@ -2546,14 +2573,8 @@ pub fn handle_drag(
         // The press puts the caret down (Shift held extends from where it was); each move
         // after it stretches the selection.
         let extend = st.editor_dragging || (d.mods & ui_core.root.MOD_SHIFT) != 0u32
-        ui_widgets.textarea.textarea_click(
-            mut st.editor,
-            d.x - r.x - EDITOR_PAD - EDITOR_GUTTER,
-            d.y - r.y - EDITOR_PAD,
-            EDITOR_CHAR_W,
-            EDITOR_LINE_H + 1.0f32,
-            extend,
-        )
+        let (line, col) = editor_point(mut rr, st, d.x - r.x - EDITOR_PAD - EDITOR_GUTTER, d.y - r.y - EDITOR_PAD)
+        ui_widgets.textarea.textarea_place(mut st.editor, line, col, extend)
         let was_focused = st.editor_focused
         st.editor_dragging = true
         st.editor_focused = true
@@ -2598,6 +2619,7 @@ pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> boo
             Some(mv) => {
                 ui_widgets.reorder.apply(mut st.fav, mv)
                 st.fav_at = Some(mv.to)
+                st.fav_moved = true
             },
             None => {},
         }
@@ -2608,6 +2630,13 @@ pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> boo
 }
 
 // Clipboard text for the editor (`SigPaste`): the answer to its paste request.
+// A double click on the Overview divider puts it back at its default place.
+pub fn handle_double_click(mut st: WorkbenchState, key: u64) -> bool {
+    if key != ui_core.vnode.key_str("split_divider") { return false }
+    ui_widgets.split.reset(mut st.split)
+    true
+}
+
 pub fn handle_paste(mut st: WorkbenchState, text: String) -> bool {
     st.paste_pending = false
     if !st.editor_focused || st.native_textarea_mode { return false }
@@ -2697,6 +2726,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     }
     if st.active_tab == TAB_LISTS && sync_lists(mut rr, mut st) { changed = true }
     st.board_moved = false
+    st.fav_moved = false
 
     // Wheel scrolling and viewport heights of the two virtual lists.
     let list_node = find_key(rr, ui_core.vnode.key_str("timeline_scroll"))
@@ -3124,6 +3154,17 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     // On the Lists tab the list last clicked takes the keys. A card lifted by the keyboard
     // also takes Escape, which puts it back.
     if st.active_tab == TAB_LISTS && st.modal == MODAL_NONE {
+        if st.lists_focus == LISTS_FAV && (key_code != ui_core.root.KEY_ESCAPE || ui_widgets.reorder.carried(st.fav_drag) != None) {
+            let out = ui_widgets.reorder.key_pressed(mut st.fav_drag, st.fav_at, list.len(st.fav), FAV_ROW_H, key_code, mods)
+            if out.handled {
+                st.fav_at = out.cursor
+                match out.moved {
+                    Some(mv) => { ui_widgets.reorder.apply(mut st.fav, mv) },
+                    None => {},
+                }
+                return true
+            }
+        }
         let lifted = ui_widgets.sortable.lifted_by_keyboard(st.board_sort)
         if st.lists_focus == LISTS_BOARD && (lifted || key_code != ui_core.root.KEY_ESCAPE) {
             if board_key(mut st, key_code, mods) { return true }
@@ -3157,7 +3198,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     // The context menu, the dialog and the density menu close themselves on Escape: they are
     // popups, and the root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
-        if list.len(st.toasts.entries) > 0 {
+        if ui_widgets.toast.live_count(st.toasts) > 0 {
             clear_toasts(mut st)
             return true
         }
@@ -3189,6 +3230,11 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         _ => false,
     }
     if !keep_editor { st.editor_focused = false }
+    // A click anywhere puts a Favourites row the keyboard was carrying back in its place.
+    match msg {
+        Noop => {},
+        _ => { ui_widgets.reorder.put_back(mut st.fav_drag) },
+    }
     let keep_ctx = match msg {
         Noop => true,
         _ => false,
@@ -3282,7 +3328,11 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         GalCloseChoice => { st.gal_choice_open = false },
         GalChoose(i) => { st.gal_choice = i; st.gal_choice_open = false },
         GalListPick(i) => { gal_move_to(mut st, i) },
-        FavPick(_) => { st.lists_focus = LISTS_FAV },
+        FavPick(i) => {
+            st.lists_focus = LISTS_FAV
+            // The click that ends a drag leaves the cursor on the row that was dropped.
+            if !st.fav_moved { st.fav_at = Some(i) }
+        },
         BoardToggle(g) => {
             st.lists_focus = LISTS_BOARD
             if g < list.len(st.board_closed) {
@@ -3335,7 +3385,7 @@ pub fn initial_state() -> WorkbenchState {
     let code = "// 128 B Instance + 8-lane Simd BoundsTree\npub const INSTANCE_WORDS: u64 = 32\npub fn bounds_insert(mut t: Tree, r: Rect) -> u32 {\n    let v_rx0 = simd.splat(r.x)\n    let v_ry0 = simd.splat(r.y)\n    // Early-Z opaque interior split\n    if can_split_opaque(r, radii, fill) {\n        push_raw(mut sc, inner, FLAG_OPAQUE)\n    } else {\n        push_sdf_quad(mut sc, r)\n    }\n    max_order\n}"
     let mut editor = ui_widgets.textarea.textarea_from_string(string.from(code))
     editor.cursor_line = 3u64
-    editor.cursor_col = string.byte_len(editor.lines[3])
+    editor.cursor_col = ui_widgets.textarea.textarea_char_len(editor.lines[3])
     editor.anchor_line = editor.cursor_line
     editor.anchor_col = editor.cursor_col
     // The file tree of the Lists tab; a node's number is its place in `file_names`.
@@ -3451,6 +3501,7 @@ pub fn initial_state() -> WorkbenchState {
         files_h: 240.0f32,
         files_scroll: 0.0f32,
         board_moved: false,
+        fav_moved: false,
     )
 }
 
@@ -3791,6 +3842,66 @@ fn lists_tab_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(), 
 }
 
 @test
+fn lists_tab_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    apply_msg(mut st, SelectTab(TAB_LISTS))
+    settle(mut rr, mut st, fonts, live)
+    let pitch = FAV_ROW_H + FAV_GAP
+
+    // A click puts the cursor on the second row; Down moves it to the third.
+    let second = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 1u64))
+    press(mut rr, mid_x(second), mid_y(second), 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, mid_x(second), mid_y(second))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.lists_focus == LISTS_FAV && st.fav_at == Some(1u64))
+    key_down(mut rr, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.fav_at == Some(2u64) && st.fav[2] == 2u32)
+
+    // Space lifts it, Up twice carries it to the top: it is drawn there, raised, and the two
+    // rows it passed have stepped down. The list itself has not changed yet.
+    key_down(mut rr, 32u32, ui_core.root.KEY_SPACE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.reorder.carried(st.fav_drag) == Some(2u64))
+    let rest = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0u64))
+    key_down(mut rr, 0u32, ui_core.root.KEY_UP, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_UP, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    let carried = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 2u64))
+    let pushed = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0u64))
+    assert(float.lt(float.abs(carried.y - rest.y), 1.0f32))
+    assert(float.lt(float.abs(pushed.y - (rest.y + pitch)), 1.0f32))
+    assert(st.fav[0] == 0u32 && st.fav[2] == 2u32)
+    assert(rr.tree.styles[int.widen(find_key(rr, ui_core.vnode.key_indexed("fav_row", 2u64)))].raised)
+
+    // Escape puts it back where it was lifted.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.reorder.carried(st.fav_drag) == None && st.fav_at == Some(2u64))
+    assert(st.fav[0] == 0u32 && st.fav[1] == 1u32 && st.fav[2] == 2u32)
+    let back = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 2u64))
+    assert(float.lt(float.abs(back.y - (rest.y + pitch * 2.0f32)), 1.0f32))
+
+    // Lifted again, End sends it to the bottom and Enter drops it there.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_END, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    let last = list.len(st.fav) - 1u64
+    assert(st.fav[last] == 2u32 && st.fav[2] == 3u32 && st.fav_at == Some(last))
+    assert(ui_widgets.reorder.lifted(st.fav_drag) == None)
+    Ok(())
+}
+
+@test
 fn lists_tab_board_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 900.0, 1.0)
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
@@ -3940,6 +4051,72 @@ fn editor_selects_by_drag_copies_pastes_and_undoes() -> Result[(), ()] {
     Ok(())
 }
 
+// Where column `col` of `text` is drawn, from the start of the line, in the editor's font.
+fn editor_col_x(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], text: String, col: u64) -> f32 {
+    let lay = ui_text.text.layout_text(mut rr.fonts, text, 0u32, 12.0f32, 0u32, None)
+    ui_text.text.caret_x_for_byte(lay, ui_widgets.textarea.textarea_byte_of_col(text, col))
+}
+
+@test
+fn editor_types_pastes_selects_and_deletes_characters_outside_ascii() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    settle(mut rr, mut st, fonts, live)
+    let well = rect_of(rr, ui_core.vnode.key_str("editor"))
+    let left = well.x + EDITOR_PAD + EDITOR_GUTTER
+    let y0 = well.y + EDITOR_PAD + (EDITOR_LINE_H + 1.0f32) * 0.5f32
+    press(mut rr, left + 2.0f32, y0, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, left + 2.0f32, y0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+
+    // Replace everything with a paste holding two-, three- and four-byte characters.
+    let text = "aé日😀z"
+    key_down(mut rr, 0u32, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_V, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "aé日😀z\nxy")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aé日😀z\nxy")
+    assert(st.editor.cursor_line == 1u64 && st.editor.cursor_col == 2u64)
+
+    // A press between the third and fourth characters puts the caret at column 3, and a drag
+    // to the next boundary selects the one character between them.
+    let x3 = left + editor_col_x(mut rr, text, 3u64) + 1.0f32
+    let x4 = left + editor_col_x(mut rr, text, 4u64) + 1.0f32
+    assert(float.gt(x4, x3 + 2.0f32))
+    press(mut rr, x3, y0, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.editor.cursor_line == 0u64 && st.editor.cursor_col == 3u64)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x4, y: y0))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, x4, y0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_selected_text(st.editor) == "😀")
+    key_down(mut rr, 0u32, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(clip == "😀")
+
+    // Typing over the selection, then Backspace twice, removes whole characters.
+    key_down(mut rr, 0xF1u32, 0u32, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aé日ñz\nxy")
+    key_down(mut rr, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_BACKSPACE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aéz\nxy" && st.editor.cursor_col == 2u64)
+    // Each undo brings one back; the view still draws.
+    key_down(mut rr, 0u32, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    key_down(mut rr, 0u32, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aé日ñz\nxy")
+    Ok(())
+}
+
 @test
 fn overview_divider_drags_collapses_restores_on_escape_and_takes_keys() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
@@ -3981,5 +4158,47 @@ fn overview_divider_drags_collapses_restores_on_escape_and_takes_keys() -> Resul
     assert(st.split.collapsed)
     assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32))
     assert(!st.split.collapsed && float.lt(float.abs(split_first_px(st) - start), 0.5f32))
+    Ok(())
+}
+
+@test
+fn overview_divider_goes_back_to_its_default_place_on_a_double_click() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    settle(mut rr, mut st, fonts, live)
+    let start = split_first_px(st)
+    let default_ratio = st.split.ratio
+
+    // Drag it 80 to the left and let go: it stays there.
+    let bar = rect_of(rr, ui_core.vnode.key_str("split_divider"))
+    let y = mid_y(bar)
+    press(mut rr, mid_x(bar), y, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: mid_x(bar) - 80.0f32, y: y))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, mid_x(bar) - 80.0f32, y)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.lt(split_first_px(st), start - 70.0f32) && !ui_widgets.split.is_dragging(st.split))
+
+    // Two presses in quick succession on it: the second puts it back, and a slip of the
+    // pointer before the release carries on from there.
+    let moved = rect_of(rr, ui_core.vnode.key_str("split_divider"))
+    let x = mid_x(moved)
+    press(mut rr, x, y, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, x, y)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.lt(split_first_px(st), start - 70.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 2u32))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.eq(st.split.ratio, default_ratio) && float.lt(float.abs(split_first_px(st) - start), 0.5f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x + 2.0f32, y: y))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    release(mut rr, x + 2.0f32, y)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.lt(float.abs(split_first_px(st) - start - 2.0f32), 0.6f32) && !ui_widgets.split.is_dragging(st.split))
     Ok(())
 }

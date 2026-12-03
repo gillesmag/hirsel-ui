@@ -5,12 +5,18 @@
 // by one row. Releasing moves it; Escape, or dragging sideways past the cancel margin, leaves
 // the list as it was.
 //
+// The keyboard does the same with the list focused: Space or Enter lifts the row under the
+// cursor, the arrows carry it a row at a time, Home and End send it to the ends, Space or
+// Enter drops it and Escape puts it back. With nothing lifted the same keys move the cursor.
+//
 // The app keeps a `Reorder` per list, hands the row's drag to `dragged` and `ended`
-// (`SigPointerDrag`, `SigPointerDragEnd`), and gives each row `row_ops`. On a `ReorderMove`
-// it moves the row itself: take it out at `from`, put it back at `to`.
+// (`SigPointerDrag`, `SigPointerDragEnd`), its key presses to `key_pressed`, and gives each
+// row `row_ops`. On a `ReorderMove` it moves the row itself: take it out at `from`, put it
+// back at `to`.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
-// crates/rune-kit/src/shell/reorder.rs.
+// crates/rune-kit/src/shell/reorder.rs. The keyboard carry follows the same crate's
+// sortable/machine.rs.
 
 // Pixels the pointer travels before a press on a row becomes a drag.
 pub const SLOP: f32 = 4.0f32
@@ -29,6 +35,8 @@ pub type Lift =
     | LiftPressed(index: u64, dx: f32, dy: f32)
     // Carried from `from`; `to` is None outside the cancel margin or in an empty list.
     | LiftDragging(from: u64, to: Option[u64], dx: f32, dy: f32, pitch: f32)
+    // Lifted by the keyboard at `from` and carried to `to`.
+    | LiftCarried(from: u64, to: u64, pitch: f32)
 
 pub type Reorder {
     lift: Lift,
@@ -60,7 +68,25 @@ pub fn with_cancel_x(r: Reorder, max_dx: f32) -> Reorder noalloc {
 pub fn held(r: Reorder) -> bool noalloc {
     match r.lift {
         LiftNone => false,
+        LiftCarried(..) => false,
         _ => true,
+    }
+}
+
+// The row the keyboard has lifted, by its place before the lift.
+pub fn carried(r: Reorder) -> Option[u64] noalloc {
+    match r.lift {
+        LiftCarried(from, ..) => Some(from),
+        _ => None,
+    }
+}
+
+// The row off its place, dragged or carried, by its place before that.
+pub fn lifted(r: Reorder) -> Option[u64] noalloc {
+    match r.lift {
+        LiftDragging(from, ..) => Some(from),
+        LiftCarried(from, ..) => Some(from),
+        _ => None,
     }
 }
 
@@ -72,10 +98,11 @@ pub fn dragging(r: Reorder) -> Option[u64] noalloc {
     }
 }
 
-// Where the dragged row would land if dropped now.
+// Where the dragged or carried row would land if dropped now.
 pub fn target(r: Reorder) -> Option[u64] noalloc {
     match r.lift {
         LiftDragging(to, ..) => to,
+        LiftCarried(to, ..) => Some(to),
         _ => None,
     }
 }
@@ -112,6 +139,11 @@ pub fn dragged(mut r: Reorder, index: u64, count: u64, dx: f32, dy: f32, row_h: 
             r.lift = LiftPressed(index: index, dx: dx, dy: dy)
             false
         },
+        // A press while the keyboard carries a row puts that row back.
+        LiftCarried(..) => {
+            r.lift = LiftPressed(index: index, dx: dx, dy: dy)
+            true
+        },
         LiftPressed(index: held_index, dx: px, dy: py) => {
             let tx = px + dx
             let ty = py + dy
@@ -136,6 +168,11 @@ pub fn dragged(mut r: Reorder, index: u64, count: u64, dx: f32, dy: f32, row_h: 
 // The drag ended. A move for a drop somewhere else; None for a cancel or a drop in place.
 pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
     let was = r.lift
+    match was {
+        // Not a drag: the keyboard still carries its row.
+        LiftCarried(..) => { return None },
+        _ => {},
+    }
     r.lift = LiftNone
     match was {
         LiftDragging(from, to, ..) => match to {
@@ -146,10 +183,111 @@ pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
     }
 }
 
+// Puts a carried row back where it was lifted, as Escape does. For when the list loses the
+// keyboard with a row still up.
+pub fn put_back(mut r: Reorder) noalloc {
+    match r.lift {
+        LiftCarried(..) => { r.lift = LiftNone },
+        _ => {},
+    }
+}
+
+// What a key press did (`key_pressed`).
+pub type ReorderKey {
+    // The key was the list's.
+    handled: bool,
+    // Where the cursor is after it.
+    cursor: Option[u64],
+    // A carried row was dropped somewhere else: move it.
+    moved: Option[ReorderMove],
+}
+
+fn stepped(at: u64, count: u64, key_code: u32) -> u64 noalloc {
+    if key_code == ui_core.root.KEY_UP {
+        if at > 0u64 { at - 1u64 } else { 0u64 }
+    } else if key_code == ui_core.root.KEY_DOWN {
+        if at + 1u64 < count { at + 1u64 } else { count - 1u64 }
+    } else if key_code == ui_core.root.KEY_HOME {
+        0u64
+    } else {
+        count - 1u64
+    }
+}
+
+// A key press with the list focused: `cursor` is the row the keyboard is on, of `count` rows
+// each `row_h` high. See the top of the file for what each key does. A press with Ctrl, Alt
+// or Cmd held is not the list's.
+pub fn key_pressed(mut r: Reorder, cursor: Option[u64], count: u64, row_h: f32, key_code: u32, mods: u32) -> ReorderKey noalloc {
+    let none = ReorderKey(handled: false, cursor: cursor, moved: None)
+    if count == 0u64 || (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
+        return none
+    }
+    let moves = key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
+    let acts = key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE
+    match r.lift {
+        LiftCarried(from, to, pitch) => {
+            if moves {
+                let next = stepped(if to < count { to } else { count - 1u64 }, count, key_code)
+                r.lift = LiftCarried(from: from, to: next, pitch: pitch)
+                return ReorderKey(handled: true, cursor: Some(next), moved: None)
+            }
+            if acts {
+                r.lift = LiftNone
+                let mv = if to != from && to < count && from < count { Some(ReorderMove(from: from, to: to)) } else { None }
+                return ReorderKey(handled: true, cursor: Some(to), moved: mv)
+            }
+            if key_code == ui_core.root.KEY_ESCAPE {
+                r.lift = LiftNone
+                return ReorderKey(handled: true, cursor: Some(from), moved: None)
+            }
+            none
+        },
+        LiftNone => {
+            if moves {
+                let next = match cursor {
+                    Some(at) => stepped(if at < count { at } else { count - 1u64 }, count, key_code),
+                    // No cursor yet: Down and Home start at the top, Up and End at the bottom.
+                    None => if key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_END { count - 1u64 } else { 0u64 },
+                }
+                return ReorderKey(handled: true, cursor: Some(next), moved: None)
+            }
+            if acts {
+                match cursor {
+                    Some(at) => {
+                        if at < count {
+                            r.lift = LiftCarried(from: at, to: at, pitch: std.float.max_f32(row_h + r.gap, 1.0f32))
+                            return ReorderKey(handled: true, cursor: cursor, moved: None)
+                        }
+                    },
+                    None => {},
+                }
+            }
+            none
+        },
+        // A pointer drag is under way: the keys wait.
+        _ => none,
+    }
+}
+
 // How far row `index` is drawn from its resting place: the dragged row by the pointer's
-// travel, the rows it passes by one row toward the gap it left.
+// travel, a carried row by the rows it has been carried, the rows either passes by one row
+// toward the gap it left.
 pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
     match r.lift {
+        LiftCarried(from, to, pitch) => {
+            if index == from {
+                let to_f: f32 = float.from_int(to)
+                let from_f: f32 = float.from_int(from)
+                return (to_f - from_f) * pitch
+            }
+            if from < index && index <= to {
+                0.0f32 - pitch
+            } else if to <= index && index < from {
+                pitch
+            } else {
+                0.0f32
+            }
+        },
         LiftDragging(from, to, dx: _, dy, pitch) => {
             if index == from { return dy }
             match to {
@@ -169,7 +307,7 @@ pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
     }
 }
 
-// Style for row `index`: where the drag puts it, the dragged row above the others. Add
+// Style for row `index`: where the drag or carry puts it, the lifted row above the others. Add
 // `Draggable` and the row's own look.
 pub fn row_ops(r: Reorder, index: u64) -> List[ui_core.style.StyleOp] {
     let mut ops: List[ui_core.style.StyleOp] = list.new()
@@ -177,11 +315,11 @@ pub fn row_ops(r: Reorder, index: u64) -> List[ui_core.style.StyleOp] {
     if float.gt(float.abs(dy), 0.0f32) {
         list.push(mut ops, Offset(x: 0.0, y: dy))
     }
-    let lifted = match dragging(r) {
+    let up = match lifted(r) {
         Some(from) => from == index,
         None => false,
     }
-    if lifted {
+    if up {
         list.push(mut ops, Raise)
     }
     ops
