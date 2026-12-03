@@ -191,6 +191,8 @@ pub type WorkbenchState {
     ctx_row: u64,
     // The Pass Metrics table: column widths and which column sorts.
     metrics_tbl: ui_widgets.table.Table,
+    // How far the Metrics page is scrolled, when the window is too short for it.
+    metrics_scroll: f32,
     toasts: ui_widgets.toast.ToastStack,
     // The host's monotonic clock in seconds, as of its last `set_clock`.
     now_s: f64,
@@ -1983,7 +1985,8 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
     list.push(mut tiles_b, stat_tile(st, p, fonts, string.from("MEMO SKIPS"), live.memo_skips, p.num))
 
     // Frame-time graph: one bar per presented frame, newest on the right, 0 .. 20 ms tall.
-    let graph_h: f32 = 120.0f32
+    // It takes the height the tiles and the table leave, between a floor and 120.
+    let graph_h: f32 = std.float.clamp_f32(main_inner_h(st) - METRICS_FIXED_H, METRICS_GRAPH_MIN_H, 120.0f32)
     let n = list.len(live.history_ms)
     let mut bars: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
     let mut worst: f32 = 0.0f32
@@ -2004,12 +2007,11 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
     list.push(mut graph_hdr, label(string.from("green ≤ 8.4 ms · amber ≤ 16.7 ms · red above"), 11.0f32, fonts.regular, p.th.text_muted))
     let mut graph: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut graph, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take graph_hdr))
-    list.push(mut graph, ui_core.vnode.row(
+    list.push(mut graph, ui_core.vnode.keyed_box(ui_core.vnode.key_str("metrics_graph"), [], [ui_core.vnode.row(
         [H(graph_h + 16.0f32), Gap(2.0), Pad(8.0), AlignItems(AlignEnd), Radius(10.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
         take bars,
-    ))
-    let mut graph_ops = panel_ops(st, p)
-    list.push(mut graph_ops, HGrow(1.0))
+    )]))
+    let graph_ops = panel_ops(st, p)
 
     let mut stage_names: List[String] = [
         string.from("1. Layout (Flex/Grid)"),
@@ -2095,10 +2097,24 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_a))
     list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_b))
-    list.push(mut kids, ui_core.vnode.col(take graph_ops, take graph))
-    list.push(mut kids, ui_core.vnode.col(take tbl_ops, take tbl_kids))
-    kids
+    list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_str("metrics_graph_panel"), [], [ui_core.vnode.col(take graph_ops, take graph)]))
+    list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_str("metrics_table_panel"), [], [ui_core.vnode.col(take tbl_ops, take tbl_kids)]))
+    // In a window too short even for the smallest graph the page scrolls.
+    one_kid(ui_core.vnode.scroll(
+        metrics_scroll_key(),
+        [W(main_inner_w(st)), H(main_inner_h(st))],
+        0.0f32,
+        st.metrics_scroll,
+        ui_core.vnode.col([W(main_inner_w(st)), Gap(16.0)], take kids),
+    ))
 }
+
+fn metrics_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("metrics_scroll") }
+
+// Height of the Metrics page without its graph's bars: the two rows of tiles, the graph
+// panel's title and padding, the table panel and the gaps between them.
+const METRICS_FIXED_H: f32 = 500.0f32
+const METRICS_GRAPH_MIN_H: f32 = 36.0f32
 
 fn make_sort_metrics(col: u32) -> WorkbenchMsg {
     SortMetrics(col)
@@ -3035,6 +3051,11 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key()) { changed = true }
     if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key()) { changed = true }
     if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key()) { changed = true }
+    let metrics_node = find_key(rr, metrics_scroll_key())
+    if st.active_tab == TAB_METRICS && metrics_node != ui_core.arena.NONE_NODE {
+        let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
+        if differs(off, st.metrics_scroll) { st.metrics_scroll = off; changed = true }
+    }
     if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
         st.inspect_on = inspect_on
         st.inspect_row = inspect_row
@@ -3803,6 +3824,7 @@ pub fn initial_state() -> WorkbenchState {
         ctx_y: 0.0f32,
         ctx_row: 0u64,
         metrics_tbl: metrics_table(),
+        metrics_scroll: 0.0f32,
         toasts: ui_widgets.toast.stack_new(),
         now_s: 0.0f64,
         editor_gen: 0u64,
@@ -4783,6 +4805,55 @@ fn title_bar_tooltips_wait_for_a_rest_then_follow_the_pointer_without_delay() ->
     release(mut rr, mid_x(run), mid_y(run))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(st.modal == MODAL_CONFIRM && !ui_widgets.tooltip.is_open(st.tips, tip_run_key()))
+    Ok(())
+}
+
+fn rect_foot(r: ui_core.geom.Rect) -> f32 { r.y + r.h }
+
+@test
+fn metrics_page_keeps_its_graph_inside_its_panel_and_scrolls_in_a_short_window() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    apply_msg(mut st, SelectTab(TAB_METRICS))
+    settle(mut rr, mut st, fonts, live)
+    settle(mut rr, mut st, fonts, live)
+    // At 1040 by 640 the whole page is in the window: the graph inside its panel, the panel
+    // clear of the table's, the table's above the window's bottom edge.
+    let page = rect_of(rr, metrics_scroll_key())
+    let panel = rect_of(rr, ui_core.vnode.key_str("metrics_graph_panel"))
+    let graph = rect_of(rr, ui_core.vnode.key_str("metrics_graph"))
+    let table = rect_of(rr, ui_core.vnode.key_str("metrics_table_panel"))
+    assert(float.gt(graph.h, METRICS_GRAPH_MIN_H))
+    assert(float.ge(graph.y, panel.y) && float.le(rect_foot(graph), rect_foot(panel) - 15.0f32))
+    assert(float.le(rect_foot(panel), table.y - 15.0f32))
+    assert(float.le(rect_foot(table), rect_foot(page) + 0.5f32) && float.le(rect_foot(page), 640.0f32))
+    // The fit is not slack either: the page ends within a few points of the pane's foot.
+    assert(float.gt(rect_foot(table), rect_foot(page) - 16.0f32))
+
+    // A shorter window: the graph is at its floor, still inside its panel, and the page
+    // scrolls to the table's foot.
+    ui_core.root.set_viewport(mut rr, 1040.0f32, 440.0f32, 1.0f32)
+    settle(mut rr, mut st, fonts, live)
+    settle(mut rr, mut st, fonts, live)
+    let page2 = rect_of(rr, metrics_scroll_key())
+    let panel2 = rect_of(rr, ui_core.vnode.key_str("metrics_graph_panel"))
+    let graph2 = rect_of(rr, ui_core.vnode.key_str("metrics_graph"))
+    let table2 = rect_of(rr, ui_core.vnode.key_str("metrics_table_panel"))
+    assert(float.le(rect_foot(page2), 440.0f32))
+    assert(float.lt(float.abs(graph2.h - (METRICS_GRAPH_MIN_H + 16.0f32)), 0.5f32))
+    assert(float.le(rect_foot(graph2), rect_foot(panel2) - 15.0f32) && float.le(rect_foot(panel2), table2.y - 15.0f32))
+    assert(float.gt(rect_foot(table2), rect_foot(page2) + 20.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: page2.x + 40.0f32, y: page2.y + 40.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: page2.x + 40.0f32, y: page2.y + 40.0f32, dx: 0.0f32, dy: -2000.0f32))
+    // As the app's loop does: read the root back, then draw again.
+    let _ = sync_from_root(mut rr, mut st, live)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(float.gt(st.metrics_scroll, 20.0f32))
+    let table3 = rect_of(rr, ui_core.vnode.key_str("metrics_table_panel"))
+    assert(float.le(rect_foot(table3), rect_foot(page2) + 0.5f32))
     Ok(())
 }
 
