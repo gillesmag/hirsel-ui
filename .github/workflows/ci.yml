@@ -18,10 +18,25 @@ jobs:
       - name: Install Linux build dependencies and Mesa lavapipe Vulkan ICD
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
+          sudo apt-get install -y clang llvm lld libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
+
+      - name: Cache Cargo registry and naga-cli
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/naga
+            /tmp/hirsel/target
+          key: ${{ runner.os }}-hirsel-tools-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-hirsel-tools-
 
       - name: Install naga-cli for SPIR-V verification
-        run: cargo install --locked naga-cli
+        run: |
+          if ! command -v naga >/dev/null 2>&1; then
+            cargo install --locked naga-cli
+          fi
 
       - name: Build Hirsel compiler from upstream
         run: |
@@ -44,6 +59,7 @@ jobs:
 
       - name: Run differential Vulkan (lavapipe) vs CPU golden test
         run: |
+          mkdir -p out
           hirsel build --release -o out/gpu_diff examples/gpu_diff
           VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json ./out/gpu_diff
           cat out/gpu_diff_status.txt
@@ -55,8 +71,21 @@ jobs:
           ./out/bench
           cat out/bench_report.txt
 
-      - name: Build and run headless workbench smoke render
+      - name: Build Linux desktop examples and run headless workbench smoke render
         run: |
+          hirsel build --release -o out/demo_linux examples/demo_linux
           hirsel build --release -o out/workbench examples/workbench
           ./out/workbench
           test -s out/workbench.png
+
+      - name: Upload GPU diff, benchmark, and workbench render artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-outputs
+          path: |
+            out/gpu_diff_*.png
+            out/gpu_diff_status.txt
+            out/bench_report.txt
+            out/workbench.png
+          if-no-files-found: ignore

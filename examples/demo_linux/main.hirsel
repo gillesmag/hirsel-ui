@@ -141,6 +141,7 @@ fn render_headless_screenshot(out_dir: Dir, font_dir: Dir) -> Result[(), ui_host
 pub fn main(
     win_cap: Foreign[ui_host_linux.host.LinuxWin],
     gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
     out_dir: Dir,
     font_dir: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] waits {
@@ -156,31 +157,40 @@ pub fn main(
         Error(e) => return Error(e),
     }
 
-    let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 360.0, ui_host_linux.host.scale_factor(win))
-    let font_id = load_system_font(mut rr, font_dir)
+    let mut sess: ui_core.app.AppSession[AppMsg] = ui_core.app.session_new(
+        640.0, 360.0, ui_host_linux.host.scale_factor(win),
+    )
+    let font_id = load_system_font(mut sess.root, font_dir)
     let mut count: u64 = 0
-    ui_core.root.set_view(mut rr, render_app(count, font_id))
+    ui_core.app.set_view(mut sess, font_id, render_app(count, font_id))
     let bg = ui_core.geom.hex(0x11111B)
-    ui_host_linux.host.present_root(mut win, mut rr, bg)?
+    ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
 
     while !ui_host_linux.host.should_close(win) {
-        let redraw = ui_host_linux.host.pump_into_root(mut win, mut rr, 16u32)
-        let sigs = ui_core.root.drain_signals(mut rr)
-        let mut changed = false
-        for s in sigs {
-            match s {
+        let redraw = ui_host_linux.host.pump_into_root(mut win, mut sess.root, 16u32)
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        let mut changed = ui_core.app.take_meter_dirty(mut sess)
+        for take s in take sigs {
+            match take s {
                 SigAction(Increment) => { count += 1; changed = true },
                 SigAction(Decrement) => { if count > 0 { count -= 1; changed = true } },
                 SigAction(Reset) => { count = 0; changed = true },
-                SigImeMoved(r) => { ui_host_linux.host.set_ime_rect(win, r) },
-                _ => {},
+                SigKeyAction(aid) => {
+                    if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                        changed = true
+                    }
+                },
+                other => {
+                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
+                },
             }
         }
         if changed {
-            ui_core.root.set_view(mut rr, render_app(count, font_id))
+            ui_core.app.set_view(mut sess, font_id, render_app(count, font_id))
         }
         if redraw || changed {
-            ui_host_linux.host.present_root(mut win, mut rr, bg)?
+            ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
+            let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
         }
     }
 

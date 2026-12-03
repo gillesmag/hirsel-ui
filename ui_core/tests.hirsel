@@ -541,3 +541,135 @@ fn cursor_styles_and_pointer_drag_capture_emit_signals() -> Result[(), ()] {
     assert(saw_pointer)
     Ok(())
 }
+
+@test
+fn multiline_text_area_newline_vertical_cursor_and_2d_drag_select() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(360.0f32, 180.0f32, 1.0f32)
+    let area: vnode.View[TestMsg] = vnode.text_area(
+        vnode.key_str("notes"),
+        string.from("alpha\nbeta"),
+        string.from("Write notes..."),
+        [W(300.0), H(120.0), Pad(10.0), FontSize(14.0)],
+        [Border(width: 1.5, color: geom.hex(0x89B4FA))],
+        Some(Clicked(77u32)),
+    )
+    root.set_view(mut rr, take area)
+    root.redraw(mut rr)
+
+    // Click near end of line 0 ("alpha"), press Enter to insert a newline, type 'X'.
+    root.handle_pointer_event(mut rr, PointerDown(x: 120.0f32, y: 16.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 120.0f32, y: 16.0f32, button: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ENTER, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 88u32, key_code: 88u32, mods: 0u32))
+    assert(root.text_input_value(rr, rr.focused_node) == "alpha\nX\nbeta")
+
+    // Move Down to line 2 ("beta") and type '!' -> appends on line 2.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_DOWN, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 33u32, key_code: 33u32, mods: 0u32))
+    let val_after_down = root.text_input_value(rr, rr.focused_node)
+    assert(string.byte_len(val_after_down) == 13u64)
+
+    // Ctrl+Enter submits the text_area (fires SigAction(Clicked(77))).
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ENTER, mods: root.MOD_CTRL))
+    let sigs = root.drain_signals(mut rr)
+    let mut submitted = false
+    for s in sigs {
+        match s {
+            SigAction(Clicked(n)) => { if n == 77u32 { submitted = true } },
+            _ => {},
+        }
+    }
+    assert(submitted)
+
+    // 2D drag from top-left (line 0) down to line 2 selects across lines and renders multi-line selection rects.
+    root.handle_pointer_event(mut rr, PointerDown(x: 10.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerMove(x: 80.0f32, y: 52.0f32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 80.0f32, y: 52.0f32, button: 0u32))
+    root.redraw(mut rr)
+    let fidx: u64 = int.widen(rr.focused_node)
+    if let Some(ed) = rr.tree.edits[fidx] {
+        let (lo, hi) = ui_text.text.edit_selection_range(ed)
+        assert(hi > lo + 5u64)
+    } else {
+        assert(false)
+    }
+    Ok(())
+}
+
+@test
+fn keyboard_activation_escape_signal_and_focus_ring() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 120.0f32, 1.0f32)
+    let btn = vnode.button(
+        vnode.key_str("kb_btn"),
+        string.from("Confirm"),
+        [W(120.0), H(36.0), Bg(geom.hex(0x45475A)), Radius(6.0)],
+        [],
+        Clicked(55u32),
+    )
+    root.set_view(mut rr, take btn)
+    root.redraw(mut rr)
+    let rects_before = scene.scene_instance_count(rr.scene)
+
+    // Tab focuses button via keyboard -> emits keyboard-only focus ring on redraw!
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(rr.focused_node != arena.NONE_NODE)
+    root.redraw(mut rr)
+    let rects_focused = scene.scene_instance_count(rr.scene)
+    assert(rects_focused == rects_before + 1u32)
+
+    // Space and Enter activate the focused button; Escape emits SigEscape.
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 32u32, key_code: root.KEY_SPACE, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ENTER, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ESCAPE, mods: 0u32))
+    let sigs = root.drain_signals(mut rr)
+    let mut clicks: u32 = 0
+    let mut escapes: u32 = 0
+    for s in sigs {
+        match s {
+            SigAction(Clicked(n)) => { if n == 55u32 { clicks += 1 } },
+            SigEscape => { escapes += 1 },
+            _ => {},
+        }
+    }
+    assert(clicks == 2u32 && escapes == 1u32)
+
+    // Pointer move clears keyboard focus ring on next redraw.
+    root.handle_pointer_event(mut rr, PointerMove(x: 200.0f32, y: 100.0f32))
+    root.redraw(mut rr)
+    assert(scene.scene_instance_count(rr.scene) == rects_before)
+    Ok(())
+}
+
+@test
+fn app_session_toggles_fps_and_wraps_overlay() -> Result[(), ()] {
+    let mut sess: app.AppSession[TestMsg] = app.session_new(320.0f32, 160.0f32, 1.0f32)
+    let content: vnode.View[TestMsg] = vnode.text_v("Hello", [W(320.0), H(160.0)])
+    app.set_view(mut sess, 0u32, take content)
+    assert(!sess.meter.visible)
+
+    // Press Ctrl+F -> SigKeyAction(ACTION_TOGGLE_FPS) -> toggles meter and marks dirty.
+    let _ = root.drain_signals(mut sess.root)
+    root.handle_key_event(mut sess.root, KeyDown(codepoint: 0u32, key_code: root.KEY_F, mods: root.MOD_CTRL))
+    let sigs = root.drain_signals(mut sess.root)
+    let mut handled = false
+    for s in sigs {
+        match s {
+            SigKeyAction(aid) => {
+                if app.handle_builtin_key_action(mut sess, aid) {
+                    handled = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(handled && sess.meter.visible && app.take_meter_dirty(mut sess))
+    assert(!app.take_meter_dirty(mut sess))
+
+    let content2: vnode.View[TestMsg] = vnode.text_v("Hello", [W(320.0), H(160.0)])
+    app.set_view(mut sess, 0u32, take content2)
+    root.redraw(mut sess.root)
+    assert(scene.scene_instance_count(sess.root.scene) > 0u32)
+    Ok(())
+}

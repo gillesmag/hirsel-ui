@@ -11,6 +11,7 @@ pub type RenderRootSignal[Msg] =
     // A key press nothing in the tree consumed (no text input, binding or Tab traversal),
     // for views that keep their own editing state.
     | SigKey(codepoint: u32, key_code: u32, mods: u32)
+    | SigEscape
     | SigTextChanged(key: u64, value: String)
     | SigPointerDrag(key: u64, x: f32, y: f32, dx: f32, dy: f32, rel_x: f32, rel_y: f32)
     | SigPointerDragEnd(key: u64)
@@ -40,6 +41,7 @@ pub const KEY_BACKSPACE: u32 = 8
 pub const KEY_TAB: u32 = 9
 pub const KEY_ENTER: u32 = 13
 pub const KEY_ESCAPE: u32 = 27
+pub const KEY_SPACE: u32 = 32
 pub const KEY_END: u32 = 35
 pub const KEY_HOME: u32 = 36
 pub const KEY_LEFT: u32 = 37
@@ -90,6 +92,7 @@ pub type RenderRoot[Msg] {
     mouse_pos: geom.Point,
     mouse_inside: bool,
     last_input_was_keyboard: bool,
+    focused_via_keyboard: bool,
     hovered_node: u32,
     // Nearest ancestor of `hovered_node` (inclusive) that declares hover visuals; it carries `flags.hovered`.
     hover_styled_node: u32,
@@ -125,6 +128,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         mouse_pos: geom.pt(-1.0, -1.0),
         mouse_inside: false,
         last_input_was_keyboard: false,
+        focused_via_keyboard: false,
         hovered_node: arena.NONE_NODE,
         hover_styled_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
@@ -564,16 +568,31 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let st = rr.tree.styles[idx]
     let vis = rr.tree.visuals[idx]
     let lh = ui_text.text.line_height_px(rr.fonts, vis.font_id, vis.font_size)
-    let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
-    let caret_y = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
-    let caret_x_rel = match rr.tree.edits[idx] {
-        Some(ed) => match rr.tree.text_layouts[idx] {
-            Some(lay) => ui_text.text.caret_x_for_byte(lay, ed.focus),
+    if st.multiline {
+        let oy = wr.y + st.pad.top
+        let (cx, cy, ch) = match rr.tree.edits[idx] {
+            Some(ed) => match rr.tree.text_layouts[idx] {
+                Some(lay) => {
+                    let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+                    (cp.x, cp.y, cp.height)
+                },
+                None => (0.0f32, 0.0f32, lh),
+            },
+            None => (0.0f32, 0.0f32, lh),
+        }
+        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left + cx, oy + cy, 2.0f32, ch))
+    } else {
+        let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
+        let caret_y = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
+        let caret_x_rel = match rr.tree.edits[idx] {
+            Some(ed) => match rr.tree.text_layouts[idx] {
+                Some(lay) => ui_text.text.caret_x_for_byte(lay, ed.focus),
+                None => 0.0f32,
+            },
             None => 0.0f32,
-        },
-        None => 0.0f32,
+        }
+        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left + caret_x_rel, caret_y, 2.0f32, lh))
     }
-    set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left + caret_x_rel, caret_y, 2.0f32, lh))
 }
 
 pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
@@ -587,10 +606,8 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             rr.tree.flags[oidx].focused = false
             if rr.tree.links[oidx].kind == KindTextInput {
                 list.push(mut rr.signals, SigEndIme)
-                arena.mark_dirty_paint_only(mut rr.tree, old)
-            } else if let Some(_) = rr.tree.focus_visuals[oidx] {
-                arena.mark_dirty_paint_only(mut rr.tree, old)
             }
+            arena.mark_dirty_paint_only(mut rr.tree, old)
         }
     }
     rr.focused_node = next_focus
@@ -600,11 +617,9 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             rr.tree.flags[nidx].focused = true
             if rr.tree.links[nidx].kind == KindTextInput {
                 list.push(mut rr.signals, SigStartIme)
-                arena.mark_dirty_paint_only(mut rr.tree, next_focus)
                 sync_text_input_ime(mut rr, next_focus)
-            } else if let Some(_) = rr.tree.focus_visuals[nidx] {
-                arena.mark_dirty_paint_only(mut rr.tree, next_focus)
             }
+            arena.mark_dirty_paint_only(mut rr.tree, next_focus)
         }
     }
 }
@@ -612,6 +627,8 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
 fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let idx: u64 = int.widen(id)
     let vis = rr.tree.visuals[idx]
+    let st = rr.tree.styles[idx]
+    let wr = rr.tree.window_rects[idx]
     let disp = match rr.tree.edits[idx] {
         Some(ed) => {
             let s = ui_text.text.edit_display_text(ed)
@@ -619,7 +636,20 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
         },
         None => string.from(rr.tree.placeholders[idx]),
     }
-    let lay = ui_text.text.layout_text(mut rr.fonts, disp, vis.font_id, vis.font_size, 0u32, None)
+    let wrap_opt: Option[f32] = if st.multiline {
+        let base_w = if float.gt(wr.w, 0.0f32) {
+            wr.w
+        } else {
+            match st.width {
+                SizePx(v) => v,
+                _ => rr.viewport.w,
+            }
+        }
+        Some(std.float.max_f32(1.0f32, base_w - st.pad.left - st.pad.right))
+    } else {
+        None
+    }
+    let lay = ui_text.text.layout_text(mut rr.fonts, disp, vis.font_id, vis.font_size, 0u32, wrap_opt)
     rr.tree.text_layouts[idx] = Some(take lay)
     arena.mark_dirty_layout(mut rr.tree, id)
     sync_text_input_ime(mut rr, id)
@@ -688,7 +718,11 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
 }
 
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
+    if (rr.last_input_was_keyboard || rr.focused_via_keyboard) && rr.focused_node != arena.NONE_NODE {
+        arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
+    }
     rr.last_input_was_keyboard = false
+    rr.focused_via_keyboard = false
     match ev {
         PointerMove(x, y) => {
             rr.mouse_pos = geom.pt(x, y)
@@ -708,10 +742,15 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     let wr = rr.tree.window_rects[cidx]
                     let st = rr.tree.styles[cidx]
                     let local_x = x - (wr.x + st.pad.left)
+                    let local_y = y - (wr.y + st.pad.top)
                     if let Some(take ed0) = replace(mut rr.tree.edits[cidx], None) {
                         let mut ed = take ed0
                         let byte_pos = match rr.tree.text_layouts[cidx] {
-                            Some(lay) => ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x),
+                            Some(lay) => if st.multiline {
+                                ui_text.text.hit_test_point(lay, ed.text, local_x, local_y)
+                            } else {
+                                ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x)
+                            },
                             None => 0u64,
                         }
                         if ed.focus != byte_pos {
@@ -767,10 +806,15 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     let wr = rr.tree.window_rects[fidx]
                     let st = rr.tree.styles[fidx]
                     let local_x = x - (wr.x + st.pad.left)
+                    let local_y = y - (wr.y + st.pad.top)
                     if let Some(take ed0) = replace(mut rr.tree.edits[fidx], None) {
                         let mut ed = take ed0
                         let byte_pos = match rr.tree.text_layouts[fidx] {
-                            Some(lay) => ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x),
+                            Some(lay) => if st.multiline {
+                                ui_text.text.hit_test_point(lay, ed.text, local_x, local_y)
+                            } else {
+                                ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x)
+                            },
                             None => 0u64,
                         }
                         ui_text.text.edit_set_cursor(mut ed, byte_pos, false)
@@ -863,11 +907,12 @@ fn handle_text_input_key[Msg: plain](
     mods: u32,
 ) -> bool {
     let fidx: u64 = int.widen(fid)
+    let is_multiline = rr.tree.styles[fidx].multiline
     let has_ctrl = (mods & (MOD_CTRL | MOD_META)) != 0u32
     let has_shift = (mods & MOD_SHIFT) != 0u32
     let has_alt = (mods & MOD_ALT) != 0u32
 
-    if key_code == KEY_ENTER {
+    if key_code == KEY_ENTER && (!is_multiline || has_ctrl) {
         if let Some(msg) = rr.tree.submits[fidx] {
             list.push(mut rr.signals, SigAction(msg))
             return true
@@ -912,7 +957,23 @@ fn handle_text_input_key[Msg: plain](
             consumed = true
         }
     } else if !has_ctrl && !has_alt {
-        if key_code == KEY_BACKSPACE {
+        if key_code == KEY_ENTER && is_multiline {
+            ui_text.text.edit_insert_newline(mut ed)
+            text_mutated = true
+            consumed = true
+        } else if key_code == KEY_UP && is_multiline {
+            if let Some(lay) = rr.tree.text_layouts[fidx] {
+                ui_text.text.edit_move_up(mut ed, lay, has_shift)
+                cursor_mutated = true
+            }
+            consumed = true
+        } else if key_code == KEY_DOWN && is_multiline {
+            if let Some(lay) = rr.tree.text_layouts[fidx] {
+                ui_text.text.edit_move_down(mut ed, lay, has_shift)
+                cursor_mutated = true
+            }
+            consumed = true
+        } else if key_code == KEY_BACKSPACE {
             let before = string.byte_len(ed.text)
             ui_text.text.edit_backspace(mut ed)
             if string.byte_len(ed.text) != before {
@@ -970,6 +1031,9 @@ fn handle_text_input_key[Msg: plain](
 }
 
 pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
+    if !rr.last_input_was_keyboard && rr.focused_node != arena.NONE_NODE {
+        arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
+    }
     rr.last_input_was_keyboard = true
     // Suppress hover rings on keyboard navigation (GPUI pattern).
     run_hit_test(mut rr)
@@ -992,6 +1056,27 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
             }
 
+            // Keyboard activation: Enter or Space activates a keyboard-focused clickable element.
+            if !consumed && rr.focused_via_keyboard && (key_code == KEY_ENTER || key_code == KEY_SPACE) && rr.focused_node != arena.NONE_NODE {
+                let mut cur = rr.focused_node
+                while cur != arena.NONE_NODE {
+                    let idx: u64 = int.widen(cur)
+                    if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
+                        break
+                    }
+                    if let Some(msg) = rr.tree.clicks[idx] {
+                        list.push(mut rr.signals, SigAction(msg))
+                        consumed = true
+                        break
+                    }
+                    cur = rr.tree.links[idx].parent
+                }
+            }
+
+            if !consumed && key_code == KEY_ESCAPE {
+                list.push(mut rr.signals, SigEscape)
+            }
+
             if !consumed && key_code == KEY_TAB && rr.tree.root != arena.NONE_NODE {
                 let mut foc: List[u32] = list.new()
                 collect_focusables(rr.tree, rr.tree.root, mut foc)
@@ -1012,6 +1097,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                         },
                         None => if reverse { n - 1 } else { 0u64 },
                     }
+                    rr.focused_via_keyboard = true
                     set_focus(mut rr, foc[next_idx])
                 }
             }
@@ -1258,37 +1344,58 @@ fn paint_node_into_fragment[Msg](
         let lh = ui_text.text.line_height_px(fonts, vis.font_id, vis.font_size)
         let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
         let ox = wr.x + st.pad.left
-        let oy = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
+        let oy = if st.multiline {
+            wr.y + st.pad.top
+        } else {
+            wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
+        }
         let focused = t.flags[idx].focused
 
-        let (is_empty, sel_lo, sel_hi, focus_pos) = match t.edits[idx] {
+        let (is_empty, sel_lo, sel_hi, focus_pos, ed_text) = match t.edits[idx] {
             Some(ed) => {
                 let (lo, hi) = ui_text.text.edit_selection_range(ed)
                 let disp_empty = string.byte_len(ed.text) == 0 && match ed.ime {
                     ImeIdle => true,
                     ImeComposing(..) => false,
                 }
-                (disp_empty, lo, hi, ed.focus)
+                (disp_empty, lo, hi, ed.focus, string.from(ed.text))
             },
-            None => (true, 0u64, 0u64, 0u64),
+            None => (true, 0u64, 0u64, 0u64, string.new()),
         }
 
         if let Some(lay) = t.text_layouts[idx] {
             // 1. Selection highlight behind glyphs when focused.
             if focused && !is_empty && sel_lo < sel_hi {
-                let sx0 = ui_text.text.caret_x_for_byte(lay, sel_lo)
-                let sx1 = ui_text.text.caret_x_for_byte(lay, sel_hi)
-                if float.gt(sx1, sx0) {
-                    scene.scene_push_rect(
-                        mut scratch,
-                        geom.rect(ox + sx0, oy, sx1 - sx0, lh),
-                        geom.corners_all(3.0f32),
-                        false,
-                        geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), eff_opacity),
-                        geom.transparent(),
-                        0.0f32,
-                        id,
-                    )
+                let sel_col = geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), eff_opacity)
+                if st.multiline {
+                    let srects = ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi)
+                    for sr in srects {
+                        scene.scene_push_rect(
+                            mut scratch,
+                            geom.rect(ox + sr.x, oy + sr.y, sr.w, sr.h),
+                            geom.corners_all(3.0f32),
+                            false,
+                            sel_col,
+                            geom.transparent(),
+                            0.0f32,
+                            id,
+                        )
+                    }
+                } else {
+                    let sx0 = ui_text.text.caret_x_for_byte(lay, sel_lo)
+                    let sx1 = ui_text.text.caret_x_for_byte(lay, sel_hi)
+                    if float.gt(sx1, sx0) {
+                        scene.scene_push_rect(
+                            mut scratch,
+                            geom.rect(ox + sx0, oy, sx1 - sx0, lh),
+                            geom.corners_all(3.0f32),
+                            false,
+                            sel_col,
+                            geom.transparent(),
+                            0.0f32,
+                            id,
+                        )
+                    }
                 }
             }
 
@@ -1304,12 +1411,19 @@ fn paint_node_into_fragment[Msg](
                 }
             }
 
-            // 3. Crisp text caret when focused.
+            // 3. Crisp text caret when focused (2D for multiline text areas).
             if focused {
-                let cx = if is_empty { 0.0f32 } else { ui_text.text.caret_x_for_byte(lay, focus_pos) }
+                let (cx, cy, ch) = if is_empty {
+                    (0.0f32, 0.0f32, lh)
+                } else if st.multiline {
+                    let cp = ui_text.text.caret_pos_for_byte(lay, ed_text, focus_pos)
+                    (cp.x, cp.y, cp.height)
+                } else {
+                    (ui_text.text.caret_x_for_byte(lay, focus_pos), 0.0f32, lh)
+                }
                 scene.scene_push_rect(
                     mut scratch,
-                    geom.rect(ox + cx, oy + 1.0f32, 1.5f32, std.float.max_f32(lh - 2.0f32, 10.0f32)),
+                    geom.rect(ox + cx, oy + cy + 1.0f32, 1.5f32, std.float.max_f32(ch - 2.0f32, 10.0f32)),
                     geom.corners_all(0.75f32),
                     false,
                     geom.color_scale_alpha(geom.hex(0x89B4FA), eff_opacity),
@@ -1416,8 +1530,27 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         scene.scene_pop_clip(mut rr.scene)
     }
 
-    // Post-paint (unclipped overlays / focus rings).
+    // Post-paint (unclipped overlays / keyboard-only focus rings).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
+    if rr.focused_via_keyboard && id == rr.focused_node && rr.tree.links[idx].kind != KindTextInput {
+        let ring_r = geom.rect(wr.x - 2.0f32, wr.y - 2.0f32, wr.w + 4.0f32, wr.h + 4.0f32)
+        let ring_rad = geom.Corners(
+            tl: vis.radii.tl + 2.0f32,
+            tr: vis.radii.tr + 2.0f32,
+            br: vis.radii.br + 2.0f32,
+            bl: vis.radii.bl + 2.0f32,
+        )
+        scene.scene_push_rect(
+            mut rr.scene,
+            ring_r,
+            ring_rad,
+            vis.squircle,
+            geom.transparent(),
+            geom.hex(0x89B4FA),
+            2.0f32,
+            id,
+        )
+    }
 
     if is_group_layer {
         scene.scene_push_layer_end(mut rr.scene, layer_bounds, id)

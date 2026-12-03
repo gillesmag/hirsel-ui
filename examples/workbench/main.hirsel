@@ -94,6 +94,7 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
 pub fn main(
     win_cap: Foreign[ui_host_linux.host.LinuxWin],
     gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
     out_dir: Dir,
     fonts_root: Dir,
     shaders_dir: Dir,
@@ -113,25 +114,29 @@ pub fn main(
         Error(e) => return Error(e),
     }
 
-    let mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, ui_host_linux.host.scale_factor(win))
-    ui_core.root.bind_key(mut rr, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, app.ACTION_RUN_SUITE)
-    let fonts = load_fonts(mut rr, fonts_root)
+    let mut sess: ui_core.app.AppSession[app.WorkbenchMsg] = ui_core.app.session_new(
+        1040.0, 640.0, ui_host_linux.host.scale_factor(win),
+    )
+    ui_core.root.bind_key(mut sess.root, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, app.ACTION_RUN_SUITE)
+    let fonts = load_fonts(mut sess.root, fonts_root)
     let mut st = app.initial_state()
-    ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
-    let _ = ui_core.root.sync_a11y(mut rr)
+    ui_core.app.set_view(mut sess, fonts.mono, app.render_workbench(st, fonts))
+    let _ = ui_core.root.sync_a11y(mut sess.root)
     let bg = ui_core.geom.hex(0x11111B)
-    ui_host_linux.host.present_root(mut win, mut rr, bg)?
+    ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
 
     while !ui_host_linux.host.should_close(win) {
-        let redraw = ui_host_linux.host.pump_into_root(mut win, mut rr, 16u32)
-        let anim_moved = ui_core.root.tick_animations(mut rr, 0.016f32)
-        let sigs = ui_core.root.drain_signals(mut rr)
-        let mut changed = false
+        let redraw = ui_host_linux.host.pump_into_root(mut win, mut sess.root, 16u32)
+        let anim_moved = ui_core.root.tick_animations(mut sess.root, 0.016f32)
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        let mut changed = ui_core.app.take_meter_dirty(mut sess)
         for take s in take sigs {
             match take s {
                 SigAction(m) => { app.apply_msg(mut st, m); changed = true },
                 SigKeyAction(aid) => {
-                    if aid == app.ACTION_RUN_SUITE {
+                    if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                        changed = true
+                    } else if aid == app.ACTION_RUN_SUITE {
                         st.runs_completed += 1u64
                         changed = true
                     }
@@ -141,16 +146,17 @@ pub fn main(
                     changed = true
                 },
                 other => {
-                    ui_host_linux.host.handle_host_signal(mut win, mut rr, other)
+                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
                 },
             }
         }
         if changed {
-            ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
-            let _ = ui_core.root.sync_a11y(mut rr)
+            ui_core.app.set_view(mut sess, fonts.mono, app.render_workbench(st, fonts))
+            let _ = ui_core.root.sync_a11y(mut sess.root)
         }
         if redraw || changed || anim_moved {
-            ui_host_linux.host.present_root(mut win, mut rr, bg)?
+            ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
+            let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
         }
     }
 

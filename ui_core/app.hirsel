@@ -1,0 +1,64 @@
+// Platform-agnostic AppSession helper bundling RenderRoot[Msg] + FpsMeter + standard
+// keyboard shortcuts (Ctrl+F / Cmd+F FPS overlay) so Linux, macOS, and Fuchsia hosts
+// share one event/frame bookkeeping path without duplicating boilerplate.
+
+pub const ACTION_TOGGLE_FPS: u32 = 0xFF01u32
+
+pub type AppSession[Msg] {
+    root: root.RenderRoot[Msg],
+    meter: fps.FpsMeter,
+    meter_dirty: bool,
+}
+
+pub fn session_new[Msg](width: f32, height: f32, scale_factor: f32) -> AppSession[Msg] {
+    let mut rr: root.RenderRoot[Msg] = root.root_new(width, height, scale_factor)
+    root.bind_key(mut rr, 0u64, root.KEY_F, root.MOD_CTRL, ACTION_TOGGLE_FPS)
+    root.bind_key(mut rr, 0u64, root.KEY_F, root.MOD_META, ACTION_TOGGLE_FPS)
+    AppSession(
+        root: take rr,
+        meter: fps.meter_new(),
+        meter_dirty: false,
+    )
+}
+
+pub fn handle_builtin_key_action[Msg](mut sess: AppSession[Msg], action_id: u32) -> bool noalloc {
+    if action_id == ACTION_TOGGLE_FPS {
+        fps.toggle(mut sess.meter)
+        sess.meter_dirty = true
+        return true
+    }
+    false
+}
+
+pub fn record_presented_frame[Msg](mut sess: AppSession[Msg], now_ns: u64) -> bool noalloc {
+    if fps.record_frame(mut sess.meter, now_ns) && sess.meter.visible {
+        sess.meter_dirty = true
+        return true
+    }
+    false
+}
+
+pub fn take_meter_dirty[Msg](mut sess: AppSession[Msg]) -> bool noalloc {
+    let was = sess.meter_dirty
+    sess.meter_dirty = false
+    was
+}
+
+pub fn with_fps_overlay[Msg](
+    sess: AppSession[Msg],
+    font_id: u32,
+    take content: vnode.View[Msg],
+) -> vnode.View[Msg] {
+    if !sess.meter.visible {
+        return take content
+    }
+    let mut kids: List[vnode.View[Msg]] = list.new()
+    list.push(mut kids, take content)
+    list.push(mut kids, fps.overlay(sess.meter, font_id))
+    vnode.box_v([W(sess.root.viewport.w), H(sess.root.viewport.h)], take kids)
+}
+
+pub fn set_view[Msg](mut sess: AppSession[Msg], font_id: u32, take content: vnode.View[Msg]) {
+    let v = with_fps_overlay(sess, font_id, take content)
+    root.set_view(mut sess.root, take v)
+}

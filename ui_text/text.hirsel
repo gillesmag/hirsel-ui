@@ -615,6 +615,210 @@ pub fn layout_rich_text(
     TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, width: max_line_w, height: n_lines_f * lh)
 }
 
+pub type CaretPos {
+    x: f32,
+    y: f32,
+    height: f32,
+    line_index: u64,
+}
+
+pub type SelectionRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+// Computes the UTF-8 byte range [start, end_excl_nl] belonging to visual line `li`.
+fn line_byte_bounds(lay: TextLayout, text: String, li: u64) -> (u64, u64) noalloc {
+    let n_lines = list.len(lay.lines)
+    let raw = string.as_bytes(text)
+    let total = list.len(raw)
+    if n_lines == 0 || li >= n_lines {
+        return (0u64, total)
+    }
+    let ln = lay.lines[li]
+    let gs: u64 = int.widen(ln.glyph_start)
+    let gc: u64 = int.widen(ln.glyph_count)
+
+    let start_b = if gc > 0 {
+        lay.glyphs[gs].byte_index
+    } else if li == 0 {
+        0u64
+    } else {
+        // Walk backwards to previous non-empty line or count newlines from 0.
+        let mut nl_seen: u64 = 0
+        let mut pos: u64 = 0
+        let mut out_b: u64 = total
+        while pos < total {
+            if raw[pos] == 10u8 {
+                nl_seen += 1
+                if nl_seen == li {
+                    out_b = pos + 1
+                    break
+                }
+            }
+            pos += 1
+        }
+        out_b
+    }
+
+    let end_b = if li + 1 < n_lines {
+        let next_ln = lay.lines[li + 1]
+        let ngs: u64 = int.widen(next_ln.glyph_start)
+        let ngc: u64 = int.widen(next_ln.glyph_count)
+        let next_start = if ngc > 0 {
+            lay.glyphs[ngs].byte_index
+        } else {
+            // Next line is empty -> find first newline at or after start_b.
+            let mut p = start_b
+            while p < total && raw[p] != 10u8 {
+                p += 1
+            }
+            if p < total { p + 1 } else { total }
+        }
+        if next_start > start_b && next_start <= total && raw[next_start - 1] == 10u8 {
+            next_start - 1
+        } else {
+            next_start
+        }
+    } else {
+        total
+    }
+    (start_b, end_b)
+}
+
+// Returns the 2D caret position (x, top-y, line height, line_index) for any byte index in a multi-line layout.
+pub fn caret_pos_for_byte(lay: TextLayout, text: String, byte_idx: u64) -> CaretPos noalloc {
+    let n_lines = list.len(lay.lines)
+    if n_lines == 0 {
+        return CaretPos(x: 0.0f32, y: 0.0f32, height: 16.0f32, line_index: 0u64)
+    }
+    let mut y_acc: f32 = 0.0
+    for li in 0u64 .. n_lines {
+        let ln = lay.lines[li]
+        let (sb, eb) = line_byte_bounds(lay, text, li)
+        let is_last = li + 1 == n_lines
+        if byte_idx <= eb || is_last {
+            let gs: u64 = int.widen(ln.glyph_start)
+            let gc: u64 = int.widen(ln.glyph_count)
+            let mut cx: f32 = 0.0
+            let mut found = false
+            for k in 0u64 .. gc {
+                let g = lay.glyphs[gs + k]
+                if g.byte_index >= byte_idx {
+                    cx = g.x
+                    found = true
+                    break
+                }
+            }
+            if !found && gc > 0 {
+                let last = lay.glyphs[gs + gc - 1]
+                cx = last.x + last.advance
+            }
+            let _ = sb
+            return CaretPos(x: cx, y: y_acc, height: ln.height, line_index: li)
+        }
+        y_acc += ln.height
+    }
+    let last_li = n_lines - 1
+    let last_ln = lay.lines[last_li]
+    CaretPos(x: last_ln.width, y: std.float.max_f32(0.0f32, lay.height - last_ln.height), height: last_ln.height, line_index: last_li)
+}
+
+// Hit-tests a 2D (local_x, local_y) point to the closest UTF-8 byte boundary in a multi-line TextLayout.
+pub fn hit_test_point(lay: TextLayout, text: String, local_x: f32, local_y: f32) -> u64 noalloc {
+    let n_lines = list.len(lay.lines)
+    let total = string.byte_len(text)
+    if n_lines == 0 {
+        return 0u64
+    }
+    let mut chosen_li: u64 = n_lines - 1
+    if float.le(local_y, 0.0f32) {
+        chosen_li = 0u64
+    } else {
+        let mut y_acc: f32 = 0.0
+        for li in 0u64 .. n_lines {
+            y_acc += lay.lines[li].height
+            if float.lt(local_y, y_acc) {
+                chosen_li = li
+                break
+            }
+        }
+    }
+
+    let ln = lay.lines[chosen_li]
+    let (sb, eb) = line_byte_bounds(lay, text, chosen_li)
+    let gs: u64 = int.widen(ln.glyph_start)
+    let gc: u64 = int.widen(ln.glyph_count)
+    if gc == 0 || float.le(local_x, 0.0f32) {
+        return sb
+    }
+    for k in 0u64 .. gc {
+        let g = lay.glyphs[gs + k]
+        let mid = g.x + g.advance * 0.5f32
+        if float.lt(local_x, mid) {
+            return g.byte_index
+        }
+    }
+    if eb <= total { eb } else { total }
+}
+
+// Returns per-line highlight rectangles for a multi-line selection [sel_lo, sel_hi).
+pub fn selection_rects(lay: TextLayout, text: String, sel_lo: u64, sel_hi: u64) -> List[SelectionRect] {
+    let mut out: List[SelectionRect] = list.new()
+    if sel_lo >= sel_hi {
+        return out
+    }
+    let n_lines = list.len(lay.lines)
+    let mut y_acc: f32 = 0.0
+    for li in 0u64 .. n_lines {
+        let ln = lay.lines[li]
+        let (sb, eb) = line_byte_bounds(lay, text, li)
+        let line_hi = if li + 1 < n_lines { eb + 1 } else { eb }
+        if sel_hi > sb && sel_lo < line_hi {
+            let lo = if sel_lo > sb { sel_lo } else { sb }
+            let hi = if sel_hi < eb { sel_hi } else { eb }
+            let gs: u64 = int.widen(ln.glyph_start)
+            let gc: u64 = int.widen(ln.glyph_count)
+            let mut x0: f32 = 0.0
+            let mut x1: f32 = ln.width
+            if lo > sb && gc > 0 {
+                let mut f0 = false
+                for k in 0u64 .. gc {
+                    let g = lay.glyphs[gs + k]
+                    if g.byte_index >= lo {
+                        x0 = g.x
+                        f0 = true
+                        break
+                    }
+                }
+                if !f0 { x0 = ln.width }
+            }
+            if hi < eb && gc > 0 {
+                let mut f1 = false
+                for k in 0u64 .. gc {
+                    let g = lay.glyphs[gs + k]
+                    if g.byte_index >= hi {
+                        x1 = g.x
+                        f1 = true
+                        break
+                    }
+                }
+                if !f1 { x1 = ln.width }
+            } else if sel_hi > eb {
+                // Selection spans across the line break: show a small 5px newline pill.
+                x1 = ln.width + 5.0f32
+            }
+            if float.gt(x1, x0) {
+                list.push(mut out, SelectionRect(x: x0, y: y_acc, w: x1 - x0, h: ln.height))
+            }
+        }
+        y_acc += ln.height
+    }
+    out
+}
+
 // Returns the horizontal X offset in pixels for a UTF-8 byte index in a single-line TextLayout.
 pub fn caret_x_for_byte(lay: TextLayout, byte_idx: u64) -> f32 noalloc {
     let n = list.len(lay.glyphs)
@@ -664,6 +868,7 @@ pub type TextEdit {
     text: String,
     anchor: u64,
     focus: u64,
+    preferred_x: Option[f32],
     ime: ImeState,
     undo_stack: List[String],
 }
@@ -671,7 +876,7 @@ pub type TextEdit {
 pub fn edit_new(take initial: String) -> TextEdit {
     let end = string.byte_len(initial)
     let undo_stack: List[String] = list.new()
-    TextEdit(text: take initial, anchor: end, focus: end, ime: ImeIdle, undo_stack: take undo_stack)
+    TextEdit(text: take initial, anchor: end, focus: end, preferred_x: None, ime: ImeIdle, undo_stack: take undo_stack)
 }
 
 fn push_undo(mut ed: TextEdit) {
@@ -764,6 +969,53 @@ pub fn edit_set_cursor(mut ed: TextEdit, byte_pos: u64, extend_selection: bool) 
     if !extend_selection {
         ed.anchor = p
     }
+    ed.preferred_x = None
+}
+
+pub fn edit_move_up(mut ed: TextEdit, lay: TextLayout, extend_selection: bool) noalloc {
+    let cp = caret_pos_for_byte(lay, ed.text, ed.focus)
+    let target_x = match ed.preferred_x {
+        Some(px) => px,
+        None => {
+            ed.preferred_x = Some(cp.x)
+            cp.x
+        },
+    }
+    if cp.line_index == 0 {
+        ed.focus = 0u64
+    } else {
+        let target_y = std.float.max_f32(0.0f32, cp.y - cp.height * 0.5f32)
+        ed.focus = hit_test_point(lay, ed.text, target_x, target_y)
+    }
+    if !extend_selection {
+        ed.anchor = ed.focus
+    }
+}
+
+pub fn edit_move_down(mut ed: TextEdit, lay: TextLayout, extend_selection: bool) noalloc {
+    let cp = caret_pos_for_byte(lay, ed.text, ed.focus)
+    let target_x = match ed.preferred_x {
+        Some(px) => px,
+        None => {
+            ed.preferred_x = Some(cp.x)
+            cp.x
+        },
+    }
+    let n_lines = list.len(lay.lines)
+    if cp.line_index + 1 >= n_lines {
+        ed.focus = string.byte_len(ed.text)
+    } else {
+        let target_y = cp.y + cp.height * 1.5f32
+        ed.focus = hit_test_point(lay, ed.text, target_x, target_y)
+    }
+    if !extend_selection {
+        ed.anchor = ed.focus
+    }
+}
+
+pub fn edit_insert_newline(mut ed: TextEdit) {
+    edit_insert(mut ed, string.from("\n"))
+    ed.preferred_x = None
 }
 
 pub fn edit_move_left(mut ed: TextEdit, extend_selection: bool) noalloc {
@@ -783,6 +1035,7 @@ pub fn edit_move_left(mut ed: TextEdit, extend_selection: bool) noalloc {
     if !extend_selection {
         ed.anchor = ed.focus
     }
+    ed.preferred_x = None
 }
 
 pub fn edit_move_right(mut ed: TextEdit, extend_selection: bool) noalloc {
@@ -803,6 +1056,7 @@ pub fn edit_move_right(mut ed: TextEdit, extend_selection: bool) noalloc {
     if !extend_selection {
         ed.anchor = ed.focus
     }
+    ed.preferred_x = None
 }
 
 fn is_word_byte(b: u8) -> bool noalloc {
@@ -829,6 +1083,7 @@ pub fn edit_move_word_left(mut ed: TextEdit, extend_selection: bool) noalloc {
     if !extend_selection {
         ed.anchor = p
     }
+    ed.preferred_x = None
 }
 
 pub fn edit_move_word_right(mut ed: TextEdit, extend_selection: bool) noalloc {
@@ -848,6 +1103,7 @@ pub fn edit_move_word_right(mut ed: TextEdit, extend_selection: bool) noalloc {
     if !extend_selection {
         ed.anchor = p
     }
+    ed.preferred_x = None
 }
 
 pub fn edit_move_home(mut ed: TextEdit, extend_selection: bool) noalloc {
