@@ -1,0 +1,270 @@
+// Pure-Hirsel WebAssembly (wasm32-unknown-unknown) host protocol for browser UI apps.
+// Zero capabilities, zero FFI: stays resident inside a Hirsel Compute ABI v2 machine
+// while exchanging compact SEM-10 events and little-endian GPU/a11y byte buffers with JS.
+
+pub type WebEvent: codec =
+    EvResize(width: f32, height: f32, scale: f32)
+    | EvPointerMove(x: f32, y: f32)
+    | EvPointerDown(x: f32, y: f32, button: u32)
+    | EvPointerUp(x: f32, y: f32, button: u32)
+    | EvPointerLeave
+    | EvWheel(x: f32, y: f32, dx: f32, dy: f32)
+    | EvKeyDown(codepoint: u32, key_code: u32, mods: u32)
+    | EvKeyUp(key_code: u32, mods: u32)
+    | EvPaste(text: String)
+    | EvImePreedit(text: String, cursor_start: u32, cursor_end: u32)
+    | EvImeCommit(text: String)
+
+pub type WebFrame: codec {
+    rendered: bool,
+    width: f32,
+    height: f32,
+    scale: f32,
+    bg_r: f32,
+    bg_g: f32,
+    bg_b: f32,
+    instance_count: u32,
+    instances_le: Bytes,
+    outlines_dirty: bool,
+    outlines_le: Bytes,
+    images_dirty: bool,
+    images_le: Bytes,
+    a11y_dirty: bool,
+    a11y_root_id: u32,
+    a11y_focused_id: u32,
+    a11y_nodes_le: Bytes,
+    a11y_utf8: Bytes,
+    cursor: u32,
+    wants_frames: bool,
+    title: String,
+    clipboard_write: Option[String],
+    ime_active: bool,
+    ime_x: f32,
+    ime_y: f32,
+    ime_w: f32,
+    ime_h: f32,
+}
+
+pub type WebHostState {
+    width: f32,
+    height: f32,
+    scale: f32,
+    uploaded_outline_gen: u64,
+    uploaded_image_words: u64,
+    uploaded_a11y_update: u64,
+    cursor: u32,
+    title: String,
+    clipboard_write: Option[String],
+    ime_active: bool,
+    ime_x: f32,
+    ime_y: f32,
+    ime_w: f32,
+    ime_h: f32,
+    font_staging: Bytes,
+}
+
+pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebHostState {
+    let w = if float.gt(width, 1.0f32) { width } else { 1040.0f32 }
+    let h = if float.gt(height, 1.0f32) { height } else { 640.0f32 }
+    let sc = if float.gt(scale, 0.25f32) { scale } else { 1.0f32 }
+    WebHostState(
+        width: w,
+        height: h,
+        scale: sc,
+        uploaded_outline_gen: 0u64,
+        uploaded_image_words: 0u64,
+        uploaded_a11y_update: 0u64,
+        cursor: 0u32,
+        title: take title,
+        clipboard_write: None,
+        ime_active: false,
+        ime_x: 0.0f32,
+        ime_y: 0.0f32,
+        ime_w: 0.0f32,
+        ime_h: 0.0f32,
+        font_staging: list.new(),
+    )
+}
+
+pub fn pack_u32_le(words: List[u32]) -> Bytes {
+    let n = list.len(words)
+    let mut out: Bytes = list.with_capacity(n * 4u64)
+    for w in words {
+        list.put_word_le(mut out, w)
+    }
+    out
+}
+
+pub fn stage_font_chunk(mut host: WebHostState, chunk: Bytes) -> u64 {
+    for b in chunk {
+        list.push(mut host.font_staging, b)
+    }
+    list.len(host.font_staging)
+}
+
+pub fn take_staged_font(mut host: WebHostState) -> Bytes {
+    let empty: Bytes = list.new()
+    replace(mut host.font_staging, take empty)
+}
+
+pub fn dispatch_event[Msg: plain](
+    mut host: WebHostState,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    take ev: WebEvent,
+) -> bool {
+    match take ev {
+        EvResize(width: w, height: h, scale: sc) => {
+            let nw = if float.gt(w, 1.0f32) { w } else { 1.0f32 }
+            let nh = if float.gt(h, 1.0f32) { h } else { 1.0f32 }
+            let nsc = if float.gt(sc, 0.25f32) { sc } else { 1.0f32 }
+            host.width = nw
+            host.height = nh
+            host.scale = nsc
+            ui_core.root.set_viewport(mut rr, nw, nh, nsc)
+            true
+        },
+        EvPointerMove(x: x, y: y) => {
+            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+            true
+        },
+        EvPointerDown(x: x, y: y, button: btn) => {
+            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: btn))
+            true
+        },
+        EvPointerUp(x: x, y: y, button: btn) => {
+            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: btn))
+            true
+        },
+        EvPointerLeave => {
+            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+            true
+        },
+        EvWheel(x: x, y: y, dx: dx, dy: dy) => {
+            ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+            true
+        },
+        EvKeyDown(codepoint: cp, key_code: kc, mods: m) => {
+            ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: cp, key_code: kc, mods: m))
+            true
+        },
+        EvKeyUp(key_code: kc, mods: m) => {
+            ui_core.root.handle_key_event(mut rr, KeyUp(key_code: kc, mods: m))
+            true
+        },
+        EvPaste(text: take t) => {
+            ui_core.root.handle_paste(mut rr, take t)
+            true
+        },
+        EvImePreedit(text: take t, cursor_start: cs, cursor_end: ce) => {
+            let cs64: u64 = int.widen(cs)
+            let ce64: u64 = int.widen(ce)
+            ui_core.root.handle_ime_event(mut rr, ImePreedit(text: take t, cursor_start: cs64, cursor_end: ce64))
+            true
+        },
+        EvImeCommit(text: take t) => {
+            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take t))
+            true
+        },
+    }
+}
+
+pub fn handle_host_signal[Msg](mut host: WebHostState, take sig: ui_core.root.RenderRootSignal[Msg]) {
+    match take sig {
+        SigSetCursor(c) => { host.cursor = c },
+        SigSetTitle(take t) => { host.title = take t },
+        SigClipboardStore(take t) => { host.clipboard_write = Some(take t) },
+        SigStartIme => { host.ime_active = true },
+        SigEndIme => { host.ime_active = false },
+        SigImeMoved(r) => {
+            host.ime_x = r.x
+            host.ime_y = r.y
+            host.ime_w = r.w
+            host.ime_h = r.h
+        },
+        _ => {},
+    }
+}
+
+pub fn build_frame[Msg](
+    mut host: WebHostState,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+    rendered: bool,
+    wants_frames: bool,
+) -> WebFrame {
+    let mut instances_le: Bytes = list.new()
+    let mut instance_count: u32 = 0u32
+    let mut outlines_dirty = false
+    let mut outlines_le: Bytes = list.new()
+    let mut images_dirty = false
+    let mut images_le: Bytes = list.new()
+    let mut a11y_dirty = false
+    let mut a11y_root_id: u32 = 0u32
+    let mut a11y_focused_id: u32 = 0u32
+    let mut a11y_nodes_le: Bytes = list.new()
+    let mut a11y_utf8: Bytes = list.new()
+
+    if rendered {
+        ui_core.root.redraw(mut rr)
+        let _ = ui_core.root.sync_a11y(mut rr)
+
+        instance_count = ui_core.scene.scene_instance_count(rr.scene)
+        instances_le = pack_u32_le(rr.scene.words)
+
+        let gen = rr.fonts.outlines.generation
+        if gen != host.uploaded_outline_gen {
+            outlines_dirty = true
+            outlines_le = pack_u32_le(rr.fonts.outlines.texels)
+            host.uploaded_outline_gen = gen
+        }
+
+        let img_words = list.len(rr.images.pixels)
+        if img_words != host.uploaded_image_words {
+            images_dirty = true
+            images_le = pack_u32_le(rr.images.pixels)
+            host.uploaded_image_words = img_words
+        }
+
+        if rr.a11y.update_count != host.uploaded_a11y_update {
+            let wire = ui_core.a11y.pack_wire(rr.a11y)
+            a11y_dirty = true
+            a11y_root_id = wire.root_id
+            a11y_focused_id = wire.focused_id
+            a11y_nodes_le = pack_u32_le(wire.words)
+            a11y_utf8 = clone(wire.utf8)
+            host.uploaded_a11y_update = rr.a11y.update_count
+        }
+    }
+
+    let clip = replace(mut host.clipboard_write, None)
+
+    WebFrame(
+        rendered: rendered,
+        width: host.width,
+        height: host.height,
+        scale: host.scale,
+        bg_r: bg.r,
+        bg_g: bg.g,
+        bg_b: bg.b,
+        instance_count: instance_count,
+        instances_le: take instances_le,
+        outlines_dirty: outlines_dirty,
+        outlines_le: take outlines_le,
+        images_dirty: images_dirty,
+        images_le: take images_le,
+        a11y_dirty: a11y_dirty,
+        a11y_root_id: a11y_root_id,
+        a11y_focused_id: a11y_focused_id,
+        a11y_nodes_le: take a11y_nodes_le,
+        a11y_utf8: take a11y_utf8,
+        cursor: host.cursor,
+        wants_frames: wants_frames,
+        title: clone(host.title),
+        clipboard_write: take clip,
+        ime_active: host.ime_active,
+        ime_x: host.ime_x,
+        ime_y: host.ime_y,
+        ime_w: host.ime_w,
+        ime_h: host.ime_h,
+    )
+}

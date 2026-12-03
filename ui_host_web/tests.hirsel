@@ -1,0 +1,43 @@
+@test
+fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] {
+    let mut host = protocol.host_new(800.0f32, 600.0f32, 2.0f32, string.from("Test"))
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(800.0f32, 600.0f32, 2.0f32)
+    let v = ui_core.vnode.col([W(800.0f32), H(600.0f32)], [
+        ui_core.vnode.button(1u64, string.from("Click"), [W(120.0f32), H(32.0f32), Bg(ui_core.geom.hex(0x89B4FA))], [], 42u32),
+    ])
+    ui_core.root.set_view(mut rr, take v)
+
+    let bg = ui_core.geom.hex(0x0D0F16)
+    let f1 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    assert(f1.rendered)
+    assert(f1.instance_count > 0u32)
+    let ic64: u64 = int.widen(f1.instance_count)
+    let expected_inst_bytes: u64 = ic64 * 128u64
+    assert(list.len(f1.instances_le) == expected_inst_bytes)
+    assert(f1.a11y_dirty)
+    assert(list.len(f1.a11y_nodes_le) > 0u64)
+
+    // Second frame with no a11y/outline/image changes suppresses redundant delta uploads.
+    let f2 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    assert(!f2.outlines_dirty)
+    assert(!f2.images_dirty)
+    assert(!f2.a11y_dirty)
+    assert(list.len(f2.a11y_nodes_le) == 0u64)
+
+    // Font chunk staging concatenates cleanly and resets on take.
+    let mut c1: Bytes = list.new()
+    list.push(mut c1, 1u8)
+    list.push(mut c1, 2u8)
+    let mut c2: Bytes = list.new()
+    list.push(mut c2, 3u8)
+    assert(protocol.stage_font_chunk(mut host, c1) == 2u64)
+    assert(protocol.stage_font_chunk(mut host, c2) == 3u64)
+    let full = protocol.take_staged_font(mut host)
+    assert(list.len(full) == 3u64 && full[0] == 1u8 && full[2] == 3u8)
+    assert(list.len(host.font_staging) == 0u64)
+
+    // Resize event updates both host and RenderRoot viewport.
+    assert(protocol.dispatch_event(mut host, mut rr, EvResize(width: 1280.0f32, height: 720.0f32, scale: 1.5f32)))
+    assert(float.eq(host.width, 1280.0f32) && float.eq(rr.viewport.w, 1280.0f32))
+    Ok(())
+}

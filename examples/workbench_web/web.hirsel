@@ -1,0 +1,230 @@
+// Hirsel Studio Workbench compiled to freestanding wasm32-unknown-unknown (Compute ABI v2).
+// Shares 100% of examples/workbench_app/app.hirsel with the Linux and macOS native hosts.
+
+pub type WebWorkbench {
+    host: ui_host_web.protocol.WebHostState,
+    sess: ui_core.app.AppSession[workbench.app.WorkbenchMsg],
+    fonts: workbench.app.FontSet,
+    st: workbench.app.WorkbenchState,
+    live: workbench.app.Live,
+    dirty: bool,
+    animating: bool,
+    prev_ms: f64,
+    last_frame_ms: f64,
+}
+
+pub fn open(width: f32, height: f32, scale: f32) -> WebWorkbench {
+    let host = ui_host_web.protocol.host_new(width, height, scale, string.from("Hirsel Studio (Web)"))
+    let mut sess: ui_core.app.AppSession[workbench.app.WorkbenchMsg] = ui_core.app.session_new(
+        host.width, host.height, host.scale,
+    )
+    ui_core.root.bind_key(
+        mut sess.root,
+        ui_core.keymap.context_id("Workbench"),
+        82u32,
+        ui_core.root.MOD_CTRL,
+        workbench.app.ACTION_RUN_SUITE,
+    )
+    ui_core.root.bind_key(
+        mut sess.root,
+        ui_core.keymap.context_id("Workbench"),
+        82u32,
+        ui_core.root.MOD_META,
+        workbench.app.ACTION_RUN_SUITE,
+    )
+    let emblem = workbench.app.register_studio_emblem(mut sess.root)
+    let fonts = workbench.app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem)
+    let st = workbench.app.initial_state()
+    let live = workbench.app.live_new()
+    WebWorkbench(
+        host: take host,
+        sess: take sess,
+        fonts: fonts,
+        st: take st,
+        live: take live,
+        dirty: true,
+        animating: false,
+        prev_ms: 0.0,
+        last_frame_ms: 0.0,
+    )
+}
+
+pub fn stage_font_chunk(mut app: WebWorkbench, chunk: Bytes) -> u64 {
+    ui_host_web.protocol.stage_font_chunk(mut app.host, chunk)
+}
+
+// slot: 0 = regular, 1 = bold, 2 = mono (also registered as fallback font)
+pub fn commit_font(mut app: WebWorkbench, slot: u32) -> u32 {
+    let raw = ui_host_web.protocol.take_staged_font(mut app.host)
+    let id = workbench.app.register_font_bytes(mut app.sess.root, take raw)
+    if slot == 0u32 {
+        app.fonts.regular = id
+    } else if slot == 1u32 {
+        app.fonts.bold = id
+    } else {
+        app.fonts.mono = id
+        if id != 0u32 {
+            ui_text.text.register_fallback(mut app.sess.root.fonts, id)
+        }
+    }
+    app.dirty = true
+    id
+}
+
+pub fn step(
+    mut app: WebWorkbench,
+    take events: List[ui_host_web.protocol.WebEvent],
+    now_ms: f64,
+) -> ui_host_web.protocol.WebFrame {
+    let mut input = false
+    for take ev in take events {
+        if ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev) {
+            input = true
+        }
+    }
+    let _ = input
+
+    let dt_ms = if float.gt(app.prev_ms, 0.0) && float.gt(now_ms, app.prev_ms) {
+        now_ms - app.prev_ms
+    } else {
+        0.0
+    }
+    app.prev_ms = now_ms
+    let dt_s_raw: f32 = float.narrow(dt_ms / 1000.0)
+    let dt_s = std.float.min_f32(dt_s_raw, 0.05f32)
+
+    let mut changed = app.dirty
+    app.dirty = false
+
+    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    for take s in take sigs {
+        match take s {
+            SigAction(m) => {
+                workbench.app.apply_msg(mut app.st, m)
+                changed = true
+            },
+            SigKeyAction(aid) => {
+                if aid == workbench.app.ACTION_RUN_SUITE {
+                    workbench.app.apply_msg(mut app.st, RunSuite)
+                    changed = true
+                } else if ui_core.app.handle_builtin_key_action(mut app.sess, aid) {
+                    changed = true
+                }
+            },
+            SigEscape => {
+                if workbench.app.handle_key(mut app.st, 0u32, ui_core.root.KEY_ESCAPE, 0u32) {
+                    changed = true
+                }
+            },
+            SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                if kc != ui_core.root.KEY_ESCAPE && workbench.app.handle_key(mut app.st, cp, kc, m) {
+                    changed = true
+                }
+            },
+            SigRightClick(key: k, x: rx, y: ry) => {
+                if workbench.app.handle_right_click(mut app.st, app.live, k, rx, ry) {
+                    changed = true
+                }
+            },
+            SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
+                if workbench.app.handle_drag(mut app.sess.root, mut app.st, app.live, k, x, y, rx, ry) {
+                    changed = true
+                }
+            },
+            SigTextChanged(key: k, value: take v) => {
+                if workbench.app.handle_text_changed(mut app.st, k, take v) {
+                    changed = true
+                }
+            },
+            other => {
+                ui_host_web.protocol.handle_host_signal(mut app.host, take other)
+            },
+        }
+    }
+
+    if ui_core.app.take_meter_dirty(mut app.sess) {
+        changed = true
+    }
+    if workbench.app.sync_from_root(mut app.sess.root, mut app.st, app.live) {
+        changed = true
+    }
+    if app.animating && workbench.app.tick(mut app.st, dt_s) {
+        changed = true
+    }
+    let springs_moved = app.animating && ui_core.root.tick_animations(mut app.sess.root, dt_s)
+
+    if changed || springs_moved {
+        let anim = workbench.app.animate(mut app.sess.root, app.st)
+        ui_core.app.set_view(mut app.sess, app.fonts.mono, workbench.app.render(app.st, app.fonts, app.live, anim))
+    }
+
+    let rendered = app.sess.root.needs_redraw || changed || springs_moved
+    let bg = if app.st.light { ui_core.geom.hex(0xEFF1F5) } else { ui_core.geom.hex(0x0D0F16) }
+
+    if rendered {
+        ui_core.root.reset_stats(mut app.sess.root)
+    }
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg, rendered, false)
+    if rendered {
+        workbench.app.snapshot(app.sess.root, app.st, mut app.live)
+        let since_ms = if float.gt(app.last_frame_ms, 0.0) && float.gt(now_ms, app.last_frame_ms) {
+            now_ms - app.last_frame_ms
+        } else {
+            0.0
+        }
+        app.last_frame_ms = now_ms
+        let now_ns_res: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
+        let now_ns = match now_ns_res { Ok(v) => v, Error(_) => 0u64 }
+        let since_us_res: Result[u64, FloatError] = float.to_int(float.round(since_ms * 1000.0))
+        let since_us = match since_us_res { Ok(v) => v, Error(_) => 0u64 }
+        let window_closed = ui_core.app.record_presented_frame(mut app.sess, now_ns)
+        if since_us < 100000u64 {
+            workbench.app.record_frame(mut app.live, since_us)
+        }
+        if window_closed && app.animating {
+            app.dirty = true
+        }
+    }
+
+    let mut springs_active = false
+    let pending = ui_core.root.drain_signals(mut app.sess.root)
+    for take s in take pending {
+        match take s {
+            SigRequestAnimFrame => { springs_active = true },
+            SigAction(m) => {
+                workbench.app.apply_msg(mut app.st, m)
+                app.dirty = true
+            },
+            other => {
+                ui_host_web.protocol.handle_host_signal(mut app.host, take other)
+            },
+        }
+    }
+
+    let want = springs_active || app.sess.meter.visible || workbench.app.wants_frames(app.st) || app.st.active_tab == workbench.app.TAB_METRICS
+    app.animating = want
+    if want {
+        app.dirty = app.dirty || app.sess.meter.visible || app.st.active_tab == workbench.app.TAB_METRICS
+    }
+    frame.wants_frames = want || app.dirty
+    frame.cursor = app.host.cursor
+    frame.title = clone(app.host.title)
+    frame.ime_active = app.host.ime_active
+    frame.ime_x = app.host.ime_x
+    frame.ime_y = app.host.ime_y
+    frame.ime_w = app.host.ime_w
+    frame.ime_h = app.host.ime_h
+    frame
+}
+
+@test
+fn workbench_web_steps_and_emits_frame() -> Result[(), ()] {
+    let mut app = open(1040.0f32, 640.0f32, 2.0f32)
+    let evs: List[ui_host_web.protocol.WebEvent] = list.new()
+    let f = step(mut app, take evs, 16.0)
+    assert(f.rendered)
+    assert(f.instance_count > 40u32)
+    assert(f.images_dirty)
+    assert(f.a11y_dirty)
+    Ok(())
+}

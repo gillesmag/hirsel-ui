@@ -14,8 +14,13 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 
 #include "hlinw_abi.h"
+
+static ssize_t fd_read_bytes(int fd, void *buf, size_t len) {
+    return (ssize_t)syscall(SYS_read, fd, buf, len);
+}
 
 HIRSEL_ABI_TEXT
 
@@ -949,7 +954,7 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         }
         if (rc > 0 && (fds[1].revents & POLLIN)) {
             uint64_t val = 0;
-            ssize_t _r = read(st->wake_fd, &val, sizeof(val));
+            ssize_t _r = fd_read_bytes(st->wake_fd, &val, sizeof(val));
             (void)_r;
             push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
         }
@@ -1075,7 +1080,7 @@ uint32_t hlinw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
     pfd.fd = fds[0];
     pfd.events = POLLIN;
     while ((uint64_t)total < out_len && poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLIN)) {
-        ssize_t got = read(fds[0], out_ptr + total, (size_t)(out_len - total));
+        ssize_t got = fd_read_bytes(fds[0], out_ptr + total, (size_t)(out_len - total));
         if (got <= 0) break;
         total += (uint32_t)got;
     }
