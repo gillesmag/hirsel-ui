@@ -26,8 +26,10 @@ pub type WebFrame: codec {
     instance_count: u32,
     instances_le: Bytes,
     outlines_dirty: bool,
+    outlines_offset_words: u32,
     outlines_le: Bytes,
     images_dirty: bool,
+    images_offset_words: u32,
     images_le: Bytes,
     a11y_dirty: bool,
     a11y_root_id: u32,
@@ -50,6 +52,7 @@ pub type WebHostState {
     height: f32,
     scale: f32,
     uploaded_outline_gen: u64,
+    uploaded_outline_words: u64,
     uploaded_image_words: u64,
     uploaded_a11y_update: u64,
     cursor: u32,
@@ -72,6 +75,7 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         height: h,
         scale: sc,
         uploaded_outline_gen: 0u64,
+        uploaded_outline_words: 0u64,
         uploaded_image_words: 0u64,
         uploaded_a11y_update: 0u64,
         cursor: 0u32,
@@ -86,13 +90,21 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
     )
 }
 
-pub fn pack_u32_le(words: List[u32]) -> Bytes {
+pub fn pack_u32_le_range(words: List[u32], start: u64) -> Bytes {
     let n = list.len(words)
-    let mut out: Bytes = list.with_capacity(n * 4u64)
-    for w in words {
-        list.put_word_le(mut out, w)
+    if start >= n {
+        return list.new()
+    }
+    let count = n - start
+    let mut out: Bytes = list.with_capacity(count * 4u64)
+    for i in start .. n {
+        list.put_word_le(mut out, words[i])
     }
     out
+}
+
+pub fn pack_u32_le(words: List[u32]) -> Bytes {
+    pack_u32_le_range(words, 0u64)
 }
 
 pub fn stage_font_chunk(mut host: WebHostState, chunk: Bytes) -> u64 {
@@ -195,8 +207,10 @@ pub fn build_frame[Msg](
     let mut instances_le: Bytes = list.new()
     let mut instance_count: u32 = 0u32
     let mut outlines_dirty = false
+    let mut outlines_offset_words: u32 = 0u32
     let mut outlines_le: Bytes = list.new()
     let mut images_dirty = false
+    let mut images_offset_words: u32 = 0u32
     let mut images_le: Bytes = list.new()
     let mut a11y_dirty = false
     let mut a11y_root_id: u32 = 0u32
@@ -212,16 +226,30 @@ pub fn build_frame[Msg](
         instances_le = pack_u32_le(rr.scene.words)
 
         let gen = rr.fonts.outlines.generation
+        let out_words = list.len(rr.fonts.outlines.texels)
         if gen != host.uploaded_outline_gen {
             outlines_dirty = true
-            outlines_le = pack_u32_le(rr.fonts.outlines.texels)
+            let start = if out_words >= host.uploaded_outline_words {
+                host.uploaded_outline_words
+            } else {
+                0u64
+            }
+            outlines_offset_words = int.narrow(start)
+            outlines_le = pack_u32_le_range(rr.fonts.outlines.texels, start)
             host.uploaded_outline_gen = gen
+            host.uploaded_outline_words = out_words
         }
 
         let img_words = list.len(rr.images.pixels)
         if img_words != host.uploaded_image_words {
             images_dirty = true
-            images_le = pack_u32_le(rr.images.pixels)
+            let start = if img_words >= host.uploaded_image_words {
+                host.uploaded_image_words
+            } else {
+                0u64
+            }
+            images_offset_words = int.narrow(start)
+            images_le = pack_u32_le_range(rr.images.pixels, start)
             host.uploaded_image_words = img_words
         }
 
@@ -249,8 +277,10 @@ pub fn build_frame[Msg](
         instance_count: instance_count,
         instances_le: take instances_le,
         outlines_dirty: outlines_dirty,
+        outlines_offset_words: outlines_offset_words,
         outlines_le: take outlines_le,
         images_dirty: images_dirty,
+        images_offset_words: images_offset_words,
         images_le: take images_le,
         a11y_dirty: a11y_dirty,
         a11y_root_id: a11y_root_id,

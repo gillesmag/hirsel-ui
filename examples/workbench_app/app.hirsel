@@ -112,6 +112,8 @@ pub type WorkbenchState {
     metrics_sort_col: Option[u32],
     metrics_sort_asc: bool,
     notifications: List[ui_widgets.desktop.ToastItem],
+    editor_gen: u64,
+    search_gen: u64,
 }
 
 pub type TreeRow {
@@ -132,6 +134,18 @@ pub type Live {
     stats: ui_core.root.PassStats,
     history_ms: List[f32],
     tree_rows: List[TreeRow],
+}
+
+type MountedMemos {
+    code: u64,
+    titlebar: u64,
+    sidebar: u64,
+    timeline: u64,
+    kpi: u64,
+}
+
+fn no_mounted_memos() -> MountedMemos noalloc {
+    MountedMemos(code: 0u64, titlebar: 0u64, sidebar: 0u64, timeline: 0u64, kpi: 0u64)
 }
 
 // Spring-driven values for one frame.
@@ -888,7 +902,7 @@ fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f3
     )
 }
 
-fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, memos: MountedMemos, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut filters: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut filters, filter_chip(0u32, st.filter_mode, string.from("All"), p, fonts))
     list.push(mut filters, filter_chip(1u32, st.filter_mode, string.from("Passed"), p, fonts))
@@ -917,22 +931,34 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_
 
     let rh = row_height(st)
     let vr = ui_widgets.vlist.visible_range(total, rh, st.list_h, st.scroll_y, 2u64)
-    let mut rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    if float.gt(vr.top_spacer, 0.0f32) {
-        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_top"), [H(vr.top_spacer)], no_kids()))
-    }
-    for i in vr.start .. vr.end {
-        list.push(mut rows, pipeline_row(st, p, fonts, i))
-    }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_bot"), [H(vr.bottom_spacer)], no_kids()))
+    let tl_key = ui_core.vnode.key_str("memo_timeline_rows")
+    let tl_h = timeline_rows_memo_hash(st, fonts, vr.start, vr.end, vr.top_spacer, vr.bottom_spacer)
+    let rows_col = if st.memo_enabled && memos.timeline == tl_h {
+        ui_core.vnode.memo(tl_key, tl_h, empty_view())
+    } else {
+        let mut rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        if float.gt(vr.top_spacer, 0.0f32) {
+            list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_top"), [H(vr.top_spacer)], no_kids()))
+        }
+        for i in vr.start .. vr.end {
+            list.push(mut rows, pipeline_row(st, p, fonts, i))
+        }
+        if float.gt(vr.bottom_spacer, 0.0f32) {
+            list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_bot"), [H(vr.bottom_spacer)], no_kids()))
+        }
+        let col_v = ui_core.vnode.col([], take rows)
+        if st.memo_enabled {
+            ui_core.vnode.memo(tl_key, tl_h, take col_v)
+        } else {
+            take col_v
+        }
     }
     let list_scroll = ui_core.vnode.scroll(
         ui_core.vnode.key_str("timeline_scroll"),
         [HGrow(1.0)],
         0.0f32,
         st.scroll_y,
-        ui_core.vnode.col([], take rows),
+        take rows_col,
     )
     let mut list_box: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut list_box, take list_scroll)
@@ -949,13 +975,149 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_
     ui_core.vnode.col(take ops, take kids)
 }
 
-fn overview_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, anim: Anim) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+fn hash_mix(h: u64, v: u64) -> u64 noalloc {
+    int.wrapping_mul(h ^ v, 0x100000001b3u64)
+}
+
+fn titlebar_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 noalloc {
+    let mut h: u64 = 0xcbf29ce484222325u64
+    let tab_u: u64 = int.widen(st.active_tab)
+    let tip_u: u64 = int.widen(st.tip)
+    let f0: u64 = int.widen(fonts.regular)
+    let f1: u64 = int.widen(fonts.bold)
+    let f2: u64 = int.widen(fonts.mono)
+    let f3: u64 = int.widen(fonts.logo_img)
+    h = hash_mix(h, tab_u)
+    h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
+    h = hash_mix(h, tip_u)
+    h = hash_mix(h, st.runs_completed)
+    h = hash_mix(h, f0)
+    h = hash_mix(h, f1)
+    h = hash_mix(h, f2)
+    h = hash_mix(h, f3)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn empty_view() -> ui_core.vnode.View[WorkbenchMsg] {
+    ui_core.vnode.empty()
+}
+
+fn code_panel_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 {
+    let mut h: u64 = 0x84222325cbf29ce4u64
+    let pkg_u: u64 = int.widen(st.selected_pkg)
+    let corner_u: u64 = int.widen(float.to_bits32(st.corner))
+    let split_u: u64 = int.widen(float.to_bits32(clamp_split(st, st.split_px)))
+    let f0: u64 = int.widen(fonts.regular)
+    let f1: u64 = int.widen(fonts.bold)
+    let f2: u64 = int.widen(fonts.mono)
+    h = hash_mix(h, pkg_u)
+    h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
+    h = hash_mix(h, if st.squircle_cards { 1u64 } else { 0u64 })
+    h = hash_mix(h, corner_u)
+    h = hash_mix(h, split_u)
+    h = hash_mix(h, if st.native_textarea_mode { 1u64 } else { 0u64 })
+    h = hash_mix(h, if st.editor_focused { 1u64 } else { 0u64 })
+    h = hash_mix(h, st.editor.cursor_line)
+    h = hash_mix(h, st.editor.cursor_col)
+    h = hash_mix(h, st.editor_gen)
+    h = hash_mix(h, f0)
+    h = hash_mix(h, f1)
+    h = hash_mix(h, f2)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn sidebar_memo_hash(st: WorkbenchState, fonts: FontSet, anim: Anim) -> u64 noalloc {
+    let mut h: u64 = 0x517cc1b727220a95u64
+    let pkg_u: u64 = int.widen(st.selected_pkg)
+    let nav_u: u64 = int.widen(float.to_bits32(anim.nav_y))
+    let f0: u64 = int.widen(fonts.regular)
+    let f1: u64 = int.widen(fonts.bold)
+    let f2: u64 = int.widen(fonts.mono)
+    h = hash_mix(h, pkg_u)
+    h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
+    h = hash_mix(h, nav_u)
+    h = hash_mix(h, st.search_gen)
+    h = hash_mix(h, f0)
+    h = hash_mix(h, f1)
+    h = hash_mix(h, f2)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn timeline_rows_memo_hash(
+    st: WorkbenchState,
+    fonts: FontSet,
+    start: u64,
+    end: u64,
+    top_sp: f32,
+    bot_sp: f32,
+) -> u64 noalloc {
+    let mut h: u64 = 0x9e3779b97f4a7c15u64
+    let fm: u64 = int.widen(st.filter_mode)
+    let den: u64 = int.widen(st.density)
+    let ts: u64 = int.widen(float.to_bits32(top_sp))
+    let bs: u64 = int.widen(float.to_bits32(bot_sp))
+    let f0: u64 = int.widen(fonts.regular)
+    let f1: u64 = int.widen(fonts.bold)
+    let f2: u64 = int.widen(fonts.mono)
+    h = hash_mix(h, fm)
+    h = hash_mix(h, den)
+    h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
+    h = hash_mix(h, start)
+    h = hash_mix(h, end)
+    h = hash_mix(h, ts)
+    h = hash_mix(h, bs)
+    h = hash_mix(h, f0)
+    h = hash_mix(h, f1)
+    h = hash_mix(h, f2)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn kpi_row_memo_hash(st: WorkbenchState, fonts: FontSet, live: Live) -> u64 noalloc {
+    let mut h: u64 = 0x7f4a7c159e3779b9u64
+    let corner_u: u64 = int.widen(float.to_bits32(st.corner))
+    let f0: u64 = int.widen(fonts.regular)
+    let f1: u64 = int.widen(fonts.bold)
+    h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
+    h = hash_mix(h, if st.squircle_cards { 1u64 } else { 0u64 })
+    h = hash_mix(h, corner_u)
+    h = hash_mix(h, live.fps)
+    h = hash_mix(h, live.frame_us / 100u64)
+    h = hash_mix(h, live.instances)
+    h = hash_mix(h, live.nodes)
+    h = hash_mix(h, live.hitboxes)
+    h = hash_mix(h, live.memo_skips)
+    h = hash_mix(h, live.stats.painted_nodes)
+    h = hash_mix(h, live.stats.reused_fragments)
+    h = hash_mix(h, f0)
+    h = hash_mix(h, f1)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn overview_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, memos: MountedMemos, anim: Anim) -> List[ui_core.vnode.View[WorkbenchMsg]] {
     let mut lower: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut lower, code_panel(st, p, fonts))
+    let code_key = ui_core.vnode.key_str("memo_code_panel")
+    let code_h = code_panel_memo_hash(st, fonts)
+    let code_v = if st.memo_enabled && memos.code == code_h {
+        ui_core.vnode.memo(code_key, code_h, empty_view())
+    } else if st.memo_enabled {
+        ui_core.vnode.memo(code_key, code_h, code_panel(st, p, fonts))
+    } else {
+        code_panel(st, p, fonts)
+    }
+    list.push(mut lower, take code_v)
     list.push(mut lower, divider(p))
-    list.push(mut lower, pipeline_panel(st, p, fonts, anim))
+    list.push(mut lower, pipeline_panel(st, p, fonts, memos, anim))
+    let kpi_key = ui_core.vnode.key_str("memo_kpi_row")
+    let kpi_h = kpi_row_memo_hash(st, fonts, live)
+    let kpi_v = if st.memo_enabled && memos.kpi == kpi_h {
+        ui_core.vnode.memo(kpi_key, kpi_h, empty_view())
+    } else if st.memo_enabled {
+        ui_core.vnode.memo(kpi_key, kpi_h, kpi_row(st, p, fonts, live))
+    } else {
+        kpi_row(st, p, fonts, live)
+    }
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, kpi_row(st, p, fonts, live))
+    list.push(mut kids, take kpi_v)
     list.push(mut kids, ui_core.vnode.row([HGrow(1.0)], take lower))
     kids
 }
@@ -1349,23 +1511,47 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[W
 // Root view
 // ============================================================================
 
-pub fn render(st: WorkbenchState, fonts: FontSet, live: Live, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+fn render_with_memos(
+    st: WorkbenchState,
+    fonts: FontSet,
+    live: Live,
+    memos: MountedMemos,
+    anim: Anim,
+) -> ui_core.vnode.View[WorkbenchMsg] {
     let p = pal_of(st.light, fonts)
     let content = if st.active_tab == TAB_TREE {
         tree_tab(st, p, fonts, live)
     } else if st.active_tab == TAB_METRICS {
         metrics_tab(st, p, fonts, live)
     } else {
-        overview_tab(st, p, fonts, live, anim)
+        overview_tab(st, p, fonts, live, memos, anim)
     }
     let main_col = ui_core.vnode.col([WGrow(1.0), Pad(MAIN_PAD), Gap(16.0)], take content)
 
     let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut body, sidebar(st, p, fonts, anim))
+    let sb_key = ui_core.vnode.key_str("memo_sidebar")
+    let sb_h = sidebar_memo_hash(st, fonts, anim)
+    let sb_v = if st.memo_enabled && memos.sidebar == sb_h {
+        ui_core.vnode.memo(sb_key, sb_h, empty_view())
+    } else if st.memo_enabled {
+        ui_core.vnode.memo(sb_key, sb_h, sidebar(st, p, fonts, anim))
+    } else {
+        sidebar(st, p, fonts, anim)
+    }
+    list.push(mut body, take sb_v)
     list.push(mut body, take main_col)
 
     let mut root: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut root, titlebar(st, p, fonts))
+    let tb_key = ui_core.vnode.key_str("memo_titlebar")
+    let tb_h = titlebar_memo_hash(st, fonts)
+    let tb_v = if st.memo_enabled && memos.titlebar == tb_h {
+        ui_core.vnode.memo(tb_key, tb_h, empty_view())
+    } else if st.memo_enabled {
+        ui_core.vnode.memo(tb_key, tb_h, titlebar(st, p, fonts))
+    } else {
+        titlebar(st, p, fonts)
+    }
+    list.push(mut root, take tb_v)
     list.push(mut root, ui_core.vnode.row([HGrow(1.0)], take body))
     if list.len(st.notifications) > 0 {
         list.push(mut root, ui_widgets.desktop.toast_stack(p.th, ui_core.vnode.key_str("wb_toasts"), st.notifications))
@@ -1402,6 +1588,29 @@ pub fn render(st: WorkbenchState, fonts: FontSet, live: Live, anim: Anim) -> ui_
         ui_core.keymap.context_id("Workbench"),
         take root_box,
     )
+}
+
+pub fn render(st: WorkbenchState, fonts: FontSet, live: Live, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+    render_with_memos(st, fonts, live, no_mounted_memos(), anim)
+}
+
+// Live-host fast path: queries `rr` directly for currently mounted MemoNode hashes and
+// skips allocating unchanged titlebar, sidebar, code panel, and virtual timeline subtrees.
+pub fn render_live(
+    rr: ui_core.root.RenderRoot[WorkbenchMsg],
+    st: WorkbenchState,
+    fonts: FontSet,
+    live: Live,
+    anim: Anim,
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let memos = MountedMemos(
+        code: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_code_panel")),
+        titlebar: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_titlebar")),
+        sidebar: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_sidebar")),
+        timeline: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_timeline_rows")),
+        kpi: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_kpi_row")),
+    )
+    render_with_memos(st, fonts, live, memos, anim)
 }
 
 fn nav_target_y(st: WorkbenchState) -> f32 {
@@ -1454,8 +1663,12 @@ pub fn animate(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState
         knob_sq: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_sq"), rest.knob_sq, rest.knob_sq, 420.0f32, 30.0f32),
         knob_mm: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_mm"), rest.knob_mm, rest.knob_mm, 420.0f32, 30.0f32),
         nav_y: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_nav"), rest.nav_y, rest.nav_y, 300.0f32, 26.0f32),
-        // A new spring per toast message: it starts below the window edge and rises into place.
-        toast_dy: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_indexed("sp_toast", st.toast_gen), 44.0f32, rest.toast_dy, 260.0f32, 22.0f32),
+        // A new spring per toast message: only animate once a toast has actually fired.
+        toast_dy: if st.toast_gen == 0u64 {
+            rest.toast_dy
+        } else {
+            ui_core.root.animate_spring(mut rr, ui_core.vnode.key_indexed("sp_toast", st.toast_gen), 44.0f32, rest.toast_dy, 260.0f32, 22.0f32)
+        },
     )
 }
 
@@ -1735,9 +1948,11 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
     if key == ui_core.vnode.key_str("code_textarea") {
         st.editor = ui_widgets.textarea.textarea_from_string(string.from(value))
         st.notes_text = take value
+        st.editor_gen += 1u64
         return true
     }
     st.search_query = take value
+    st.search_gen += 1u64
     true
 }
 
@@ -1769,7 +1984,9 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     if !st.editor_focused || (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
         return false
     }
-    ui_widgets.textarea.textarea_handle_key(mut st.editor, codepoint, key_code, mods)
+    let edited = ui_widgets.textarea.textarea_handle_key(mut st.editor, codepoint, key_code, mods)
+    if edited { st.editor_gen += 1u64 }
+    edited
 }
 
 pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
@@ -1883,6 +2100,8 @@ pub fn initial_state() -> WorkbenchState {
         metrics_sort_col: Some(0u32),
         metrics_sort_asc: true,
         notifications: take notifications,
+        editor_gen: 0u64,
+        search_gen: 0u64,
     )
 }
 

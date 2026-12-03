@@ -8,6 +8,11 @@ pub type FontFace {
     descent_em: f32,
     line_gap_em: f32,
     default_advance_em: f32,
+    ascii_gids: Inline[u32, 128],
+    has_liga: bool,
+    liga_starts: Map[u32, bool],
+    has_kern: bool,
+    kern_cache: Map[u64, f32],
 }
 
 pub type FontRegistry {
@@ -18,6 +23,12 @@ pub type FontRegistry {
 
 pub fn registry_new() -> FontRegistry {
     let mut faces: List[FontFace] = list.new()
+    let mut ascii_gids: Inline[u32, 128] = [0u32; 128]
+    for i in 0u64 .. 128u64 {
+        ascii_gids[i] = int.narrow(i)
+    }
+    let liga_starts: Map[u32, bool] = map.new()
+    let kern_cache: Map[u64, f32] = map.new()
     // Font 0 is always the built-in hermetic geometric fallback font (deterministic across OSes).
     list.push(mut faces, FontFace(
         id: 0,
@@ -26,6 +37,11 @@ pub fn registry_new() -> FontRegistry {
         descent_em: -0.2f32,
         line_gap_em: 0.2f32,
         default_advance_em: 0.6f32,
+        ascii_gids: ascii_gids,
+        has_liga: false,
+        liga_starts: take liga_starts,
+        has_kern: false,
+        kern_cache: take kern_cache,
     ))
     let fallbacks: List[u32] = list.new()
     FontRegistry(faces: take faces, outlines: outline.store_new(), fallbacks: take fallbacks)
@@ -47,6 +63,21 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
     let ascent_em: f32 = asc_f / upem
     let descent_em: f32 = desc_f / upem
     let line_gap_em: f32 = gap_f / upem
+    let mut ascii_gids: Inline[u32, 128] = [0u32; 128]
+    for i in 0u64 .. 128u64 {
+        let cp: u32 = int.narrow(i)
+        ascii_gids[i] = match ttf.glyph_index(parsed, cp) {
+            Ok(g) => g,
+            Error(_) => 0u32,
+        }
+    }
+    let mut liga_starts: Map[u32, bool] = map.new()
+    let has_liga = match ttf.collect_liga_starts(parsed, mut liga_starts) {
+        Ok(b) => b,
+        Error(_) => false,
+    }
+    let has_kern = ttf.has_kern_data(parsed)
+    let kern_cache: Map[u64, f32] = map.new()
     let id: u32 = int.narrow(list.len(reg.faces))
     list.push(mut reg.faces, FontFace(
         id: id,
@@ -55,6 +86,11 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
         descent_em: descent_em,
         line_gap_em: line_gap_em,
         default_advance_em: 0.6f32,
+        ascii_gids: ascii_gids,
+        has_liga: has_liga,
+        liga_starts: take liga_starts,
+        has_kern: has_kern,
+        kern_cache: take kern_cache,
     ))
     Ok(id)
 }
@@ -154,16 +190,13 @@ pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32
     (gid, rec)
 }
 
-fn has_gsub(reg: FontRegistry, font_id: u32) -> bool noalloc {
+fn can_start_ligature(reg: FontRegistry, font_id: u32, gid: u32) -> bool noalloc {
     let idx: u64 = int.widen(font_id)
-    if idx >= list.len(reg.faces) {
+    if idx >= list.len(reg.faces) || !reg.faces[idx].has_liga {
         return false
     }
-    match reg.faces[idx].ttf {
-        Some(f) => match f.tables.gsub_off {
-            Some(_) => true,
-            None => false,
-        },
+    match map.get(reg.faces[idx].liga_starts, gid) {
+        Some(_) => true,
         None => false,
     }
 }
@@ -185,6 +218,10 @@ fn match_ligature(reg: FontRegistry, font_id: u32, gids: List[u32], at: u64) -> 
 fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
     let idx: u64 = int.widen(font_id)
     let use_idx: u64 = if idx < list.len(reg.faces) { idx } else { 0u64 }
+    if cp < 128u32 {
+        let ci: u64 = int.widen(cp)
+        return reg.faces[use_idx].ascii_gids[ci]
+    }
     match reg.faces[use_idx].ttf {
         Some(f) => match ttf.glyph_index(f, cp) {
             Ok(g) => g,
@@ -210,18 +247,26 @@ fn resolve_font_and_gid(reg: FontRegistry, primary_font_id: u32, cp: u32) -> (u3
     (primary_font_id, 0u32)
 }
 
-fn pair_kern_em(reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 noalloc {
+fn pair_kern_em(mut reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 {
     let idx: u64 = int.widen(font_id)
-    if idx >= list.len(reg.faces) {
+    if idx >= list.len(reg.faces) || !reg.faces[idx].has_kern {
         return 0.0f32
     }
-    match reg.faces[idx].ttf {
+    let l64: u64 = int.widen(left_gid)
+    let r64: u64 = int.widen(right_gid)
+    let key: u64 = (l64 << 32u64) | r64
+    if let Some(cached) = map.get(reg.faces[idx].kern_cache, key) {
+        return cached
+    }
+    let computed = match reg.faces[idx].ttf {
         Some(f) => match ttf.kern_em(f, left_gid, right_gid) {
             Ok(k) => k,
             Error(_) => 0.0f32,
         },
         None => 0.0f32,
     }
+    let _ = map.insert(mut reg.faces[idx].kern_cache, key, computed)
+    computed
 }
 
 pub type ShapedGlyph {
@@ -276,70 +321,72 @@ pub fn layout_text(
     brush_index: u32,
     max_width: Option[f32],
 ) -> TextLayout {
-    let mut glyphs: List[ShapedGlyph] = list.new()
-    let mut lines: List[TextLine] = list.new()
+    let est_n = string.byte_len(content)
+    let mut glyphs: List[ShapedGlyph] = list.with_capacity(est_n)
+    let mut lines: List[TextLine] = list.with_capacity(1u64)
     let lh = line_height_px(reg, font_id, size_px)
     let asc = ascent_px(reg, font_id, size_px)
 
     // Stage 1: decode UTF-8 scalars to initial (font_id, glyph_id) + byte offsets (with fallback chain).
-    let mut raw_cps: List[u32] = list.new()
-    let mut raw_fids: List[u32] = list.new()
-    let mut raw_gids: List[u32] = list.new()
-    let mut raw_bytes: List[u64] = list.new()
+    let mut raw_cps: List[u32] = list.with_capacity(est_n)
+    let mut raw_fids: List[u32] = list.with_capacity(est_n)
+    let mut raw_gids: List[u32] = list.with_capacity(est_n)
+    let mut raw_bytes: List[u64] = list.with_capacity(est_n)
+    let mut any_liga_candidate = false
     let mut at: u64 = 0
     while let Some((ch, next_at)) = string.next_scalar(content, at) {
         let cp: u32 = char.to_u32(ch)
         list.push(mut raw_cps, cp)
         let (use_fid, gid) = if cp == 10u32 { (font_id, 0u32) } else { resolve_font_and_gid(reg, font_id, cp) }
+        if !any_liga_candidate && cp != 10u32 && can_start_ligature(reg, use_fid, gid) {
+            any_liga_candidate = true
+        }
         list.push(mut raw_fids, use_fid)
         list.push(mut raw_gids, gid)
         list.push(mut raw_bytes, at)
         at = next_at
     }
 
-    // Stage 2: OpenType GSUB `liga` ligature substitution across same-font non-newline runs.
-    let mut shaped_cps: List[u32] = list.new()
-    let mut shaped_fids: List[u32] = list.new()
-    let mut shaped_gids: List[u32] = list.new()
-    let mut shaped_bytes: List[u64] = list.new()
-    let raw_n = list.len(raw_gids)
-    let mut ri: u64 = 0
-    while ri < raw_n {
-        let cp = raw_cps[ri]
-        let fid = raw_fids[ri]
-        if cp == 10u32 {
-            list.push(mut shaped_cps, cp)
-            list.push(mut shaped_fids, fid)
-            list.push(mut shaped_gids, 0u32)
-            list.push(mut shaped_bytes, raw_bytes[ri])
-            ri += 1
-            continue
-        }
-        if has_gsub(reg, fid) {
-            if let Some((lig_gid, consumed)) = match_ligature(reg, fid, raw_gids, ri) {
-                // Ensure ligature doesn't cross a newline, space, or font-fallback boundary.
-                let mut valid_span = true
-                for k in 1u64 .. consumed {
-                    if raw_cps[ri + k] == 10u32 || raw_cps[ri + k] == 32u32 || raw_fids[ri + k] != fid {
-                        valid_span = false
-                        break
+    // Stage 2: OpenType GSUB `liga` ligature substitution (skipped completely when no glyph can start a ligature).
+    let (shaped_cps, shaped_fids, shaped_gids, shaped_bytes) = if !any_liga_candidate {
+        (take raw_cps, take raw_fids, take raw_gids, take raw_bytes)
+    } else {
+        let raw_n = list.len(raw_gids)
+        let mut scps: List[u32] = list.with_capacity(raw_n)
+        let mut sfids: List[u32] = list.with_capacity(raw_n)
+        let mut sgids: List[u32] = list.with_capacity(raw_n)
+        let mut sbytes: List[u64] = list.with_capacity(raw_n)
+        let mut ri: u64 = 0
+        while ri < raw_n {
+            let cp = raw_cps[ri]
+            let fid = raw_fids[ri]
+            let gid = raw_gids[ri]
+            if cp != 10u32 && can_start_ligature(reg, fid, gid) {
+                if let Some((lig_gid, consumed)) = match_ligature(reg, fid, raw_gids, ri) {
+                    let mut valid_span = true
+                    for k in 1u64 .. consumed {
+                        if raw_cps[ri + k] == 10u32 || raw_cps[ri + k] == 32u32 || raw_fids[ri + k] != fid {
+                            valid_span = false
+                            break
+                        }
+                    }
+                    if valid_span {
+                        list.push(mut scps, cp)
+                        list.push(mut sfids, fid)
+                        list.push(mut sgids, lig_gid)
+                        list.push(mut sbytes, raw_bytes[ri])
+                        ri += consumed
+                        continue
                     }
                 }
-                if valid_span {
-                    list.push(mut shaped_cps, cp)
-                    list.push(mut shaped_fids, fid)
-                    list.push(mut shaped_gids, lig_gid)
-                    list.push(mut shaped_bytes, raw_bytes[ri])
-                    ri += consumed
-                    continue
-                }
             }
+            list.push(mut scps, cp)
+            list.push(mut sfids, fid)
+            list.push(mut sgids, gid)
+            list.push(mut sbytes, raw_bytes[ri])
+            ri += 1
         }
-        list.push(mut shaped_cps, cp)
-        list.push(mut shaped_fids, fid)
-        list.push(mut shaped_gids, raw_gids[ri])
-        list.push(mut shaped_bytes, raw_bytes[ri])
-        ri += 1
+        (take scps, take sfids, take sgids, take sbytes)
     }
 
     // Stage 3: glyph outline upload, GPOS/kern pair positioning, and greedy word wrap.
@@ -380,7 +427,7 @@ pub fn layout_text(
         let rec = ensure_glyph_by_id(mut reg, gid_fid, gid)
         let kern = match prev_gid {
             Some(pg) => if prev_fid == gid_fid {
-                pair_kern_em(reg, gid_fid, pg, gid) * size_px
+                pair_kern_em(mut reg, gid_fid, pg, gid) * size_px
             } else {
                 0.0f32
             },
@@ -546,7 +593,7 @@ pub fn layout_rich_text(
             let (use_fid, gid) = resolve_font_and_gid(reg, sp.font_id, cp)
             let rec = ensure_glyph_by_id(mut reg, use_fid, gid)
             let kern = match prev_gid {
-                Some(pg) => if prev_fid == use_fid { pair_kern_em(reg, use_fid, pg, gid) * sp.size_px } else { 0.0f32 },
+                Some(pg) => if prev_fid == use_fid { pair_kern_em(mut reg, use_fid, pg, gid) * sp.size_px } else { 0.0f32 },
                 None => 0.0f32,
             }
             let adv = rec.advance_em * sp.size_px

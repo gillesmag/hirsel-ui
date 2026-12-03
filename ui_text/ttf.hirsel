@@ -592,6 +592,110 @@ pub fn gsub_match_ligature(
     Ok(None)
 }
 
+fn collect_coverage_gids(data: Bytes, cov_off: u64, mut starts: Map[u32, bool]) -> Result[bool, TtfError] {
+    let fmt = read_u16_be(data, cov_off)?
+    let mut any = false
+    if fmt == 1u16 {
+        let cnt: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
+        for i in 0u64 .. cnt {
+            let gid: u32 = int.widen(read_u16_be(data, cov_off + 4 + i * 2)?)
+            let _ = map.insert(mut starts, gid, true)
+            any = true
+        }
+    } else if fmt == 2u16 {
+        let cnt: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
+        for i in 0u64 .. cnt {
+            let rec = cov_off + 4 + i * 6
+            let lo: u32 = int.widen(read_u16_be(data, rec)?)
+            let hi: u32 = int.widen(read_u16_be(data, rec + 2)?)
+            let mut g = lo
+            while g <= hi {
+                let _ = map.insert(mut starts, g, true)
+                any = true
+                if g == 0xFFFFu32 { break }
+                g += 1u32
+            }
+        }
+    }
+    Ok(any)
+}
+
+// Pre-scans GSUB `liga` Coverage tables once at font registration time so shaping can skip
+// GSUB lookup for glyphs that cannot start any ligature.
+pub fn collect_liga_starts(font: TtfFont, mut starts: Map[u32, bool]) -> Result[bool, TtfError] {
+    let Some(gsub_o) = font.tables.gsub_off else {
+        return Ok(false)
+    }
+    let base: u64 = int.widen(gsub_o)
+    let feat_list_off = base + int.widen(read_u16_be(font.data, base + 6)?)
+    let lookup_list_off = base + int.widen(read_u16_be(font.data, base + 8)?)
+    let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
+    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
+    let mut any = false
+    for fi in 0u64 .. feat_count {
+        let frec = feat_list_off + 2 + fi * 6
+        let ftag = read_u32_be(font.data, frec)?
+        if ftag != TAG_LIGA { continue }
+        let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
+        let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
+        for li in 0u64 .. li_count {
+            let lidx: u64 = int.widen(read_u16_be(font.data, foff + 4 + li * 2)?)
+            if lidx >= lookup_count { continue }
+            let loff = lookup_list_off + int.widen(read_u16_be(font.data, lookup_list_off + 2 + lidx * 2)?)
+            let ltype = read_u16_be(font.data, loff)?
+            let sub_count: u64 = int.widen(read_u16_be(font.data, loff + 4)?)
+            for si in 0u64 .. sub_count {
+                let raw_sub = loff + int.widen(read_u16_be(font.data, loff + 6 + si * 2)?)
+                let (eff_type, eff_off) = if ltype == 7u16 {
+                    let ext_type = read_u16_be(font.data, raw_sub + 2)?
+                    let ext_rel: u64 = int.widen(read_u32_be(font.data, raw_sub + 4)?)
+                    (ext_type, raw_sub + ext_rel)
+                } else {
+                    (ltype, raw_sub)
+                }
+                if eff_type == 4u16 && read_u16_be(font.data, eff_off)? == 1u16 {
+                    let cov_rel: u64 = int.widen(read_u16_be(font.data, eff_off + 2)?)
+                    if collect_coverage_gids(font.data, eff_off + cov_rel, mut starts)? {
+                        any = true
+                    }
+                }
+            }
+        }
+        break
+    }
+    Ok(any)
+}
+
+// Fast check at font registration time: true iff the font has a GPOS `kern` feature or `kern` table.
+pub fn has_kern_data(font: TtfFont) -> bool noalloc {
+    if let Some(_) = font.tables.kern_off {
+        return true
+    }
+    let Some(gpos_o) = font.tables.gpos_off else {
+        return false
+    }
+    let base: u64 = int.widen(gpos_o)
+    let fl_rel = match read_u16_be(font.data, base + 6) {
+        Ok(v) => v,
+        Error(_) => return false,
+    }
+    let feat_list_off = base + int.widen(fl_rel)
+    let fc = match read_u16_be(font.data, feat_list_off) {
+        Ok(v) => v,
+        Error(_) => return false,
+    }
+    let feat_count: u64 = int.widen(fc)
+    for fi in 0u64 .. feat_count {
+        let frec = feat_list_off + 2 + fi * 6
+        if let Ok(ftag) = read_u32_be(font.data, frec) {
+            if ftag == TAG_KERN {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // Pair kerning in em units: prefers OpenType GPOS `kern` (LookupType 2), falls back to `kern` format 0.
 pub fn kern_em(font: TtfFont, left_gid: u32, right_gid: u32) -> Result[f32, TtfError] noalloc {
     if let Some(gpos_val) = gpos_kern_em(font, left_gid, right_gid)? {

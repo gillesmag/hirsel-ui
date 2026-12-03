@@ -182,6 +182,31 @@ export async function mountHirselApp({
   }
 
   function pushEvent(ev) {
+    const len = queue.length;
+    if (len > 0) {
+      const prev = queue[len - 1];
+      if (ev.tag === 'EvPointerMove' && prev.tag === 'EvPointerMove') {
+        prev.values[0] = ev.values[0];
+        prev.values[1] = ev.values[1];
+        schedule();
+        return;
+      }
+      if (ev.tag === 'EvWheel' && prev.tag === 'EvWheel') {
+        prev.values[0] = ev.values[0];
+        prev.values[1] = ev.values[1];
+        prev.values[2] += ev.values[2];
+        prev.values[3] += ev.values[3];
+        schedule();
+        return;
+      }
+      if (ev.tag === 'EvResize' && prev.tag === 'EvResize') {
+        prev.values[0] = ev.values[0];
+        prev.values[1] = ev.values[1];
+        prev.values[2] = ev.values[2];
+        schedule();
+        return;
+      }
+    }
     queue.push(ev);
     schedule();
   }
@@ -194,10 +219,10 @@ export async function mountHirselApp({
     lastStepMs = performance.now() - t0;
 
     if (frame.outlines_dirty && frame.outlines_le.byteLength > 0) {
-      renderer.uploadOutlines(frame.outlines_le);
+      renderer.uploadOutlines(frame.outlines_le, frame.outlines_offset_words);
     }
     if (frame.images_dirty && frame.images_le.byteLength > 0) {
-      renderer.uploadImages(frame.images_le);
+      renderer.uploadImages(frame.images_le, frame.images_offset_words);
     }
     if (frame.rendered) {
       renderer.render(frame, dims.physW, dims.physH);

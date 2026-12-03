@@ -370,15 +370,37 @@ export function createWebGl2Renderer(canvas) {
   gl.uniform1i(uOutlines, 1);
   gl.uniform1i(uImages, 2);
 
+  let outlineWords = new Uint32Array(0);
+  let imageWords = new Uint32Array(0);
+
+  function patchWords(cur, offsetWords, bytes) {
+    const incoming = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+    const end = (offsetWords >>> 0) + incoming.length;
+    if (end <= cur.length) {
+      cur.set(incoming, offsetWords >>> 0);
+      return cur;
+    }
+    const next = new Uint32Array(Math.max(end, cur.length * 2));
+    if (cur.length > 0) next.set(cur, 0);
+    next.set(incoming, offsetWords >>> 0);
+    return next;
+  }
+
   return {
     backend: 'WebGL2',
 
-    uploadOutlines(bytes) {
-      if (bytes && bytes.byteLength > 0) uploadRgba32ui(gl, outlineTex, 1, bytes);
+    uploadOutlines(bytes, offsetWords = 0) {
+      if (!bytes || bytes.byteLength === 0) return;
+      outlineWords = patchWords(outlineWords, offsetWords, bytes);
+      const view = new Uint8Array(outlineWords.buffer, 0, ((offsetWords >>> 0) + (bytes.byteLength >> 2)) * 4);
+      uploadRgba32ui(gl, outlineTex, 1, view);
     },
 
-    uploadImages(bytes) {
-      if (bytes && bytes.byteLength > 0) uploadR32ui(gl, imageTex, 2, bytes);
+    uploadImages(bytes, offsetWords = 0) {
+      if (!bytes || bytes.byteLength === 0) return;
+      imageWords = patchWords(imageWords, offsetWords, bytes);
+      const view = new Uint8Array(imageWords.buffer, 0, ((offsetWords >>> 0) + (bytes.byteLength >> 2)) * 4);
+      uploadR32ui(gl, imageTex, 2, view);
     },
 
     render(frame, physW, physH) {

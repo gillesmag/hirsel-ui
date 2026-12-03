@@ -773,9 +773,30 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 t.memo_skips += 1
             } else {
                 t.memo_hashes[idx] = memo_hash
-                let mut one_kid: List[vnode.View[Msg]] = list.new()
-                list.push(mut one_kid, box.unbox(take ch))
-                reconcile_children(mut t, id, take one_kid)
+                let existing_child = t.links[idx].first_child
+                let extra = if existing_child != NONE_NODE {
+                    let eidx: u64 = int.widen(existing_child)
+                    let nxt = t.links[eidx].next_sibling
+                    t.links[eidx].next_sibling = NONE_NODE
+                    nxt
+                } else {
+                    NONE_NODE
+                }
+                t.links[idx].first_child = NONE_NODE
+                t.links[idx].child_count = 0
+                let cid = reconcile_node(mut t, existing_child, id, box.unbox(take ch))
+                append_child(mut t, id, cid)
+                let mut rem = extra
+                while rem != NONE_NODE {
+                    let ridx: u64 = int.widen(rem)
+                    let nxt = t.links[ridx].next_sibling
+                    t.links[ridx].next_sibling = NONE_NODE
+                    free_subtree(mut t, rem)
+                    rem = nxt
+                }
+                if cid != existing_child || extra != NONE_NODE {
+                    mark_dirty_layout(mut t, id)
+                }
             }
         },
     }
@@ -784,37 +805,37 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
 
 fn reconcile_children[Msg](mut t: RetainedTree[Msg], parent: u32, take kids: List[vnode.View[Msg]]) {
     let pidx: u64 = int.widen(parent)
-    // Collect existing child IDs in order.
-    let mut old_kids: List[u32] = list.new()
     let mut cur = t.links[pidx].first_child
-    while cur != NONE_NODE {
-        list.push(mut old_kids, cur)
-        cur = t.links[int.widen(cur)].next_sibling
-    }
+    let mut structure_changed = false
 
-    let old_n = list.len(old_kids)
-    let new_n = list.len(kids)
-    let mut structure_changed = old_n != new_n
-
-    // Reset parent child list links and rebuild from reconciled children.
+    // Reset parent child list links and rebuild sequentially without allocating a temp list.
     t.links[pidx].first_child = NONE_NODE
     t.links[pidx].child_count = 0
 
-    let mut i: u64 = 0
     for take kv in take kids {
-        let existing = if i < old_n { old_kids[i] } else { NONE_NODE }
+        let existing = cur
+        if cur != NONE_NODE {
+            let cidx: u64 = int.widen(cur)
+            cur = t.links[cidx].next_sibling
+            t.links[cidx].next_sibling = NONE_NODE
+        } else {
+            structure_changed = true
+        }
         let cid = reconcile_node(mut t, existing, parent, take kv)
         if cid != existing {
             structure_changed = true
         }
         append_child(mut t, parent, cid)
-        i += 1
     }
 
     // Free surplus old children.
-    while i < old_n {
-        free_subtree(mut t, old_kids[i])
-        i += 1
+    while cur != NONE_NODE {
+        let cidx: u64 = int.widen(cur)
+        let next = t.links[cidx].next_sibling
+        t.links[cidx].next_sibling = NONE_NODE
+        free_subtree(mut t, cur)
+        structure_changed = true
+        cur = next
     }
 
     if structure_changed {

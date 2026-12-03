@@ -188,6 +188,7 @@ pub type Scene {
     clip_stack: List[geom.Rect],
     current_clip: geom.Rect,
     opaque_count: u32,
+    track_draw_order: bool,
 }
 
 pub fn scene_new(viewport: geom.Rect) -> Scene {
@@ -201,6 +202,7 @@ pub fn scene_new(viewport: geom.Rect) -> Scene {
         clip_stack: take clip_stack,
         current_clip: viewport,
         opaque_count: 0,
+        track_draw_order: true,
     )
 }
 
@@ -251,7 +253,11 @@ pub fn scene_push_raw(
     if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
         return
     }
-    let order = bounds_tree_insert(mut sc.bounds_tree, clipped, kind)
+    let order = if sc.track_draw_order {
+        bounds_tree_insert(mut sc.bounds_tree, clipped, kind)
+    } else {
+        0u32
+    }
     let r_sign = if squircle { -1.0f32 } else { 1.0f32 }
 
     // 0..4: rect
@@ -593,19 +599,68 @@ pub fn scene_append_translated(
 ) {
     let start_u64: u64 = int.widen(start_inst)
     let count_u64: u64 = int.widen(count)
+    let no_shift = float.to_bits32(dx) == 0u32 && float.to_bits32(dy) == 0u32
+    let cclip = dst.current_clip
+    let ccx1 = cclip.x + cclip.w
+    let ccy1 = cclip.y + cclip.h
+
     for i in 0u64 .. count_u64 {
         let base = (start_u64 + i) * INSTANCE_WORDS
+        let kind = src_words[base + 17]
+        if no_shift && !dst.track_draw_order {
+            let rx = float.from_bits32(src_words[base])
+            let ry = float.from_bits32(src_words[base + 1])
+            let rw = float.from_bits32(src_words[base + 2])
+            let rh = float.from_bits32(src_words[base + 3])
+            if kind != KIND_LAYER && kind != KIND_LAYER_END {
+                if float.le(rx + rw, cclip.x) || float.ge(rx, ccx1) || float.le(ry + rh, cclip.y) || float.ge(ry, ccy1) {
+                    continue
+                }
+            }
+            let ocx0 = float.from_bits32(src_words[base + 24])
+            let ocy0 = float.from_bits32(src_words[base + 25])
+            let ocx1 = float.from_bits32(src_words[base + 26])
+            let ocy1 = float.from_bits32(src_words[base + 27])
+            let inside_clip = float.ge(ocx0, cclip.x) && float.ge(ocy0, cclip.y) && float.le(ocx1, ccx1) && float.le(ocy1, ccy1)
+            if inside_clip {
+                for w in 0u64 .. 32 {
+                    list.push(mut dst.words, src_words[base + w])
+                }
+            } else {
+                for w in 0u64 .. 24 {
+                    list.push(mut dst.words, src_words[base + w])
+                }
+                let nx0 = std.float.max_f32(ocx0, cclip.x)
+                let ny0 = std.float.max_f32(ocy0, cclip.y)
+                let nx1 = std.float.min_f32(ocx1, ccx1)
+                let ny1 = std.float.min_f32(ocy1, ccy1)
+                list.push(mut dst.words, float.to_bits32(nx0))
+                list.push(mut dst.words, float.to_bits32(ny0))
+                list.push(mut dst.words, float.to_bits32(std.float.max_f32(nx0, nx1)))
+                list.push(mut dst.words, float.to_bits32(std.float.max_f32(ny0, ny1)))
+                for w in 28u64 .. 32 {
+                    list.push(mut dst.words, src_words[base + w])
+                }
+            }
+            if (src_words[base + 30] & FLAG_OPAQUE) != 0 {
+                dst.opaque_count += 1
+            }
+            continue
+        }
         let rx = float.from_bits32(src_words[base]) + dx
         let ry = float.from_bits32(src_words[base + 1]) + dy
         let rw = float.from_bits32(src_words[base + 2])
         let rh = float.from_bits32(src_words[base + 3])
         let r = geom.rect(rx, ry, rw, rh)
-        let clipped = geom.rect_intersect(r, dst.current_clip)
-        let kind = src_words[base + 17]
+        let clipped = geom.rect_intersect(r, cclip)
         if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
             continue
         }
-        let order = bounds_tree_insert(mut dst.bounds_tree, clipped, kind)
+        let order = if dst.track_draw_order {
+            bounds_tree_insert(mut dst.bounds_tree, clipped, kind)
+        } else {
+            0u32
+        }
         list.push(mut dst.words, float.to_bits32(rx))
         list.push(mut dst.words, float.to_bits32(ry))
         list.push(mut dst.words, src_words[base + 2])

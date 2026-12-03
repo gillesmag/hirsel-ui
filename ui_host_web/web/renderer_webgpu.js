@@ -122,8 +122,10 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
   });
 
   let instBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  let outlineBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  let imageBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  let outlineBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+  let imageBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+  let outlineMirror = new Uint8Array(0);
+  let imageMirror = new Uint8Array(0);
   let bgOpaque = null;
   let bgBlend = null;
 
@@ -197,23 +199,49 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
   const postF32 = new Float32Array(postScratch);
   const postU32 = new Uint32Array(postScratch);
 
+  function patchShadow(shadow, byteOff, bytes) {
+    const end = byteOff + bytes.byteLength;
+    if (end <= shadow.byteLength) {
+      shadow.set(bytes, byteOff);
+      return shadow;
+    }
+    const next = new Uint8Array(Math.max(end, shadow.byteLength * 2));
+    if (shadow.byteLength > 0) next.set(shadow, 0);
+    next.set(bytes, byteOff);
+    return next;
+  }
+
   return {
     backend: 'WebGPU',
 
-    uploadOutlines(bytes) {
+    uploadOutlines(bytes, offsetWords = 0) {
       if (!bytes || bytes.byteLength === 0) return;
-      const res = ensureStorageBuf(outlineBuf, bytes.byteLength);
+      const byteOff = (offsetWords >>> 0) * 4;
+      outlineMirror = patchShadow(outlineMirror, byteOff, bytes);
+      const totalNeed = byteOff + bytes.byteLength;
+      const res = ensureStorageBuf(outlineBuf, totalNeed);
       outlineBuf = res.buf;
-      device.queue.writeBuffer(outlineBuf, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      if (res.resized) rebuildUberBindGroups();
+      if (res.resized) {
+        device.queue.writeBuffer(outlineBuf, 0, outlineMirror.buffer, 0, totalNeed);
+        rebuildUberBindGroups();
+      } else {
+        device.queue.writeBuffer(outlineBuf, byteOff, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      }
     },
 
-    uploadImages(bytes) {
+    uploadImages(bytes, offsetWords = 0) {
       if (!bytes || bytes.byteLength === 0) return;
-      const res = ensureStorageBuf(imageBuf, bytes.byteLength);
+      const byteOff = (offsetWords >>> 0) * 4;
+      imageMirror = patchShadow(imageMirror, byteOff, bytes);
+      const totalNeed = byteOff + bytes.byteLength;
+      const res = ensureStorageBuf(imageBuf, totalNeed);
       imageBuf = res.buf;
-      device.queue.writeBuffer(imageBuf, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      if (res.resized) rebuildUberBindGroups();
+      if (res.resized) {
+        device.queue.writeBuffer(imageBuf, 0, imageMirror.buffer, 0, totalNeed);
+        rebuildUberBindGroups();
+      } else {
+        device.queue.writeBuffer(imageBuf, byteOff, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      }
     },
 
     render(frame, physW, physH) {
