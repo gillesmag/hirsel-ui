@@ -1,0 +1,282 @@
+// A combobox: a text input with the options that match what is typed listed beneath it.
+//
+// The app keeps a `ComboState` and its options (labels, and which are disabled). Keyboard
+// focus stays in the input throughout:
+//   - `text_changed` (from `SigTextChanged` for the input's `key`) filters the options and
+//     opens the list. An option matches when its label contains the text, ignoring ASCII
+//     case; labels that start with the text come first.
+//   - `key_pressed` takes the keys the input leaves: Up, Down, Page Up, Page Down, Ctrl+N and
+//     Ctrl+P move the highlight (opening the list if need be), Enter picks the highlighted
+//     option, and Escape closes the list, or with the list closed clears the text.
+//   - the view sends `on_pick(option)` for a press on a row (`pick`) and `on_dismiss` for a
+//     press outside the list (`close_combo`).
+// With `free_text`, Enter with nothing highlighted keeps the typed text as the value
+// (`ComboFreeText`). `sync` runs after layout, as for a select.
+//
+// The filter-then-navigate rules follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/overlays/combobox.rs and overlays/popup_list.rs.
+
+pub type ComboState {
+    // What the input shows.
+    query: String,
+    open: bool,
+    // The options listed, best match first.
+    shown: List[u64],
+    // The highlighted row of `shown`.
+    at: Option[u64],
+    // The option the text stands for, when it was picked rather than typed.
+    picked: Option[u64],
+    free_text: bool,
+    reveal: bool,
+    scroll: f32,
+    room: f32,
+}
+
+pub fn combo_new(free_text: bool) -> ComboState {
+    ComboState(
+        query: string.new(), open: false, shown: list.new(), at: None, picked: None,
+        free_text: free_text, reveal: false, scroll: 0.0f32, room: 0.0f32,
+    )
+}
+
+fn lower(b: u8) -> u8 noalloc {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// Where `needle` first occurs in `text`, ignoring ASCII case.
+fn find_folded(text: String, needle: String) -> Option[u64] noalloc {
+    let t = string.as_bytes(text)
+    let n = string.as_bytes(needle)
+    let tl = list.len(t)
+    let nl = list.len(n)
+    if nl == 0u64 { return Some(0u64) }
+    if nl > tl { return None }
+    for at in 0u64 .. tl - nl + 1u64 {
+        let mut same = true
+        for k in 0u64 .. nl {
+            if lower(t[at + k]) != lower(n[k]) { same = false }
+        }
+        if same { return Some(at) }
+    }
+    None
+}
+
+// The options whose labels contain `query`: those that start with it first, then the rest,
+// each in the options' own order. Every option for an empty query.
+pub fn filter(labels: List[String], query: String) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut inner: List[u64] = list.new()
+    for i in 0u64 .. list.len(labels) {
+        match find_folded(labels[i], query) {
+            Some(p) => { if p == 0u64 { list.push(mut out, i) } else { list.push(mut inner, i) } },
+            None => {},
+        }
+    }
+    for i in inner { list.push(mut out, i) }
+    out
+}
+
+fn off(disabled: List[bool], i: u64) -> bool noalloc {
+    i < list.len(disabled) && disabled[i]
+}
+
+// Which rows of `shown` are disabled.
+fn shown_off(st: ComboState, disabled: List[bool]) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for i in st.shown { list.push(mut out, off(disabled, i)) }
+    out
+}
+
+fn first_row(st: ComboState, disabled: List[bool]) -> Option[u64] {
+    list_nav.step_target(StepHome, None, list.len(st.shown), false, shown_off(st, disabled))
+}
+
+pub fn close_combo(mut st: ComboState) {
+    st.open = false
+    st.at = None
+    st.reveal = false
+}
+
+// The input's text changed to `value`.
+pub fn text_changed(mut st: ComboState, labels: List[String], disabled: List[bool], take value: String) {
+    st.query = take value
+    st.picked = None
+    st.shown = filter(labels, st.query)
+    st.open = true
+    st.at = first_row(st, disabled)
+    st.reveal = true
+}
+
+// Opens the list from the keyboard. Text that stands for a picked option does not filter:
+// every option shows, with the picked one highlighted.
+fn open_list(mut st: ComboState, labels: List[String], disabled: List[bool]) {
+    match st.picked {
+        Some(p) => {
+            let none = string.new()
+            st.shown = filter(labels, none)
+            st.at = if off(disabled, p) { first_row(st, disabled) } else { Some(p) }
+        },
+        None => {
+            st.shown = filter(labels, st.query)
+            st.at = first_row(st, disabled)
+        },
+    }
+    st.open = true
+    st.reveal = true
+}
+
+fn take_option(mut st: ComboState, labels: List[String], option: u64) {
+    st.query = string.from(labels[option])
+    st.picked = Some(option)
+    close_combo(mut st)
+}
+
+pub type ComboOutcome =
+    ComboIgnored
+    // The list opened, closed or its highlight moved.
+    | ComboChanged
+    // This option was picked; the input shows its label.
+    | ComboPicked(u64)
+    // Enter kept the typed text as the value (`free_text`).
+    | ComboFreeText
+    // Escape cleared the text.
+    | ComboCleared
+
+// A key press the focused input did not use (`SigKey`, and Escape as KEY_ESCAPE).
+pub fn key_pressed(mut st: ComboState, labels: List[String], disabled: List[bool], key_code: u32, mods: u32) -> ComboOutcome {
+    let page = list_nav.page_size(select.list_height(list.len(st.shown), st.room), select.ROW_H)
+    let action = list_nav.decode(list_nav.policy_search_list(false), key_code, mods, page)
+    match action {
+        Some(NavMove(step, extend: _)) => {
+            if !st.open {
+                open_list(mut st, labels, disabled)
+                return ComboChanged
+            }
+            match list_nav.step_target(step, st.at, list.len(st.shown), true, shown_off(st, disabled)) {
+                Some(r) => {
+                    st.at = Some(r)
+                    st.reveal = true
+                    ComboChanged
+                },
+                None => ComboIgnored,
+            }
+        },
+        Some(NavActivate) => {
+            if st.open {
+                if let Some(r) = st.at {
+                    if r < list.len(st.shown) && !off(disabled, st.shown[r]) {
+                        let option = st.shown[r]
+                        take_option(mut st, labels, option)
+                        return ComboPicked(option)
+                    }
+                }
+            }
+            if st.free_text && string.byte_len(st.query) > 0u64 {
+                close_combo(mut st)
+                return ComboFreeText
+            }
+            ComboIgnored
+        },
+        Some(NavEscape) => {
+            if st.open {
+                close_combo(mut st)
+                return ComboChanged
+            }
+            if string.byte_len(st.query) > 0u64 {
+                st.query = string.new()
+                st.picked = None
+                return ComboCleared
+            }
+            ComboIgnored
+        },
+        _ => ComboIgnored,
+    }
+}
+
+// A press on the row of `option`: the pick, or None when it is disabled.
+pub fn pick(mut st: ComboState, labels: List[String], disabled: List[bool], option: u64) -> Option[u64] {
+    if option >= list.len(labels) || off(disabled, option) { return None }
+    take_option(mut st, labels, option)
+    Some(option)
+}
+
+pub fn list_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("combo_list", key)
+}
+
+// Key of the row of `option` in the combobox with `key`.
+pub fn option_key(key: u64, option: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("combo_option", (key % 0xFFFFFFFFFFFFu64) * 65536u64 + option % 65536u64)
+}
+
+// Call once per frame after layout.
+pub fn sync[Msg](mut st: ComboState, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    let item = match st.at {
+        Some(r) => if r < list.len(st.shown) { Some(option_key(key, st.shown[r])) } else { None },
+        None => None,
+    }
+    select.sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
+}
+
+// The input (the node with `key`, `width` wide) and its list while open.
+pub fn combo_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    width: f32,
+    labels: List[String],
+    disabled: List[bool],
+    take placeholder: String,
+    st: ComboState,
+    on_pick: fn(u64) -> Msg,
+    take on_dismiss: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let no_submit: Option[Msg] = None
+    let input = ui_core.vnode.text_input(
+        key,
+        string.from(st.query),
+        take placeholder,
+        [
+            W(width),
+            PadXY(x: 10.0, y: 7.0),
+            Radius(th.radius_sm),
+            Bg(th.surface_alt),
+            Border(width: 1.0, color: if st.open { th.border_focus } else { th.border }),
+            FontSize(13.0),
+            FontId(th.font_ui),
+            TextColor(th.text),
+        ],
+        [Border(width: 1.0, color: th.border_focus)],
+        take no_submit,
+    )
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take input)
+    if st.open {
+        let n = list.len(st.shown)
+        let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+        for r in 0u64 .. n {
+            let option = st.shown[r]
+            let lit = match st.at {
+                Some(a) => a == r,
+                None => false,
+            }
+            let ticked = match st.picked {
+                Some(p) => p == option,
+                None => false,
+            }
+            list.push(mut rows, select.option_row(th, option_key(key, option), string.from(labels[option]), width - 8.0f32, lit, ticked, off(disabled, option), on_pick(option)))
+        }
+        if n == 0u64 {
+            let note = if st.free_text { "No matches. Enter keeps the text." } else { "No matches" }
+            list.push(mut rows, ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("combo_empty", key),
+                [Row, AlignItems(AlignCenter), W(width - 8.0f32), H(select.ROW_H), PadXY(x: 8.0, y: 4.0)],
+                [ui_core.vnode.text_v(string.from(note), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text_muted)])],
+            ))
+        }
+        let height = select.list_height(if n == 0u64 { 1u64 } else { n }, st.room)
+        let panel = select.list_panel(th, list_key(key), width, height, st.scroll, take rows)
+        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 60, DismissOutside)
+        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("combo_popup", key), spec, [], take on_dismiss, take panel))
+    }
+    ui_core.vnode.box_v([W(width)], take kids)
+}

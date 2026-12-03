@@ -1,0 +1,606 @@
+// Tests for the menu, select and combobox: their state machines on their own, and their
+// views mounted in a RenderRoot and driven with pointer and key events.
+
+type MenusMsg =
+    TmItem(u64)
+    | TmDismiss
+    | TmToggle
+    | TmPick(u64)
+
+fn tm_item(i: u64) -> MenusMsg noalloc { TmItem(i) }
+fn tm_pick(i: u64) -> MenusMsg noalloc { TmPick(i) }
+
+type Rows {
+    new_file: u64,
+    open_file: u64,
+    export: u64,
+    pdf: u64,
+    image: u64,
+    png: u64,
+    jpeg: u64,
+    wrap: u64,
+    delete: u64,
+}
+
+// New, Open (disabled), a separator, Export > (PDF, Image > (PNG, JPEG)), Wrap (ticked), Delete.
+fn sample_menu(mut m: menu.MenuModel) -> Rows {
+    let new_file = menu.add_action(mut m, None, 1u32, "New")
+    let open_file = menu.add_action(mut m, None, 2u32, "Open")
+    menu.set_disabled(mut m, open_file, true)
+    let _ = menu.add_separator(mut m, None)
+    let export = menu.add_submenu(mut m, None, "Export")
+    let pdf = menu.add_action(mut m, Some(export), 10u32, "PDF")
+    let image = menu.add_submenu(mut m, Some(export), "Image")
+    let png = menu.add_action(mut m, Some(image), 20u32, "PNG")
+    let jpeg = menu.add_action(mut m, Some(image), 21u32, "JPEG")
+    let wrap = menu.add_action(mut m, None, 4u32, "Wrap lines")
+    menu.set_checked(mut m, wrap, true)
+    let delete = menu.add_action(mut m, None, 3u32, "Delete")
+    menu.set_danger(mut m, delete, true)
+    menu.set_shortcut(mut m, delete, "Del")
+    Rows(new_file: new_file, open_file: open_file, export: export, pdf: pdf, image: image, png: png, jpeg: jpeg, wrap: wrap, delete: delete)
+}
+
+fn menu_key(m: menu.MenuModel, mut st: menu.MenuState, key_code: u32) -> u64 {
+    outcome_code(menu.key_pressed(m, mut st, 0u32, key_code, 0u32, 0.0f64))
+}
+
+// 0 ignored, 1 changed, 2 closed, 100 + id activated.
+fn outcome_code(o: menu.MenuOutcome) -> u64 noalloc {
+    match o {
+        MenuIgnored => 0u64,
+        MenuChanged => 1u64,
+        MenuClosed => 2u64,
+        MenuActivated(id) => 100u64 + int.widen(id),
+    }
+}
+
+@test
+fn menu_keys_skip_disabled_rows_open_submenus_and_close_one_level_at_a_time() -> Result[(), ()] {
+    let mut m = menu.model_new()
+    let r = sample_menu(mut m)
+    let mut st = menu.menu_new()
+    assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 0u64)
+
+    menu.open_menu_keyboard(m, mut st)
+    assert(menu.highlighted(st) == r.new_file)
+    // Down passes the disabled row and the separator.
+    assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1u64)
+    assert(menu.highlighted(st) == r.export)
+    // Right opens the submenu on its first row; Right on a plain row does nothing.
+    assert(menu_key(m, mut st, ui_core.root.KEY_RIGHT) == 1u64)
+    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == r.pdf)
+    assert(menu_key(m, mut st, ui_core.root.KEY_RIGHT) == 0u64)
+    assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1u64)
+    assert(menu.highlighted(st) == r.image)
+    // Enter on a submenu row opens it too.
+    assert(menu_key(m, mut st, ui_core.root.KEY_ENTER) == 1u64)
+    assert(list.len(st.path) == 2u64 && menu.highlighted(st) == r.png)
+
+    // Escape and Left each close one level and leave the highlight on the row it hung from.
+    assert(menu_key(m, mut st, ui_core.root.KEY_ESCAPE) == 1u64)
+    assert(list.len(st.path) == 1u64 && menu.highlighted(st) == r.image)
+    assert(menu_key(m, mut st, ui_core.root.KEY_LEFT) == 1u64)
+    assert(list.len(st.path) == 0u64 && menu.highlighted(st) == r.export)
+    assert(menu_key(m, mut st, ui_core.root.KEY_LEFT) == 0u64)
+
+    // End, then Down round the end; Home.
+    assert(menu_key(m, mut st, ui_core.root.KEY_END) == 1u64)
+    assert(menu.highlighted(st) == r.delete)
+    assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1u64)
+    assert(menu.highlighted(st) == r.new_file)
+    assert(menu_key(m, mut st, ui_core.root.KEY_UP) == 1u64)
+    assert(menu.highlighted(st) == r.delete)
+
+    // Typing jumps to a row; Enter chooses it and the menu closes.
+    assert(outcome_code(menu.key_pressed(m, mut st, 119u32, 87u32, 0u32, 5.0f64)) == 1u64)
+    assert(menu.highlighted(st) == r.wrap)
+    assert(menu_key(m, mut st, ui_core.root.KEY_ENTER) == 104u64)
+    assert(!st.open)
+
+    // Escape at the top level closes the menu.
+    menu.open_menu(mut st)
+    assert(menu.highlighted(st) == menu.NO_ITEM)
+    assert(menu_key(m, mut st, ui_core.root.KEY_ESCAPE) == 2u64)
+    assert(!st.open)
+    Ok(())
+}
+
+@test
+fn menu_pointer_opens_a_submenu_after_a_rest_and_keeps_it_while_cutting_the_corner() -> Result[(), ()] {
+    let mut m = menu.model_new()
+    let r = sample_menu(mut m)
+    let mut st = menu.menu_new()
+    menu.open_menu(mut st)
+
+    // Resting on a submenu row opens it after OPEN_DELAY, with nothing highlighted inside.
+    assert(menu.pointer_over(m, mut st, r.export, 0.0f64))
+    assert(menu.highlighted(st) == r.export)
+    assert(!menu.tick(m, mut st, 0.10f64))
+    assert(!menu.submenu_open(st, r.export))
+    assert(menu.tick(m, mut st, 0.21f64))
+    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == menu.NO_ITEM)
+
+    // A pointer at rest does nothing more, so the keyboard keeps its highlight.
+    assert(!menu.pointer_over(m, mut st, r.export, 0.5f64))
+
+    // Crossing a sibling on the way into the submenu does not close it.
+    assert(menu.pointer_over(m, mut st, r.delete, 1.0f64))
+    assert(menu.submenu_open(st, r.export))
+    assert(menu.pointer_over(m, mut st, r.pdf, 1.1f64))
+    assert(!menu.tick(m, mut st, 2.0f64))
+    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == r.pdf)
+    assert(st.at[0] == r.export)
+
+    // Staying on the sibling closes it after CLOSE_DELAY.
+    assert(menu.pointer_over(m, mut st, r.delete, 3.0f64))
+    assert(!menu.tick(m, mut st, 3.2f64))
+    assert(menu.tick(m, mut st, 3.31f64))
+    assert(!menu.submenu_open(st, r.export) && menu.highlighted(st) == r.delete)
+
+    // A disabled row takes no highlight and no press.
+    let _ = menu.pointer_over(m, mut st, r.open_file, 4.0f64)
+    assert(menu.highlighted(st) == menu.NO_ITEM)
+    assert(outcome_code(menu.clicked(m, mut st, r.open_file)) == 0u64)
+
+    // A press on a submenu row opens it at once; a press on an action chooses it.
+    assert(outcome_code(menu.clicked(m, mut st, r.export)) == 1u64)
+    assert(menu.submenu_open(st, r.export))
+    assert(outcome_code(menu.clicked(m, mut st, r.image)) == 1u64)
+    assert(list.len(st.path) == 2u64)
+    assert(outcome_code(menu.clicked(m, mut st, r.jpeg)) == 121u64)
+    assert(!st.open)
+    Ok(())
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[MenusMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[MenusMsg], r: ui_core.geom.Rect) {
+    let x = r.x + r.w / 2.0f32
+    let y = r.y + r.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[MenusMsg], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: 0u32))
+}
+
+// A dropdown menu under a button at the left or the right end of a 400-pixel row.
+fn menu_probe(m: menu.MenuModel, st: menu.MenuState, right: bool) -> ui_core.vnode.View[MenusMsg] {
+    let th = theme.theme_dark()
+    let none: List[ui_core.vnode.View[MenusMsg]] = list.new()
+    let trigger: ui_core.vnode.View[MenusMsg] = ui_core.vnode.clickable(ui_core.vnode.key_str("trig"), [W(80.0), H(24.0)], [], TmToggle, take none)
+    let dropdown = menu.dropdown_view(th, ui_core.vnode.key_str("m"), m, st, 160.0f32, take trigger, tm_item, TmDismiss)
+    let mut kids: List[ui_core.vnode.View[MenusMsg]] = list.new()
+    if right {
+        let gap: List[ui_core.vnode.View[MenusMsg]] = list.new()
+        list.push(mut kids, ui_core.vnode.box_v([W(310.0), H(24.0)], take gap))
+    }
+    list.push(mut kids, take dropdown)
+    ui_core.vnode.row([W(600.0), H(300.0), AlignItems(AlignStart)], take kids)
+}
+
+fn mount_menu(mut rr: ui_core.root.RenderRoot[MenusMsg], m: menu.MenuModel, st: menu.MenuState, right: bool) {
+    ui_core.root.set_view(mut rr, menu_probe(m, st, right))
+    ui_core.root.redraw(mut rr)
+}
+
+@test
+fn menu_view_hangs_submenus_beside_their_rows_and_flips_them_at_the_window_edge() -> Result[(), ()] {
+    let mut m = menu.model_new()
+    let r = sample_menu(mut m)
+    let mut st = menu.menu_new()
+    let key = ui_core.vnode.key_str("m")
+    let mut rr: ui_core.root.RenderRoot[MenusMsg] = ui_core.root.root_new(600.0f32, 300.0f32, 1.0f32)
+
+    menu.open_menu(mut st)
+    let _ = menu.clicked(m, mut st, r.export)
+    let _ = menu.clicked(m, mut st, r.image)
+    mount_menu(mut rr, m, st, false)
+    let top = rect_of(rr, key)
+    let sub = rect_of(rr, menu.panel_key(key, r.export))
+    let deep = rect_of(rr, menu.panel_key(key, r.image))
+    let export_row = rect_of(rr, menu.item_key(key, r.export))
+    // Each submenu starts at its parent panel's right edge, level with its row.
+    assert(float.ge(sub.x, top.x + top.w))
+    assert(float.ge(deep.x, sub.x + sub.w))
+    assert(float.lt(float.abs(sub.y - export_row.y), 8.0f32))
+    assert(float.le(top.y + top.h, 300.0f32))
+
+    // The pointer over a submenu row is over that row, not the row the submenu hangs from.
+    let pdf = rect_of(rr, menu.item_key(key, r.pdf))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: pdf.x + 20.0f32, y: pdf.y + 10.0f32))
+    assert(menu.hovered_item(rr, key, m, st) == r.pdf)
+    let del = rect_of(rr, menu.item_key(key, r.delete))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: del.x + 20.0f32, y: del.y + 10.0f32))
+    assert(menu.hovered_item(rr, key, m, st) == r.delete)
+    let _ = ui_core.root.drain_signals(mut rr)
+
+    // A press on a row sends its number; Escape is passed on; a press outside dismisses.
+    press_at(mut rr, pdf)
+    let mut item: u64 = menu.NO_ITEM
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(TmItem(i)) => { item = i },
+            _ => {},
+        }
+    }
+    assert(item == r.pdf)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    let mut escaped = false
+    let mut dismissed = false
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigEscape => { escaped = true },
+            SigAction(TmDismiss) => { dismissed = true },
+            _ => {},
+        }
+    }
+    assert(escaped && !dismissed)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 580.0f32, y: 280.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 580.0f32, y: 280.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(TmDismiss) => { dismissed = true },
+            _ => {},
+        }
+    }
+    assert(dismissed)
+
+    // Under a button at the right edge the menu is pulled inside the window and its
+    // submenus open to the left.
+    let mut rr2: ui_core.root.RenderRoot[MenusMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    mount_menu(mut rr2, m, st, true)
+    let top2 = rect_of(rr2, key)
+    let sub2 = rect_of(rr2, menu.panel_key(key, r.export))
+    assert(float.le(top2.x + top2.w, 400.0f32))
+    assert(float.le(sub2.x + sub2.w, top2.x + 1.0f32))
+    assert(float.ge(sub2.x, 0.0f32))
+    Ok(())
+}
+
+fn fruit() -> List[String] {
+    ["Apple", "Apricot", "Banana", "Blueberry", "Cherry", "Date", "Elderberry", "Fig", "Grape", "Kiwi", "Lemon", "Pineapple"]
+}
+
+// 0 ignored, 1 changed, 100 + option picked.
+fn select_code(o: select.SelectOutcome) -> u64 noalloc {
+    match o {
+        SelectIgnored => 0u64,
+        SelectChanged => 1u64,
+        SelectPicked(i) => 100u64 + i,
+    }
+}
+
+fn select_key(mut st: select.SelectState, selected: Option[u64], disabled: List[bool], codepoint: u32, key_code: u32, now: f64) -> u64 {
+    select_code(select.key_pressed(mut st, selected, fruit(), disabled, codepoint, key_code, 0u32, now))
+}
+
+fn at_of(a: Option[u64]) -> u64 noalloc {
+    match a {
+        Some(i) => i,
+        None => 999u64,
+    }
+}
+
+@test
+fn select_types_ahead_while_closed_and_escape_keeps_the_old_choice() -> Result[(), ()] {
+    let mut st = select.select_new()
+    // Banana is disabled.
+    let disabled: List[bool] = [false, false, true]
+    let chosen: Option[u64] = Some(0u64)
+
+    // Closed: typing picks straight away; "b" passes the disabled Banana.
+    assert(select_key(mut st, chosen, disabled, 98u32, 66u32, 0.0f64) == 103u64)
+    assert(!st.open)
+    // The same letter again moves on, and wraps to the first match.
+    assert(select_key(mut st, Some(3u64), disabled, 98u32, 66u32, 0.2f64) == 0u64)
+    assert(select_key(mut st, Some(3u64), disabled, 99u32, 67u32, 5.0f64) == 104u64)
+
+    // Down opens with the choice highlighted; the arrows skip the disabled option.
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_DOWN, 9.0f64) == 1u64)
+    assert(st.open && at_of(st.at) == 1u64)
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_DOWN, 9.0f64) == 1u64)
+    assert(at_of(st.at) == 3u64)
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_END, 9.0f64) == 1u64)
+    assert(at_of(st.at) == 11u64)
+    // No wrap at the end.
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_DOWN, 9.0f64) == 1u64)
+    assert(at_of(st.at) == 11u64)
+    // Typing while open moves the highlight only.
+    assert(select_key(mut st, Some(1u64), disabled, 102u32, 70u32, 20.0f64) == 1u64)
+    assert(at_of(st.at) == 7u64)
+
+    // Escape closes without a pick; Enter picks.
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_ESCAPE, 30.0f64) == 1u64)
+    assert(!st.open)
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_ENTER, 30.0f64) == 1u64)
+    assert(st.open && at_of(st.at) == 1u64)
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_UP, 30.0f64) == 1u64)
+    assert(select_key(mut st, Some(1u64), disabled, 0u32, ui_core.root.KEY_SPACE, 40.0f64) == 100u64)
+    assert(!st.open)
+
+    // A press on a disabled option picks nothing and leaves the list open.
+    let opened = select.trigger_pressed(mut st, Some(0u64), 12u64, disabled)
+    assert(st.open && at_of(opened) == 999u64)
+    let refused = select.pick(mut st, 2u64, disabled)
+    assert(at_of(refused) == 999u64 && st.open)
+    let taken = select.pick(mut st, 4u64, disabled)
+    assert(at_of(taken) == 4u64 && !st.open)
+
+    // Enter on a trigger focused with Tab arrives as its press: open, that picks the
+    // highlighted option.
+    let _ = select.trigger_pressed(mut st, Some(4u64), 12u64, disabled)
+    assert(select_key(mut st, Some(4u64), disabled, 0u32, ui_core.root.KEY_DOWN, 50.0f64) == 1u64)
+    let entered = select.trigger_pressed(mut st, Some(4u64), 12u64, disabled)
+    assert(at_of(entered) == 5u64 && !st.open)
+    Ok(())
+}
+
+fn select_probe(st: select.SelectState, chosen: Option[u64], top: f32) -> ui_core.vnode.View[MenusMsg] {
+    let th = theme.theme_dark()
+    let none: List[bool] = list.new()
+    let gap: List[ui_core.vnode.View[MenusMsg]] = list.new()
+    let sel = select.select_view(th, ui_core.vnode.key_str("sel"), 180.0f32, fruit(), none, chosen, "Pick a fruit", st, false, TmToggle, TmDismiss, tm_pick)
+    ui_core.vnode.col([W(300.0), H(200.0)], [ui_core.vnode.box_v([W(10.0), H(top)], take gap), take sel])
+}
+
+fn settle_select(mut rr: ui_core.root.RenderRoot[MenusMsg], mut st: select.SelectState, chosen: Option[u64], top: f32) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, select_probe(st, chosen, top))
+        ui_core.root.redraw(mut rr)
+        let _ = select.sync(mut st, mut rr, ui_core.vnode.key_str("sel"))
+    }
+}
+
+@test
+fn select_list_fits_the_room_under_its_trigger_and_shows_the_chosen_option() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("sel")
+    let none: List[bool] = list.new()
+    let mut st = select.select_new()
+    let chosen: Option[u64] = Some(10u64)
+    let mut rr: ui_core.root.RenderRoot[MenusMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    settle_select(mut rr, mut st, chosen, 0.0f32)
+
+    // A press on the trigger asks to toggle and gives it the keyboard.
+    let target = rect_of(rr, key)
+    press_at(mut rr, target)
+    let mut toggled = false
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(TmToggle) => { toggled = true },
+            _ => {},
+        }
+    }
+    assert(toggled)
+    assert(ui_core.root.focused_key(rr) == key)
+    let _ = select.trigger_pressed(mut st, chosen, 12u64, none)
+    settle_select(mut rr, mut st, chosen, 0.0f32)
+
+    // Twelve rows do not fit under the trigger: the list takes the room there is and has
+    // scrolled the chosen option into view.
+    let trig = rect_of(rr, key)
+    let lst = rect_of(rr, select.list_key(key))
+    assert(float.ge(lst.y, trig.y + trig.h))
+    assert(float.le(lst.y + lst.h, 200.0f32 - 4.0f32))
+    assert(float.gt(st.scroll, 0.0f32))
+    let opt = rect_of(rr, select.option_key(key, 10u64))
+    assert(float.ge(opt.y, lst.y - 0.5f32) && float.le(opt.y + opt.h, lst.y + lst.h + 0.5f32))
+
+    // Home brings the first option back into view.
+    let _ = select.key_pressed(mut st, chosen, fruit(), none, 0u32, ui_core.root.KEY_HOME, 0u32, 0.0f64)
+    settle_select(mut rr, mut st, chosen, 0.0f32)
+    assert(float.lt(st.scroll, 0.5f32))
+
+    // A press on an option sends its number.
+    let target2 = rect_of(rr, select.option_key(key, 2u64))
+    press_at(mut rr, target2)
+    let mut picked: u64 = 999u64
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(TmPick(i)) => { picked = i },
+            _ => {},
+        }
+    }
+    assert(picked == 2u64)
+
+    // With the trigger low in the window the list opens above it.
+    let mut st2 = select.select_new()
+    let mut rr2: ui_core.root.RenderRoot[MenusMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    settle_select(mut rr2, mut st2, chosen, 150.0f32)
+    let _ = select.trigger_pressed(mut st2, chosen, 12u64, none)
+    settle_select(mut rr2, mut st2, chosen, 150.0f32)
+    let trig2 = rect_of(rr2, key)
+    let pop2 = rect_of(rr2, ui_core.vnode.key_indexed("select_popup", key))
+    assert(float.le(pop2.y + pop2.h, trig2.y + 0.5f32))
+    assert(float.ge(pop2.y, 0.0f32))
+    Ok(())
+}
+
+fn combo_code(o: combobox.ComboOutcome) -> u64 noalloc {
+    match o {
+        ComboIgnored => 0u64,
+        ComboChanged => 1u64,
+        ComboFreeText => 2u64,
+        ComboCleared => 3u64,
+        ComboPicked(i) => 100u64 + i,
+    }
+}
+
+fn combo_key(mut st: combobox.ComboState, disabled: List[bool], key_code: u32) -> u64 {
+    combo_code(combobox.key_pressed(mut st, fruit(), disabled, key_code, 0u32))
+}
+
+@test
+fn combobox_ranks_prefix_matches_first_and_escape_closes_then_clears() -> Result[(), ()] {
+    let shown = combobox.filter(fruit(), "AP")
+    // Apple and Apricot start with it; Grape and Pineapple only contain it.
+    assert(list.len(shown) == 4u64)
+    assert(shown[0] == 0u64 && shown[1] == 1u64 && shown[2] == 8u64 && shown[3] == 11u64)
+    assert(list.len(combobox.filter(fruit(), "")) == 12u64)
+    assert(list.len(combobox.filter(fruit(), "xyz")) == 0u64)
+
+    // Apple is disabled: the highlight starts on Apricot.
+    let disabled: List[bool] = [true]
+    let mut st = combobox.combo_new(false)
+    combobox.text_changed(mut st, fruit(), disabled, "ap")
+    assert(st.open && at_of(st.at) == 1u64)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1u64)
+    assert(at_of(st.at) == 2u64)
+    // Down from the last row goes round to the first enabled one.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1u64)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1u64)
+    assert(at_of(st.at) == 1u64)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_UP) == 1u64)
+    assert(at_of(st.at) == 3u64)
+    // Enter picks Pineapple and the input shows it.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ENTER) == 111u64)
+    assert(!st.open && st.query == "Pineapple" && at_of(st.picked) == 11u64)
+
+    // Down reopens on every option with the pick highlighted.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1u64)
+    assert(st.open && list.len(st.shown) == 12u64 && at_of(st.at) == 11u64)
+    // Escape closes first, then clears the text.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 1u64)
+    assert(!st.open && st.query == "Pineapple")
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 3u64)
+    assert(st.query == "" && at_of(st.picked) == 999u64)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 0u64)
+
+    // Nothing matches: Enter does nothing, unless free text is allowed.
+    combobox.text_changed(mut st, fruit(), disabled, "quince")
+    assert(st.open && list.len(st.shown) == 0u64)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ENTER) == 0u64)
+    let mut free = combobox.combo_new(true)
+    combobox.text_changed(mut free, fruit(), disabled, "quince")
+    assert(combo_key(mut free, disabled, ui_core.root.KEY_ENTER) == 2u64)
+    assert(!free.open && free.query == "quince")
+
+    // A press on a disabled row picks nothing.
+    combobox.text_changed(mut st, fruit(), disabled, "a")
+    assert(at_of(combobox.pick(mut st, fruit(), disabled, 0u64)) == 999u64)
+    assert(at_of(combobox.pick(mut st, fruit(), disabled, 2u64)) == 2u64)
+    assert(st.query == "Banana")
+    Ok(())
+}
+
+fn combo_probe(st: combobox.ComboState) -> ui_core.vnode.View[MenusMsg] {
+    let th = theme.theme_dark()
+    let none: List[bool] = list.new()
+    let cb = combobox.combo_view(th, ui_core.vnode.key_str("cb"), 200.0f32, fruit(), none, "Search fruit", st, tm_pick, TmDismiss)
+    let under: ui_core.vnode.View[MenusMsg] = ui_core.vnode.button(ui_core.vnode.key_str("under"), "under", [W(300.0), H(200.0)], [], TmToggle)
+    ui_core.vnode.col([W(300.0), H(300.0)], [take cb, take under])
+}
+
+// Takes the root's signals into the combobox as an app would. Returns 100 + option for a
+// pick, 3 for a clear, else 0.
+fn combo_route(mut rr: ui_core.root.RenderRoot[MenusMsg], mut st: combobox.ComboState) -> u64 {
+    let none: List[bool] = list.new()
+    let key = ui_core.vnode.key_str("cb")
+    let mut got: u64 = 0
+    for _ in 0u64 .. 3 {
+        for take s in ui_core.root.drain_signals(mut rr) {
+            match take s {
+                SigTextChanged(key: k, value: take v) => {
+                    if k == key { combobox.text_changed(mut st, fruit(), none, take v) }
+                },
+                SigEscape => {
+                    let c = combo_code(combobox.key_pressed(mut st, fruit(), none, ui_core.root.KEY_ESCAPE, 0u32))
+                    if c > 1u64 { got = c }
+                },
+                SigKey(codepoint: _, key_code: kc, mods: m) => {
+                    if kc != ui_core.root.KEY_ESCAPE {
+                        let c = combo_code(combobox.key_pressed(mut st, fruit(), none, kc, m))
+                        if c > 1u64 { got = c }
+                    }
+                },
+                SigAction(TmPick(i)) => {
+                    if let Some(p) = combobox.pick(mut st, fruit(), none, i) { got = 100u64 + p }
+                },
+                SigAction(TmDismiss) => { combobox.close_combo(mut st) },
+                _ => {},
+            }
+        }
+        ui_core.root.set_view(mut rr, combo_probe(st))
+        ui_core.root.redraw(mut rr)
+        let _ = combobox.sync(mut st, mut rr, key)
+    }
+    got
+}
+
+@test
+fn combobox_input_filters_as_it_is_typed_in_and_keeps_the_keyboard() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("cb")
+    let mut st = combobox.combo_new(false)
+    let mut rr: ui_core.root.RenderRoot[MenusMsg] = ui_core.root.root_new(300.0f32, 300.0f32, 1.0f32)
+    let _ = combo_route(mut rr, mut st)
+
+    let target = rect_of(rr, key)
+    press_at(mut rr, target)
+    let _ = combo_route(mut rr, mut st)
+    assert(ui_core.root.focused_key(rr) == key && !st.open)
+
+    // Typing opens the list on the matches.
+    key_down(mut rr, 98u32, 66u32)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && st.query == "b" && list.len(st.shown) == 3u64)
+    let banana = rect_of(rr, combobox.option_key(key, 2u64))
+    let input = rect_of(rr, key)
+    assert(float.ge(banana.y, input.y + input.h))
+    assert(float.lt(rect_of(rr, combobox.option_key(key, 0u64)).w, 1.0f32))
+
+    // The arrows move the highlight while the input keeps the focus; Enter picks.
+    key_down(mut rr, 0u32, ui_core.root.KEY_DOWN)
+    let _ = combo_route(mut rr, mut st)
+    assert(at_of(st.at) == 1u64 && ui_core.root.focused_key(rr) == key)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
+    assert(combo_route(mut rr, mut st) == 103u64)
+    assert(!st.open && st.query == "Blueberry")
+    assert(ui_core.root.text_input_value(rr, ui_core.root.node_of_key(rr, key)) == "Blueberry")
+
+    // Escape with the list closed clears the text.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    assert(combo_route(mut rr, mut st) == 3u64)
+    assert(ui_core.root.text_input_value(rr, ui_core.root.node_of_key(rr, key)) == "")
+
+    // No match shows the empty row; Escape closes the list and keeps the text.
+    key_down(mut rr, 122u32, 90u32)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && list.len(st.shown) == 0u64)
+    assert(float.gt(rect_of(rr, ui_core.vnode.key_indexed("combo_empty", key)).w, 1.0f32))
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    let _ = combo_route(mut rr, mut st)
+    assert(!st.open && st.query == "z")
+
+    // A press on a row picks it; a press outside closes the list without reaching the
+    // button underneath.
+    key_down(mut rr, 0u32, ui_core.root.KEY_BACKSPACE)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && list.len(st.shown) == 12u64)
+    let target2 = rect_of(rr, combobox.option_key(key, 1u64))
+    press_at(mut rr, target2)
+    assert(combo_route(mut rr, mut st) == 101u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_DOWN)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 280.0f32, y: 280.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 280.0f32, y: 280.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    let mut reached = false
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for s in sigs {
+        match s {
+            SigAction(TmToggle) => { reached = true },
+            SigAction(TmDismiss) => { combobox.close_combo(mut st) },
+            _ => {},
+        }
+    }
+    assert(!reached && !st.open)
+    Ok(())
+}
