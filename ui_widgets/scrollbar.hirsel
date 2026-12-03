@@ -332,18 +332,30 @@ pub type Synced {
 // node (`scrollbar_v`). Call it after each batch of input and on every frame while
 // `animating`.
 pub fn sync[Msg](mut bar: Bar, rr: ui_core.root.RenderRoot[Msg], key: u64, at: ScrollPos, now: f64) -> Synced {
+    sync_axis(mut bar, rr, key, at, false, now)
+}
+
+// The same for a bar along the bottom edge (`scrollbar_h`).
+pub fn sync_h[Msg](mut bar: Bar, rr: ui_core.root.RenderRoot[Msg], key: u64, at: ScrollPos, now: f64) -> Synced {
+    sync_axis(mut bar, rr, key, at, true, now)
+}
+
+fn sync_axis[Msg](mut bar: Bar, rr: ui_core.root.RenderRoot[Msg], key: u64, at: ScrollPos, horizontal: bool, now: f64) -> Synced {
     let mut track = at.viewport
     let mut near = false
     let mut on_thumb = false
     match ui_core.root.rect_of_key(rr, key) {
         Some(r) => {
-            if float.gt(r.h, 0.0f32) { track = r.h }
             let p = rr.mouse_pos
-            let right = r.x + r.w
-            near = rr.mouse_inside && float.ge(p.x, right - REVEAL) && float.le(p.x, right) && float.ge(p.y, r.y) && float.le(p.y, r.y + r.h)
+            // Along the track, across it from its outer edge inward, and the track's size.
+            let len = if horizontal { r.w } else { r.h }
+            let thick = if horizontal { r.h } else { r.w }
+            let along = if horizontal { p.x - r.x } else { p.y - r.y }
+            let across = if horizontal { r.y + r.h - p.y } else { r.x + r.w - p.x }
+            if float.gt(len, 0.0f32) { track = len }
+            near = rr.mouse_inside && float.ge(across, 0.0f32) && float.le(across, REVEAL) && float.ge(along, 0.0f32) && float.le(along, len)
             let t = thumb(at, track, MIN_THUMB)
-            let along = p.y - r.y
-            on_thumb = near && float.ge(p.x, r.x) && float.ge(along, t.top) && float.le(along, t.top + t.len)
+            on_thumb = near && float.le(across, thick) && float.ge(along, t.top) && float.le(along, t.top + t.len)
         },
         None => {},
     }
@@ -386,6 +398,43 @@ pub fn scrollbar_v[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, trac
         ui_core.vnode.keyed_box(
             key,
             [Col, W(STRIP), H(track), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0), Bg(th.surface_alt), Draggable, Clip],
+            take kids,
+        )
+    }
+}
+
+// A horizontal bar `track` wide for the viewport at `at`. Hang it on the scrolled area's
+// bottom edge; the node with `key` takes the presses (`dragged`, with `rel_x` times the
+// track) and `sync_h` follows it.
+pub fn scrollbar_h[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let alpha = bar.alpha
+    if !shows(at, track) {
+        return ui_core.vnode.keyed_box(key, [Row, W(track), H(STRIP)], take kids)
+    }
+    if float.gt(alpha, 0.0f32) {
+        let t = thumb(at, track, MIN_THUMB)
+        let w = bar.width
+        if float.gt(t.top, 0.0f32) {
+            let gap: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut kids, ui_core.vnode.box_v([W(t.top), H(w)], take gap))
+        }
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.box_v(
+            [W(t.len), H(w), Radius(w / 2.0f32), Bg(th.text_muted), Opacity(alpha)],
+            take none,
+        ))
+    }
+    if bar.overlay {
+        ui_core.vnode.keyed_box(
+            key,
+            [Row, W(track), H(STRIP), AlignItems(AlignEnd), PadXY(x: 0.0, y: 2.0), Draggable, Clip],
+            take kids,
+        )
+    } else {
+        ui_core.vnode.keyed_box(
+            key,
+            [Row, W(track), H(STRIP), AlignItems(AlignEnd), PadXY(x: 0.0, y: 2.0), Bg(th.surface_alt), Draggable, Clip],
             take kids,
         )
     }

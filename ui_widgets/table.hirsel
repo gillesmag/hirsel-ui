@@ -1,5 +1,11 @@
-// A table whose columns the user resizes: a header row that stays in place, uniform rows of
-// which only those on screen are built, and scrolling both ways.
+// A table whose columns the user resizes: a header row that stays in place, rows of which
+// only those on screen are built, and scrolling both ways with a bar on each axis.
+//
+// Rows are all `row_h` high (`table_new`), or as high as their cells make them
+// (`table_new_variable`): those are measured after layout and kept by `vrows`, so a scroll
+// position holds while the heights above it are corrected. The bars are `scrollbar` overlay
+// bars: hidden at rest, shown by a scroll or the pointer at their edge; the thumb drags from
+// where it is caught, a press on the track pages, and with Alt held it jumps to the pointer.
 //
 // Each column has a default width and bounds. The handle on a header's right edge resizes
 // its column: a drag follows the pointer from where it began and Escape puts the width back;
@@ -9,9 +15,10 @@
 // and again reverses it. The table only records which column sorts and which way; the app
 // orders its rows.
 //
-// The app keeps a `Table`, hands it the drags (`on_drag`, `on_drag_end`) and keys (`on_key`)
-// of its nodes, calls `sync` after each layout, and builds the rows of `visible_rows` with
-// `table_row` for `table_view`.
+// The app keeps a `Table`, tells it how many rows there are (`set_row_count`), hands it the
+// drags (`on_drag`, `on_drag_end`) and keys (`on_key`) of its nodes, calls `sync` after each
+// layout and on every frame while `animating`, and builds the rows of `visible_rows` with
+// `table_row` (or `table_row_var`) for `table_view`.
 //
 // Column bounds, the edge drag and the double press follow anomalyco/rune (MIT, Copyright (c)
 // 2026 Anomaly): crates/rune-kit/src/containers/table.rs.
@@ -27,9 +34,6 @@ pub const COARSE_STEP: f32 = 32.0f32
 pub const DOUBLE_PRESS: f64 = 0.4f64
 // Pointer travel that makes a press a drag, not half of a double press.
 const SLOP: f32 = 3.0f32
-// The horizontal bar under the rows.
-const HBAR: f32 = 10.0f32
-const HBAR_MIN_THUMB: f32 = 24.0f32
 
 pub type Column {
     title: String,
@@ -90,30 +94,97 @@ pub type Table {
     // The handle last pressed and when, while that press can still become a double press.
     pressed_col: Option[u64],
     pressed_at: f64,
+    // Height of every row; of a row with one line of text when rows vary.
     row_h: f32,
+    // How many rows the app has (`set_row_count`).
+    total: u64,
+    // Rows are as high as their cells make them; `rows` then holds their heights and the
+    // vertical scroll position.
+    variable: bool,
+    rows: vrows.Rows,
+    vbar: scrollbar.Bar,
+    hbar: scrollbar.Bar,
     scroll_x: f32,
     scroll_y: f32,
     // Size of the area the rows scroll in, read back from layout.
     view_w: f32,
     view_h: f32,
-    // Where in the horizontal bar's thumb the pointer holds it.
-    hbar_grab: Option[f32],
     // The scroll view's offsets as `sync` last found them: offsets that are neither these nor
     // `scroll_x`, `scroll_y` were the user's doing.
     seen_x: f32,
     seen_y: f32,
 }
 
-pub fn table_new(take cols: List[Column], row_h: f32) -> Table {
+fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
     let mut widths: List[f32] = list.with_capacity(list.len(cols))
     for c in cols {
         list.push(mut widths, std.float.clamp_f32(c.width, c.min, c.max))
     }
+    let h = std.float.max_f32(row_h, 1.0f32)
     Table(
         cols: take cols, widths: take widths, sort_col: None, sort_desc: false, drag: ColIdle,
-        pressed_col: None, pressed_at: 0.0f64, row_h: std.float.max_f32(row_h, 1.0f32),
-        scroll_x: 0.0f32, scroll_y: 0.0f32, view_w: 0.0f32, view_h: 0.0f32, hbar_grab: None, seen_x: 0.0f32, seen_y: 0.0f32,
+        pressed_col: None, pressed_at: 0.0f64, row_h: h, total: 0u64, variable: variable,
+        rows: vrows.rows_new(0u64, h, 2u64),
+        vbar: scrollbar.bar_new(true, if variable { 0.0f32 } else { h }), hbar: scrollbar.bar_new(true, 0.0f32),
+        scroll_x: 0.0f32, scroll_y: 0.0f32, view_w: 0.0f32, view_h: 0.0f32, seen_x: 0.0f32, seen_y: 0.0f32,
     )
+}
+
+// A table whose rows are all `row_h` high.
+pub fn table_new(take cols: List[Column], row_h: f32) -> Table {
+    make(take cols, row_h, false)
+}
+
+// A table whose rows are as high as their cells make them, and at least `estimate`, which
+// is also what a row counts for until it has been laid out. Build its rows with
+// `table_row_var`.
+pub fn table_new_variable(take cols: List[Column], estimate: f32) -> Table {
+    make(take cols, estimate, true)
+}
+
+// The table now has `n` rows; rows come and go at the end.
+pub fn set_row_count(mut t: Table, n: u64) {
+    t.total = n
+    if t.variable { vrows.set_count(mut t.rows, n) }
+}
+
+// Rows put in or taken out anywhere, for a table of varying rows: what is on screen stays.
+pub fn rows_inserted(mut t: Table, at: u64, n: u64) {
+    t.total += n
+    if t.variable { vrows.insert_rows(mut t.rows, at, n) }
+}
+
+pub fn rows_removed(mut t: Table, at: u64, n: u64) {
+    if at >= t.total { return }
+    let gone = if at + n < t.total { n } else { t.total - at }
+    t.total -= gone
+    if t.variable { vrows.remove_rows(mut t.rows, at, gone) }
+}
+
+// Height of all the rows.
+pub fn content_height(t: Table) -> f32 noalloc {
+    if t.variable { return vrows.total_height(t.rows) }
+    let n: f32 = float.from_int(t.total)
+    n * t.row_h
+}
+
+fn max_scroll_y(t: Table) -> f32 noalloc {
+    std.float.max_f32(0.0f32, content_height(t) - t.view_h)
+}
+
+// Where the rows are scrolled to.
+pub fn scroll_top(t: Table) -> f32 noalloc {
+    if t.variable { vrows.scroll_y(t.rows) } else { std.float.clamp_f32(t.scroll_y, 0.0f32, max_scroll_y(t)) }
+}
+
+// Scrolls the rows to offset `y`.
+pub fn scroll_to(mut t: Table, y: f32) noalloc {
+    if t.variable {
+        vrows.scrolled_to(mut t.rows, y)
+        t.scroll_y = vrows.scroll_y(t.rows)
+    } else {
+        t.scroll_y = std.float.clamp_f32(y, 0.0f32, max_scroll_y(t))
+    }
 }
 
 pub fn total_width(t: Table) -> f32 noalloc {
@@ -260,13 +331,17 @@ pub fn handle_focus_key(key: u64, col: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("table_handle_focus", mix(key, col))
 }
 
-// Key of the scroll node the rows are in, and of the horizontal bar under them.
+// Key of the scroll node the rows are in, and of the bars along its bottom and right edges.
 pub fn body_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("table_body", key)
 }
 
 pub fn hbar_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("table_hbar", key)
+}
+
+pub fn vbar_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_vbar", key)
 }
 
 fn col_of_handle(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
@@ -284,13 +359,6 @@ fn col_of_focus(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
     None
 }
 
-fn hbar_held(t: Table) -> bool noalloc {
-    match t.hbar_grab {
-        Some(_) => true,
-        None => false,
-    }
-}
-
 fn max_scroll_x(t: Table) -> f32 noalloc {
     std.float.max_f32(0.0f32, total_width(t) - t.view_w)
 }
@@ -299,29 +367,46 @@ fn hpos(t: Table) -> scrollbar.ScrollPos noalloc {
     scrollbar.scroll_pos(std.float.max_f32(t.view_w, 1.0f32), total_width(t), t.scroll_x)
 }
 
-// The columns are wider than the table, so the bar under the rows shows.
+fn vpos(t: Table) -> scrollbar.ScrollPos noalloc {
+    scrollbar.scroll_pos(std.float.max_f32(t.view_h, 1.0f32), content_height(t), scroll_top(t))
+}
+
+// The columns are wider than the table, so there is a bar to scroll them sideways.
 pub fn overflows_x(t: Table) -> bool noalloc {
     float.gt(t.view_w, 0.0f32) && scrollbar.shows(hpos(t), t.view_w)
 }
 
-// A drag step on one of the table's nodes: a column handle, or the horizontal bar. True when
-// the view must be rebuilt (false too when the drag is not the table's).
+// The rows are higher than the table, so there is a bar to scroll them.
+pub fn overflows_y(t: Table) -> bool noalloc {
+    float.gt(t.view_h, 0.0f32) && scrollbar.shows(vpos(t), t.view_h)
+}
+
+// A bar is fading or paging: keep frames coming and call `sync`.
+pub fn animating(t: Table, now: f64) -> bool noalloc {
+    scrollbar.animating(t.vbar, now) || scrollbar.animating(t.hbar, now)
+}
+
+// A drag step on one of the table's nodes: a column handle or a scroll bar. True when the
+// view must be rebuilt (false too when the drag is not the table's).
 pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag, now: f64) -> bool noalloc {
+    let jump = (d.mods & ui_core.root.MOD_ALT) != 0u32
     if d.key == hbar_key(key) {
         let at = hpos(t)
         let track = t.view_w
-        let along = d.rel_x * track
-        let th = scrollbar.thumb(at, track, HBAR_MIN_THUMB)
-        let grab = match t.hbar_grab {
-            Some(g) => g,
-            // A press on the thumb holds it there; one beside it brings its middle under the pointer.
-            None => if float.ge(along, th.top) && float.le(along, th.top + th.len) { along - th.top } else { th.len / 2.0f32 },
+        match scrollbar.dragged(mut t.hbar, at, track, d.rel_x * track, jump, now) {
+            Some(x) => { t.scroll_x = x },
+            None => {},
         }
-        t.hbar_grab = Some(grab)
-        let to = scrollbar.offset_at(at, track, along - grab, HBAR_MIN_THUMB)
-        let moved = float.gt(float.abs(to - t.scroll_x), 0.01f32)
-        t.scroll_x = to
-        return moved
+        return true
+    }
+    if d.key == vbar_key(key) {
+        let at = vpos(t)
+        let track = t.view_h
+        match scrollbar.dragged(mut t.vbar, at, track, d.rel_y * track, jump, now) {
+            Some(y) => scroll_to(mut t, y),
+            None => {},
+        }
+        return true
     }
     match col_of_handle(t, key, d.key) {
         Some(col) => resize_dragged(mut t, col, d.dx, now),
@@ -332,8 +417,12 @@ pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag, now: f64) ->
 // The drag on the node with `drag_key` ended. True when the view must be rebuilt.
 pub fn on_drag_end(mut t: Table, key: u64, drag_key: u64, cancelled: bool) -> bool noalloc {
     if drag_key == hbar_key(key) {
-        t.hbar_grab = None
-        return false
+        scrollbar.released(mut t.hbar)
+        return true
+    }
+    if drag_key == vbar_key(key) {
+        scrollbar.released(mut t.vbar)
+        return true
     }
     match col_of_handle(t, key, drag_key) {
         Some(_) => resize_ended(mut t, cancelled),
@@ -350,13 +439,22 @@ pub fn on_key(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) 
     }
 }
 
-// The rows to build of `total`, with two rows of overscan.
-pub fn visible_rows(t: Table, total: u64) -> vlist.VirtualRange noalloc {
-    vlist.visible_range(total, t.row_h, std.float.max_f32(t.view_h, t.row_h), t.scroll_y, 2u64)
+// The rows to build, with two rows of overscan.
+pub fn visible_rows(t: Table) -> vlist.VirtualRange noalloc {
+    if t.variable {
+        let w = vrows.window(t.rows)
+        return vlist.VirtualRange(start: w.start, end: w.end, top_spacer: w.top_spacer, bottom_spacer: w.bottom_spacer, total_height: w.total_height)
+    }
+    vlist.visible_range(t.total, t.row_h, std.float.max_f32(t.view_h, t.row_h), t.scroll_y, 2u64)
 }
 
 // Scrolls just far enough to show row `i` whole.
 pub fn reveal_row(mut t: Table, i: u64) noalloc {
+    if t.variable {
+        vrows.scroll_to_row(mut t.rows, i, AlignRowNearest)
+        t.scroll_y = vrows.scroll_y(t.rows)
+        return
+    }
     let fi: f32 = float.from_int(i)
     let top = fi * t.row_h
     if float.lt(top, t.scroll_y) {
@@ -366,10 +464,11 @@ pub fn reveal_row(mut t: Table, i: u64) noalloc {
     }
 }
 
-// Takes in the last layout of the table with `key`: the size of the area its rows scroll in
-// and any scrolling the user did. Call it after every layout. True when the view must be
-// rebuilt.
-pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+// Takes in the last layout of the table with `key`: the size of the area its rows scroll in,
+// any scrolling the user did, the heights of rows that vary, and where the pointer is
+// against the bars. Call it after every layout and on every frame while `animating`. True
+// when the view must be rebuilt.
+pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
     let sid = ui_core.root.node_of_key(rr, body_key(key))
     if sid == ui_core.arena.NONE_NODE { return false }
     let idx: u64 = int.widen(sid)
@@ -384,19 +483,36 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bo
     if float.gt(float.abs(sc.offset_x - t.seen_x), 0.01f32) && float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) {
         t.scroll_x = sc.offset_x
     }
-    if float.gt(float.abs(sc.offset_y - t.seen_y), 0.01f32) && float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
-        t.scroll_y = sc.offset_y
-    }
     t.seen_x = sc.offset_x
-    t.seen_y = sc.offset_y
     // Narrowing a column can leave the offset past the new end.
     t.scroll_x = std.float.clamp_f32(t.scroll_x, 0.0f32, max_scroll_x(t))
-    t.scroll_y = std.float.max_f32(t.scroll_y, 0.0f32)
+    if t.variable {
+        // The rows keep their own scroll position and read their heights.
+        if vrows.sync(mut t.rows, rr, body_key(key)) { changed = true }
+        t.scroll_y = vrows.scroll_y(t.rows)
+    } else {
+        if float.gt(float.abs(sc.offset_y - t.seen_y), 0.01f32) && float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
+            t.scroll_y = sc.offset_y
+        }
+        t.scroll_y = std.float.clamp_f32(t.scroll_y, 0.0f32, max_scroll_y(t))
+    }
+    t.seen_y = sc.offset_y
     if float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) || float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
         changed = true
     }
-    if hbar_held(t) && !ui_core.root.press_within(rr, hbar_key(key)) { t.hbar_grab = None }
-    changed
+    let hat = hpos(t)
+    let hs = scrollbar.sync_h(mut t.hbar, rr, hbar_key(key), hat, now)
+    match hs.scroll_to {
+        Some(x) => { t.scroll_x = x; changed = true },
+        None => {},
+    }
+    let vat = vpos(t)
+    let vs = scrollbar.sync(mut t.vbar, rr, vbar_key(key), vat, now)
+    match vs.scroll_to {
+        Some(y) => { scroll_to(mut t, y); changed = true },
+        None => {},
+    }
+    changed || hs.changed || vs.changed
 }
 
 // A cell holding `text`.
@@ -450,6 +566,60 @@ pub fn table_row[Msg](
         take on_click,
         take kids,
     )
+}
+
+// One row of a table of varying rows (`table_new_variable`): row `index`, as high as its
+// highest cell and at least the table's estimate. Text in a cell wraps at its column's width.
+pub fn table_row_var[Msg](
+    th: theme.Theme,
+    key: u64,
+    index: u64,
+    t: Table,
+    striped: bool,
+    selected: bool,
+    take on_click: Msg,
+    take cells: List[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(t.cols))
+    let mut i: u64 = 0
+    let n = list.len(t.cols)
+    for take cell in take cells {
+        if i < n {
+            let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut one, take cell)
+            list.push(mut kids, ui_core.vnode.box_v(
+                [
+                    Col,
+                    JustifyContent(JustifyCenter),
+                    AlignItems(if t.cols[i].align_end { AlignEnd } else { AlignStart }),
+                    W(t.widths[i]),
+                    MinH(t.row_h),
+                    PadXY(x: 8.0, y: 4.0),
+                    Clip,
+                ],
+                take one,
+            ))
+        }
+        i += 1u64
+    }
+    let bg = if selected {
+        th.surface_raised
+    } else if striped {
+        ui_core.geom.color_scale_alpha(th.surface_alt, 0.45f32)
+    } else {
+        ui_core.geom.transparent()
+    }
+    let row = ui_core.vnode.clickable(
+        ui_core.vnode.key_indexed("table_row_var", mix(key, index)),
+        [Row, W(total_width(t)), MinH(t.row_h), AlignItems(AlignStretch), Bg(bg), Cursor(CursorPointer)],
+        [Bg(th.surface_alt)],
+        take on_click,
+        take kids,
+    )
+    let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut one, take row)
+    // The node `vrows` measures.
+    ui_core.vnode.keyed_box(vrows.row_key(body_key(key), index), [W(total_width(t))], take one)
 }
 
 fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
@@ -530,30 +700,8 @@ fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort
     )
 }
 
-fn hbar_view[Msg](th: theme.Theme, key: u64, t: Table) -> ui_core.vnode.View[Msg] {
-    let track = t.view_w
-    let tm = scrollbar.thumb(hpos(t), track, HBAR_MIN_THUMB)
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    if float.gt(tm.top, 0.0f32) {
-        let gap: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.box_v([W(tm.top), H(1.0)], take gap))
-    }
-    let none: List[ui_core.vnode.View[Msg]] = list.new()
-    let held = hbar_held(t)
-    list.push(mut kids, ui_core.vnode.box_v(
-        [W(tm.len), H(HBAR - 4.0f32), Radius((HBAR - 4.0f32) / 2.0f32), Bg(if held { th.text } else { th.text_muted }), Opacity(0.7)],
-        take none,
-    ))
-    ui_core.vnode.keyed_box(
-        hbar_key(key),
-        [Row, H(HBAR), AlignItems(AlignCenter), Bg(th.surface_alt), Draggable, Clip],
-        take kids,
-    )
-}
-
 // The table: its header, the built rows `range.start .. range.end` (`visible_rows`,
-// `table_row`) and, when the columns are wider than the table, a bar to scroll them
-// sideways. `ops` size the whole. `focus_key` is the key of the node holding the keyboard
+// `table_row`) and a bar along each edge the rows overflow. `ops` size the whole. `focus_key` is the key of the node holding the keyboard
 // focus (`ui_core.root.focused_key`); `on_sort` makes the message for a press on a header.
 pub fn table_view[Msg](
     th: theme.Theme,
@@ -583,17 +731,31 @@ pub fn table_view[Msg](
         key: body_key(key),
         style: ui_core.style.resolve_ops([HGrow(1.0), ScrollXY]),
         scroll_x: std.float.clamp_f32(t.scroll_x, 0.0f32, max_scroll_x(t)),
-        scroll_y: std.float.clamp_f32(t.scroll_y, 0.0f32, std.float.max_f32(0.0f32, range.total_height - t.view_h)),
+        scroll_y: scroll_top(t),
         child: box.new(take content),
     )
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, header_view(th, key, t, focus_key, on_sort))
     let rule: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.box_v([H(1.0), Bg(th.border)], take rule))
-    list.push(mut kids, take scroller)
-    if overflows_x(t) {
-        list.push(mut kids, hbar_view(th, key, t))
+    // The bars lie over the rows' right and bottom edges.
+    let mut area: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut area, take scroller)
+    if float.gt(t.view_h, 0.0f32) {
+        list.push(mut area, ui_core.vnode.overlay(
+            ui_core.vnode.key_indexed("table_vbar_at", key),
+            ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0f32, 0.0f32),
+            [],
+            scrollbar.scrollbar_v(th, vbar_key(key), t.vbar, vpos(t), t.view_h),
+        ))
+        list.push(mut area, ui_core.vnode.overlay(
+            ui_core.vnode.key_indexed("table_hbar_at", key),
+            ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0f32, 0.0f32),
+            [],
+            scrollbar.scrollbar_h(th, hbar_key(key), t.hbar, hpos(t), t.view_w),
+        ))
     }
+    list.push(mut kids, ui_core.vnode.col([HGrow(1.0), AlignItems(AlignStretch)], take area))
     let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 3u64)
     list.push(mut all, Col)
     list.push(mut all, AlignItems(AlignStretch))
