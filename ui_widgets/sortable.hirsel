@@ -1,0 +1,739 @@
+// Reordering a list by drag or by keyboard, for rows of any height, in one group or several.
+//
+// Pointer: a press on an item becomes a drag after SLOP pixels. The item follows the pointer
+// and lands in the gap chosen by the middles of the items it passes; over a group's header it
+// goes to that group's end, and a collapsed group takes it on its header. Near the top or
+// bottom edge of the scrolled area the list scrolls by itself, faster the closer to the edge.
+// Escape, or going sideways past the cancel margin, drops nothing.
+//
+// Keyboard: Space or Enter lifts the item under the cursor; Up, Down, Home and End move it
+// through every slot of every group; Space or Enter drops it and Escape puts it back.
+// Alt+Up and Alt+Down move the item one slot at once, without lifting.
+//
+// The app keeps a `Sortable`, calls `sync` after each layout so it knows where things are,
+// hands it the item's drag (`dragged`, `released`), frames while `wants_ticks` (`tick`) and
+// keys (`key_pressed`), carries out the `SortEffects` it gets back, and styles headers and
+// items with `header_ops` and `item_ops`. The contract of a move: take the item out of
+// `from_group` at `from_index`, then insert it in `to_group` at `to_index` (`apply`).
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/sortable/{machine,layout,auto_scroll}.rs.
+
+// Pixels the pointer travels before a press becomes a drag.
+pub const SLOP: f32 = 4.0f32
+// Auto-scroll: the band at each edge that scrolls, and the speeds at its start and at the edge,
+// in pixels a second.
+pub const EDGE_ZONE: f32 = 48.0f32
+pub const SCROLL_MIN_SPEED: f32 = 60.0f32
+pub const SCROLL_MAX_SPEED: f32 = 600.0f32
+
+// A vertical extent in window coordinates; `h` 0 for something not on screen.
+pub type Span {
+    y: f32,
+    h: f32,
+}
+
+pub fn span(y: f32, h: f32) -> Span noalloc {
+    Span(y: y, h: h)
+}
+
+fn has_height(s: Span) -> bool noalloc {
+    float.gt(s.h, 0.0f32)
+}
+
+fn contains(s: Span, y: f32) -> bool noalloc {
+    has_height(s) && float.ge(y, s.y) && float.le(y, s.y + s.h)
+}
+
+pub type SortGroup {
+    collapsed: bool,
+    header: Span,
+    // The area its items sit in, so an empty group can still be dropped on.
+    body: Span,
+    items: List[Span],
+}
+
+// Where everything rests, as last laid out.
+pub type SortLayout {
+    groups: List[SortGroup],
+    // The scrolled area the list is in; `h` 0 when it does not scroll.
+    viewport: Span,
+    scroll: f32,
+    max_scroll: f32,
+}
+
+pub fn layout_empty() -> SortLayout {
+    SortLayout(groups: list.new(), viewport: Span(y: 0.0f32, h: 0.0f32), scroll: 0.0f32, max_scroll: 0.0f32)
+}
+
+// A place an item can go. `index` is where it ends up once it has been taken out of its old
+// place; `gap` counts the items of the group, as they are now, that come before it.
+pub type SortTarget: key {
+    group: u64,
+    index: u64,
+    gap: u64,
+    // On a collapsed group's header: it joins the end of that group.
+    on_header: bool,
+}
+
+pub type SortMove: key {
+    from_group: u64,
+    from_index: u64,
+    to_group: u64,
+    to_index: u64,
+}
+
+pub type SortSlot: key {
+    group: u64,
+    index: u64,
+}
+
+pub type SortPhase =
+    SortIdle
+    | SortPressed(group: u64, index: u64, dx: f32, dy: f32)
+    | SortDragging(group: u64, index: u64, dx: f32, dy: f32, pointer_y: f32, start_scroll: f32, target: Option[SortTarget])
+    | SortLifted(group: u64, index: u64, target: SortTarget)
+
+pub type Sortable {
+    phase: SortPhase,
+    layout: SortLayout,
+    // Pixels between items.
+    gap: f32,
+    // Sideways travel past which a drag cancels; negative for no margin.
+    cancel_x: f32,
+}
+
+pub fn sortable_new(gap: f32) -> Sortable {
+    Sortable(phase: SortIdle, layout: layout_empty(), gap: std.float.max_f32(gap, 0.0f32), cancel_x: -1.0f32)
+}
+
+pub fn set_cancel_x(mut s: Sortable, max_dx: f32) noalloc {
+    s.cancel_x = std.float.max_f32(max_dx, 0.0f32)
+}
+
+// What a step asks of the app.
+pub type SortEffects {
+    // The key was the list's.
+    handled: bool,
+    // What the list shows changed: rebuild the view.
+    changed: bool,
+    // Move the item.
+    commit: Option[SortMove],
+    // Scroll the list's area to this offset.
+    scroll_to: Option[f32],
+    // Put the cursor on this item and bring it into view: where the item now is, or the slot
+    // a lifted item hovers at.
+    reveal: Option[SortSlot],
+    // For assistive technology; empty when there is nothing to say.
+    announce: String,
+}
+
+fn nothing() -> SortEffects {
+    SortEffects(handled: false, changed: false, commit: None, scroll_to: None, reveal: None, announce: string.new())
+}
+
+fn group_len(l: SortLayout, g: u64) -> u64 noalloc {
+    if g < list.len(l.groups) { list.len(l.groups[g].items) } else { 0u64 }
+}
+
+// Turns a gap among a group's items into the index the item has after the move.
+pub fn gap_to_index(from_group: u64, from_index: u64, to_group: u64, gap: u64, len: u64) -> u64 noalloc {
+    let g = if gap < len { gap } else { len }
+    if from_group != to_group { return g }
+    if len == 0u64 { return 0u64 }
+    if g > from_index {
+        if g - 1u64 < len - 1u64 { g - 1u64 } else { len - 1u64 }
+    } else if g < len - 1u64 {
+        g
+    } else {
+        len - 1u64
+    }
+}
+
+pub fn index_to_gap(from_group: u64, from_index: u64, to_group: u64, index: u64, len: u64) -> u64 noalloc {
+    if from_group == to_group && index > from_index {
+        if index + 1u64 < len { index + 1u64 } else { len }
+    } else if index < len {
+        index
+    } else {
+        len
+    }
+}
+
+fn target_in_group(l: SortLayout, gi: u64, from_group: u64, from_index: u64, y: f32) -> SortTarget noalloc {
+    let len = list.len(l.groups[gi].items)
+    if l.groups[gi].collapsed {
+        if gi == from_group {
+            let last = if len > 0u64 { len - 1u64 } else { 0u64 }
+            return SortTarget(group: gi, index: if from_index < last { from_index } else { last }, gap: if from_index < len { from_index } else { len }, on_header: false)
+        }
+        return SortTarget(group: gi, index: len, gap: len, on_header: true)
+    }
+    if len == 0u64 {
+        return SortTarget(group: gi, index: 0u64, gap: 0u64, on_header: false)
+    }
+    // The gap after the last item whose middle the pointer has passed.
+    let mut gap: u64 = 0
+    for i in 0u64 .. len {
+        let it = l.groups[gi].items[i]
+        if has_height(it) && float.ge(y, it.y + it.h * 0.5f32) {
+            gap = i + 1u64
+        }
+    }
+    SortTarget(group: gi, index: gap_to_index(from_group, from_index, gi, gap, len), gap: gap, on_header: false)
+}
+
+// Top and bottom of everything a group shows.
+fn group_extent(l: SortLayout, gi: u64) -> Option[Span] noalloc {
+    let mut top: f32 = 1.0e30f32
+    let mut bottom: f32 = -1.0e30f32
+    let g_header = l.groups[gi].header
+    let g_body = l.groups[gi].body
+    if has_height(g_header) {
+        top = std.float.min_f32(top, g_header.y)
+        bottom = std.float.max_f32(bottom, g_header.y + g_header.h)
+    }
+    if has_height(g_body) {
+        top = std.float.min_f32(top, g_body.y)
+        bottom = std.float.max_f32(bottom, g_body.y + g_body.h)
+    }
+    if !l.groups[gi].collapsed {
+        for i in 0u64 .. list.len(l.groups[gi].items) {
+            let it = l.groups[gi].items[i]
+            if has_height(it) {
+                top = std.float.min_f32(top, it.y)
+                bottom = std.float.max_f32(bottom, it.y + it.h)
+            }
+        }
+    }
+    if float.ge(bottom, top) { Some(Span(y: top, h: bottom - top)) } else { None }
+}
+
+// Where a pointer at window `y` would drop the item from (`from_group`, `from_index`): a
+// header under it first, then the group whose body or items it is over, then the nearest
+// group.
+pub fn pointer_target(l: SortLayout, from_group: u64, from_index: u64, y: f32) -> Option[SortTarget] noalloc {
+    let n = list.len(l.groups)
+    if n == 0u64 { return None }
+    for gi in 0u64 .. n {
+        if contains(l.groups[gi].header, y) {
+            let len = list.len(l.groups[gi].items)
+            if gi != from_group || l.groups[gi].collapsed {
+                return Some(SortTarget(group: gi, index: len, gap: len, on_header: true))
+            }
+            return Some(SortTarget(group: gi, index: 0u64, gap: 0u64, on_header: false))
+        }
+    }
+    for gi in 0u64 .. n {
+        if !l.groups[gi].collapsed {
+            let mut over = contains(l.groups[gi].body, y)
+            for i in 0u64 .. list.len(l.groups[gi].items) {
+                if contains(l.groups[gi].items[i], y) { over = true }
+            }
+            if over {
+                return Some(target_in_group(l, gi, from_group, from_index, y))
+            }
+        }
+    }
+    let mut best: u64 = 0
+    let mut best_dist: f32 = 1.0e30f32
+    for gi in 0u64 .. n {
+        match group_extent(l, gi) {
+            Some(e) => {
+                let dist = if float.lt(y, e.y) { e.y - y } else if float.gt(y, e.y + e.h) { y - (e.y + e.h) } else { 0.0f32 }
+                if float.lt(dist, best_dist) {
+                    best = gi
+                    best_dist = dist
+                }
+            },
+            None => {},
+        }
+    }
+    Some(target_in_group(l, best, from_group, from_index, y))
+}
+
+// Every slot the keyboard can move the item to, top to bottom.
+pub fn keyboard_targets(l: SortLayout, from_group: u64, from_index: u64) -> List[SortTarget] {
+    let mut slots: List[SortTarget] = list.new()
+    for gi in 0u64 .. list.len(l.groups) {
+        let len = list.len(l.groups[gi].items)
+        let source = gi == from_group
+        if l.groups[gi].collapsed && !source {
+            list.push(mut slots, SortTarget(group: gi, index: len, gap: len, on_header: true))
+        } else if !(source && len == 0u64) {
+            let count = if source { len } else { len + 1u64 }
+            for index in 0u64 .. count {
+                list.push(mut slots, SortTarget(group: gi, index: index, gap: index_to_gap(from_group, from_index, gi, index, len), on_header: false))
+            }
+        }
+    }
+    slots
+}
+
+pub type KeyStep: key =
+    KeyStepUp
+    | KeyStepDown
+    | KeyStepStart
+    | KeyStepEnd
+
+pub fn step_target(l: SortLayout, from_group: u64, from_index: u64, current: SortTarget, step: KeyStep) -> Option[SortTarget] {
+    let slots = keyboard_targets(l, from_group, from_index)
+    let n = list.len(slots)
+    if n == 0u64 { return None }
+    let mut pos: u64 = 0
+    for i in 0u64 .. n {
+        if slots[i].group == current.group && slots[i].index == current.index {
+            pos = i
+            break
+        }
+    }
+    let next = if step == KeyStepUp {
+        if pos > 0u64 { pos - 1u64 } else { 0u64 }
+    } else if step == KeyStepDown {
+        if pos + 1u64 < n { pos + 1u64 } else { n - 1u64 }
+    } else if step == KeyStepStart {
+        0u64
+    } else {
+        n - 1u64
+    }
+    Some(slots[next])
+}
+
+// The auto-scroll step for a pointer at window `y`, `dt` seconds after the last one.
+pub fn auto_scroll(l: SortLayout, y: f32, dt: f32) -> Option[f32] noalloc {
+    let vh = l.viewport.h
+    if !float.gt(vh, 0.0f32) || !float.gt(l.max_scroll, 0.0f32) || !float.gt(dt, 0.0f32) {
+        return None
+    }
+    let zone = std.float.min_f32(EDGE_ZONE, vh * 0.4f32)
+    if !float.gt(zone, 0.0f32) { return None }
+    let from_top = y - l.viewport.y
+    let from_bottom = l.viewport.y + vh - y
+    let mut velocity: f32 = 0.0
+    if float.lt(from_top, zone) && float.gt(l.scroll, 0.0f32) {
+        let t = std.float.clamp_f32((zone - from_top) / zone, 0.0f32, 1.0f32)
+        velocity = 0.0f32 - (SCROLL_MIN_SPEED + (SCROLL_MAX_SPEED - SCROLL_MIN_SPEED) * t * t)
+    } else if float.lt(from_bottom, zone) && float.lt(l.scroll, l.max_scroll) {
+        let t = std.float.clamp_f32((zone - from_bottom) / zone, 0.0f32, 1.0f32)
+        velocity = SCROLL_MIN_SPEED + (SCROLL_MAX_SPEED - SCROLL_MIN_SPEED) * t * t
+    } else {
+        return None
+    }
+    let next = std.float.clamp_f32(l.scroll + velocity * dt, 0.0f32, l.max_scroll)
+    if float.gt(float.abs(next - l.scroll), 0.0001f32) { Some(next) } else { None }
+}
+
+// ---------------------------------------------------------------------------
+// The machine
+// ---------------------------------------------------------------------------
+
+pub fn is_active(s: Sortable) -> bool noalloc {
+    match s.phase {
+        SortDragging(..) => true,
+        SortLifted(..) => true,
+        _ => false,
+    }
+}
+
+// The item being moved, by pointer or keyboard.
+pub fn moving(s: Sortable) -> Option[SortSlot] noalloc {
+    match s.phase {
+        SortDragging(group, index, ..) => Some(SortSlot(group: group, index: index)),
+        SortLifted(group, index, ..) => Some(SortSlot(group: group, index: index)),
+        _ => None,
+    }
+}
+
+pub fn lifted_by_keyboard(s: Sortable) -> bool noalloc {
+    match s.phase {
+        SortLifted(..) => true,
+        _ => false,
+    }
+}
+
+pub fn drop_target(s: Sortable) -> Option[SortTarget] noalloc {
+    match s.phase {
+        SortDragging(target, ..) => target,
+        SortLifted(target, ..) => Some(target),
+        _ => None,
+    }
+}
+
+// A drag near an edge keeps scrolling while the pointer rests there: call `tick` each frame.
+pub fn wants_ticks(s: Sortable) -> bool noalloc {
+    match s.phase {
+        SortDragging(pointer_y, ..) => match auto_scroll(s.layout, pointer_y, 0.016f32) {
+            Some(_) => true,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn outside(s: Sortable, dx: f32) -> bool noalloc {
+    float.ge(s.cancel_x, 0.0f32) && float.gt(float.abs(dx), s.cancel_x)
+}
+
+fn follow(mut s: Sortable, group: u64, index: u64, dx: f32, dy: f32, y: f32, start_scroll: f32, dt: f32) -> SortEffects {
+    let mut fx = nothing()
+    fx.changed = true
+    let out = outside(s, dx)
+    let tgt = if out { None } else { pointer_target(s.layout, group, index, y) }
+    s.phase = SortDragging(group: group, index: index, dx: dx, dy: dy, pointer_y: y, start_scroll: start_scroll, target: tgt)
+    if !out {
+        fx.scroll_to = auto_scroll(s.layout, y, dt)
+    }
+    fx
+}
+
+// One step of the drag on the item at (`group`, `index`): the press, or a move by (`dx`, `dy`)
+// to window `y`, `dt` seconds after the last step.
+pub fn dragged(mut s: Sortable, group: u64, index: u64, dx: f32, dy: f32, y: f32, dt: f32) -> SortEffects {
+    match s.phase {
+        SortPressed(group: g, index: i, dx: px, dy: py) => {
+            let tx = px + dx
+            let ty = py + dy
+            if float.lt(tx * tx + ty * ty, SLOP * SLOP) {
+                s.phase = SortPressed(group: g, index: i, dx: tx, dy: ty)
+                return nothing()
+            }
+            let start = s.layout.scroll
+            follow(mut s, g, i, tx, ty, y, start, dt)
+        },
+        SortDragging(group: g, index: i, dx: px, dy: py, pointer_y: _, start_scroll, target: _) => {
+            follow(mut s, g, i, px + dx, py + dy, y, start_scroll, dt)
+        },
+        _ => {
+            // A press, also one that replaces a keyboard lift.
+            let was_lifted = lifted_by_keyboard(s)
+            s.phase = SortPressed(group: group, index: index, dx: dx, dy: dy)
+            let mut fx = nothing()
+            fx.changed = was_lifted
+            fx
+        },
+    }
+}
+
+// A frame passed with the drag held still: the list may go on scrolling under it.
+pub fn tick(mut s: Sortable, dt: f32) -> SortEffects {
+    match s.phase {
+        SortDragging(group, index, dx, dy, pointer_y, start_scroll, target: _) => follow(mut s, group, index, dx, dy, pointer_y, start_scroll, dt),
+        _ => nothing(),
+    }
+}
+
+// The drag ended.
+pub fn released(mut s: Sortable, cancelled: bool) -> SortEffects {
+    let was = s.phase
+    let mut fx = nothing()
+    match was {
+        SortLifted(..) => { return fx },
+        SortIdle => { return fx },
+        SortPressed(..) => {
+            s.phase = SortIdle
+            return fx
+        },
+        SortDragging(group, index, target, ..) => {
+            s.phase = SortIdle
+            fx.changed = true
+            match target {
+                Some(t) => {
+                    let mv = SortMove(from_group: group, from_index: index, to_group: t.group, to_index: t.index)
+                    if !cancelled && !(mv.from_group == mv.to_group && mv.from_index == mv.to_index) {
+                        fx.commit = Some(mv)
+                        fx.reveal = Some(SortSlot(group: t.group, index: t.index))
+                    }
+                },
+                None => {},
+            }
+            fx
+        },
+    }
+}
+
+fn set_size(l: SortLayout, t: SortTarget, from_group: u64) -> u64 noalloc {
+    let len = group_len(l, t.group)
+    if t.group == from_group { if len > 0u64 { len } else { 1u64 } } else { len + 1u64 }
+}
+
+fn say(lead: String, l: SortLayout, t: SortTarget, from_group: u64) -> String {
+    let mut out = string.from(lead)
+    if list.len(l.groups) > 1u64 {
+        string.push(mut out, "group ")
+        string.push_u64(mut out, t.group + 1u64)
+        string.push(mut out, ", ")
+    }
+    string.push(mut out, "position ")
+    string.push_u64(mut out, t.index + 1u64)
+    string.push(mut out, " of ")
+    string.push_u64(mut out, set_size(l, t, from_group))
+    out
+}
+
+// The slot a target shows the cursor on once the item is there.
+fn slot_of(t: SortTarget) -> SortSlot noalloc {
+    SortSlot(group: t.group, index: t.index)
+}
+
+// A key press, with the app's cursor on `cursor`.
+pub fn key_pressed(mut s: Sortable, cursor: Option[SortSlot], key_code: u32, mods: u32) -> SortEffects {
+    let mut fx = nothing()
+    let alt = (mods & ui_core.root.MOD_ALT) != 0u32
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 { return fx }
+    let step = if key_code == ui_core.root.KEY_UP {
+        Some(KeyStepUp)
+    } else if key_code == ui_core.root.KEY_DOWN {
+        Some(KeyStepDown)
+    } else if key_code == ui_core.root.KEY_HOME {
+        Some(KeyStepStart)
+    } else if key_code == ui_core.root.KEY_END {
+        Some(KeyStepEnd)
+    } else {
+        None
+    }
+    let commit_key = key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE
+    match s.phase {
+        SortLifted(group, index, target) => {
+            fx.handled = true
+            if key_code == ui_core.root.KEY_ESCAPE {
+                s.phase = SortIdle
+                fx.changed = true
+                fx.reveal = Some(SortSlot(group: group, index: index))
+                fx.announce = string.from("Reorder cancelled.")
+                return fx
+            }
+            if commit_key {
+                s.phase = SortIdle
+                fx.changed = true
+                let mv = SortMove(from_group: group, from_index: index, to_group: target.group, to_index: target.index)
+                if mv.from_group == mv.to_group && mv.from_index == mv.to_index {
+                    fx.announce = say(string.from("Kept at "), s.layout, target, group)
+                } else {
+                    fx.commit = Some(mv)
+                    fx.reveal = Some(slot_of(target))
+                    fx.announce = say(string.from("Dropped at "), s.layout, target, group)
+                }
+                return fx
+            }
+            match step {
+                Some(st) => {
+                    if alt { return fx }
+                    match step_target(s.layout, group, index, target, st) {
+                        Some(next) => {
+                            if next != target {
+                                s.phase = SortLifted(group: group, index: index, target: next)
+                                fx.changed = true
+                                fx.reveal = Some(slot_of(next))
+                                fx.announce = say(string.from("Moved to "), s.layout, next, group)
+                            }
+                        },
+                        None => {},
+                    }
+                },
+                None => { fx.handled = false },
+            }
+            fx
+        },
+        SortIdle => {
+            let at = match cursor {
+                Some(c) => c,
+                None => return fx,
+            }
+            if at.group >= list.len(s.layout.groups) || at.index >= group_len(s.layout, at.group) { return fx }
+            let here = SortTarget(group: at.group, index: at.index, gap: at.index, on_header: false)
+            if commit_key && !alt {
+                s.phase = SortLifted(group: at.group, index: at.index, target: here)
+                fx.handled = true
+                fx.changed = true
+                fx.announce = say(string.from("Picked up at "), s.layout, here, at.group)
+                string.push(mut fx.announce, ". Up and Down move it, Enter or Space drops it, Escape cancels.")
+                return fx
+            }
+            if alt {
+                match step {
+                    Some(st) => {
+                        fx.handled = true
+                        match step_target(s.layout, at.group, at.index, here, st) {
+                            Some(next) => {
+                                if next.group != at.group || next.index != at.index {
+                                    fx.changed = true
+                                    fx.commit = Some(SortMove(from_group: at.group, from_index: at.index, to_group: next.group, to_index: next.index))
+                                    fx.reveal = Some(slot_of(next))
+                                    fx.announce = say(string.from("Moved to "), s.layout, next, at.group)
+                                }
+                            },
+                            None => {},
+                        }
+                    },
+                    None => {},
+                }
+            }
+            fx
+        },
+        _ => fx,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where things are drawn while an item moves
+// ---------------------------------------------------------------------------
+
+fn item_span(l: SortLayout, g: u64, i: u64) -> Span noalloc {
+    if g < list.len(l.groups) && i < list.len(l.groups[g].items) { l.groups[g].items[i] } else { Span(y: 0.0f32, h: 0.0f32) }
+}
+
+// What the moving item takes up: its height and one gap.
+fn moving_pitch(s: Sortable, at: SortSlot) -> f32 noalloc {
+    item_span(s.layout, at.group, at.index).h + s.gap
+}
+
+// How far a whole group, header and items, is drawn from rest: groups below the one the item
+// left close up, groups below the one it enters make room.
+pub fn group_shift(s: Sortable, group: u64) -> f32 noalloc {
+    let at = match moving(s) {
+        Some(a) => a,
+        None => return 0.0f32,
+    }
+    let t = match drop_target(s) {
+        Some(t) => t,
+        None => return 0.0f32,
+    }
+    if t.group == at.group { return 0.0f32 }
+    let pitch = moving_pitch(s, at)
+    let mut dy: f32 = 0.0
+    if group > at.group { dy = dy - pitch }
+    if group > t.group && !t.on_header { dy = dy + pitch }
+    dy
+}
+
+// Where the top of the moving item belongs when it sits at target `t`, in window coordinates.
+fn slot_top(s: Sortable, at: SortSlot, t: SortTarget) -> f32 noalloc {
+    if t.group >= list.len(s.layout.groups) { return item_span(s.layout, at.group, at.index).y }
+    let len = list.len(s.layout.groups[t.group].items)
+    let shift = group_shift(s, t.group)
+    let header = s.layout.groups[t.group].header
+    if t.on_header || s.layout.groups[t.group].collapsed {
+        return header.y + shift
+    }
+    if len == 0u64 {
+        let body = s.layout.groups[t.group].body
+        return (if has_height(body) { body.y } else { header.y + header.h + s.gap }) + shift
+    }
+    let mut y = if t.gap < len {
+        s.layout.groups[t.group].items[t.gap].y
+    } else {
+        let last = s.layout.groups[t.group].items[len - 1u64]
+        last.y + last.h + s.gap
+    }
+    if t.group == at.group && t.gap > at.index {
+        y = y - moving_pitch(s, at)
+    }
+    y + shift
+}
+
+// How far the item at (`group`, `index`) is drawn from where it rests.
+pub fn item_shift(s: Sortable, group: u64, index: u64) -> f32 noalloc {
+    let at = match moving(s) {
+        Some(a) => a,
+        None => return 0.0f32,
+    }
+    if at.group == group && at.index == index {
+        return match s.phase {
+            SortDragging(dy, start_scroll, ..) => dy + (s.layout.scroll - start_scroll),
+            SortLifted(target, ..) => slot_top(s, at, target) - item_span(s.layout, group, index).y,
+            _ => 0.0f32,
+        }
+    }
+    let t = match drop_target(s) {
+        Some(t) => t,
+        None => return 0.0f32,
+    }
+    let pitch = moving_pitch(s, at)
+    let mut dy = group_shift(s, group)
+    if group == at.group && index > at.index { dy = dy - pitch }
+    if group == t.group && !t.on_header && index >= t.gap { dy = dy + pitch }
+    dy
+}
+
+pub fn is_moving(s: Sortable, group: u64, index: u64) -> bool noalloc {
+    match moving(s) {
+        Some(at) => at.group == group && at.index == index,
+        None => false,
+    }
+}
+
+// A collapsed group's header that the moving item would drop on.
+pub fn is_drop_header(s: Sortable, group: u64) -> bool noalloc {
+    match drop_target(s) {
+        Some(t) => t.on_header && t.group == group,
+        None => false,
+    }
+}
+
+// Style for an item: where the move puts it, the moving one above the rest. Add `Draggable`
+// and the item's own look.
+pub fn item_ops(s: Sortable, group: u64, index: u64) -> List[ui_core.style.StyleOp] {
+    let mut ops: List[ui_core.style.StyleOp] = list.new()
+    let dy = item_shift(s, group, index)
+    if float.gt(float.abs(dy), 0.0f32) {
+        list.push(mut ops, Offset(x: 0.0, y: dy))
+    }
+    if is_moving(s, group, index) {
+        list.push(mut ops, Raise)
+    }
+    ops
+}
+
+pub fn header_ops(s: Sortable, group: u64) -> List[ui_core.style.StyleOp] {
+    let mut ops: List[ui_core.style.StyleOp] = list.new()
+    let dy = group_shift(s, group)
+    if float.gt(float.abs(dy), 0.0f32) {
+        list.push(mut ops, Offset(x: 0.0, y: dy))
+    }
+    ops
+}
+
+// The keys of one group's nodes, for `sync`; 0 for a header or body it does not have.
+pub type SortKeys {
+    collapsed: bool,
+    header: u64,
+    body: u64,
+    items: List[u64],
+}
+
+fn rest_span[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64) -> Span {
+    if key == 0u64 { return Span(y: 0.0f32, h: 0.0f32) }
+    match ui_core.root.rest_rect_of_key(rr, key) {
+        Some(r) => Span(y: r.y, h: r.h),
+        None => Span(y: 0.0f32, h: 0.0f32),
+    }
+}
+
+// Reads where the groups and items rest from the last layout. `viewport` is the key of the
+// scroll node the list is in (0 when it does not scroll), at offset `scroll` of `max_scroll`.
+pub fn sync[Msg](mut s: Sortable, rr: ui_core.root.RenderRoot[Msg], groups: List[SortKeys], viewport: u64, scroll: f32, max_scroll: f32) {
+    let mut out: List[SortGroup] = list.new()
+    for gi in 0u64 .. list.len(groups) {
+        let mut items: List[Span] = list.new()
+        for i in 0u64 .. list.len(groups[gi].items) {
+            list.push(mut items, rest_span(rr, groups[gi].items[i]))
+        }
+        list.push(mut out, SortGroup(
+            collapsed: groups[gi].collapsed,
+            header: rest_span(rr, groups[gi].header),
+            body: rest_span(rr, groups[gi].body),
+            items: take items,
+        ))
+    }
+    s.layout = SortLayout(groups: take out, viewport: rest_span(rr, viewport), scroll: scroll, max_scroll: max_scroll)
+}
+
+// Applies a move to the app's own groups: out of `from_group` at `from_index`, into
+// `to_group` at `to_index`.
+pub fn apply[T](mut groups: List[List[T]], mv: SortMove) {
+    if mv.from_group >= list.len(groups) || mv.to_group >= list.len(groups) { return }
+    if mv.from_index >= list.len(groups[mv.from_group]) { return }
+    let item = list.remove(mut groups[mv.from_group], mv.from_index)
+    let len = list.len(groups[mv.to_group])
+    list.insert(mut groups[mv.to_group], if mv.to_index < len { mv.to_index } else { len }, take item)
+}

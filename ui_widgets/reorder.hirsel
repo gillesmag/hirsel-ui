@@ -1,0 +1,195 @@
+// Dragging the rows of a list into a new order, for rows that share one height.
+//
+// A press on a row becomes a drag once the pointer has travelled SLOP. The dragged row then
+// follows the pointer and the rows between its old place and where it would land step aside
+// by one row. Releasing moves it; Escape, or dragging sideways past the cancel margin, leaves
+// the list as it was.
+//
+// The app keeps a `Reorder` per list, hands the row's drag to `dragged` and `ended`
+// (`SigPointerDrag`, `SigPointerDragEnd`), and gives each row `row_ops`. On a `ReorderMove`
+// it moves the row itself: take it out at `from`, put it back at `to`.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/shell/reorder.rs.
+
+// Pixels the pointer travels before a press on a row becomes a drag.
+pub const SLOP: f32 = 4.0f32
+
+// How the pointer's travel chooses the landing slot.
+pub type Landing: key =
+    // The nearest slot.
+    LandNearest
+    // A slot changes when the pointer crosses a neighbour's middle from the dragged row's
+    // middle, as desktop source lists do.
+    | LandHalfRow
+
+pub type Lift =
+    LiftNone
+    // Held, still inside the slop.
+    | LiftPressed(index: u64, dx: f32, dy: f32)
+    // Carried from `from`; `to` is None outside the cancel margin or in an empty list.
+    | LiftDragging(from: u64, to: Option[u64], dx: f32, dy: f32, pitch: f32)
+
+pub type Reorder {
+    lift: Lift,
+    // Pixels between rows.
+    gap: f32,
+    landing: Landing,
+    // Sideways travel past which the drag cancels; negative for no margin.
+    cancel_x: f32,
+}
+
+pub type ReorderMove: key {
+    from: u64,
+    to: u64,
+}
+
+pub fn reorder_new(gap: f32) -> Reorder noalloc {
+    Reorder(lift: LiftNone, gap: std.float.max_f32(gap, 0.0f32), landing: LandNearest, cancel_x: -1.0f32)
+}
+
+pub fn with_landing(r: Reorder, landing: Landing) -> Reorder noalloc {
+    Reorder(lift: r.lift, gap: r.gap, landing: landing, cancel_x: r.cancel_x)
+}
+
+pub fn with_cancel_x(r: Reorder, max_dx: f32) -> Reorder noalloc {
+    Reorder(lift: r.lift, gap: r.gap, landing: r.landing, cancel_x: std.float.max_f32(max_dx, 0.0f32))
+}
+
+// A press holds a row, dragging or not yet.
+pub fn held(r: Reorder) -> bool noalloc {
+    match r.lift {
+        LiftNone => false,
+        _ => true,
+    }
+}
+
+// The row being dragged, by its place before the drag.
+pub fn dragging(r: Reorder) -> Option[u64] noalloc {
+    match r.lift {
+        LiftDragging(from, ..) => Some(from),
+        _ => None,
+    }
+}
+
+// Where the dragged row would land if dropped now.
+pub fn target(r: Reorder) -> Option[u64] noalloc {
+    match r.lift {
+        LiftDragging(to, ..) => to,
+        _ => None,
+    }
+}
+
+fn place(r: Reorder, from: u64, count: u64, dx: f32, dy: f32, pitch: f32) -> Option[u64] noalloc {
+    let outside = float.ge(r.cancel_x, 0.0f32) && float.gt(float.abs(dx), r.cancel_x)
+    if outside || count == 0u64 {
+        return None
+    }
+    let raw = dy / pitch
+    let steps = if r.landing == LandNearest {
+        float.round(raw)
+    } else if float.lt(raw, 0.0f32) {
+        0.0f32 - float.floor(0.0f32 - raw)
+    } else {
+        float.floor(raw)
+    }
+    let from_f: f32 = float.from_int(from)
+    let last_f: f32 = float.from_int(count - 1u64)
+    let at = std.float.clamp_f32(from_f + steps, 0.0f32, last_f)
+    let whole: Result[u64, FloatError] = float.to_int(at)
+    match whole {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+// One step of the drag on row `index` of `count`, each `row_h` high: the press (`dx`, `dy`
+// zero) or a move by (`dx`, `dy`). Returns true when what the list shows changed.
+pub fn dragged(mut r: Reorder, index: u64, count: u64, dx: f32, dy: f32, row_h: f32) -> bool noalloc {
+    let pitch_new = std.float.max_f32(row_h + r.gap, 1.0f32)
+    match r.lift {
+        LiftNone => {
+            r.lift = LiftPressed(index: index, dx: dx, dy: dy)
+            false
+        },
+        LiftPressed(index: held_index, dx: px, dy: py) => {
+            let tx = px + dx
+            let ty = py + dy
+            if float.lt(float.abs(ty), SLOP) {
+                r.lift = LiftPressed(index: held_index, dx: tx, dy: ty)
+                return false
+            }
+            let to = place(r, held_index, count, tx, ty, pitch_new)
+            r.lift = LiftDragging(from: held_index, to: to, dx: tx, dy: ty, pitch: pitch_new)
+            true
+        },
+        LiftDragging(from, to: _, dx: px, dy: py, pitch) => {
+            let tx = px + dx
+            let ty = py + dy
+            let to = place(r, from, count, tx, ty, pitch)
+            r.lift = LiftDragging(from: from, to: to, dx: tx, dy: ty, pitch: pitch)
+            true
+        },
+    }
+}
+
+// The drag ended. A move for a drop somewhere else; None for a cancel or a drop in place.
+pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
+    let was = r.lift
+    r.lift = LiftNone
+    match was {
+        LiftDragging(from, to, ..) => match to {
+            Some(t) => if !cancelled && t != from { Some(ReorderMove(from: from, to: t)) } else { None },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// How far row `index` is drawn from its resting place: the dragged row by the pointer's
+// travel, the rows it passes by one row toward the gap it left.
+pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
+    match r.lift {
+        LiftDragging(from, to, dx: _, dy, pitch) => {
+            if index == from { return dy }
+            match to {
+                Some(t) => {
+                    if from < index && index <= t {
+                        0.0f32 - pitch
+                    } else if t <= index && index < from {
+                        pitch
+                    } else {
+                        0.0f32
+                    }
+                },
+                None => 0.0f32,
+            }
+        },
+        _ => 0.0f32,
+    }
+}
+
+// Style for row `index`: where the drag puts it, the dragged row above the others. Add
+// `Draggable` and the row's own look.
+pub fn row_ops(r: Reorder, index: u64) -> List[ui_core.style.StyleOp] {
+    let mut ops: List[ui_core.style.StyleOp] = list.new()
+    let dy = shift(r, index)
+    if float.gt(float.abs(dy), 0.0f32) {
+        list.push(mut ops, Offset(x: 0.0, y: dy))
+    }
+    let lifted = match dragging(r) {
+        Some(from) => from == index,
+        None => false,
+    }
+    if lifted {
+        list.push(mut ops, Raise)
+    }
+    ops
+}
+
+// Applies a move to the app's own list: out at `from`, back in at `to`.
+pub fn apply[T](mut items: List[T], mv: ReorderMove) {
+    if mv.from >= list.len(items) || mv.to >= list.len(items) { return }
+    let item = list.remove(mut items, mv.from)
+    list.insert(mut items, mv.to, take item)
+}

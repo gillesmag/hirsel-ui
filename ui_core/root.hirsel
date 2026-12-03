@@ -14,8 +14,11 @@ pub type RenderRootSignal[Msg] =
     | SigEscape
     | SigRightClick(key: u64, x: f32, y: f32)
     | SigTextChanged(key: u64, value: String)
-    | SigPointerDrag(key: u64, x: f32, y: f32, dx: f32, dy: f32, rel_x: f32, rel_y: f32)
-    | SigPointerDragEnd(key: u64)
+    // A press on a `Draggable` node, and each move of the pointer while it is held.
+    | SigPointerDrag(PointerDrag)
+    // The drag is over. `cancelled`: Escape or a lost pointer ended it, not a release; put
+    // back what it moved.
+    | SigPointerDragEnd(key: u64, cancelled: bool)
     | SigRequestRedraw
     | SigRequestAnimFrame
     | SigSetCursor(u32)
@@ -29,6 +32,20 @@ pub type RenderRootSignal[Msg] =
     // A primary press on a `WindowDrag` region (an app-drawn title bar): the host starts a
     // window move, or on a double click applies the platform's title-bar action.
     | SigWindowDrag(double_click: bool)
+
+// One step of a drag on the `Draggable` node with `key`. `x`, `y` are window coordinates;
+// `dx`, `dy` the travel since the last step (zero at the press); `rel_x`, `rel_y` 0..1 across
+// the node; `mods` the MOD_* bits held at the press.
+pub type PointerDrag {
+    key: u64,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    rel_x: f32,
+    rel_y: f32,
+    mods: u32,
+}
 
 pub type PointerEvent =
     PointerMove(x: f32, y: f32)
@@ -133,6 +150,8 @@ pub type RenderRoot[Msg] {
     captured_node: u32,
     drag_node: u32,
     last_drag_pos: geom.Point,
+    drag_mods: u32,
+    press_mods: u32,
     // False while another window has the keyboard: the focused node then shows no caret or focus visuals.
     window_focused: bool,
     last_cursor: u32,
@@ -174,6 +193,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
         last_drag_pos: geom.pt(0.0, 0.0),
+        drag_mods: 0u32,
+        press_mods: 0u32,
         window_focused: true,
         last_cursor: 0u32,
         focused_node: arena.NONE_NODE,
@@ -399,12 +420,12 @@ fn compose_pass[Msg](
     }
 
     let lr = t.local_rects[idx]
-    let wr = geom.rect(parent_ox + lr.x, parent_oy + lr.y, lr.w, lr.h)
+    let st = t.styles[idx]
+    let wr = geom.rect(parent_ox + lr.x + st.offset_x, parent_oy + lr.y + st.offset_y, lr.w, lr.h)
     t.window_rects[idx] = wr
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)
 
-    let st = t.styles[idx]
     let vis_rect = geom.rect_intersect(wr, clip)
     if !geom.rect_is_empty(vis_rect) {
         list.push(mut hitboxes, Hitbox(node_id: id, bounds: wr, clip: clip, behavior: st.hit_behavior))
@@ -427,13 +448,12 @@ fn compose_pass[Msg](
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = t.links[int.widen(ch)].next_sibling
-        match arena.top_overlay_spec(t, ch) {
-            Some(_) => { list.push(mut deferred, ch) },
-            None => {
-                let (cb, cnt) = compose_pass(mut t, mut hitboxes, mut deferred, ch, wr.x + scroll_dx, wr.y + scroll_dy, child_clip)
-                bbox = geom.rect_union(bbox, cb)
-                visited += cnt
-            },
+        if arena.in_top_layer(t, ch) {
+            list.push(mut deferred, ch)
+        } else {
+            let (cb, cnt) = compose_pass(mut t, mut hitboxes, mut deferred, ch, wr.x + scroll_dx, wr.y + scroll_dy, child_clip)
+            bbox = geom.rect_union(bbox, cb)
+            visited += cnt
         }
         ch = next
     }
@@ -443,6 +463,9 @@ fn compose_pass[Msg](
 
 // Composes the top-layer overlays the tree walk set aside: lowest `z_index` first, ties in the
 // order met, each against the whole window. An overlay inside another is composed after it.
+// Where a raised node stacks among top-layer overlays.
+const RAISED_Z: i32 = 10
+
 fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], take deferred: List[u32], vp: geom.Rect) -> u64 {
     let mut pending = take deferred
     let mut visited: u64 = 0
@@ -451,9 +474,10 @@ fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], take deferred: List[u32], vp
         let mut best: u64 = 0
         let mut best_z: i32 = 0
         for i in 0u64 .. list.len(pending) {
-            let z = match rr.tree.overlays[int.widen(pending[i])] {
+            // A raised node sits under every popup.
+            let z = match arena.top_overlay_spec(rr.tree, pending[i]) {
                 Some(spec) => spec.z_index,
-                None => 0,
+                None => RAISED_Z,
             }
             if i == 0 || z < best_z {
                 best = i
@@ -466,7 +490,20 @@ fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], take deferred: List[u32], vp
             if i != best { list.push(mut rest, pending[i]) }
         }
         let idx: u64 = int.widen(id)
-        if let Some(spec) = rr.tree.overlays[idx] {
+        if rr.tree.styles[idx].raised {
+            // Where its parent would have composed it, against the whole window.
+            let pidx: u64 = int.widen(rr.tree.links[idx].parent)
+            let pr = rr.tree.window_rects[pidx]
+            let (sx, sy) = if rr.tree.links[pidx].kind == KindScroll {
+                (-rr.tree.scrolls[pidx].offset_x, -rr.tree.scrolls[pidx].offset_y)
+            } else {
+                (0.0f32, 0.0f32)
+            }
+            let hit_start = list.len(rr.hitboxes)
+            let (_, cnt) = compose_pass(mut rr.tree, mut rr.hitboxes, mut rest, id, pr.x + sx, pr.y + sy, vp)
+            visited += cnt
+            list.push(mut rr.top_layers, TopLayer(node_id: id, hit_start: hit_start, dismiss: DismissNone))
+        } else if let Some(spec) = rr.tree.overlays[idx] {
             let anchor = rr.tree.window_rects[int.widen(rr.tree.links[idx].parent)]
             let lr = rr.tree.local_rects[idx]
             let fit = match spec.fit {
@@ -958,6 +995,23 @@ pub fn rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect] {
     if id == arena.NONE_NODE { None } else { Some(rr.tree.window_rects[int.widen(id)]) }
 }
 
+// Where the node with `key` rests: `rect_of_key` without the node's own `Offset`, for code
+// that moves nodes and must not measure its own displacement.
+pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect] {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let idx: u64 = int.widen(id)
+    let r = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    Some(geom.rect(r.x - st.offset_x, r.y - st.offset_y, r.w, r.h))
+}
+
+// The MOD_* bits held at the last pointer press: for a click whose meaning they change
+// (Shift extends a selection, Ctrl or Cmd toggles one row).
+pub fn press_mods[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
+    rr.press_mods
+}
+
 fn within_key[Msg](rr: RenderRoot[Msg], node: u32, key: u64) -> bool noalloc {
     let mut cur = node
     while cur != arena.NONE_NODE {
@@ -1091,6 +1145,19 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
     }
 }
 
+// Ends the drag in progress, if any. A cancelled one also lets go of the pointer, so the
+// release that follows clicks nothing.
+fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
+    if rr.drag_node == arena.NONE_NODE { return false }
+    let didx: u64 = int.widen(rr.drag_node)
+    if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
+        list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key, cancelled: cancelled))
+    }
+    rr.drag_node = arena.NONE_NODE
+    if cancelled { rr.captured_node = arena.NONE_NODE }
+    true
+}
+
 fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, dx: f32, dy: f32) {
     let idx: u64 = int.widen(node_id)
     if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
@@ -1099,7 +1166,7 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
     let wr = rr.tree.window_rects[idx]
     let rel_x = std.float.clamp_f32((x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32), 0.0f32, 1.0f32)
     let rel_y = std.float.clamp_f32((y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32), 0.0f32, 1.0f32)
-    list.push(mut rr.signals, SigPointerDrag(
+    list.push(mut rr.signals, SigPointerDrag(PointerDrag(
         key: rr.tree.links[idx].key,
         x: x,
         y: y,
@@ -1107,7 +1174,8 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
         dy: dy,
         rel_x: rel_x,
         rel_y: rel_y,
-    ))
+        mods: rr.drag_mods,
+    )))
 }
 
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
@@ -1163,6 +1231,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
+            rr.press_mods = mods
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
@@ -1233,6 +1302,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             }
             if rr.drag_node != arena.NONE_NODE {
                 rr.last_drag_pos = geom.pt(x, y)
+                rr.drag_mods = mods
                 emit_drag_signal(mut rr, rr.drag_node, x, y, 0.0f32, 0.0f32)
             }
             if window_drag {
@@ -1283,13 +1353,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         },
         PointerUp(x, y, button: _, mods: _) => {
             rr.mouse_pos = geom.pt(x, y)
-            if rr.drag_node != arena.NONE_NODE {
-                let didx: u64 = int.widen(rr.drag_node)
-                if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
-                    list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key))
-                }
-                rr.drag_node = arena.NONE_NODE
-            }
+            let _ = end_drag(mut rr, false)
             rr.captured_node = arena.NONE_NODE
             run_hit_test(mut rr)
             run_rewrite_passes(mut rr)
@@ -1343,13 +1407,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         },
         PointerLeave => {
             rr.mouse_inside = false
-            if rr.drag_node != arena.NONE_NODE {
-                let didx: u64 = int.widen(rr.drag_node)
-                if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
-                    list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key))
-                }
-                rr.drag_node = arena.NONE_NODE
-            }
+            let _ = end_drag(mut rr, true)
             rr.captured_node = arena.NONE_NODE
             run_hit_test(mut rr)
             run_rewrite_passes(mut rr)
@@ -1556,6 +1614,11 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 if fidx < list.len(rr.tree.links) && rr.tree.links[fidx].alive && rr.tree.links[fidx].kind == KindTextInput {
                     consumed = handle_text_input_key(mut rr, rr.focused_node, codepoint, key_code, mods)
                 }
+            }
+
+            // Escape during a drag cancels the drag and nothing else.
+            if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
+                consumed = true
             }
 
             // Escape belongs to the topmost dismissable overlay before any binding.
@@ -2058,11 +2121,8 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let mut ch = rr.tree.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = rr.tree.links[int.widen(ch)].next_sibling
-        // Top-layer overlays are painted after the whole tree (`redraw`).
-        match arena.top_overlay_spec(rr.tree, ch) {
-            Some(_) => {},
-            None => { stitch_paint_tree(mut rr, ch) },
-        }
+        // Top-layer overlays and raised nodes are painted after the whole tree (`redraw`).
+        if !arena.in_top_layer(rr.tree, ch) { stitch_paint_tree(mut rr, ch) }
         ch = next
     }
 

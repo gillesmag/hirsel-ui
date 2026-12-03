@@ -1,0 +1,476 @@
+// A tree's rows: which nodes show, in what order, what is selected and what the keys do.
+//
+// The app builds a `Tree` with `insert`, which hands back each node's number; it keeps the
+// labels and whatever else its nodes carry in lists of its own under those numbers. The tree
+// knows the shape, which folders are open, the selection, and the cursor (the row the keyboard
+// is on).
+//
+// - Closing a folder with the cursor inside moves the cursor up to the folder.
+// - A filter shows the matching nodes and the folders on the way to them. While it is on,
+//   opening and closing folders is remembered separately, so the tree comes back as the user
+//   left it when the filter is cleared.
+// - With `multi`, Shift extends the selection from the anchor (the row last picked without
+//   Shift) through the visible rows, and Ctrl or Cmd toggles one row.
+// - Right opens a folder, then steps into it; Left closes one, then steps out to its parent.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/tree/meta.rs.
+
+// `row_of` for a node that is not showing.
+pub const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+pub type TreeNode {
+    // Its parent's number; NO_ROW for a root.
+    parent: u64,
+    children: List[u64],
+    depth: u32,
+    // A folder, even while empty.
+    branch: bool,
+    open: bool,
+    selected: bool,
+}
+
+type Shown: key =
+    ShownHidden
+    // A folder on the way to a match.
+    | ShownPath
+    | ShownMatch
+
+pub type Tree {
+    nodes: List[TreeNode],
+    roots: List[u64],
+    cursor: Option[u64],
+    anchor: Option[u64],
+    multi: bool,
+    filtering: bool,
+    shown: List[Shown],
+    // Folders closed while filtering.
+    closed: List[bool],
+    // The nodes that show, top to bottom, and each node's row among them.
+    rows: List[u64],
+    row_of: List[u64],
+    typed: list_nav.TypeAhead,
+}
+
+pub fn tree_new(multi: bool) -> Tree {
+    Tree(
+        nodes: list.new(),
+        roots: list.new(),
+        cursor: None,
+        anchor: None,
+        multi: multi,
+        filtering: false,
+        shown: list.new(),
+        closed: list.new(),
+        rows: list.new(),
+        row_of: list.new(),
+        typed: list_nav.type_ahead_new(),
+    )
+}
+
+fn is_shown(t: Tree, i: u64) -> bool noalloc {
+    !t.filtering || t.shown[i] != ShownHidden
+}
+
+pub fn is_open(t: Tree, i: u64) -> bool noalloc {
+    if t.filtering { !t.closed[i] } else { t.nodes[i].open }
+}
+
+fn has_shown_child(t: Tree, i: u64) -> bool noalloc {
+    for k in 0u64 .. list.len(t.nodes[i].children) {
+        if is_shown(t, t.nodes[i].children[k]) { return true }
+    }
+    false
+}
+
+// The node can be opened: a folder, or under a filter one with something showing inside.
+pub fn openable(t: Tree, i: u64) -> bool noalloc {
+    if t.filtering { has_shown_child(t, i) } else { t.nodes[i].branch || list.len(t.nodes[i].children) > 0u64 }
+}
+
+fn rebuild(mut t: Tree) {
+    let n = list.len(t.nodes)
+    let mut rows: List[u64] = list.new()
+    let mut placed: List[u64] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut placed, NO_ROW)
+    }
+    // Depth first, each folder's children in order.
+    let mut stack: List[u64] = list.new()
+    let mut r = list.len(t.roots)
+    while r > 0u64 {
+        r -= 1
+        list.push(mut stack, t.roots[r])
+    }
+    while list.len(stack) > 0u64 {
+        let i = list.remove(mut stack, list.len(stack) - 1u64)
+        if is_shown(t, i) {
+            placed[i] = list.len(rows)
+            list.push(mut rows, i)
+            if is_open(t, i) {
+                let mut c = list.len(t.nodes[i].children)
+                while c > 0u64 {
+                    c -= 1
+                    list.push(mut stack, t.nodes[i].children[c])
+                }
+            }
+        }
+    }
+    t.rows = take rows
+    t.row_of = take placed
+}
+
+// Adds a node under `parent` (None for a root), after its siblings, and returns its number.
+// `branch`: a folder even with nothing in it yet.
+pub fn insert(mut t: Tree, parent: Option[u64], branch: bool) -> u64 {
+    let i = list.len(t.nodes)
+    let (p, depth) = match parent {
+        Some(p) => (p, t.nodes[p].depth + 1u32),
+        None => (NO_ROW, 0u32),
+    }
+    list.push(mut t.nodes, TreeNode(parent: p, children: list.new(), depth: depth, branch: branch, open: false, selected: false))
+    if p == NO_ROW { list.push(mut t.roots, i) } else { list.push(mut t.nodes[p].children, i) }
+    list.push(mut t.shown, ShownHidden)
+    list.push(mut t.closed, false)
+    rebuild(mut t)
+    i
+}
+
+pub fn len(t: Tree) -> u64 noalloc {
+    list.len(t.nodes)
+}
+
+pub fn visible_len(t: Tree) -> u64 noalloc {
+    list.len(t.rows)
+}
+
+// The row a node shows on, if it shows.
+pub fn row_of(t: Tree, i: u64) -> Option[u64] noalloc {
+    if i < list.len(t.row_of) && t.row_of[i] != NO_ROW { Some(t.row_of[i]) } else { None }
+}
+
+pub fn cursor_row(t: Tree) -> Option[u64] noalloc {
+    match t.cursor {
+        Some(c) => row_of(t, c),
+        None => None,
+    }
+}
+
+fn is_under(t: Tree, node: u64, ancestor: u64) -> bool noalloc {
+    let mut cur = t.nodes[node].parent
+    while cur != NO_ROW {
+        if cur == ancestor { return true }
+        cur = t.nodes[cur].parent
+    }
+    false
+}
+
+fn clear_selection(mut t: Tree) noalloc {
+    for i in 0u64 .. list.len(t.nodes) {
+        t.nodes[i].selected = false
+    }
+}
+
+// Selects node `i` alone and puts the cursor and the anchor on it.
+pub fn select_only(mut t: Tree, i: u64) noalloc {
+    clear_selection(mut t)
+    t.nodes[i].selected = true
+    t.cursor = Some(i)
+    t.anchor = Some(i)
+}
+
+pub fn set_open(mut t: Tree, i: u64, open: bool) {
+    if t.filtering { t.closed[i] = !open } else { t.nodes[i].open = open }
+    if !open {
+        // What was inside is gone from view: the cursor and anchor come up to the folder.
+        match t.cursor {
+            Some(c) => {
+                if is_under(t, c, i) {
+                    if !t.multi && t.nodes[c].selected { select_only(mut t, i) } else { t.cursor = Some(i) }
+                }
+            },
+            None => {},
+        }
+        match t.anchor {
+            Some(a) => { if is_under(t, a, i) { t.anchor = Some(i) } },
+            None => {},
+        }
+    }
+    rebuild(mut t)
+}
+
+pub fn toggle(mut t: Tree, i: u64) {
+    let open = is_open(t, i)
+    set_open(mut t, i, !open)
+}
+
+pub fn expand_all(mut t: Tree) {
+    for i in 0u64 .. list.len(t.nodes) {
+        if t.nodes[i].branch || list.len(t.nodes[i].children) > 0u64 {
+            if t.filtering { t.closed[i] = false } else { t.nodes[i].open = true }
+        }
+    }
+    rebuild(mut t)
+}
+
+pub fn collapse_all(mut t: Tree) {
+    for i in 0u64 .. list.len(t.nodes) {
+        set_open(mut t, i, false)
+    }
+}
+
+// Opens every folder above node `i`, so it shows; under a filter it is shown even when it
+// does not match.
+pub fn expand_to(mut t: Tree, i: u64) {
+    if t.filtering && t.shown[i] == ShownHidden { t.shown[i] = ShownMatch }
+    let mut p = t.nodes[i].parent
+    while p != NO_ROW {
+        if t.filtering && t.shown[p] == ShownHidden { t.shown[p] = ShownPath }
+        t.nodes[p].open = true
+        if t.filtering { t.closed[p] = false }
+        p = t.nodes[p].parent
+    }
+    rebuild(mut t)
+}
+
+// Shows node `i`, selects it and puts the cursor on it; scroll to `cursor_row` afterwards.
+pub fn reveal(mut t: Tree, i: u64) {
+    expand_to(mut t, i)
+    select_only(mut t, i)
+}
+
+// Extends the selection from the anchor to node `i` through the rows that show.
+pub fn select_range(mut t: Tree, i: u64) {
+    if !t.multi {
+        select_only(mut t, i)
+        return
+    }
+    let anchor = match t.anchor {
+        Some(a) => a,
+        None => i,
+    }
+    let a = t.row_of[anchor]
+    let b = t.row_of[i]
+    if a == NO_ROW || b == NO_ROW {
+        select_only(mut t, i)
+        return
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    clear_selection(mut t)
+    for r in lo .. hi + 1u64 {
+        let node = t.rows[r]
+        t.nodes[node].selected = true
+    }
+    t.cursor = Some(i)
+}
+
+// A click on node `i` with `mods` held. True for a plain click, which selected it alone.
+pub fn click(mut t: Tree, i: u64, mods: u32) -> bool {
+    if t.multi && (mods & ui_core.root.MOD_SHIFT) != 0u32 {
+        select_range(mut t, i)
+        return false
+    }
+    if t.multi && (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
+        t.nodes[i].selected = !t.nodes[i].selected
+        t.cursor = Some(i)
+        t.anchor = Some(i)
+        return false
+    }
+    select_only(mut t, i)
+    true
+}
+
+// A click on a row: selects as `click` does, and a plain click on a folder also opens or
+// closes it.
+pub fn click_row(mut t: Tree, i: u64, mods: u32) {
+    let plain = click(mut t, i, mods)
+    if plain && openable(t, i) {
+        toggle(mut t, i)
+    }
+}
+
+pub fn selected(t: Tree) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. list.len(t.nodes) {
+        if t.nodes[i].selected { list.push(mut out, i) }
+    }
+    out
+}
+
+// Shows only the nodes `keep` marks (by node number) and the folders above them, all open.
+pub fn filter(mut t: Tree, keep: List[bool]) {
+    let n = list.len(t.nodes)
+    let mut shown: List[Shown] = list.new()
+    let mut closed: List[bool] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut shown, ShownHidden)
+        list.push(mut closed, false)
+    }
+    for i in 0u64 .. n {
+        if i < list.len(keep) && keep[i] {
+            shown[i] = ShownMatch
+            let mut p = t.nodes[i].parent
+            while p != NO_ROW && shown[p] == ShownHidden {
+                shown[p] = ShownPath
+                p = t.nodes[p].parent
+            }
+        }
+    }
+    t.filtering = true
+    t.shown = take shown
+    t.closed = take closed
+    rebuild(mut t)
+    // A cursor or anchor on a row that no longer shows is dropped.
+    let cursor_gone = match t.cursor {
+        Some(c) => t.row_of[c] == NO_ROW,
+        None => false,
+    }
+    if cursor_gone { t.cursor = None }
+    let anchor_gone = match t.anchor {
+        Some(a) => t.row_of[a] == NO_ROW,
+        None => false,
+    }
+    if anchor_gone { t.anchor = t.cursor }
+}
+
+pub fn clear_filter(mut t: Tree) {
+    if !t.filtering { return }
+    t.filtering = false
+    rebuild(mut t)
+}
+
+// What a row shows.
+pub type TreeRowState {
+    node: u64,
+    depth: u32,
+    // It has a disclosure arrow, and which way it points.
+    expandable: bool,
+    expanded: bool,
+    selected: bool,
+    cursor: bool,
+    // Under a filter: the node itself matches, not just something inside it.
+    matched: bool,
+}
+
+pub fn row(t: Tree, r: u64) -> TreeRowState noalloc {
+    let i = t.rows[r]
+    let can_open = openable(t, i)
+    let at_cursor = match t.cursor {
+        Some(c) => c == i,
+        None => false,
+    }
+    TreeRowState(
+        node: i,
+        depth: t.nodes[i].depth,
+        expandable: can_open,
+        expanded: can_open && is_open(t, i),
+        selected: t.nodes[i].selected,
+        cursor: at_cursor,
+        matched: t.filtering && t.shown[i] == ShownMatch,
+    )
+}
+
+// What a key press did.
+pub type TreeKey =
+    // Not the tree's key.
+    TreeIgnored
+    // The tree changed: rebuild the view and scroll `cursor_row` into view.
+    | TreeHandled
+    // Enter or Space on a leaf: open this node.
+    | TreeOpen(u64)
+
+fn go(mut t: Tree, r: u64, extend: bool) -> TreeKey {
+    let i = t.rows[r]
+    if extend && t.multi { select_range(mut t, i) } else { select_only(mut t, i) }
+    TreeHandled
+}
+
+// A key press at the tree, as `SigKey` carries it. `labels` gives each node's text by node
+// number, for typing a name; `page` is the rows a Page key crosses (`list_nav.page_size`).
+pub fn key_pressed(mut t: Tree, codepoint: u32, key_code: u32, mods: u32, now: f64, labels: List[String], page: u64) -> TreeKey {
+    let n = list.len(t.rows)
+    if n == 0u64 { return TreeIgnored }
+    let at = cursor_row(t)
+    let none_disabled: List[bool] = list.new()
+    match list_nav.decode(list_nav.with_space_activates(list_nav.policy_list(t.multi)), key_code, mods, page) {
+        Some(action) => {
+            return match action {
+                NavSelectAll => {
+                    for r in 0u64 .. n {
+                        let node = t.rows[r]
+                        t.nodes[node].selected = true
+                    }
+                    TreeHandled
+                },
+                NavActivate => match at {
+                    Some(r) => {
+                        let i = t.rows[r]
+                        if openable(t, i) {
+                            toggle(mut t, i)
+                            TreeHandled
+                        } else {
+                            TreeOpen(i)
+                        }
+                    },
+                    None => TreeIgnored,
+                },
+                NavEscape => TreeIgnored,
+                NavMove(step, extend) => match list_nav.step_target(step, at, n, false, none_disabled) {
+                    Some(r) => go(mut t, r, extend),
+                    None => TreeHandled,
+                },
+            }
+        },
+        None => {},
+    }
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
+        return TreeIgnored
+    }
+    let shift = (mods & ui_core.root.MOD_SHIFT) != 0u32
+    if key_code == ui_core.root.KEY_RIGHT && !shift {
+        let r = match at {
+            Some(r) => r,
+            None => return go(mut t, 0u64, false),
+        }
+        let i = t.rows[r]
+        if !openable(t, i) { return TreeHandled }
+        if !is_open(t, i) {
+            set_open(mut t, i, true)
+            return TreeHandled
+        }
+        if !has_shown_child(t, i) { return TreeHandled }
+        return go(mut t, if r + 1u64 < n { r + 1u64 } else { n - 1u64 }, false)
+    }
+    if key_code == ui_core.root.KEY_LEFT && !shift {
+        let r = match at {
+            Some(r) => r,
+            None => return go(mut t, 0u64, false),
+        }
+        let i = t.rows[r]
+        if openable(t, i) && is_open(t, i) {
+            set_open(mut t, i, false)
+            return TreeHandled
+        }
+        let p = t.nodes[i].parent
+        if p == NO_ROW || t.row_of[p] == NO_ROW { return TreeHandled }
+        return go(mut t, t.row_of[p], false)
+    }
+    if key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT {
+        return TreeIgnored
+    }
+    // Typing a name jumps to the next row that starts with it.
+    if codepoint > 32u32 && codepoint != 127u32 {
+        list_nav.type_ahead_step(mut t.typed, codepoint, now)
+        let mut shown_labels: List[String] = list.new()
+        for r in 0u64 .. n {
+            let node = t.rows[r]
+            list.push(mut shown_labels, if node < list.len(labels) { string.from(labels[node]) } else { string.new() })
+        }
+        return match list_nav.type_select(t.typed.prefix, at, shown_labels, none_disabled) {
+            Some(r) => go(mut t, r, false),
+            None => TreeHandled,
+        }
+    }
+    TreeIgnored
+}

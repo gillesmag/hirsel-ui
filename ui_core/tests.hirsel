@@ -515,13 +515,13 @@ fn cursor_styles_and_pointer_drag_capture_emit_signals() -> Result[(), ()] {
     let mut saw_drag_end = false
     for s in sigs2 {
         match s {
-            SigPointerDrag(key, x: _, y: _, dx, dy: _, rel_x, rel_y: _) => {
-                if key == k_drag && float.gt(dx, 49.0f32) && float.gt(rel_x, 0.70f32) && float.lt(rel_x, 0.80f32) {
+            SigPointerDrag(d) => {
+                if d.key == k_drag && float.gt(d.dx, 49.0f32) && float.gt(d.rel_x, 0.70f32) && float.lt(d.rel_x, 0.80f32) {
                     saw_drag_mid = true
                 }
             },
-            SigPointerDragEnd(key) => {
-                if key == k_drag { saw_drag_end = true }
+            SigPointerDragEnd(key, cancelled) => {
+                if key == k_drag && !cancelled { saw_drag_end = true }
             },
             _ => {},
         }
@@ -1054,5 +1054,94 @@ fn popup_that_fits_on_neither_side_is_bounded_to_the_larger_one() -> Result[(), 
     // Trigger at y 40..60; below it 132 pixels remain inside the 8-pixel margin.
     assert(float.eq(r.y, 60.0f32))
     assert(float.eq(r.h, 132.0f32))
+    Ok(())
+}
+
+type LiftMsg: key =
+    LiftLow
+    | LiftHigh
+
+@test
+fn offset_moves_a_node_and_raise_puts_it_above_later_siblings_and_clips() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    let k_a = vnode.key_str("lift_a")
+    let k_b = vnode.key_str("lift_b")
+    let none_a: List[vnode.View[LiftMsg]] = list.new()
+    let none_b: List[vnode.View[LiftMsg]] = list.new()
+    // Two 40-high rows in a clipped 60-high list. The first is lifted 30 down, over the second
+    // and past the list's edge.
+    let mut rows: List[vnode.View[LiftMsg]] = list.new()
+    list.push(mut rows, vnode.clickable(k_a, [H(40.0), Offset(x: 0.0, y: 30.0), Raise], [], LiftHigh, take none_a))
+    list.push(mut rows, vnode.clickable(k_b, [H(40.0)], [], LiftLow, take none_b))
+    root.set_view(mut rr, vnode.col([W(200.0), H(60.0), Clip], take rows))
+    root.redraw(mut rr)
+    let a = match root.rect_of_key(rr, k_a) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    let b = match root.rect_of_key(rr, k_b) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    // Layout is untouched: the second row still starts where the first one ends.
+    assert(float.lt(float.abs(a.y - 30.0f32), 0.01f32) && float.lt(float.abs(b.y - 40.0f32), 0.01f32))
+
+    // Where both are, the lifted row takes the click, though it comes first in the tree.
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 50.0f32, y: 50.0f32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 50.0f32, y: 50.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 50.0f32, y: 50.0f32, button: 0u32, mods: 0u32))
+    // And below the list's clip, at y 65, it is still there.
+    root.handle_pointer_event(mut rr, PointerMove(x: 50.0f32, y: 65.0f32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 50.0f32, y: 65.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 50.0f32, y: 65.0f32, button: 0u32, mods: 0u32))
+    let sigs = root.drain_signals(mut rr)
+    let mut high: u64 = 0
+    let mut low: u64 = 0
+    for s in sigs {
+        match s {
+            SigAction(m) => { if m == LiftHigh { high += 1 } else { low += 1 } },
+            _ => {},
+        }
+    }
+    assert(high == 2u64 && low == 0u64)
+    Ok(())
+}
+
+@test
+fn a_drag_carries_its_modifiers_and_escape_cancels_it() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
+    let k = vnode.key_str("drag_me")
+    let none: List[vnode.View[LiftMsg]] = list.new()
+    root.set_view(mut rr, vnode.col([W(200.0), H(100.0)], [vnode.keyed_box(k, [W(100.0), H(40.0), Draggable], take none)]))
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 20.0f32, y: 20.0f32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 20.0f32, y: 20.0f32, button: 0u32, mods: root.MOD_ALT, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerMove(x: 30.0f32, y: 26.0f32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ESCAPE, mods: 0u32))
+    // The pointer is let go: later moves and the release are not part of any drag.
+    root.handle_pointer_event(mut rr, PointerMove(x: 60.0f32, y: 26.0f32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 60.0f32, y: 26.0f32, button: 0u32, mods: 0u32))
+    let sigs = root.drain_signals(mut rr)
+    let mut steps: u64 = 0
+    let mut with_alt: u64 = 0
+    let mut cancels: u64 = 0
+    let mut ends: u64 = 0
+    let mut escapes: u64 = 0
+    for s in sigs {
+        match s {
+            SigPointerDrag(d) => {
+                steps += 1
+                if d.key == k && (d.mods & root.MOD_ALT) != 0u32 { with_alt += 1 }
+            },
+            SigPointerDragEnd(key: _, cancelled) => { if cancelled { cancels += 1 } else { ends += 1 } },
+            SigEscape => { escapes += 1 },
+            SigKey(codepoint: _, key_code: _, mods: _) => { escapes += 1 },
+            _ => {},
+        }
+    }
+    assert(steps == 2u64 && with_alt == 2u64)
+    assert(cancels == 1u64 && ends == 0u64 && escapes == 0u64)
     Ok(())
 }

@@ -111,7 +111,7 @@ fn theme_dark_and_light_controls_layout_and_click_routing() -> Result[(), ()] {
     let right_pane = ui_core.vnode.col([Pad(12.0), Gap(10.0)], take right_kids)
 
     let mut root_kids: List[ui_core.vnode.View[WidgetMsg]] = list.new()
-    list.push(mut root_kids, controls.split_pane(dark, true, 220.0f32, take left_pane, take right_pane))
+    list.push(mut root_kids, split.split_view(dark, ui_core.vnode.key_str("split_handle"), split.split_new(0.4f32, 80.0f32, 80.0f32, false), true, 555.0f32, false, take left_pane, take right_pane))
     list.push(mut root_kids, controls.modal_dialog(
         dark,
         ui_core.vnode.key_str("dlg"),
@@ -137,7 +137,7 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
 
     let left = controls.slider(dark, k_sl, string.new(), 50.0f32, 0.0f32, 100.0f32, 156.0f32, SliderDec, SliderInc)
     let right: ui_core.vnode.View[WidgetMsg] = scrollbar.scrollbar_v(dark, k_sb, scrollbar.bar_new(false, 0.0f32), scrollbar.scroll_pos(200.0f32, 1000.0f32, 200.0f32), 200.0f32)
-    let split = controls.split_pane_draggable(dark, k_sp, true, 180.0f32, take left, take right)
+    let split = split.split_view(dark, k_sp, split.split_new(0.45f32, 60.0f32, 60.0f32, false), true, 405.0f32, false, take left, take right)
     ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(240.0)], [take split]))
     let _ = ui_core.root.drain_signals(mut rr)
 
@@ -150,8 +150,8 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
     let mut saw_split_drag = false
     for s in sigs {
         match s {
-            SigPointerDrag(key, x: _, y: _, dx, dy: _, rel_x: _, rel_y: _) => {
-                if key == k_sp && float.gt(dx, 39.0f32) { saw_split_drag = true }
+            SigPointerDrag(d) => {
+                if d.key == k_sp && float.gt(d.dx, 39.0f32) { saw_split_drag = true }
             },
             _ => {},
         }
@@ -202,8 +202,13 @@ fn desktop_widgets_context_menu_tree_data_table_and_toasts() -> Result[(), ()] {
     let _ = toast.step(mut toasts, ToastShown(key: string.from("warn"), item: toast.toast_item(string.from("Warning"), string.from("High frame latency"), ToastWarning), secs: None), 0.0f64)
 
     let mut kids: List[ui_core.vnode.View[WidgetMsg]] = list.new()
-    list.push(mut kids, desktop.tree_row(dark, ui_core.vnode.key_str("tr_dir"), 0u32, string.from("ui_core"), true, true, false, SelectTree(0u32)))
-    list.push(mut kids, desktop.tree_row(dark, ui_core.vnode.key_str("tr_file"), 1u32, string.from("root.hirsel"), false, false, true, SelectTree(1u32)))
+    let mut files = tree.tree_new(false)
+    let dir = tree.insert(mut files, None, true)
+    let file = tree.insert(mut files, Some(dir), false)
+    tree.set_open(mut files, dir, true)
+    tree.select_only(mut files, file)
+    list.push(mut kids, desktop.tree_row(dark, ui_core.vnode.key_str("tr_dir"), tree.row(files, 0u64), string.from("ui_core"), false, SelectTree(0u32)))
+    list.push(mut kids, desktop.tree_row(dark, ui_core.vnode.key_str("tr_file"), tree.row(files, 1u64), string.from("root.hirsel"), false, SelectTree(1u32)))
     list.push(mut kids, desktop.data_table_header(dark, ui_core.vnode.key_str("tbl_h"), cols, Some(0u32), true, make_sort_msg))
     list.push(mut kids, desktop.data_table_row(dark, ui_core.vnode.key_str("tbl_r0"), cols, row0_cells, false, true, SelectTree(2u32)))
     list.push(mut kids, desktop.context_menu(dark, ui_core.vnode.key_str("ctx"), 120.0f32, 80.0f32, 180.0f32, true, CloseCtx, take menu_items))
@@ -570,5 +575,314 @@ fn scrollbar_thumb_drags_from_its_grab_and_the_track_pages() -> Result[(), ()] {
     // With the jump modifier a track press centres the thumb on the spot.
     at = scrollbar.scroll_pos(200.0f32, 1000.0f32, 0.0f32)
     assert(some_close(scrollbar.dragged(mut bar, at, 200.0f32, 100.0f32, true, 2.0f64), 400.0f32))
+    Ok(())
+}
+
+@test
+fn reorder_carries_a_row_and_its_neighbours_step_aside() -> Result[(), ()] {
+    // Five rows 30 high, 2 apart: a pitch of 32.
+    let mut r = reorder.reorder_new(2.0f32)
+    assert(!reorder.dragged(mut r, 1u64, 5u64, 0.0f32, 0.0f32, 30.0f32))
+    assert(reorder.held(r) && reorder.dragging(r) == None)
+    // Inside the slop it is still a press.
+    assert(!reorder.dragged(mut r, 1u64, 5u64, 0.0f32, 3.0f32, 30.0f32))
+    assert(reorder.dragging(r) == None)
+    // Two rows down: rows 2 and 3 step up into the space it left.
+    assert(reorder.dragged(mut r, 1u64, 5u64, 0.0f32, 61.0f32, 30.0f32))
+    assert(reorder.dragging(r) == Some(1u64) && reorder.target(r) == Some(3u64))
+    assert(close(reorder.shift(r, 1u64), 64.0f32))
+    assert(close(reorder.shift(r, 2u64), -32.0f32) && close(reorder.shift(r, 3u64), -32.0f32))
+    assert(close(reorder.shift(r, 0u64), 0.0f32) && close(reorder.shift(r, 4u64), 0.0f32))
+    // Past the end it stops at the last slot.
+    assert(reorder.dragged(mut r, 1u64, 5u64, 0.0f32, 400.0f32, 30.0f32))
+    assert(reorder.target(r) == Some(4u64))
+    let mv = reorder.ended(mut r, false)
+    assert(mv == Some(reorder.ReorderMove(from: 1u64, to: 4u64)))
+    let mut names: List[u64] = [10u64, 11u64, 12u64, 13u64, 14u64]
+    match mv {
+        Some(m) => { reorder.apply(mut names, m) },
+        None => {},
+    }
+    assert(names[0] == 10u64 && names[1] == 12u64 && names[3] == 14u64 && names[4] == 11u64)
+
+    // Sideways past the margin nothing would move, and the others sit still.
+    let mut c = reorder.with_cancel_x(reorder.reorder_new(0.0f32), 80.0f32)
+    let _ = reorder.dragged(mut c, 3u64, 5u64, 0.0f32, 0.0f32, 30.0f32)
+    let _ = reorder.dragged(mut c, 3u64, 5u64, 0.0f32, -60.0f32, 30.0f32)
+    assert(reorder.target(c) == Some(1u64) && close(reorder.shift(c, 1u64), 30.0f32))
+    let _ = reorder.dragged(mut c, 3u64, 5u64, 120.0f32, 0.0f32, 30.0f32)
+    assert(reorder.target(c) == None && close(reorder.shift(c, 1u64), 0.0f32))
+    assert(reorder.ended(mut c, false) == None)
+
+    // Escape cancels a drop that would have moved the row; so does dropping in place.
+    let mut e = reorder.reorder_new(0.0f32)
+    let _ = reorder.dragged(mut e, 0u64, 3u64, 0.0f32, 0.0f32, 30.0f32)
+    let _ = reorder.dragged(mut e, 0u64, 3u64, 0.0f32, 40.0f32, 30.0f32)
+    assert(reorder.ended(mut e, true) == None && !reorder.held(e))
+    Ok(())
+}
+
+@test
+fn split_keeps_both_minimums_follows_the_drag_from_its_start_and_cancels() -> Result[(), ()] {
+    // 1000 shared, at least 200 on the left and 300 on the right.
+    let b = split.ratio_bounds(1000.0f32, 200.0f32, 300.0f32)
+    assert(close(b.lo, 0.2f32) && close(b.hi, 0.7f32))
+    // Minimums that cannot both be met share the space in proportion.
+    let tight = split.ratio_bounds(400.0f32, 200.0f32, 600.0f32)
+    assert(close(tight.lo, 0.25f32) && close(tight.hi, 0.25f32))
+
+    let mut sp = split.split_new(0.5f32, 200.0f32, 300.0f32, false)
+    assert(!split.dragged(mut sp, 1000.0f32, 0.0f32))
+    assert(split.dragged(mut sp, 1000.0f32, 100.0f32))
+    assert(close(sp.ratio, 0.6f32))
+    // It stops at the limit; the pointer goes on 300 further and has to come all the way back
+    // before the divider moves again.
+    let _ = split.dragged(mut sp, 1000.0f32, 400.0f32)
+    assert(close(sp.ratio, 0.7f32))
+    assert(!split.dragged(mut sp, 1000.0f32, -200.0f32))
+    assert(split.dragged(mut sp, 1000.0f32, -150.0f32))
+    assert(close(sp.ratio, 0.65f32))
+    // Escape puts it back where the drag began.
+    assert(split.drag_ended(mut sp, true))
+    assert(close(sp.ratio, 0.5f32) && !split.is_dragging(sp))
+
+    // A collapsible pane shuts below half its minimum and opens when the same drag comes back.
+    let mut side = split.split_new(0.3f32, 200.0f32, 300.0f32, true)
+    let _ = split.dragged(mut side, 1000.0f32, 0.0f32)
+    let _ = split.dragged(mut side, 1000.0f32, -150.0f32)
+    assert(!side.collapsed && close(side.ratio, 0.2f32))
+    assert(split.dragged(mut side, 1000.0f32, -60.0f32))
+    assert(side.collapsed && close(split.first_size(side, 1000.0f32), 0.0f32))
+    assert(split.dragged(mut side, 1000.0f32, 110.0f32))
+    assert(!side.collapsed && close(side.ratio, 0.2f32))
+    assert(!split.drag_ended(mut side, false))
+
+    // Keys: arrows step, Shift steps further, End and Home go to the limits, Enter resets.
+    let mut k = split.split_new(0.5f32, 200.0f32, 300.0f32, false)
+    assert(split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_RIGHT, 0u32))
+    assert(close(k.ratio, 0.52f32))
+    assert(split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT))
+    assert(close(k.ratio, 0.42f32))
+    assert(!split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_DOWN, 0u32))
+    assert(split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_END, 0u32))
+    assert(close(k.ratio, 0.7f32))
+    assert(split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_HOME, 0u32))
+    assert(close(k.ratio, 0.2f32))
+    assert(split.key_pressed(mut k, 1000.0f32, true, ui_core.root.KEY_ENTER, 0u32))
+    assert(close(k.ratio, 0.5f32))
+    Ok(())
+}
+
+// Two groups in a 300-high viewport at y 100. Group 0: header 100..124, items of 40, 60 and
+// 40, 4 apart. Group 1: header at 280, empty, body 308..348.
+fn board() -> sortable.SortLayout {
+    let g0 = sortable.SortGroup(
+        collapsed: false,
+        header: sortable.span(100.0f32, 24.0f32),
+        body: sortable.span(128.0f32, 148.0f32),
+        items: [sortable.span(128.0f32, 40.0f32), sortable.span(172.0f32, 60.0f32), sortable.span(236.0f32, 40.0f32)],
+    )
+    let none: List[sortable.Span] = list.new()
+    let g1 = sortable.SortGroup(
+        collapsed: false,
+        header: sortable.span(280.0f32, 24.0f32),
+        body: sortable.span(308.0f32, 40.0f32),
+        items: take none,
+    )
+    sortable.SortLayout(groups: [take g0, take g1], viewport: sortable.span(100.0f32, 300.0f32), scroll: 0.0f32, max_scroll: 0.0f32)
+}
+
+fn commit_of(fx: sortable.SortEffects) -> Option[sortable.SortMove] {
+    fx.commit
+}
+
+@test
+fn sortable_drag_lands_by_midpoints_and_crosses_into_an_empty_group() -> Result[(), ()] {
+    let mut s = sortable.sortable_new(4.0f32)
+    s.layout = board()
+    // Press the first item at y 140 and pull it down.
+    let _ = sortable.dragged(mut s, 0u64, 0u64, 0.0f32, 0.0f32, 140.0f32, 0.0f32)
+    assert(!sortable.is_active(s))
+    let fx = sortable.dragged(mut s, 0u64, 0u64, 0.0f32, 30.0f32, 170.0f32, 0.016f32)
+    assert(fx.changed && sortable.is_active(s))
+    // Not past the second item's middle (202) yet: it would stay where it is.
+    assert(sortable.drop_target(s) == Some(sortable.SortTarget(group: 0u64, index: 0u64, gap: 1u64, on_header: false)))
+    assert(close(sortable.item_shift(s, 0u64, 1u64), 0.0f32))
+    // Past it: the second item steps up by the dragged one's height and the gap.
+    let _ = sortable.dragged(mut s, 0u64, 0u64, 0.0f32, 40.0f32, 210.0f32, 0.016f32)
+    assert(sortable.drop_target(s) == Some(sortable.SortTarget(group: 0u64, index: 1u64, gap: 2u64, on_header: false)))
+    assert(close(sortable.item_shift(s, 0u64, 0u64), 70.0f32))
+    assert(close(sortable.item_shift(s, 0u64, 1u64), -44.0f32) && close(sortable.item_shift(s, 0u64, 2u64), 0.0f32))
+    // Over the other group's body: it would become that group's only item, and that group's
+    // header closes up the space it left.
+    let _ = sortable.dragged(mut s, 0u64, 0u64, 0.0f32, 110.0f32, 320.0f32, 0.016f32)
+    assert(sortable.drop_target(s) == Some(sortable.SortTarget(group: 1u64, index: 0u64, gap: 0u64, on_header: false)))
+    assert(close(sortable.group_shift(s, 1u64), -44.0f32))
+    assert(close(sortable.item_shift(s, 0u64, 2u64), -44.0f32))
+    let done = sortable.released(mut s, false)
+    assert(commit_of(done) == Some(sortable.SortMove(from_group: 0u64, from_index: 0u64, to_group: 1u64, to_index: 0u64)))
+    let mut groups: List[List[u64]] = [[1u64, 2u64, 3u64], list.new()]
+    match commit_of(done) {
+        Some(mv) => { sortable.apply(mut groups, mv) },
+        None => {},
+    }
+    assert(list.len(groups[0]) == 2u64 && groups[0][0] == 2u64 && groups[1][0] == 1u64)
+
+    // A cancelled drag and a drop in place move nothing.
+    let _ = sortable.dragged(mut s, 0u64, 2u64, 0.0f32, 0.0f32, 250.0f32, 0.0f32)
+    let _ = sortable.dragged(mut s, 0u64, 2u64, 0.0f32, -90.0f32, 160.0f32, 0.016f32)
+    assert(sortable.drop_target(s) == Some(sortable.SortTarget(group: 0u64, index: 1u64, gap: 1u64, on_header: false)))
+    assert(commit_of(sortable.released(mut s, true)) == None && !sortable.is_active(s))
+    Ok(())
+}
+
+@test
+fn sortable_scrolls_at_the_edges_and_the_keyboard_walks_every_slot() -> Result[(), ()] {
+    // Near the bottom edge of a scrolled list it scrolls, faster closer to the edge.
+    let mut l = board()
+    l.max_scroll = 500.0f32
+    l.scroll = 100.0f32
+    assert(is_none_f32(sortable.auto_scroll(l, 250.0f32, 0.1f32)))
+    let slow = match sortable.auto_scroll(l, 360.0f32, 0.1f32) {
+        Some(v) => v,
+        None => return Error(()),
+    }
+    let fast = match sortable.auto_scroll(l, 398.0f32, 0.1f32) {
+        Some(v) => v,
+        None => return Error(()),
+    }
+    assert(float.gt(slow, 100.0f32) && float.gt(fast, slow) && float.le(fast, 160.5f32))
+    // At the top edge it goes back, and stops at 0.
+    l.scroll = 2.0f32
+    assert(some_close(sortable.auto_scroll(l, 101.0f32, 0.1f32), 0.0f32))
+
+    let mut s = sortable.sortable_new(4.0f32)
+    s.layout = board()
+    // Space lifts the second item; Down takes it to the end of its group, then into the next.
+    let at = Some(sortable.SortSlot(group: 0u64, index: 1u64))
+    let lifted = sortable.key_pressed(mut s, at, ui_core.root.KEY_SPACE, 0u32)
+    assert(lifted.handled && sortable.lifted_by_keyboard(s))
+    let _ = sortable.key_pressed(mut s, at, ui_core.root.KEY_DOWN, 0u32)
+    assert(sortable.drop_target(s) == Some(sortable.SortTarget(group: 0u64, index: 2u64, gap: 3u64, on_header: false)))
+    // It is drawn below the third item, which has stepped up.
+    assert(close(sortable.item_shift(s, 0u64, 1u64), 44.0f32) && close(sortable.item_shift(s, 0u64, 2u64), -64.0f32))
+    let stepped = sortable.key_pressed(mut s, at, ui_core.root.KEY_DOWN, 0u32)
+    assert(stepped.reveal == Some(sortable.SortSlot(group: 1u64, index: 0u64)))
+    // Escape puts it back; nothing moved.
+    let cancelled = sortable.key_pressed(mut s, at, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(cancelled.handled && commit_of(cancelled) == None && !sortable.is_active(s))
+    // Lift, Home, Enter: it goes to the top.
+    let _ = sortable.key_pressed(mut s, at, ui_core.root.KEY_ENTER, 0u32)
+    let _ = sortable.key_pressed(mut s, at, ui_core.root.KEY_HOME, 0u32)
+    let dropped = sortable.key_pressed(mut s, at, ui_core.root.KEY_ENTER, 0u32)
+    assert(commit_of(dropped) == Some(sortable.SortMove(from_group: 0u64, from_index: 1u64, to_group: 0u64, to_index: 0u64)))
+    // Alt+Down moves one slot at once, without lifting.
+    let direct = sortable.key_pressed(mut s, at, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT)
+    assert(commit_of(direct) == Some(sortable.SortMove(from_group: 0u64, from_index: 1u64, to_group: 0u64, to_index: 2u64)))
+    assert(!sortable.is_active(s))
+    // A plain arrow with nothing lifted is not the list's.
+    assert(!sortable.key_pressed(mut s, at, ui_core.root.KEY_DOWN, 0u32).handled)
+    Ok(())
+}
+
+// src/ (a.rs, b.rs, sub/ (c.rs)), docs/ (readme.md), notes.txt
+fn sample_tree(multi: bool) -> tree.Tree {
+    let mut t = tree.tree_new(multi)
+    let src = tree.insert(mut t, None, true)
+    let _ = tree.insert(mut t, Some(src), false)
+    let _ = tree.insert(mut t, Some(src), false)
+    let sub = tree.insert(mut t, Some(src), true)
+    let _ = tree.insert(mut t, Some(sub), false)
+    let docs = tree.insert(mut t, None, true)
+    let _ = tree.insert(mut t, Some(docs), false)
+    let _ = tree.insert(mut t, None, false)
+    t
+}
+
+fn sample_labels() -> List[String] {
+    [string.from("src"), string.from("a.rs"), string.from("b.rs"), string.from("sub"), string.from("c.rs"), string.from("docs"), string.from("readme.md"), string.from("notes.txt")]
+}
+
+fn tree_handled(k: tree.TreeKey) -> bool {
+    match k {
+        TreeHandled => true,
+        _ => false,
+    }
+}
+
+@test
+fn tree_flattens_open_folders_and_closing_one_brings_the_cursor_up() -> Result[(), ()] {
+    let mut t = sample_tree(false)
+    // Closed: the three roots.
+    assert(tree.visible_len(t) == 3u64)
+    tree.set_open(mut t, 0u64, true)
+    tree.set_open(mut t, 3u64, true)
+    // src, a.rs, b.rs, sub, c.rs, docs, notes.txt
+    assert(tree.visible_len(t) == 7u64)
+    assert(tree.row(t, 4u64).node == 4u64 && tree.row(t, 4u64).depth == 2u32)
+    assert(tree.row(t, 3u64).expandable && tree.row(t, 3u64).expanded && !tree.row(t, 5u64).expanded)
+    tree.select_only(mut t, 4u64)
+    assert(tree.cursor_row(t) == Some(4u64))
+    // Closing src hides c.rs: the cursor and the selection move to src.
+    tree.set_open(mut t, 0u64, false)
+    assert(tree.visible_len(t) == 3u64)
+    assert(t.cursor == Some(0u64) && t.nodes[0].selected && !t.nodes[4].selected)
+
+    // Keys: Right opens, Right again steps in, Left steps out to the parent, Left closes.
+    let labels = sample_labels()
+    assert(tree_handled(tree.key_pressed(mut t, 0u32, ui_core.root.KEY_RIGHT, 0u32, 1.0f64, labels, 10u64)))
+    assert(tree.is_open(t, 0u64) && t.cursor == Some(0u64))
+    let _ = tree.key_pressed(mut t, 0u32, ui_core.root.KEY_RIGHT, 0u32, 1.0f64, labels, 10u64)
+    assert(t.cursor == Some(1u64))
+    let _ = tree.key_pressed(mut t, 0u32, ui_core.root.KEY_LEFT, 0u32, 1.0f64, labels, 10u64)
+    assert(t.cursor == Some(0u64) && tree.is_open(t, 0u64))
+    let _ = tree.key_pressed(mut t, 0u32, ui_core.root.KEY_LEFT, 0u32, 1.0f64, labels, 10u64)
+    assert(!tree.is_open(t, 0u64))
+    // Typing "n" jumps to notes.txt; Enter on a leaf asks the app to open it.
+    let _ = tree.key_pressed(mut t, 110u32, 78u32, 0u32, 3.0f64, labels, 10u64)
+    assert(t.cursor == Some(7u64))
+    let opened = match tree.key_pressed(mut t, 0u32, ui_core.root.KEY_ENTER, 0u32, 3.0f64, labels, 10u64) {
+        TreeOpen(i) => i,
+        _ => 99u64,
+    }
+    assert(opened == 7u64)
+    Ok(())
+}
+
+@test
+fn tree_filter_keeps_paths_to_matches_and_shift_selects_a_range() -> Result[(), ()] {
+    let mut t = sample_tree(true)
+    tree.set_open(mut t, 5u64, true)
+    tree.select_only(mut t, 6u64)
+    // Only c.rs matches: its folders show, open, though the user never opened them.
+    let keep: List[bool] = [false, false, false, false, true, false, false, false]
+    tree.filter(mut t, keep)
+    assert(tree.visible_len(t) == 3u64)
+    assert(tree.row(t, 0u64).node == 0u64 && !tree.row(t, 0u64).matched && tree.row(t, 0u64).expanded)
+    assert(tree.row(t, 2u64).node == 4u64 && tree.row(t, 2u64).matched)
+    // The cursor was on a row that no longer shows.
+    assert(t.cursor == None)
+    // Closing a folder while filtering does not touch what the user had open.
+    tree.set_open(mut t, 0u64, false)
+    assert(tree.visible_len(t) == 1u64)
+    tree.clear_filter(mut t)
+    // Back to how it was: src closed, docs open.
+    assert(tree.visible_len(t) == 4u64 && !tree.is_open(t, 0u64) && tree.is_open(t, 5u64))
+
+    // Shift+click selects from the anchor through the visible rows; Ctrl+click toggles one.
+    tree.set_open(mut t, 0u64, true)
+    tree.click_row(mut t, 1u64, 0u32)
+    tree.click_row(mut t, 5u64, ui_core.root.MOD_SHIFT)
+    // a.rs, b.rs, sub, docs: sub is closed, so c.rs is not in the range.
+    let picked = tree.selected(t)
+    assert(list.len(picked) == 4u64 && picked[0] == 1u64 && picked[3] == 5u64)
+    assert(tree.is_open(t, 5u64))
+    tree.click_row(mut t, 2u64, ui_core.root.MOD_CTRL)
+    assert(list.len(tree.selected(t)) == 3u64 && t.cursor == Some(2u64))
+    // Shift+Down from there extends from the new anchor.
+    let labels = sample_labels()
+    let _ = tree.key_pressed(mut t, 0u32, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT, 1.0f64, labels, 10u64)
+    let ranged = tree.selected(t)
+    assert(list.len(ranged) == 2u64 && ranged[0] == 2u64 && ranged[1] == 3u64)
     Ok(())
 }

@@ -1,0 +1,215 @@
+// Two panes and the divider between them: how far the divider may go, what dragging and the
+// keyboard do to it.
+//
+// The first pane takes `ratio` of the space the two share. Each pane has a minimum; when both
+// cannot be met the space is shared in proportion to them. A drag is measured from where it
+// began, so the divider tracks the pointer even after it has run into a limit, and Escape puts
+// it back. A collapsible first pane closes once dragged below half its minimum and opens again
+// when the same drag comes back out. With the divider focused, the arrows step it (Shift for a
+// larger step), Home and End send it to its limits, and Enter or Space resets it.
+//
+// The app keeps a `Split`, hands it the divider's drag (`dragged`, `drag_ended`) and keys
+// (`key_pressed`), and shows it with `split_view`.
+//
+// The ratio bounds and drag rules are ported from anomalyco/rune (MIT, Copyright (c) 2026
+// Anomaly): crates/rune-kit/src/shell/split_pane.rs and shell/pane.rs.
+
+// Keyboard steps, as shares of the space.
+pub const FINE_STEP: f32 = 0.02f32
+pub const COARSE_STEP: f32 = 0.10f32
+// Thickness of the divider's strip.
+pub const HANDLE: f32 = 5.0f32
+
+pub type RatioBounds {
+    lo: f32,
+    hi: f32,
+}
+
+// The ratios that leave each pane its minimum, of `available` pixels shared.
+pub fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> RatioBounds noalloc {
+    if !float.gt(available, 0.0f32) {
+        return RatioBounds(lo: 0.0f32, hi: 1.0f32)
+    }
+    let min_f = std.float.max_f32(min_first, 0.0f32)
+    let min_s = std.float.max_f32(min_second, 0.0f32)
+    let sum = min_f + min_s
+    if float.ge(sum, available) {
+        let mid = if float.gt(sum, 0.0f32) { std.float.clamp_f32(min_f / sum, 0.0f32, 1.0f32) } else { 0.5f32 }
+        return RatioBounds(lo: mid, hi: mid)
+    }
+    let lo = std.float.clamp_f32(min_f / available, 0.0f32, 1.0f32)
+    let hi = std.float.clamp_f32(1.0f32 - min_s / available, lo, 1.0f32)
+    RatioBounds(lo: lo, hi: hi)
+}
+
+pub fn clamp_ratio(ratio: f32, available: f32, min_first: f32, min_second: f32) -> f32 noalloc {
+    let b = ratio_bounds(available, min_first, min_second)
+    std.float.clamp_f32(std.float.clamp_f32(ratio, 0.0f32, 1.0f32), b.lo, b.hi)
+}
+
+pub type SplitDrag =
+    SplitIdle
+    // Where the divider stood at the press, and how far the pointer has gone since.
+    | SplitDragging(ratio: f32, collapsed: bool, travel: f32)
+
+pub type Split {
+    ratio: f32,
+    // The ratio Enter, Space and `reset` return to.
+    default_ratio: f32,
+    min_first: f32,
+    min_second: f32,
+    // The first pane may be dragged shut.
+    collapsible: bool,
+    collapsed: bool,
+    drag: SplitDrag,
+}
+
+pub fn split_new(ratio: f32, min_first: f32, min_second: f32, collapsible: bool) -> Split noalloc {
+    let r = std.float.clamp_f32(ratio, 0.0f32, 1.0f32)
+    Split(ratio: r, default_ratio: r, min_first: min_first, min_second: min_second, collapsible: collapsible, collapsed: false, drag: SplitIdle)
+}
+
+pub fn is_dragging(sp: Split) -> bool noalloc {
+    match sp.drag {
+        SplitIdle => false,
+        _ => true,
+    }
+}
+
+// Pixels the first pane takes of `available`; 0 while collapsed.
+pub fn first_size(sp: Split, available: f32) -> f32 noalloc {
+    if sp.collapsed { return 0.0f32 }
+    clamp_ratio(sp.ratio, available, sp.min_first, sp.min_second) * std.float.max_f32(available, 0.0f32)
+}
+
+// One step of the divider's drag: the press (`delta` zero) or the pointer's travel along the
+// split since the last step. `available` is what the two panes share. Returns true when the
+// divider moved.
+pub fn dragged(mut sp: Split, available: f32, delta: f32) -> bool noalloc {
+    if !float.gt(available, 0.0f32) { return false }
+    let (start, was_collapsed, travel) = match sp.drag {
+        SplitIdle => (if sp.collapsed { 0.0f32 } else { sp.ratio }, sp.collapsed, delta),
+        SplitDragging(ratio, collapsed, travel) => (ratio, collapsed, travel + delta),
+    }
+    sp.drag = SplitDragging(ratio: start, collapsed: was_collapsed, travel: travel)
+    let raw = start + travel / available
+    let before_ratio = sp.ratio
+    let before_collapsed = sp.collapsed
+    if sp.collapsible && float.lt(raw * available, sp.min_first * 0.5f32) {
+        sp.collapsed = true
+    } else {
+        sp.collapsed = false
+        sp.ratio = clamp_ratio(raw, available, sp.min_first, sp.min_second)
+    }
+    sp.collapsed != before_collapsed || float.gt(float.abs(sp.ratio - before_ratio), 0.00001f32)
+}
+
+// The drag ended; a cancelled one puts the divider back. Returns true when that moved it.
+pub fn drag_ended(mut sp: Split, cancelled: bool) -> bool noalloc {
+    let was = sp.drag
+    sp.drag = SplitIdle
+    match was {
+        SplitDragging(ratio, collapsed, travel: _) => {
+            if !cancelled { return false }
+            let moved = sp.collapsed != collapsed || (!collapsed && float.gt(float.abs(sp.ratio - ratio), 0.00001f32))
+            sp.collapsed = collapsed
+            if !collapsed { sp.ratio = ratio }
+            moved
+        },
+        SplitIdle => false,
+    }
+}
+
+pub fn reset(mut sp: Split) noalloc {
+    sp.ratio = sp.default_ratio
+    sp.collapsed = false
+}
+
+// A key press with the divider focused. `horizontal`: the panes sit side by side, so Left and
+// Right move the divider; otherwise Up and Down do. Returns true when the key was the
+// divider's.
+pub fn key_pressed(mut sp: Split, available: f32, horizontal: bool, key_code: u32, mods: u32) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
+        return false
+    }
+    let step = if (mods & ui_core.root.MOD_SHIFT) != 0u32 { COARSE_STEP } else { FINE_STEP }
+    let back = if horizontal { ui_core.root.KEY_LEFT } else { ui_core.root.KEY_UP }
+    let fwd = if horizontal { ui_core.root.KEY_RIGHT } else { ui_core.root.KEY_DOWN }
+    let b = ratio_bounds(available, sp.min_first, sp.min_second)
+    if key_code == back {
+        if sp.collapsed { return true }
+        let next = sp.ratio - step
+        // Stepping in past the minimum shuts a collapsible pane.
+        if sp.collapsible && float.lt(next, b.lo - 0.0001f32) && float.le(sp.ratio, b.lo + 0.0001f32) {
+            sp.collapsed = true
+        } else {
+            sp.ratio = std.float.clamp_f32(next, b.lo, b.hi)
+        }
+        return true
+    }
+    if key_code == fwd {
+        if sp.collapsed {
+            sp.collapsed = false
+            sp.ratio = b.lo
+        } else {
+            sp.ratio = std.float.clamp_f32(sp.ratio + step, b.lo, b.hi)
+        }
+        return true
+    }
+    if key_code == ui_core.root.KEY_HOME {
+        if sp.collapsible { sp.collapsed = true } else { sp.ratio = b.lo }
+        return true
+    }
+    if key_code == ui_core.root.KEY_END {
+        sp.collapsed = false
+        sp.ratio = b.hi
+        return true
+    }
+    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE {
+        reset(mut sp)
+        return true
+    }
+    false
+}
+
+// Key of the node that takes keyboard focus for the divider with `key`: compare it with
+// `ui_core.root.focused_key` to know when keys are the divider's.
+pub fn focus_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("split_focus", key)
+}
+
+// The two panes with their divider, in `available` pixels along the split. The node with
+// `key` is the divider: it is `Draggable` and can take focus.
+pub fn split_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    sp: Split,
+    horizontal: bool,
+    available: f32,
+    focused: bool,
+    take first: ui_core.vnode.View[Msg],
+    take second: ui_core.vnode.View[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let shared = std.float.max_f32(available - HANDLE, 0.0f32)
+    let first_px = first_size(sp, shared)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let line = if focused || is_dragging(sp) { th.border_focus } else { th.border }
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let handle_ops: List[ui_core.style.StyleOp] = if horizontal {
+        [W(HANDLE), HGrow(1.0), Bg(line), Cursor(CursorColResize), Draggable]
+    } else {
+        [H(HANDLE), WGrow(1.0), Bg(line), Cursor(CursorRowResize), Draggable]
+    }
+    let handle = ui_core.vnode.focusable(focus_key(key), 0, 0u64, ui_core.vnode.keyed_box(key, handle_ops, take none))
+    if horizontal {
+        list.push(mut kids, ui_core.vnode.col([W(first_px), Clip], [take first]))
+        list.push(mut kids, take handle)
+        list.push(mut kids, ui_core.vnode.col([WGrow(1.0), Clip], [take second]))
+        ui_core.vnode.row([Grow, AlignItems(AlignStretch)], take kids)
+    } else {
+        list.push(mut kids, ui_core.vnode.col([H(first_px), Clip], [take first]))
+        list.push(mut kids, take handle)
+        list.push(mut kids, ui_core.vnode.col([HGrow(1.0), Clip], [take second]))
+        ui_core.vnode.col([Grow, AlignItems(AlignStretch)], take kids)
+    }
+}
