@@ -89,6 +89,7 @@ typedef struct { uint64_t location; uint64_t length; } NSRange;
 #define A11Y_WORDS 12u
 #define A11Y_MAX 1024u
 #define A11Y_NONE 0xffffffffu
+#define A11Y_TOP 0xfffffffeu // stack marker: children attach directly to the view
 #define NS_NOT_FOUND 0x7fffffffffffffffull
 
 #define RING_CAP 256u
@@ -124,6 +125,7 @@ typedef struct {
     // across syncs by node id so assistive clients see stable elements.
     id a11y_elems[A11Y_MAX];
     uint32_t a11y_ids[A11Y_MAX];
+    CGRect a11y_rects[A11Y_MAX]; // node bounds in view points, for frames and for presses
     uint32_t a11y_count;
     id a11y_focused;
     uint32_t a11y_focused_id;
@@ -364,6 +366,14 @@ static void view_on_window_resize(id self, SEL _cmd, id note) {
     }
 }
 
+static void a11y_update_frames(DarwinWinState *st);
+
+// The window moved: accessibility frames are in screen coordinates.
+static void view_on_window_move(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    if (g_active_win && !g_active_win->closed) a11y_update_frames(g_active_win);
+}
+
 static void view_on_window_close(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     if (g_active_win && !g_active_win->closed) {
@@ -506,6 +516,7 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnMove:"), (IMP)view_on_window_move, "v@:@");
     class_addMethod(cls, sel_registerName("insertText:replacementRange:"), (IMP)view_insert_text, "v@:@{_NSRange=QQ}");
     class_addMethod(cls, sel_registerName("setMarkedText:selectedRange:replacementRange:"), (IMP)view_set_marked_text, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
     class_addMethod(cls, sel_registerName("unmarkText"), (IMP)view_unmark_text, "v@:");
@@ -627,6 +638,10 @@ void *hdarw_open(
          id, st->view, SEL, sel_registerName("hdarwOnClose:"), id, (id)NSWindowWillCloseNotification, id, st->window);
     MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
          id, st->view, SEL, sel_registerName("hdarwOnResize:"), id, (id)NSWindowDidResizeNotification, id, st->window);
+    id move_note = make_nsstring((const uint8_t *)"NSWindowDidMoveNotification", 27u);
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnMove:"), id, move_note, id, st->window);
+    MSG0(void, move_note, sel_registerName("release"));
 
     pin_contents_top_left(st);
 
@@ -867,10 +882,59 @@ static id a11y_cstring(const char *text) {
     return MSG1(id, (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), const char *, text);
 }
 
+// Screen frames follow the window: recomputed on every sync and whenever the window moves.
+static void a11y_update_frames(DarwinWinState *st) {
+    if (!st->view || !st->window) return;
+    for (uint32_t k = 0; k < st->a11y_count; k++) {
+        if (!st->a11y_elems[k]) continue;
+        CGRect r = MSG2(CGRect, st->view, sel_registerName("convertRect:toView:"), CGRect, st->a11y_rects[k], id, NULL);
+        r = MSG1(CGRect, st->window, sel_registerName("convertRectToScreen:"), CGRect, r);
+        MSG1(void, st->a11y_elems[k], sel_registerName("setAccessibilityFrame:"), CGRect, r);
+    }
+}
+
+// -accessibilityPerformPress of an element (VoiceOver's VO+Space, Switch Control, ...): a click
+// at the centre of the node, delivered through the ordinary pointer events.
+static BOOL a11y_perform_press(id self, SEL _cmd) {
+    (void)_cmd;
+    DarwinWinState *st = g_active_win;
+    if (!st) return 0;
+    for (uint32_t k = 0; k < st->a11y_count; k++) {
+        if (st->a11y_elems[k] != self) continue;
+        CGRect r = st->a11y_rects[k];
+        uint32_t x = f32_bits((float)(r.origin.x + r.size.width * 0.5));
+        uint32_t y = f32_bits((float)(r.origin.y + r.size.height * 0.5));
+        push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
+        push_event(st, EV_POINTER_DOWN, x, y, 0, 0);
+        push_event(st, EV_POINTER_UP, x, y, 0, 0);
+        // An idle pump is asleep in its event wait; hand it the click now.
+        if (g_on_fiber && g_dispatching == 0 && g_waiting) fiber_yield();
+        return 1;
+    }
+    return 0;
+}
+
+// NSAccessibilityElement with a press action. Created on first use, like the view class.
+static Class a11y_element_class(void) {
+    static Class cls = NULL;
+    if (cls) return cls;
+    Class base = objc_getClass("NSAccessibilityElement");
+    Class made = objc_allocateClassPair(base, "hdarw_A11yElement", 0);
+    if (!made) return base;
+    class_addMethod(made, sel_registerName("accessibilityPerformPress"), (IMP)a11y_perform_press, "B@:");
+    objc_registerClassPair(made);
+    cls = made;
+    return cls;
+}
+
 // Mirrors the packed ui_core.a11y tree (pack_wire: node id, role, flags, bounds x/y/w/h in
 // window points, label offset/length, value offset/length, child count; nodes in pre-order)
 // as NSAccessibilityElement objects under the view, and tells assistive clients when the
 // focused node changes. Returns the number of elements.
+//
+// What a listener hears is kept to what means something: a group or image without a label gets
+// no element (its children attach to the nearest ancestor that has one), and a button is a
+// leaf, since its children only repeat its title.
 uint32_t hdarw_sync_a11y(
     void *win, uint32_t root_id, uint32_t focused_id,
     const uint32_t *nodes_ptr, uint64_t nodes_len,
@@ -884,15 +948,18 @@ uint32_t hdarw_sync_a11y(
         return 0u;
     }
     uint64_t n = nodes_len / A11Y_WORDS;
-    if (n > A11Y_MAX) n = A11Y_MAX;
 
     static id elems[A11Y_MAX];
     static uint32_t ids[A11Y_MAX];
-    static id kids[A11Y_MAX];        // NSMutableArray of an element's children, or NULL
-    static uint32_t remaining[A11Y_MAX]; // children still to come, per open ancestor
-    static uint32_t stack[A11Y_MAX];
+    static CGRect rects[A11Y_MAX];
+    static id kids[A11Y_MAX];            // NSMutableArray of an element's children, or NULL
+    // One entry per open ancestor: its element index (A11Y_NONE when the subtree is left out)
+    // and how many of its children are still to come.
+    static uint32_t stack_elem[A11Y_MAX];
+    static uint32_t stack_left[A11Y_MAX];
     uint32_t depth = 0u;
-    Class elem_cls = objc_getClass("NSAccessibilityElement");
+    uint32_t count = 0u;
+    Class elem_cls = a11y_element_class();
     Class array_cls = objc_getClass("NSMutableArray");
     id top_level = MSG0(id, (id)array_cls, sel_registerName("array"));
     id focused = NULL;
@@ -900,6 +967,37 @@ uint32_t hdarw_sync_a11y(
     for (uint64_t i = 0; i < n; i++) {
         const uint32_t *w = nodes_ptr + i * A11Y_WORDS;
         uint32_t node_id = w[0];
+        uint32_t role = w[1];
+        uint32_t child_count = w[11];
+
+        // Pre-order with child counts: the parent is the innermost ancestor still expecting children.
+        while (depth > 0u && stack_left[depth - 1u] == 0u) depth -= 1u;
+        BOOL has_parent = depth > 0u;
+        uint32_t parent = has_parent ? stack_elem[depth - 1u] : 0u;
+        if (has_parent) stack_left[depth - 1u] -= 1u;
+        // Inside a button (or a subtree already left out), or out of room: no element.
+        BOOL skip = (has_parent && parent == A11Y_NONE) || count >= A11Y_MAX || depth >= A11Y_MAX;
+        if (skip) {
+            if (child_count > 0u && depth < A11Y_MAX) {
+                stack_elem[depth] = A11Y_NONE;
+                stack_left[depth] = child_count;
+                depth += 1u;
+            }
+            continue;
+        }
+
+        // Containers and images say something only when they carry a label. Without one the
+        // node is left out and its children move up to its parent.
+        BOOL labelled = w[8] > 0u || w[10] > 0u;
+        if ((role == 0u || role == 1u || role == 6u || role == 7u) && !labelled) {
+            if (child_count > 0u) {
+                stack_elem[depth] = has_parent ? parent : A11Y_TOP;
+                stack_left[depth] = child_count;
+                depth += 1u;
+            }
+            continue;
+        }
+
         // Keep the element this node had, so its identity survives the update.
         id el = NULL;
         for (uint32_t k = 0; k < st->a11y_count; k++) {
@@ -910,51 +1008,48 @@ uint32_t hdarw_sync_a11y(
             }
         }
         if (!el) el = MSG0(id, MSG0(id, (id)elem_cls, sel_registerName("alloc")), sel_registerName("init"));
-        elems[i] = el;
-        ids[i] = node_id;
-        kids[i] = NULL;
+        uint32_t idx = count;
+        count += 1u;
+        elems[idx] = el;
+        ids[idx] = node_id;
+        kids[idx] = NULL;
+        rects[idx].origin.x = (CGFloat)a11y_f32(w[3]);
+        rects[idx].origin.y = (CGFloat)a11y_f32(w[4]);
+        rects[idx].size.width = (CGFloat)a11y_f32(w[5]);
+        rects[idx].size.height = (CGFloat)a11y_f32(w[6]);
 
-        uint32_t role = w[1];
         id label = a11y_string(utf8_ptr, utf8_len, w[7], w[8]);
         id value = a11y_string(utf8_ptr, utf8_len, w[9], w[10]);
+        MSG1(void, el, sel_registerName("setAccessibilityElement:"), BOOL, 1);
         MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, a11y_cstring(a11y_role_name(role)));
         if (role == 7u) {
             MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, a11y_cstring("AXDialog"));
         }
         MSG1(void, el, sel_registerName("setAccessibilityLabel:"), id, label);
-        MSG1(void, el, sel_registerName("setAccessibilityTitle:"), id, label);
-        // Static text is read from its value; a text field's value is what was typed.
+        // A title too would make VoiceOver read a control's name twice; static text is read
+        // from its value, and a text field's value is what was typed.
         MSG1(void, el, sel_registerName("setAccessibilityValue:"), id, (role == 3u && w[10] == 0u) ? label : value);
+        if (role == 3u) MSG1(void, el, sel_registerName("setAccessibilityLabel:"), id, NULL);
         MSG1(void, el, sel_registerName("setAccessibilityEnabled:"), BOOL, (w[2] & 2u) ? 0 : 1);
         MSG1(void, el, sel_registerName("setAccessibilityFocused:"), BOOL, (w[2] & 1u) ? 1 : 0);
 
-        // Bounds are window points with a top-left origin; accessibility frames are in screen
-        // coordinates.
-        CGRect r = { { (CGFloat)a11y_f32(w[3]), (CGFloat)a11y_f32(w[4]) }, { (CGFloat)a11y_f32(w[5]), (CGFloat)a11y_f32(w[6]) } };
-        r = MSG2(CGRect, st->view, sel_registerName("convertRect:toView:"), CGRect, r, id, NULL);
-        r = MSG1(CGRect, st->window, sel_registerName("convertRectToScreen:"), CGRect, r);
-        MSG1(void, el, sel_registerName("setAccessibilityFrame:"), CGRect, r);
-
-        // Pre-order with child counts: the parent is the innermost ancestor still expecting children.
-        while (depth > 0u && remaining[depth - 1u] == 0u) depth -= 1u;
-        if (depth > 0u) {
-            uint32_t parent = stack[depth - 1u];
+        if (has_parent && parent != A11Y_TOP) {
             if (!kids[parent]) kids[parent] = MSG0(id, (id)array_cls, sel_registerName("array"));
             MSG1(void, kids[parent], sel_registerName("addObject:"), id, el);
             MSG1(void, el, sel_registerName("setAccessibilityParent:"), id, elems[parent]);
-            remaining[depth - 1u] -= 1u;
         } else {
             MSG1(void, top_level, sel_registerName("addObject:"), id, el);
             MSG1(void, el, sel_registerName("setAccessibilityParent:"), id, st->view);
         }
-        if (w[11] > 0u) {
-            stack[depth] = (uint32_t)i;
-            remaining[depth] = w[11];
+        if (child_count > 0u) {
+            // A button is a leaf: what is inside it only repeats its title.
+            stack_elem[depth] = (role == 2u) ? A11Y_NONE : idx;
+            stack_left[depth] = child_count;
             depth += 1u;
         }
         if (node_id == focused_id && focused_id != A11Y_NONE) focused = el;
     }
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         MSG1(void, elems[i], sel_registerName("setAccessibilityChildren:"), id, kids[i]);
     }
 
@@ -962,15 +1057,17 @@ uint32_t hdarw_sync_a11y(
     for (uint32_t k = 0; k < st->a11y_count; k++) {
         if (st->a11y_elems[k]) MSG0(void, st->a11y_elems[k], sel_registerName("release"));
     }
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         st->a11y_elems[i] = elems[i];
         st->a11y_ids[i] = ids[i];
+        st->a11y_rects[i] = rects[i];
     }
-    st->a11y_count = (uint32_t)n;
+    st->a11y_count = count;
     st->a11y_focused = focused;
+    a11y_update_frames(st);
 
-    MSG1(void, st->view, sel_registerName("setAccessibilityElement:"), BOOL, 1);
-    MSG1(void, st->view, sel_registerName("setAccessibilityRole:"), id, a11y_cstring("AXGroup"));
+    // The view itself is only a container.
+    MSG1(void, st->view, sel_registerName("setAccessibilityElement:"), BOOL, 0);
     MSG1(void, st->view, sel_registerName("setAccessibilityChildren:"), id, top_level);
 
     if (focused_id != st->a11y_focused_id) {
@@ -979,7 +1076,7 @@ uint32_t hdarw_sync_a11y(
         NSAccessibilityPostNotification(focused ? focused : st->view, a11y_cstring("AXFocusedUIElementChanged"));
     }
     objc_autoreleasePoolPop(pool);
-    return (uint32_t)n;
+    return count;
 }
 
 void hdarw_set_ime_active(void *win, uint32_t active) {
