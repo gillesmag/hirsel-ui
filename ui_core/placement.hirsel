@@ -1,0 +1,151 @@
+// Where a top-layer overlay goes once the window's edges are taken into account.
+//
+// The flip, align-flip and shift rules follow anomalyco/rune (MIT, Copyright (c) 2026
+// Anomaly): crates/rune-kit/src/headless/floating.rs and crates/rune/src/runtime/anchor.rs.
+
+// Space kept between an overlay and the window's edge.
+pub const MARGIN: f32 = 8.0f32
+
+pub type Placed {
+    x: f32,
+    y: f32,
+    // The overlay was mirrored to the other side or alignment on that axis to fit.
+    flipped_x: bool,
+    flipped_y: bool,
+    // It was moved along an axis to stay inside the bounds.
+    shifted: bool,
+    // The room it has on the axis it hangs off its anchor: an overlay taller (or wider)
+    // than this does not fit on either side and should be bounded to it and scroll.
+    max_w: f32,
+    max_h: f32,
+}
+
+// Position along one axis of an anchor: 0 start, 1 centre, 2 end.
+fn col_of(a: vnode.OverlayAnchor) -> u32 noalloc {
+    match a {
+        AnchorTopLeft => 0u32,
+        AnchorCenterLeft => 0u32,
+        AnchorBottomLeft => 0u32,
+        AnchorTopCenter => 1u32,
+        AnchorCenter => 1u32,
+        AnchorBottomCenter => 1u32,
+        AnchorTopRight => 2u32,
+        AnchorCenterRight => 2u32,
+        AnchorBottomRight => 2u32,
+    }
+}
+
+fn row_of(a: vnode.OverlayAnchor) -> u32 noalloc {
+    match a {
+        AnchorTopLeft => 0u32,
+        AnchorTopCenter => 0u32,
+        AnchorTopRight => 0u32,
+        AnchorCenterLeft => 1u32,
+        AnchorCenter => 1u32,
+        AnchorCenterRight => 1u32,
+        AnchorBottomLeft => 2u32,
+        AnchorBottomCenter => 2u32,
+        AnchorBottomRight => 2u32,
+    }
+}
+
+fn frac(pos: u32) -> f32 noalloc {
+    if pos == 0u32 { 0.0f32 } else if pos == 1u32 { 0.5f32 } else { 1.0f32 }
+}
+
+// One axis: the overlay's start coordinate when point `own` of it sits on point `target` of
+// the anchor span, moved by `offset`.
+fn along(target: u32, own: u32, offset: f32, anchor_lo: f32, anchor_len: f32, len: f32) -> f32 noalloc {
+    anchor_lo + frac(target) * anchor_len - frac(own) * len + offset
+}
+
+// The overlay hangs off the anchor on this axis: its far edge meets the anchor's near edge
+// or the other way round, so it lies wholly before or after the anchor.
+fn hangs(target: u32, own: u32) -> bool noalloc {
+    (target == 2u32 && own == 0u32) || (target == 0u32 && own == 2u32)
+}
+
+type AxisPlaced {
+    pos: f32,
+    flipped: bool,
+    shifted: bool,
+    room: f32,
+}
+
+fn place_axis(
+    target: u32,
+    own: u32,
+    offset: f32,
+    anchor_lo: f32,
+    anchor_len: f32,
+    len: f32,
+    lo: f32,
+    hi: f32,
+    // This is the axis the overlay hangs off the anchor on; the other one is its alignment.
+    main: bool,
+    fit: bool,
+) -> AxisPlaced noalloc {
+    let natural = along(target, own, offset, anchor_lo, anchor_len, len)
+    if !fit {
+        return AxisPlaced(pos: natural, flipped: false, shifted: false, room: hi - lo)
+    }
+    let mut pos = natural
+    let mut flipped = false
+    let mut t = target
+    if float.lt(pos, lo) || float.gt(pos + len, hi) {
+        // Mirror the placement: the other side on the main axis, the other alignment on the
+        // cross axis. Taken only when it fits there entirely.
+        let mirrored = along(2u32 - target, 2u32 - own, 0.0f32 - offset, anchor_lo, anchor_len, len)
+        if float.ge(mirrored, lo) && float.le(mirrored + len, hi) {
+            pos = mirrored
+            flipped = true
+            t = 2u32 - target
+        }
+    }
+    // Room on the side the overlay ended up on, and on the other one.
+    let mut room = hi - lo
+    if main {
+        let before = anchor_lo - float.abs(offset) - lo
+        let after = hi - (anchor_lo + anchor_len + float.abs(offset))
+        room = std.float.max_f32(0.0f32, if t == 0u32 { std.float.max_f32(before, after) } else { std.float.max_f32(after, before) })
+    }
+    let before_shift = pos
+    if main {
+        // A list longer than the window runs off the far end and is bounded by `room`; only
+        // its start is kept in view.
+        pos = std.float.max_f32(pos, lo)
+    } else {
+        pos = std.float.clamp_f32(pos, lo, std.float.max_f32(hi - len, lo))
+    }
+    AxisPlaced(pos: pos, flipped: flipped, shifted: float.to_bits32(pos) != float.to_bits32(before_shift), room: room)
+}
+
+// Places an overlay of `size` against `anchor` (both in window coordinates). With `fit`, it
+// is kept inside `bounds` less MARGIN: flipped when only the mirrored placement fits, then
+// shifted. Coordinates come back rounded to whole pixels.
+pub fn place(
+    spec: vnode.OverlaySpec,
+    anchor: geom.Rect,
+    size: geom.Size,
+    bounds: geom.Rect,
+    fit: bool,
+) -> Placed noalloc {
+    let tc = col_of(spec.target_anchor)
+    let tr = row_of(spec.target_anchor)
+    let oc = col_of(spec.self_anchor)
+    let or = row_of(spec.self_anchor)
+    // Below or above the anchor wins over beside it when an overlay does both (a corner).
+    let main_y = hangs(tr, or)
+    let main_x = !main_y && hangs(tc, oc)
+    let px = place_axis(tc, oc, spec.offset_x, anchor.x, anchor.w, size.w, bounds.x + MARGIN, bounds.x + bounds.w - MARGIN, main_x, fit)
+    let py = place_axis(tr, or, spec.offset_y, anchor.y, anchor.h, size.h, bounds.y + MARGIN, bounds.y + bounds.h - MARGIN, main_y, fit)
+    Placed(
+        x: float.floor(px.pos + 0.5f32),
+        y: float.floor(py.pos + 0.5f32),
+        flipped_x: px.flipped,
+        flipped_y: py.flipped,
+        shifted: px.shifted || py.shifted,
+        max_w: px.room,
+        max_h: py.room,
+    )
+}

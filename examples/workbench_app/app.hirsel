@@ -32,6 +32,7 @@ pub type WorkbenchMsg =
     | RadiusDec
     | RadiusInc
     | ToggleDensityMenu
+    | CloseDensityMenu
     | SelectDensity(u32)
     | FocusEditor
     | ToggleEditorMode
@@ -346,14 +347,7 @@ fn tip_below(p: Pal, fonts: FontSet, key_name: String, take text: String, width:
         )
         list.push(mut kids, ui_core.vnode.overlay(
             ui_core.vnode.key_str(key_name),
-            ui_core.vnode.OverlaySpec(
-                target_anchor: AnchorBottomRight,
-                self_anchor: AnchorTopRight,
-                offset_x: 0.0f32,
-                offset_y: 8.0f32,
-                z_index: 50,
-                capture_pointer: false,
-            ),
+            ui_core.vnode.spec_popup(AnchorBottomRight, AnchorTopRight, 0.0f32, 8.0f32, 50, DismissNone),
             [W(width)],
             take bubble,
         ))
@@ -532,14 +526,7 @@ fn sidebar(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vn
     let mut items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut items, ui_core.vnode.overlay(
         ui_core.vnode.key_str("nav_pill"),
-        ui_core.vnode.OverlaySpec(
-            target_anchor: AnchorTopLeft,
-            self_anchor: AnchorTopLeft,
-            offset_x: 0.0f32,
-            offset_y: anim.nav_y,
-            z_index: 1,
-            capture_pointer: false,
-        ),
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, anim.nav_y),
         [W(SIDEBAR_W - 28.0f32), H(NAV_ROW_H), Row, AlignItems(AlignCenter), Radius(8.0), Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.16f32))],
         ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(p.th.accent)], no_kids()),
     ))
@@ -942,14 +929,7 @@ fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f3
     let vh = std.float.max_f32(viewport_h, 1.0f32)
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
-        ui_core.vnode.OverlaySpec(
-            target_anchor: AnchorTopRight,
-            self_anchor: AnchorTopRight,
-            offset_x: 0.0f32,
-            offset_y: 0.0f32,
-            z_index: 5,
-            capture_pointer: false,
-        ),
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0f32, 0.0f32),
         [],
         ui_widgets.controls.scrollbar_v(p.th, ui_core.vnode.key_str(key_name), vh, total_h, scroll),
     )
@@ -1257,6 +1237,7 @@ fn density_select(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.V
         if st.density == 1u32 { string.from("Compact") } else { string.from("Comfortable") },
         st.density_open,
         ToggleDensityMenu,
+        CloseDensityMenu,
         take options,
     )
 }
@@ -1478,14 +1459,7 @@ fn toast(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnod
     let inner: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take kids)
     ui_core.vnode.overlay(
         ui_core.vnode.key_str("status_toast"),
-        ui_core.vnode.OverlaySpec(
-            target_anchor: AnchorBottomRight,
-            self_anchor: AnchorBottomRight,
-            offset_x: -24.0f32,
-            offset_y: anim.toast_dy,
-            z_index: 10,
-            capture_pointer: false,
-        ),
+        ui_core.vnode.spec_top(AnchorBottomRight, AnchorBottomRight, -24.0f32, anim.toast_dy, 10),
         [
             PadXY(x: 14.0, y: 9.0),
             Squircle(10.0),
@@ -1504,14 +1478,7 @@ fn inspect_outline(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMs
     let r = st.inspect_rect
     ui_core.vnode.overlay(
         ui_core.vnode.key_str("inspect_outline"),
-        ui_core.vnode.OverlaySpec(
-            target_anchor: AnchorTopLeft,
-            self_anchor: AnchorTopLeft,
-            offset_x: r.x,
-            offset_y: r.y,
-            z_index: 40,
-            capture_pointer: false,
-        ),
+        ui_core.vnode.spec_top(AnchorTopLeft, AnchorTopLeft, r.x, r.y, 40),
         [
             W(std.float.max_f32(r.w, 2.0f32)),
             H(std.float.max_f32(r.h, 2.0f32)),
@@ -1631,6 +1598,7 @@ fn render_with_memos(
             st.ctx_y,
             210.0f32,
             true,
+            CloseContextMenu,
             take ctx_items,
         ))
     }
@@ -2015,19 +1983,9 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
 
 // A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
 pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
+    // The context menu, the dialog and the density menu close themselves on Escape: they are
+    // popups, and the root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
-        if st.ctx_open {
-            st.ctx_open = false
-            return true
-        }
-        if st.modal != MODAL_NONE && st.modal != MODAL_RUNNING {
-            st.modal = MODAL_NONE
-            return true
-        }
-        if st.density_open {
-            st.density_open = false
-            return true
-        }
         if list.len(st.notifications) > 0 {
             list.clear(mut st.notifications)
             return true
@@ -2073,6 +2031,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         RadiusDec => { st.corner = std.float.max_f32(st.corner - 2.0f32, 2.0f32) },
         RadiusInc => { st.corner = std.float.min_f32(st.corner + 2.0f32, 24.0f32) },
         ToggleDensityMenu => { st.density_open = !st.density_open },
+        CloseDensityMenu => { st.density_open = false },
         SelectDensity(d) => { st.density = d; st.density_open = false; st.scroll_y = 0.0f32; st.tree_scroll = 0.0f32 },
         FocusEditor => { st.editor_focused = true },
         ToggleEditorMode => {

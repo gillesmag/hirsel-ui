@@ -90,6 +90,22 @@ pub type Hitbox {
     behavior: style.HitBehavior,
 }
 
+// A top-layer overlay as the last compose pass ordered it, bottom first.
+pub type TopLayer {
+    node_id: u32,
+    // Index of its first hitbox: everything from there on is this layer or one above it.
+    hit_start: u64,
+    dismiss: vnode.OverlayDismiss,
+}
+
+// An open dismissable overlay and where focus was when it opened.
+pub type DismissLayer {
+    node_id: u32,
+    key: u64,
+    restore_node: u32,
+    restore_key: u64,
+}
+
 pub type PassStats {
     layout_nodes: u64,
     compose_nodes: u64,
@@ -123,6 +139,10 @@ pub type RenderRoot[Msg] {
     focused_node: u32,
     hitboxes: List[Hitbox],
     hover_hitbox_count: u64,
+    // Index in `hitboxes` of the one `hovered_node` was found at.
+    hovered_hit: u64,
+    top_layers: List[TopLayer],
+    dismiss_stack: List[DismissLayer],
     signals: List[RenderRootSignal[Msg]],
     keymap: keymap.Keymap,
     last_ime_rect: Option[geom.Rect],
@@ -159,6 +179,9 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         focused_node: arena.NONE_NODE,
         hitboxes: take hitboxes,
         hover_hitbox_count: 0,
+        hovered_hit: 0,
+        top_layers: list.new(),
+        dismiss_stack: list.new(),
         signals: take signals,
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
@@ -358,6 +381,8 @@ fn update_focusable_pass[Msg](mut t: arena.RetainedTree[Msg], id: u32) -> bool n
 fn compose_pass[Msg](
     mut t: arena.RetainedTree[Msg],
     mut hitboxes: List[Hitbox],
+    // Top-layer overlays met on the way: composed afterwards, above everything else.
+    mut deferred: List[u32],
     id: u32,
     parent_ox: f32,
     parent_oy: f32,
@@ -402,13 +427,202 @@ fn compose_pass[Msg](
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = t.links[int.widen(ch)].next_sibling
-        let (cb, cnt) = compose_pass(mut t, mut hitboxes, ch, wr.x + scroll_dx, wr.y + scroll_dy, child_clip)
-        bbox = geom.rect_union(bbox, cb)
-        visited += cnt
+        match arena.top_overlay_spec(t, ch) {
+            Some(_) => { list.push(mut deferred, ch) },
+            None => {
+                let (cb, cnt) = compose_pass(mut t, mut hitboxes, mut deferred, ch, wr.x + scroll_dx, wr.y + scroll_dy, child_clip)
+                bbox = geom.rect_union(bbox, cb)
+                visited += cnt
+            },
+        }
         ch = next
     }
     t.bounding_boxes[idx] = bbox
     (bbox, visited)
+}
+
+// Composes the top-layer overlays the tree walk set aside: lowest `z_index` first, ties in the
+// order met, each against the whole window. An overlay inside another is composed after it.
+fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], take deferred: List[u32], vp: geom.Rect) -> u64 {
+    let mut pending = take deferred
+    let mut visited: u64 = 0
+    list.clear(mut rr.top_layers)
+    while list.len(pending) > 0 {
+        let mut best: u64 = 0
+        let mut best_z: i32 = 0
+        for i in 0u64 .. list.len(pending) {
+            let z = match rr.tree.overlays[int.widen(pending[i])] {
+                Some(spec) => spec.z_index,
+                None => 0,
+            }
+            if i == 0 || z < best_z {
+                best = i
+                best_z = z
+            }
+        }
+        let id = pending[best]
+        let mut rest: List[u32] = list.new()
+        for i in 0u64 .. list.len(pending) {
+            if i != best { list.push(mut rest, pending[i]) }
+        }
+        let idx: u64 = int.widen(id)
+        if let Some(spec) = rr.tree.overlays[idx] {
+            let anchor = rr.tree.window_rects[int.widen(rr.tree.links[idx].parent)]
+            let lr = rr.tree.local_rects[idx]
+            let fit = match spec.fit {
+                FitWindow => true,
+                FitNone => false,
+            }
+            let placed = placement.place(spec, anchor, geom.size(lr.w, lr.h), vp, fit)
+            if fit {
+                // An overlay that fits on neither side of its anchor is bounded to the larger
+                // one; layout applies the limit on the next round.
+                let nat = rr.tree.overlay_naturals[idx]
+                let want = geom.size(
+                    if float.gt(nat.w, placed.max_w) { placed.max_w } else { 0.0f32 },
+                    if float.gt(nat.h, placed.max_h) { placed.max_h } else { 0.0f32 },
+                )
+                let have = rr.tree.overlay_limits[idx]
+                if float.to_bits32(want.w) != float.to_bits32(have.w) || float.to_bits32(want.h) != float.to_bits32(have.h) {
+                    rr.tree.overlay_limits[idx] = want
+                    arena.mark_dirty_layout(mut rr.tree, id)
+                }
+            }
+            let hit_start = list.len(rr.hitboxes)
+            let (_, cnt) = compose_pass(mut rr.tree, mut rr.hitboxes, mut rest, id, placed.x - lr.x, placed.y - lr.y, vp)
+            visited += cnt
+            list.push(mut rr.top_layers, TopLayer(node_id: id, hit_start: hit_start, dismiss: spec.dismiss))
+        }
+        pending = take rest
+    }
+    visited
+}
+
+// Hitboxes below this index belong to the part of the view an open modal overlay makes inert.
+fn modal_floor[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
+    let mut i = list.len(rr.top_layers)
+    while i > 0 {
+        i -= 1
+        match rr.top_layers[i].dismiss {
+            DismissModal => { return rr.top_layers[i].hit_start },
+            _ => {},
+        }
+    }
+    0u64
+}
+
+// The topmost overlay that hears Escape and presses outside it.
+fn top_dismiss_layer[Msg](rr: RenderRoot[Msg]) -> Option[TopLayer] noalloc {
+    let mut i = list.len(rr.top_layers)
+    while i > 0 {
+        i -= 1
+        match rr.top_layers[i].dismiss {
+            DismissNone => {},
+            _ => { return Some(rr.top_layers[i]) },
+        }
+    }
+    None
+}
+
+// Sends the topmost dismissable overlay's `on_dismiss`. False when none is open.
+fn dismiss_top_layer[Msg: plain](mut rr: RenderRoot[Msg]) -> bool {
+    match top_dismiss_layer(rr) {
+        Some(layer) => {
+            if let Some(msg) = rr.tree.dismisses[int.widen(layer.node_id)] {
+                list.push(mut rr.signals, SigAction(msg))
+            }
+            true
+        },
+        None => false,
+    }
+}
+
+fn node_is_live[Msg](rr: RenderRoot[Msg], id: u32) -> bool noalloc {
+    if id == arena.NONE_NODE {
+        return false
+    }
+    let idx: u64 = int.widen(id)
+    idx < list.len(rr.tree.links) && rr.tree.links[idx].alive && !rr.tree.flags[idx].stashed
+}
+
+fn is_inside[Msg](rr: RenderRoot[Msg], node: u32, ancestor: u32) -> bool noalloc {
+    let mut cur = node
+    while cur != arena.NONE_NODE {
+        if cur == ancestor {
+            return true
+        }
+        cur = rr.tree.links[int.widen(cur)].parent
+    }
+    false
+}
+
+// Keeps `dismiss_stack` in step with the overlays now open. Focus goes back to where it was
+// when the lowest closed one opened, if nothing else holds it; a modal that opened takes
+// focus away from the view behind it.
+fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
+    let mut next: List[DismissLayer] = list.new()
+    let mut opened_modal = arena.NONE_NODE
+    for tl in rr.top_layers {
+        let open = match tl.dismiss {
+            DismissNone => false,
+            _ => true,
+        }
+        if open {
+            let key = rr.tree.links[int.widen(tl.node_id)].key
+            let mut known: Option[DismissLayer] = None
+            for l in rr.dismiss_stack {
+                if l.node_id == tl.node_id && l.key == key { known = Some(l) }
+            }
+            match known {
+                Some(l) => { list.push(mut next, l) },
+                None => {
+                    let restore_key = if node_is_live(rr, rr.focused_node) { rr.tree.links[int.widen(rr.focused_node)].key } else { 0u64 }
+                    list.push(mut next, DismissLayer(node_id: tl.node_id, key: key, restore_node: rr.focused_node, restore_key: restore_key))
+                    match tl.dismiss {
+                        DismissModal => { opened_modal = tl.node_id },
+                        _ => {},
+                    }
+                },
+            }
+        }
+    }
+    let mut closed: Option[DismissLayer] = None
+    for l in rr.dismiss_stack {
+        let mut still = false
+        for k in next {
+            if k.node_id == l.node_id && k.key == l.key { still = true }
+        }
+        if !still {
+            match closed {
+                None => { closed = Some(l) },
+                Some(_) => {},
+            }
+        }
+    }
+    rr.dismiss_stack = take next
+
+    if let Some(l) = closed {
+        if !node_is_live(rr, rr.focused_node) {
+            let back = l.restore_node
+            if node_is_live(rr, back) && rr.tree.links[int.widen(back)].key == l.restore_key && rr.tree.focus_meta[int.widen(back)].focusable {
+                set_focus(mut rr, back)
+            } else {
+                set_focus(mut rr, arena.NONE_NODE)
+            }
+        }
+    }
+    if opened_modal != arena.NONE_NODE && !is_inside(rr, rr.focused_node, opened_modal) {
+        let mut inside: List[u32] = list.new()
+        if rr.last_input_was_keyboard {
+            collect_focusables(rr.tree, opened_modal, mut inside)
+        }
+        if list.len(inside) > 0 {
+            rr.focused_via_keyboard = true
+            set_focus(mut rr, inside[0])
+        } else {
+            set_focus(mut rr, arena.NONE_NODE)
+        }
+    }
 }
 
 // Two-tier back-to-front hit-test (GPUI BlockMouse vs BlockMouseExceptScroll + keyboard-suppresses-hover).
@@ -421,14 +635,16 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
             new_hover = rr.captured_node
         } else {
             let n = list.len(rr.hitboxes)
+            let floor = modal_floor(rr)
             let mut i = n
-            while i > 0 {
+            while i > floor {
                 i -= 1
                 let hb = rr.hitboxes[i]
                 let eff = geom.rect_intersect(hb.bounds, hb.clip)
                 if geom.rect_contains(eff, rr.mouse_pos) {
                     if new_hover == arena.NONE_NODE {
                         new_hover = hb.node_id
+                        rr.hovered_hit = i
                     }
                     hover_count += 1
                     match hb.behavior {
@@ -536,14 +752,19 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
 
         if need_lay || need_comp {
             list.clear(mut rr.hitboxes)
-            let (_, cnt) = compose_pass(mut rr.tree, mut rr.hitboxes, root_id, 0.0f32, 0.0f32, vp_rect)
+            let mut deferred: List[u32] = list.new()
+            let (_, cnt) = compose_pass(mut rr.tree, mut rr.hitboxes, mut deferred, root_id, 0.0f32, 0.0f32, vp_rect)
             rr.stats.compose_nodes += cnt
+            let top_cnt = compose_top_layers(mut rr, take deferred, vp_rect)
+            rr.stats.compose_nodes += top_cnt
             // Hit-test between prepaint/compose and paint (GPUI pattern: zero 1-frame hover lag!).
             run_hit_test(mut rr)
         }
 
         round += 1
     }
+
+    sync_dismiss_stack(mut rr)
 
     let still_dirty = std.bitset.get(rr.tree.needs_layout, root_idx) || std.bitset.get(rr.tree.needs_compose, root_idx)
     if still_dirty && rr.panic_on_saturation {
@@ -574,8 +795,9 @@ fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
 
 fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let n = list.len(rr.hitboxes)
+    let floor = modal_floor(rr)
     let mut i = n
-    while i > 0 {
+    while i > floor {
         i -= 1
         let hb = rr.hitboxes[i]
         let eff = geom.rect_intersect(hb.bounds, hb.clip)
@@ -698,6 +920,30 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             arena.mark_dirty_paint_only(mut rr.tree, next_focus)
         }
     }
+}
+
+// Gives keyboard focus to the focusable node with `key`. False when the view has none.
+pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
+    let mut found = arena.NONE_NODE
+    let mut foc: List[u32] = list.new()
+    if rr.tree.root != arena.NONE_NODE {
+        collect_focusables(rr.tree, rr.tree.root, mut foc)
+    }
+    for id in foc {
+        if found == arena.NONE_NODE && rr.tree.links[int.widen(id)].key == key {
+            found = id
+        }
+    }
+    if found == arena.NONE_NODE {
+        return false
+    }
+    set_focus(mut rr, found)
+    true
+}
+
+// Key of the node holding keyboard focus, or 0.
+pub fn focused_key[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
+    if node_is_live(rr, rr.focused_node) { rr.tree.links[int.widen(rr.focused_node)].key } else { 0u64 }
 }
 
 // The window gained or lost the keyboard. The focused node keeps its focus across the change
@@ -877,6 +1123,15 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
+            // A press outside the topmost dismissable overlay closes it and goes no further.
+            if let Some(layer) = top_dismiss_layer(rr) {
+                let inside = rr.hovered_node != arena.NONE_NODE && rr.hovered_hit >= layer.hit_start
+                if !inside {
+                    let _ = dismiss_top_layer(mut rr)
+                    run_rewrite_passes(mut rr)
+                    return
+                }
+            }
             if button == BUTTON_SECONDARY {
                 // Secondary/right click: emit SigRightClick with nearest keyed ancestor.
                 let mut target_key: u64 = 0u64
@@ -1000,8 +1255,9 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             // First check if pointer is over a scrollable multiline TextInputNode.
             let mut handled_ta = false
             let n_hb = list.len(rr.hitboxes)
+            let wheel_floor = modal_floor(rr)
             let mut hi = n_hb
-            while hi > 0 {
+            while hi > wheel_floor {
                 hi -= 1
                 let hb = rr.hitboxes[hi]
                 let eff = geom.rect_intersect(hb.bounds, hb.clip)
@@ -1259,6 +1515,11 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
             }
 
+            // Escape belongs to the topmost dismissable overlay before any binding.
+            if !consumed && key_code == KEY_ESCAPE && dismiss_top_layer(mut rr) {
+                consumed = true
+            }
+
             if !consumed {
                 let chain = collect_focus_context_chain(rr.tree, rr.focused_node)
                 let stroke = keymap.Keystroke(code: key_code, mods: mods)
@@ -1290,8 +1551,16 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
             }
 
             if !consumed && key_code == KEY_TAB && rr.tree.root != arena.NONE_NODE {
+                // Tab stays inside an open modal overlay.
+                let mut scope = rr.tree.root
+                for tl in rr.top_layers {
+                    match tl.dismiss {
+                        DismissModal => { scope = tl.node_id },
+                        _ => {},
+                    }
+                }
                 let mut foc: List[u32] = list.new()
-                collect_focusables(rr.tree, rr.tree.root, mut foc)
+                collect_focusables(rr.tree, scope, mut foc)
                 let n = list.len(foc)
                 if n > 0 {
                     let mut cur_pos: Option[u64] = None
@@ -1746,7 +2015,11 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let mut ch = rr.tree.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = rr.tree.links[int.widen(ch)].next_sibling
-        stitch_paint_tree(mut rr, ch)
+        // Top-layer overlays are painted after the whole tree (`redraw`).
+        match arena.top_overlay_spec(rr.tree, ch) {
+            Some(_) => {},
+            None => { stitch_paint_tree(mut rr, ch) },
+        }
         ch = next
     }
 
@@ -1831,6 +2104,13 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     scene.scene_reset(mut rr.scene, vp)
     if rr.tree.root != arena.NONE_NODE {
         stitch_paint_tree(mut rr, rr.tree.root)
+        let n_top = list.len(rr.top_layers)
+        for i in 0u64 .. n_top {
+            let top_id = rr.top_layers[i].node_id
+            if node_is_live(rr, top_id) {
+                stitch_paint_tree(mut rr, top_id)
+            }
+        }
     }
     scene.scene_finalize_layers(mut rr.scene, vp)
     rr.needs_redraw = false

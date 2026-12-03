@@ -457,7 +457,7 @@ fn overlay_probe(dy: f32) -> vnode.View[TestMsg] {
     let mut kids: List[vnode.View[TestMsg]] = list.new()
     list.push(mut kids, vnode.overlay(
         vnode.key_str("pill"),
-        vnode.OverlaySpec(target_anchor: AnchorTopLeft, self_anchor: AnchorTopLeft, offset_x: 0.0f32, offset_y: dy, z_index: 1, capture_pointer: false),
+        vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, dy),
         [W(20.0), H(10.0)],
         vnode.box_v([W(3.0), H(3.0)], take empty),
     ))
@@ -867,5 +867,192 @@ fn window_drag_region_yields_to_controls_and_ignores_other_buttons() -> Result[(
         }
     }
     assert(!acted)
+    Ok(())
+}
+
+@test
+fn placement_flips_to_the_side_that_fits_then_shifts_into_the_window() -> Result[(), ()] {
+    let below = vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 1, DismissLight)
+    let menu = geom.size(120.0, 200.0)
+
+    // Room below: left edges aligned, the gap under the anchor.
+    let fits = placement.place(below, geom.rect(100.0, 100.0, 80.0, 20.0), menu, geom.rect(0.0, 0.0, 400.0, 600.0), true)
+    assert(float.eq(fits.x, 100.0f32) && float.eq(fits.y, 124.0f32))
+    assert(!fits.flipped_x && !fits.flipped_y && !fits.shifted)
+
+    // No room below but room above: the menu's bottom meets the anchor's top, less the gap.
+    let up = placement.place(below, geom.rect(100.0, 500.0, 80.0, 20.0), menu, geom.rect(0.0, 0.0, 400.0, 600.0), true)
+    assert(up.flipped_y && float.eq(up.y, 296.0f32))
+
+    // Room on neither side: it stays below and reports the larger room so it can be bounded.
+    let tight = placement.place(below, geom.rect(100.0, 100.0, 80.0, 20.0), menu, geom.rect(0.0, 0.0, 400.0, 300.0), true)
+    assert(!tight.flipped_y && float.eq(tight.y, 124.0f32))
+    assert(float.eq(tight.max_h, 168.0f32))
+
+    // Too close to the right edge: right edges aligned instead.
+    let right = placement.place(below, geom.rect(350.0, 100.0, 40.0, 20.0), menu, geom.rect(0.0, 0.0, 400.0, 600.0), true)
+    assert(right.flipped_x && float.eq(right.x, 270.0f32))
+
+    // A centred tooltip near the left edge has no mirror image; it is pushed inside.
+    let tip = vnode.spec_popup(AnchorTopCenter, AnchorBottomCenter, 0.0f32, -6.0f32, 1, DismissNone)
+    let pushed = placement.place(tip, geom.rect(0.0, 100.0, 20.0, 20.0), geom.size(100.0, 30.0), geom.rect(0.0, 0.0, 400.0, 600.0), true)
+    assert(pushed.shifted && float.eq(pushed.x, placement.MARGIN))
+    assert(float.eq(pushed.y, 64.0f32))
+
+    // Without fitting the same spec lands where the anchors say.
+    let raw = placement.place(tip, geom.rect(0.0, 100.0, 20.0, 20.0), geom.size(100.0, 30.0), geom.rect(0.0, 0.0, 400.0, 600.0), false)
+    assert(float.eq(raw.x, -40.0f32))
+    Ok(())
+}
+
+// A list in a short scroll view whose first row opens a menu below itself, over a button.
+fn popup_probe(open: bool) -> vnode.View[TestMsg] {
+    let mut trigger_kids: List[vnode.View[TestMsg]] = list.new()
+    if open {
+        list.push(mut trigger_kids, vnode.popup(
+            vnode.key_str("menu"),
+            vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 10, DismissLight),
+            [],
+            Clicked(99u32),
+            vnode.button(vnode.key_str("item"), string.from("item"), [W(120.0), H(30.0)], [], Clicked(2u32)),
+        ))
+    }
+    let trigger: vnode.View[TestMsg] = vnode.keyed_box(vnode.key_str("trigger"), [W(100.0), H(20.0)], take trigger_kids)
+    let list_view: vnode.View[TestMsg] = vnode.scroll(vnode.key_str("list"), [W(400.0), H(24.0)], 0.0f32, 0.0f32, take trigger)
+    let under: vnode.View[TestMsg] = vnode.button(vnode.key_str("under"), string.from("under"), [W(400.0), H(200.0)], [], Clicked(1u32))
+    vnode.col([W(400.0), H(300.0)], [take list_view, take under])
+}
+
+fn clicked_values(mut rr: root.RenderRoot[TestMsg]) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigAction(Clicked(n)) => { list.push(mut out, n) },
+            _ => {},
+        }
+    }
+    out
+}
+
+@test
+fn popup_escapes_clips_takes_presses_and_closes_on_outside_press_or_escape() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 300.0f32, 1.0f32)
+    root.set_view(mut rr, popup_probe(true))
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+
+    // The menu hangs below the 24-pixel scroll view that holds its trigger, over the button.
+    let press = root.BUTTON_PRIMARY
+    root.handle_pointer_event(mut rr, PointerDown(x: 30.0, y: 40.0, button: press, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 30.0, y: 40.0, button: press, mods: 0u32))
+    let on_item = clicked_values(mut rr)
+    assert(list.len(on_item) == 1u64 && on_item[0] == 2u32)
+
+    // A press outside it sends the dismiss message and does not reach the button there.
+    root.handle_pointer_event(mut rr, PointerDown(x: 300.0, y: 150.0, button: press, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 300.0, y: 150.0, button: press, mods: 0u32))
+    let outside = clicked_values(mut rr)
+    assert(list.len(outside) == 1u64 && outside[0] == 99u32)
+
+    // Escape is the menu's too, and is not passed on as SigEscape.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_ESCAPE, mods: 0u32))
+    let mut dismissed = false
+    let mut escaped = false
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigAction(Clicked(n)) => { if n == 99u32 { dismissed = true } },
+            SigEscape => { escaped = true },
+            _ => {},
+        }
+    }
+    assert(dismissed && !escaped)
+
+    // Closed, the same press reaches the button.
+    root.set_view(mut rr, popup_probe(false))
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 300.0, y: 150.0))
+    root.handle_pointer_event(mut rr, PointerDown(x: 300.0, y: 150.0, button: press, mods: 0u32, clicks: 1u32))
+    let closed = clicked_values(mut rr)
+    assert(list.len(closed) == 1u64 && closed[0] == 1u32)
+    Ok(())
+}
+
+fn modal_probe(open: bool) -> vnode.View[TestMsg] {
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.button(vnode.key_str("a"), string.from("a"), [W(100.0), H(30.0)], [], Clicked(1u32)))
+    list.push(mut kids, vnode.button(vnode.key_str("b"), string.from("b"), [W(100.0), H(30.0)], [], Clicked(2u32)))
+    if open {
+        let ok: vnode.View[TestMsg] = vnode.button(vnode.key_str("ok"), string.from("ok"), [W(80.0), H(30.0)], [], Clicked(3u32))
+        let cancel: vnode.View[TestMsg] = vnode.button(vnode.key_str("cancel"), string.from("cancel"), [W(80.0), H(30.0)], [], Clicked(4u32))
+        list.push(mut kids, vnode.popup(
+            vnode.key_str("dialog"),
+            vnode.spec_popup(AnchorCenter, AnchorCenter, 0.0f32, 0.0f32, 100, DismissModal),
+            [],
+            Clicked(99u32),
+            vnode.col([W(160.0), H(60.0)], [take ok, take cancel]),
+        ))
+    }
+    vnode.col([W(400.0), H(300.0)], take kids)
+}
+
+@test
+fn modal_makes_the_view_behind_inert_traps_tab_and_hands_focus_back() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 300.0f32, 1.0f32)
+    root.set_view(mut rr, modal_probe(false))
+    root.redraw(mut rr)
+    // Tab reaches the first button, so the dialog opens during keyboard use.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("a"))
+
+    root.set_view(mut rr, modal_probe(true))
+    root.redraw(mut rr)
+    assert(root.focused_key(rr) == vnode.key_str("ok"))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("cancel"))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("ok"))
+
+    // The buttons behind the dialog neither hover nor take a press; the press dismisses.
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 20.0, y: 10.0))
+    assert(rr.hovered_node == arena.NONE_NODE)
+    root.handle_pointer_event(mut rr, PointerDown(x: 20.0, y: 10.0, button: root.BUTTON_PRIMARY, mods: 0u32, clicks: 1u32))
+    let behind = clicked_values(mut rr)
+    assert(list.len(behind) == 1u64 && behind[0] == 99u32)
+
+    // Closing it returns focus to the button that had it.
+    root.set_view(mut rr, modal_probe(false))
+    root.redraw(mut rr)
+    assert(root.focused_key(rr) == vnode.key_str("a"))
+    assert(root.focus_key(mut rr, vnode.key_str("b")))
+    assert(root.focused_key(rr) == vnode.key_str("b"))
+    assert(!root.focus_key(mut rr, vnode.key_str("ok")))
+    Ok(())
+}
+
+@test
+fn popup_that_fits_on_neither_side_is_bounded_to_the_larger_one() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    let tall: vnode.View[TestMsg] = vnode.box_v([W(80.0), H(500.0)], [])
+    let menu: vnode.View[TestMsg] = vnode.popup(
+        vnode.key_str("tall_menu"),
+        vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 0.0f32, 1, DismissLight),
+        [],
+        Clicked(99u32),
+        take tall,
+    )
+    let trigger: vnode.View[TestMsg] = vnode.keyed_box(vnode.key_str("t"), [W(80.0), H(20.0)], [take menu])
+    root.set_view(mut rr, vnode.col([W(200.0), H(200.0), Pad(40.0)], [take trigger]))
+    root.redraw(mut rr)
+    let mut id = arena.NONE_NODE
+    for i in 0u64 .. list.len(rr.tree.links) {
+        if rr.tree.links[i].alive && rr.tree.links[i].key == vnode.key_str("tall_menu") { id = int.narrow(i) }
+    }
+    assert(id != arena.NONE_NODE)
+    let r = rr.tree.window_rects[int.widen(id)]
+    // Trigger at y 40..60; below it 132 pixels remain inside the 8-pixel margin.
+    assert(float.eq(r.y, 60.0f32))
+    assert(float.eq(r.h, 132.0f32))
     Ok(())
 }

@@ -13,13 +13,74 @@ pub type OverlayAnchor =
     | AnchorBottomCenter
     | AnchorBottomRight
 
+pub type OverlayLayer =
+    // Painted with its parent, like any other child: clipped by the same scroll views and
+    // covered by whatever is drawn after it. For decorations such as a selection pill.
+    LayerInline
+    // Painted above the whole view and outside every clip, in `z_index` order (ties in tree
+    // order). For anything that pops up: menus, tooltips, dialogs, toasts.
+    | LayerTop
+
+pub type OverlayFit =
+    // Exactly where the anchors and offsets put it.
+    FitNone
+    // Kept inside the window (`placement.place`): moved to the opposite side or alignment
+    // when it only fits there, then shifted. Applies to `LayerTop`.
+    | FitWindow
+
+pub type OverlayDismiss =
+    // Takes nothing from the rest of the view (a tooltip, a toast).
+    DismissNone
+    // Escape or a press outside sends `on_dismiss`; the press goes no further. The rest of
+    // the view stays hoverable and reachable with Tab (a menu, a popover).
+    | DismissLight
+    // As `DismissLight`, and the rest of the view is inert while it is open: no hover, and
+    // Tab stays inside. Focus returns to where it was when it closes (a dialog).
+    | DismissModal
+
+// Where an overlay sits relative to its parent's box: `self_anchor` of the overlay is put on
+// `target_anchor` of the parent, then moved by the offsets. `fit` and `dismiss` apply to
+// `LayerTop` overlays; with several open, the topmost one hears Escape and outside presses.
 pub type OverlaySpec {
     target_anchor: OverlayAnchor,
     self_anchor: OverlayAnchor,
     offset_x: f32,
     offset_y: f32,
+    layer: OverlayLayer,
     z_index: i32,
-    capture_pointer: bool,
+    fit: OverlayFit,
+    dismiss: OverlayDismiss,
+}
+
+// A decoration positioned against its parent and painted with it.
+pub fn spec_inline(target_anchor: OverlayAnchor, self_anchor: OverlayAnchor, offset_x: f32, offset_y: f32) -> OverlaySpec noalloc {
+    OverlaySpec(
+        target_anchor: target_anchor, self_anchor: self_anchor, offset_x: offset_x, offset_y: offset_y,
+        layer: LayerInline, z_index: 0, fit: FitNone, dismiss: DismissNone,
+    )
+}
+
+// A top-layer overlay that takes no input from the rest of the view, placed exactly.
+pub fn spec_top(target_anchor: OverlayAnchor, self_anchor: OverlayAnchor, offset_x: f32, offset_y: f32, z_index: i32) -> OverlaySpec noalloc {
+    OverlaySpec(
+        target_anchor: target_anchor, self_anchor: self_anchor, offset_x: offset_x, offset_y: offset_y,
+        layer: LayerTop, z_index: z_index, fit: FitNone, dismiss: DismissNone,
+    )
+}
+
+// A top-layer popup kept inside the window, with the given dismissal.
+pub fn spec_popup(
+    target_anchor: OverlayAnchor,
+    self_anchor: OverlayAnchor,
+    offset_x: f32,
+    offset_y: f32,
+    z_index: i32,
+    dismiss: OverlayDismiss,
+) -> OverlaySpec noalloc {
+    OverlaySpec(
+        target_anchor: target_anchor, self_anchor: self_anchor, offset_x: offset_x, offset_y: offset_y,
+        layer: LayerTop, z_index: z_index, fit: FitWindow, dismiss: dismiss,
+    )
 }
 
 pub type RichSpan {
@@ -41,7 +102,7 @@ pub type View[Msg] =
     | ImageNode(key: u64, image_id: u32, style: style.ResolvedStyle)
     | IconNode(key: u64, icon_id: u32, size: f32, style: style.ResolvedStyle)
     | ScrollNode(key: u64, style: style.ResolvedStyle, scroll_x: f32, scroll_y: f32, child: Box[View[Msg]])
-    | OverlayNode(key: u64, spec: OverlaySpec, style: style.ResolvedStyle, child: Box[View[Msg]])
+    | OverlayNode(key: u64, spec: OverlaySpec, style: style.ResolvedStyle, on_dismiss: Option[Msg], child: Box[View[Msg]])
     | FocusableNode(key: u64, tab_index: i32, focus_context: u64, child: Box[View[Msg]])
     | MemoNode(key: u64, memo_hash: u64, child: Box[View[Msg]])
 
@@ -190,7 +251,19 @@ pub fn scroll[Msg](key: u64, ops: List[style.StyleOp], scroll_x: f32, scroll_y: 
 }
 
 pub fn overlay[Msg](key: u64, spec: OverlaySpec, ops: List[style.StyleOp], take child: View[Msg]) -> View[Msg] {
-    OverlayNode(key: key, spec: spec, style: style.resolve_ops(ops), child: box.new(take child))
+    OverlayNode(key: key, spec: spec, style: style.resolve_ops(ops), on_dismiss: None, child: box.new(take child))
+}
+
+// An overlay the user can dismiss: `on_dismiss` is sent on Escape or a press outside, as
+// `spec.dismiss` describes. The app closes it by leaving it out of the next view.
+pub fn popup[Msg](
+    key: u64,
+    spec: OverlaySpec,
+    ops: List[style.StyleOp],
+    take on_dismiss: Msg,
+    take child: View[Msg],
+) -> View[Msg] {
+    OverlayNode(key: key, spec: spec, style: style.resolve_ops(ops), on_dismiss: Some(take on_dismiss), child: box.new(take child))
 }
 
 pub fn focusable[Msg](key: u64, tab_index: i32, focus_context: u64, take child: View[Msg]) -> View[Msg] {
@@ -238,9 +311,13 @@ pub fn map_msg[A, B](take v: View[A], f: fn(take A) -> B) -> View[B] {
             let inner = box.unbox(take ch)
             ScrollNode(key: key, style: style, scroll_x: scroll_x, scroll_y: scroll_y, child: box.new(map_msg(take inner, f)))
         },
-        OverlayNode(key, spec, style, child: take ch) => {
+        OverlayNode(key, spec, style, on_dismiss: take od, child: take ch) => {
             let inner = box.unbox(take ch)
-            OverlayNode(key: key, spec: spec, style: style, child: box.new(map_msg(take inner, f)))
+            let mapped_dismiss = match take od {
+                Some(take m) => Some(f(take m)),
+                None => None,
+            }
+            OverlayNode(key: key, spec: spec, style: style, on_dismiss: take mapped_dismiss, child: box.new(map_msg(take inner, f)))
         },
         FocusableNode(key, tab_index, focus_context, child: take ch) => {
             let inner = box.unbox(take ch)

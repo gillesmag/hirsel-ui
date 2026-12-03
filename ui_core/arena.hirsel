@@ -97,6 +97,13 @@ pub type RetainedTree[Msg] {
     icon_sizes: List[f32],
     scrolls: List[ScrollState],
     overlays: List[Option[vnode.OverlaySpec]],
+    // What an overlay sends when the user dismisses it (Escape, a press outside).
+    dismisses: List[Option[Msg]],
+    // Size limit a top-layer overlay was given because it fits on neither side of its
+    // anchor; zero on an axis means none. Set by the compose pass, applied by layout.
+    overlay_limits: List[geom.Size],
+    // An overlay's size before `overlay_limits` is applied, as layout last measured it.
+    overlay_naturals: List[geom.Size],
     focus_meta: List[FocusMeta],
     flags: List[NodeFlags],
     measure_caches: List[MeasureCache],
@@ -158,6 +165,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let icon_sizes: List[f32] = list.new()
     let scrolls: List[ScrollState] = list.new()
     let overlays: List[Option[vnode.OverlaySpec]] = list.new()
+    let dismisses: List[Option[Msg]] = list.new()
+    let overlay_limits: List[geom.Size] = list.new()
+    let overlay_naturals: List[geom.Size] = list.new()
     let focus_meta: List[FocusMeta] = list.new()
     let flags: List[NodeFlags] = list.new()
     let measure_caches: List[MeasureCache] = list.new()
@@ -187,6 +197,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         icon_sizes: take icon_sizes,
         scrolls: take scrolls,
         overlays: take overlays,
+        dismisses: take dismisses,
+        overlay_limits: take overlay_limits,
+        overlay_naturals: take overlay_naturals,
         focus_meta: take focus_meta,
         flags: take flags,
         measure_caches: take measure_caches,
@@ -254,6 +267,9 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.icon_sizes[idx] = 16.0f32
         t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
         t.overlays[idx] = None
+        t.dismisses[idx] = None
+        t.overlay_limits[idx] = geom.size(0.0, 0.0)
+        t.overlay_naturals[idx] = geom.size(0.0, 0.0)
         t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false)
         t.flags[idx] = NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false)
         t.measure_caches[idx] = measure_cache_empty()
@@ -296,6 +312,9 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.icon_sizes, 16.0f32)
     list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
     list.push(mut t.overlays, None)
+    list.push(mut t.dismisses, None)
+    list.push(mut t.overlay_limits, geom.size(0.0, 0.0))
+    list.push(mut t.overlay_naturals, geom.size(0.0, 0.0))
     list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false))
     list.push(mut t.flags, NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false))
     list.push(mut t.measure_caches, measure_cache_empty())
@@ -327,6 +346,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.links[idx].next_sibling = NONE_NODE
     t.links[idx].child_count = 0
     t.clicks[idx] = None
+    t.dismisses[idx] = None
     t.submits[idx] = None
     t.edits[idx] = None
     t.text_layouts[idx] = None
@@ -384,7 +404,46 @@ fn overlay_spec_eq(a: vnode.OverlaySpec, b: vnode.OverlaySpec) -> bool noalloc {
         && float.to_bits32(a.offset_x) == float.to_bits32(b.offset_x)
         && float.to_bits32(a.offset_y) == float.to_bits32(b.offset_y)
         && a.z_index == b.z_index
-        && a.capture_pointer == b.capture_pointer
+        && layer_index(a.layer) == layer_index(b.layer)
+        && fit_index(a.fit) == fit_index(b.fit)
+        && dismiss_index(a.dismiss) == dismiss_index(b.dismiss)
+}
+
+fn layer_index(l: vnode.OverlayLayer) -> u32 noalloc {
+    match l {
+        LayerInline => 0u32,
+        LayerTop => 1u32,
+    }
+}
+
+fn fit_index(f: vnode.OverlayFit) -> u32 noalloc {
+    match f {
+        FitNone => 0u32,
+        FitWindow => 1u32,
+    }
+}
+
+fn dismiss_index(d: vnode.OverlayDismiss) -> u32 noalloc {
+    match d {
+        DismissNone => 0u32,
+        DismissLight => 1u32,
+        DismissModal => 2u32,
+    }
+}
+
+// The spec of a live overlay node painted in the top layer.
+pub fn top_overlay_spec[Msg](t: RetainedTree[Msg], id: u32) -> Option[vnode.OverlaySpec] noalloc {
+    let idx: u64 = int.widen(id)
+    if t.links[idx].kind != KindOverlay {
+        return None
+    }
+    match t.overlays[idx] {
+        Some(spec) => match spec.layer {
+            LayerTop => Some(spec),
+            LayerInline => None,
+        },
+        None => None,
+    }
 }
 
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -738,7 +797,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             list.push(mut one_kid, box.unbox(take ch))
             reconcile_children(mut t, id, take one_kid)
         },
-        OverlayNode(key: _, spec, style: rs, child: take ch) => {
+        OverlayNode(key: _, spec, style: rs, on_dismiss: take od, child: take ch) => {
+            t.dismisses[idx] = take od
             if !compact_style_eq(t.styles[idx], rs.layout) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
@@ -747,8 +807,9 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }
-            // An overlay is placed during layout, so a moved or re-anchored one must be laid out
-            // again even when its style is unchanged (an animated offset, for example).
+            // An overlay is sized and (inline) placed during layout, so a moved or re-anchored
+            // one must be laid out again even when its style is unchanged (an animated offset,
+            // for example).
             let moved = match t.overlays[idx] {
                 Some(prev) => !overlay_spec_eq(prev, spec),
                 None => true,
