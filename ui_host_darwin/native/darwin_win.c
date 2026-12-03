@@ -919,7 +919,13 @@ void *hdarw_open(
          id, st->view, SEL, sel_registerName("hdarwOnResignKey:"), id, resign_note, id, st->window);
     MSG0(void, resign_note, sel_registerName("release"));
 
-    if (!MSG0(id, app, sel_registerName("mainMenu"))) install_main_menu(st, app);
+    // Once per process. Not keyed on [NSApp mainMenu] being nil: AppKit may have put a
+    // placeholder menu there already.
+    static BOOL menu_installed = 0;
+    if (!menu_installed) {
+        menu_installed = 1;
+        install_main_menu(st, app);
+    }
 
     pin_contents_top_left(st);
 
