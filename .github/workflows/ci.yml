@@ -18,19 +18,26 @@ jobs:
       - name: Install Linux build dependencies and Mesa lavapipe Vulkan ICD
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
+          sudo apt-get install -y clang llvm lld zstd libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
 
-      - name: Cache Cargo registry and naga-cli
+      - name: Resolve upstream Hirsel commit SHA
+        id: hirsel-rev
+        run: |
+          SHA=$(git ls-remote https://github.com/hirsel-lang/hirsel.git HEAD | awk '{print $1}')
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Upstream Hirsel HEAD: $SHA"
+
+      - name: Cache installed Hirsel toolchain and naga-cli
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.local/share/hirsel-cargo
             ~/.cargo/bin/naga
-            /tmp/hirsel/target
-          key: ${{ runner.os }}-hirsel-tools-${{ hashFiles('.github/workflows/ci.yml') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ runner.os }}-hirsel-toolchain-${{ steps.hirsel-rev.outputs.sha }}-v1
           restore-keys: |
-            ${{ runner.os }}-hirsel-tools-
+            ${{ runner.os }}-hirsel-toolchain-
 
       - name: Install naga-cli for SPIR-V verification
         run: |
@@ -38,11 +45,24 @@ jobs:
             cargo install --locked naga-cli
           fi
 
-      - name: Build Hirsel compiler from upstream
+      - name: Build and install Hirsel toolchain from upstream (if not cached)
+        env:
+          HIRSEL_SHA: ${{ steps.hirsel-rev.outputs.sha }}
         run: |
-          git clone --depth 1 https://github.com/hirsel-lang/hirsel.git /tmp/hirsel
-          cargo build --release --manifest-path /tmp/hirsel/Cargo.toml --bin hirsel
-          echo "/tmp/hirsel/target/release" >> "$GITHUB_PATH"
+          CACHED_SHA=""
+          if [ -f "$HOME/.local/share/hirsel-cargo/.hirsel-sha" ]; then
+            CACHED_SHA=$(cat "$HOME/.local/share/hirsel-cargo/.hirsel-sha")
+          fi
+          if [ ! -x "$HOME/.local/share/hirsel-cargo/hirsel" ] || [ "$CACHED_SHA" != "$HIRSEL_SHA" ]; then
+            rm -rf /tmp/hirsel "$HOME/.local/share/hirsel-cargo"
+            git clone --depth 1 https://github.com/hirsel-lang/hirsel.git /tmp/hirsel
+            cd /tmp/hirsel
+            rustup toolchain install --no-self-update
+            ./tools/install-cargo-toolchain.sh --prefix "$HOME/.local/share/hirsel-cargo"
+            echo "$HIRSEL_SHA" > "$HOME/.local/share/hirsel-cargo/.hirsel-sha"
+          fi
+          echo "$HOME/.local/share/hirsel-cargo" >> "$GITHUB_PATH"
+          "$HOME/.local/share/hirsel-cargo/hirsel" --version
 
       - name: Verify SPIR-V shaders compile cleanly
         run: ./shaders/build.sh
