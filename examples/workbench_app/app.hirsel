@@ -132,7 +132,6 @@ const HISTORY_MAX: u64 = 90u64
 const EDITOR_PAD: f32 = 10.0f32
 const EDITOR_LINE_H: f32 = 20.0f32
 const EDITOR_GUTTER: f32 = 32.0f32
-const EDITOR_CHAR_W: f32 = 7.2f32
 
 pub type WorkbenchState {
     selected_pkg: u32,
@@ -758,16 +757,28 @@ fn is_keyword(w: String) -> bool {
     w == "pub" || w == "fn" || w == "let" || w == "mut" || w == "if" || w == "else" || w == "const" || w == "for" || w == "in" || w == "match" || w == "type" || w == "return" || w == "take" || w == "while"
 }
 
+// How the editor is drawn: the text area's look in this theme's colours.
+fn editor_look(p: Pal, mono: u32) -> ui_widgets.textarea.TextAreaLook noalloc {
+    ui_widgets.textarea.TextAreaLook(
+        font_id: mono, font_size: 12.0f32, line_h: EDITOR_LINE_H, line_gap: 1.0f32, pad: EDITOR_PAD, gutter: EDITOR_GUTTER - 6.0f32,
+        text: p.th.text, muted: p.th.text_muted, accent: p.th.accent,
+        keyword: p.kw, number: p.num, comment: p.cmt,
+        well: p.well, border: p.th.border, border_focus: p.th.border_focus, radius: 10.0f32,
+    )
+}
+
 // A tiny highlighter: comments, keywords and numbers. Good enough to show RichText spans
 // following live edits.
-fn highlight(text: String, p: Pal, mono: u32) -> List[ui_core.vnode.RichSpan] {
+fn editor_spans(text: String, look: ui_widgets.textarea.TextAreaLook) -> List[ui_core.vnode.RichSpan] {
     let raw = string.as_bytes(text)
     let n = list.len(raw)
+    let mono = look.font_id
+    let size = look.font_size
     let mut spans: List[ui_core.vnode.RichSpan] = list.new()
     let mut i: u64 = 0
     while i < n {
         if raw[i] == 47u8 && i + 1 < n && raw[i + 1] == 47u8 {
-            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, n), mono, 12.0f32, p.cmt, false))
+            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, n), mono, size, look.comment, false))
             i = n
         } else if is_word_byte(raw[i]) {
             let mut j = i
@@ -777,80 +788,19 @@ fn highlight(text: String, p: Pal, mono: u32) -> List[ui_core.vnode.RichSpan] {
             let word = bytes_to_string(raw, i, j)
             let is_num = raw[i] >= 48u8 && raw[i] <= 57u8
             let is_call = j < n && raw[j] == 40u8
-            let col = if is_num { p.num } else if is_keyword(word) { p.kw } else if is_call { p.th.accent } else { p.th.text }
-            list.push(mut spans, ui_core.vnode.span(take word, mono, 12.0f32, col, false))
+            let col = if is_num { look.number } else if is_keyword(word) { look.keyword } else if is_call { look.accent } else { look.text }
+            list.push(mut spans, ui_core.vnode.span(take word, mono, size, col, false))
             i = j
         } else {
             let mut j = i
             while j < n && !is_word_byte(raw[j]) && !(raw[j] == 47u8 && j + 1 < n && raw[j + 1] == 47u8) {
                 j += 1
             }
-            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, j), mono, 12.0f32, p.th.text_muted, false))
+            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, j), mono, size, look.muted, false))
             i = j
         }
     }
     spans
-}
-
-// Appends columns `lo..hi` of a line (characters, as the text area counts them), on the
-// selection colour when `selected`.
-fn push_editor_run(mut kids: List[ui_core.vnode.View[WorkbenchMsg]], line: String, lo: u64, hi: u64, selected: bool, p: Pal, mono: u32) {
-    if hi <= lo { return }
-    let run: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.rich_text(highlight(ui_widgets.textarea.textarea_slice_cols(line, lo, hi), p, mono), [])
-    if selected {
-        list.push(mut kids, ui_core.vnode.box_v([Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.35f32)), Radius(2.0)], one_kid(take run)))
-    } else {
-        list.push(mut kids, take run)
-    }
-}
-
-fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.vnode.View[WorkbenchMsg] {
-    let line = st.editor.lines[idx]
-    let is_cur = st.editor_focused && idx == st.editor.cursor_line
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    let ln = idx + 1
-    // Keyed so the pointer mapping can read the font the editor is drawn in.
-    let gutter: ui_core.vnode.View[WorkbenchMsg] = TextNode(
-        key: ui_core.vnode.key_indexed("editor_ln", idx),
-        content: "\(ln)",
-        style: ui_core.style.resolve_ops([W(EDITOR_GUTTER - 6.0f32), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })]),
-    )
-    list.push(mut kids, take gutter)
-    let n = ui_widgets.textarea.textarea_char_len(line)
-    // The selected columns; one past the end when the selection runs on to the next line.
-    let (sel_lo, sel_hi) = match ui_widgets.textarea.textarea_selected_cols(st.editor, idx) {
-        Some(r) => (r.start_col, r.end_col),
-        None => (0u64, 0u64),
-    }
-    let sel_end = if sel_hi < n { sel_hi } else { n }
-    let sel_start = if sel_lo < sel_end { sel_lo } else { sel_end }
-    let caret = if !is_cur { n + 1u64 } else if st.editor.cursor_col < n { st.editor.cursor_col } else { n }
-    // The caret sits at one end of the selection, so the line is at most three runs.
-    if caret == sel_start {
-        push_editor_run(mut kids, line, 0u64, sel_start, false, p, fonts.mono)
-        list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
-        push_editor_run(mut kids, line, sel_start, sel_end, true, p, fonts.mono)
-        push_editor_run(mut kids, line, sel_end, n, false, p, fonts.mono)
-    } else if caret <= n && caret != sel_end {
-        // No selection on this line: the text either side of the caret.
-        push_editor_run(mut kids, line, 0u64, caret, false, p, fonts.mono)
-        list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
-        push_editor_run(mut kids, line, caret, n, false, p, fonts.mono)
-    } else {
-        push_editor_run(mut kids, line, 0u64, sel_start, false, p, fonts.mono)
-        push_editor_run(mut kids, line, sel_start, sel_end, true, p, fonts.mono)
-        if caret == sel_end {
-            list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
-        }
-        push_editor_run(mut kids, line, sel_end, n, false, p, fonts.mono)
-    }
-    // A selected line break shows as a sliver past the text.
-    if sel_hi > n {
-        list.push(mut kids, ui_core.vnode.box_v([W(6.0), H(15.0), Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.35f32))], no_kids()))
-    }
-    let row_bg = if is_cur { ui_core.geom.color_scale_alpha(p.th.accent, 0.10f32) } else { ui_core.geom.transparent() }
-    // Wider than any line, so the text never wraps; the well clips what does not fit.
-    ui_core.vnode.row([W(2400.0), H(EDITOR_LINE_H), PadXY(x: 6.0, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter)], take kids)
 }
 
 fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
@@ -908,28 +858,14 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
             Some(RunSuite),
         )
     } else {
-        let n = list.len(st.editor.lines)
-        let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
-        for i in 0u64 .. n {
-            list.push(mut lines, editor_line(st, p, fonts, i))
-        }
-        ui_core.vnode.clickable(
+        ui_widgets.textarea.textarea_view(
             ui_core.vnode.key_str("editor"),
-            [
-                Col,
-                HGrow(1.0),
-                Clip,
-                Pad(EDITOR_PAD),
-                Gap(1.0),
-                Radius(10.0),
-                Cursor(CursorText),
-                Draggable,
-                Bg(p.well),
-                Border(width: if st.editor_focused { 1.5f32 } else { 1.0f32 }, color: if st.editor_focused { p.th.border_focus } else { p.th.border }),
-            ],
-            [],
+            st.editor,
+            st.editor_focused,
+            editor_look(p, fonts.mono),
+            [HGrow(1.0)],
+            editor_spans,
             FocusEditor,
-            take lines,
         )
     }
 
@@ -2482,24 +2418,11 @@ fn differs(a: f32, b: f32) -> bool {
     float.gt(float.abs(a - b), 0.01f32)
 }
 
-// The editor line and column under a point of its text, the column found by measuring the
-// line in the editor's font, so characters of any width are hit where they are drawn.
-fn editor_point(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, local_x: f32, local_y: f32) -> (u64, u64) {
-    let n = list.len(st.editor.lines)
-    if n == 0u64 { return (0u64, 0u64) }
-    let row_res: Result[u64, FloatError] = float.to_int(float.floor(std.float.max_f32(local_y, 0.0f32) / (EDITOR_LINE_H + 1.0f32)))
-    let line = match row_res { Ok(v) => if v < n { v } else { n - 1u64 }, Error(_) => 0u64 }
-    let gutter = find_key(rr, ui_core.vnode.key_indexed("editor_ln", line))
-    if gutter == ui_core.arena.NONE_NODE {
-        // The line is not mounted: one cell per character.
-        let col_res: Result[u64, FloatError] = float.to_int(float.round(std.float.max_f32(local_x, 0.0f32) / EDITOR_CHAR_W))
-        return (line, match col_res { Ok(v) => v, Error(_) => 0u64 })
-    }
-    let font_id = rr.tree.visuals[int.widen(gutter)].font_id
-    let text = st.editor.lines[line]
-    let lay = ui_text.text.layout_text(mut rr.fonts, text, font_id, 12.0f32, 0u32, None)
-    let byte = ui_text.text.hit_test_byte_index(lay, string.byte_len(text), local_x)
-    (line, ui_widgets.textarea.textarea_col_of_byte(text, byte))
+// The editor's look for measuring: the font is the one its view was last drawn in.
+fn editor_look_in(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState) -> ui_widgets.textarea.TextAreaLook {
+    let node = find_key(rr, ui_core.vnode.key_str("editor"))
+    let mono = if node == ui_core.arena.NONE_NODE { 0u32 } else { rr.tree.visuals[int.widen(node)].font_id }
+    editor_look(pal_of(st.light, FontSet(regular: 0u32, bold: 0u32, mono: mono, logo_img: 0u32)), mono)
 }
 
 // ============================================================================
@@ -2832,15 +2755,13 @@ pub fn handle_drag(
         return true
     }
     if key == ui_core.vnode.key_str("editor") {
-        let node = find_key(rr, key)
-        if node == ui_core.arena.NONE_NODE { return false }
-        let r = rr.tree.window_rects[int.widen(node)]
+        if find_key(rr, key) == ui_core.arena.NONE_NODE { return false }
         let before = ui_widgets.textarea.textarea_selection(st.editor)
         // The press puts the caret down (Shift held extends from where it was); each move
         // after it stretches the selection.
         let extend = st.editor_dragging || (d.mods & ui_core.root.MOD_SHIFT) != 0u32
-        let (line, col) = editor_point(mut rr, st, d.x - r.x - EDITOR_PAD - EDITOR_GUTTER, d.y - r.y - EDITOR_PAD)
-        ui_widgets.textarea.textarea_place(mut st.editor, line, col, extend)
+        let look = editor_look_in(rr, st)
+        ui_widgets.textarea.textarea_press(mut rr, mut st.editor, key, look, d.x, d.y, extend)
         let was_focused = st.editor_focused
         st.editor_dragging = true
         st.editor_focused = true
@@ -2991,6 +2912,11 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         st.paste_wanted = false
         st.paste_pending = true
         ui_core.root.clipboard_request(mut rr)
+    }
+    // An Up or Down in the editor lands under where the caret was, by measure.
+    if st.editor_focused && !st.native_textarea_mode {
+        let look = editor_look_in(rr, st)
+        if ui_widgets.textarea.textarea_sync(mut st.editor, mut rr, look) { changed = true }
     }
     if st.active_tab == TAB_LISTS && sync_lists(mut rr, mut st) { changed = true }
     if page_sync(mut rr, mut st) { changed = true }
@@ -4439,14 +4365,16 @@ fn editor_selects_by_drag_copies_pastes_and_undoes() -> Result[(), ()] {
 
     // A drag along the second line selects part of it.
     let well = rect_of(rr, ui_core.vnode.key_str("editor"))
-    let x0 = well.x + EDITOR_PAD + EDITOR_GUTTER + EDITOR_CHAR_W * 4.0f32
+    let second = string.from(st.editor.lines[1])
+    let x0 = well.x + EDITOR_PAD + EDITOR_GUTTER + editor_col_x(mut rr, second, 4u64) + 0.5f32
+    let x1 = well.x + EDITOR_PAD + EDITOR_GUTTER + editor_col_x(mut rr, second, 9u64) + 0.5f32
     let y0 = well.y + EDITOR_PAD + (EDITOR_LINE_H + 1.0f32) * 1.5f32
     press(mut rr, x0, y0, 0u32)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(st.editor_focused && !ui_widgets.textarea.textarea_has_selection(st.editor))
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x0 + EDITOR_CHAR_W * 5.0f32, y: y0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x1, y: y0))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    release(mut rr, x0 + EDITOR_CHAR_W * 5.0f32, y0)
+    release(mut rr, x1, y0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(st.editor_focused && !st.editor_dragging)
     assert(st.editor.cursor_line == 1u64 && ui_widgets.textarea.textarea_has_selection(st.editor))

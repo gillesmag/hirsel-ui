@@ -4,183 +4,10 @@
 // 3) Paragraph wrapping + BrushIndex indirection
 // 4) TextEdit + IME state machine
 
-fn push_u16_be(mut b: Bytes, v: u16) {
-    list.push(mut b, int.truncate((v >> 8) & 0xFF))
-    list.push(mut b, int.truncate(v & 0xFF))
-}
-
-fn push_i16_be(mut b: Bytes, v: i16) {
-    let u: u16 = int.truncate(v)
-    push_u16_be(mut b, u)
-}
-
-fn push_u32_be(mut b: Bytes, v: u32) {
-    list.push(mut b, int.truncate((v >> 24) & 0xFF))
-    list.push(mut b, int.truncate((v >> 16) & 0xFF))
-    list.push(mut b, int.truncate((v >> 8) & 0xFF))
-    list.push(mut b, int.truncate(v & 0xFF))
-}
-
-fn pad4(mut b: Bytes) {
-    while list.len(b) % 4 != 0 {
-        list.push(mut b, 0u8)
-    }
-}
-
-// Builds a minimal, spec-valid TrueType binary containing glyph 0 (.notdef) and glyph 1 ('A')
-// with a real triangular contour and kern pair (1, 1) -> -50 FUnits.
-fn build_minimal_ttf() -> Bytes {
-    // 8 tables: cmap, glyf, head, hhea, hmtx, kern, loca, maxp
-    // 1. head (54 bytes): unitsPerEm=1000 at +18, indexToLocFormat=1 (long) at +50
-    let mut t_head: Bytes = list.new()
-    list.fill(mut t_head, 54, 0u8)
-    t_head[18] = 0x03u8
-    t_head[19] = 0xE8u8
-    t_head[51] = 1u8
-
-    // 2. hhea (36 bytes): ascent=800 (+4), descent=-200 (+6), lineGap=200 (+8), numHMetrics=2 (+34)
-    let mut t_hhea: Bytes = list.new()
-    list.fill(mut t_hhea, 36, 0u8)
-    t_hhea[4] = 0x03u8
-    t_hhea[5] = 0x20u8
-    t_hhea[6] = 0xFFu8
-    t_hhea[7] = 0x38u8
-    t_hhea[8] = 0x00u8
-    t_hhea[9] = 0xC8u8
-    t_hhea[35] = 2u8
-
-    // 3. maxp (6 bytes): version 0.5, numGlyphs=2
-    let mut t_maxp: Bytes = list.new()
-    push_u32_be(mut t_maxp, 0x00005000u32)
-    push_u16_be(mut t_maxp, 2u16)
-
-    // 4. hmtx (8 bytes): glyph 0 adv=500, glyph 1 adv=600
-    let mut t_hmtx: Bytes = list.new()
-    push_u16_be(mut t_hmtx, 500u16)
-    push_i16_be(mut t_hmtx, 0i16)
-    push_u16_be(mut t_hmtx, 600u16)
-    push_i16_be(mut t_hmtx, 0i16)
-
-    // 5. cmap format 4 mapping 'A' (65) -> glyph 1
-    let mut t_cmap: Bytes = list.new()
-    push_u16_be(mut t_cmap, 0u16)
-    push_u16_be(mut t_cmap, 1u16)
-    push_u16_be(mut t_cmap, 3u16)
-    push_u16_be(mut t_cmap, 1u16)
-    push_u32_be(mut t_cmap, 12u32)
-    // Subtable format 4 at offset 12: segCount=2 (seg 0: 65..=65 delta=-64 -> 1; seg 1: 0xFFFF)
-    push_u16_be(mut t_cmap, 4u16)
-    push_u16_be(mut t_cmap, 32u16)
-    push_u16_be(mut t_cmap, 0u16)
-    push_u16_be(mut t_cmap, 4u16)
-    push_u16_be(mut t_cmap, 4u16)
-    push_u16_be(mut t_cmap, 1u16)
-    push_u16_be(mut t_cmap, 0u16)
-    // endCode[2], reservedPad, startCode[2], idDelta[2], idRangeOffset[2]
-    push_u16_be(mut t_cmap, 65u16)
-    push_u16_be(mut t_cmap, 0xFFFFu16)
-    push_u16_be(mut t_cmap, 0u16)
-    push_u16_be(mut t_cmap, 65u16)
-    push_u16_be(mut t_cmap, 0xFFFFu16)
-    push_i16_be(mut t_cmap, -64i16)
-    push_u16_be(mut t_cmap, 1u16)
-    push_u16_be(mut t_cmap, 0u16)
-    push_u16_be(mut t_cmap, 0u16)
-
-    // 6. glyf: glyph 0 empty (0 bytes), glyph 1 simple square contour [100,100]->[500,100]->[500,700]->[100,700]
-    let mut t_glyf: Bytes = list.new()
-    push_i16_be(mut t_glyf, 1i16)
-    push_i16_be(mut t_glyf, 100i16)
-    push_i16_be(mut t_glyf, 100i16)
-    push_i16_be(mut t_glyf, 500i16)
-    push_i16_be(mut t_glyf, 700i16)
-    // endPtsOfContours[0] = 3, instructionLength = 0
-    push_u16_be(mut t_glyf, 3u16)
-    push_u16_be(mut t_glyf, 0u16)
-    // 4 flags (all on-curve, 16-bit signed deltas): flag = 1
-    list.push(mut t_glyf, 1u8)
-    list.push(mut t_glyf, 1u8)
-    list.push(mut t_glyf, 1u8)
-    list.push(mut t_glyf, 1u8)
-    // X deltas: +100, +400, 0, -400
-    push_i16_be(mut t_glyf, 100i16)
-    push_i16_be(mut t_glyf, 400i16)
-    push_i16_be(mut t_glyf, 0i16)
-    push_i16_be(mut t_glyf, -400i16)
-    // Y deltas: +100, 0, +600, 0
-    push_i16_be(mut t_glyf, 100i16)
-    push_i16_be(mut t_glyf, 0i16)
-    push_i16_be(mut t_glyf, 600i16)
-    push_i16_be(mut t_glyf, 0i16)
-    let glyf_len: u32 = int.narrow(list.len(t_glyf))
-
-    // 7. loca (long format, 3 entries: [0, 0, glyf_len])
-    let mut t_loca: Bytes = list.new()
-    push_u32_be(mut t_loca, 0u32)
-    push_u32_be(mut t_loca, 0u32)
-    push_u32_be(mut t_loca, glyf_len)
-
-    // 8. kern format 0: pair (1, 1) -> -50 FUnits
-    let mut t_kern: Bytes = list.new()
-    push_u16_be(mut t_kern, 0u16)
-    push_u16_be(mut t_kern, 1u16)
-    push_u16_be(mut t_kern, 0u16)
-    push_u16_be(mut t_kern, 20u16)
-    push_u16_be(mut t_kern, 1u16)
-    push_u16_be(mut t_kern, 1u16)
-    push_u16_be(mut t_kern, 6u16)
-    push_u16_be(mut t_kern, 0u16)
-    push_u16_be(mut t_kern, 0u16)
-    push_u16_be(mut t_kern, 1u16)
-    push_u16_be(mut t_kern, 1u16)
-    push_i16_be(mut t_kern, -50i16)
-
-    let mut out: Bytes = list.new()
-    push_u32_be(mut out, 0x00010000u32)
-    push_u16_be(mut out, 8u16)
-    push_u16_be(mut out, 128u16)
-    push_u16_be(mut out, 3u16)
-    push_u16_be(mut out, 0u16)
-
-    // Compute table offsets starting right after 12 + 8*16 = 140 bytes.
-    let mut payload: Bytes = list.new()
-    let base_off: u32 = 140
-    let mut dir: Bytes = list.new()
-
-    // Helper sequence: append each table padded to 4 bytes.
-    let tags: Inline[u32, 8] = [
-        0x636d6170u32, 0x676c7966u32, 0x68656164u32, 0x68686561u32,
-        0x686d7478u32, 0x6b65726eu32, 0x6c6f6361u32, 0x6d617870u32,
-    ]
-    let mut tables: List[Bytes] = list.new()
-    list.push(mut tables, take t_cmap)
-    list.push(mut tables, take t_glyf)
-    list.push(mut tables, take t_head)
-    list.push(mut tables, take t_hhea)
-    list.push(mut tables, take t_hmtx)
-    list.push(mut tables, take t_kern)
-    list.push(mut tables, take t_loca)
-    list.push(mut tables, take t_maxp)
-
-    for i in 0u64 .. 8 {
-        let off: u32 = base_off + int.narrow(list.len(payload))
-        let len: u32 = int.narrow(list.len(tables[i]))
-        push_u32_be(mut dir, tags[i])
-        push_u32_be(mut dir, 0u32)
-        push_u32_be(mut dir, off)
-        push_u32_be(mut dir, len)
-        list.append(mut payload, tables[i])
-        pad4(mut payload)
-    }
-
-    list.append(mut out, dir)
-    list.append(mut out, payload)
-    out
-}
 
 @test
 fn ttf_parser_end_to_end_outline_and_kerning() -> Result[(), ()] {
-    let raw = build_minimal_ttf()
+    let raw = testfont.minimal_ttf()
     let mut reg = text.registry_new()
     let fid = result.unwrap(text.register_ttf(mut reg, take raw))
     assert(fid == 1u32)
@@ -287,52 +114,52 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
 
     // 3. maxp: numGlyphs=6
     let mut t_maxp: Bytes = list.new()
-    push_u32_be(mut t_maxp, 0x00005000u32)
-    push_u16_be(mut t_maxp, 6u16)
+    testfont.push_u32_be(mut t_maxp, 0x00005000u32)
+    testfont.push_u16_be(mut t_maxp, 6u16)
 
     // 4. hmtx: [500, 600, 600, 400, 300, 620]
     let mut t_hmtx: Bytes = list.new()
     let advs: Inline[u16, 6] = [500u16, 600u16, 600u16, 400u16, 300u16, 620u16]
     for a in advs {
-        push_u16_be(mut t_hmtx, a)
-        push_i16_be(mut t_hmtx, 0i16)
+        testfont.push_u16_be(mut t_hmtx, a)
+        testfont.push_i16_be(mut t_hmtx, 0i16)
     }
 
     // 5. cmap format 12: 65->1, 86->2, 102->3, 105->4
     let mut t_cmap: Bytes = list.new()
-    push_u16_be(mut t_cmap, 0u16)
-    push_u16_be(mut t_cmap, 1u16)
-    push_u16_be(mut t_cmap, 3u16)
-    push_u16_be(mut t_cmap, 10u16)
-    push_u32_be(mut t_cmap, 12u32)
+    testfont.push_u16_be(mut t_cmap, 0u16)
+    testfont.push_u16_be(mut t_cmap, 1u16)
+    testfont.push_u16_be(mut t_cmap, 3u16)
+    testfont.push_u16_be(mut t_cmap, 10u16)
+    testfont.push_u32_be(mut t_cmap, 12u32)
     // format 12 header (16 bytes) + 4 groups * 12 bytes = 64 bytes
-    push_u16_be(mut t_cmap, 12u16)
-    push_u16_be(mut t_cmap, 0u16)
-    push_u32_be(mut t_cmap, 64u32)
-    push_u32_be(mut t_cmap, 0u32)
-    push_u32_be(mut t_cmap, 4u32)
+    testfont.push_u16_be(mut t_cmap, 12u16)
+    testfont.push_u16_be(mut t_cmap, 0u16)
+    testfont.push_u32_be(mut t_cmap, 64u32)
+    testfont.push_u32_be(mut t_cmap, 0u32)
+    testfont.push_u32_be(mut t_cmap, 4u32)
     // Group 0: 65..65 -> 1
-    push_u32_be(mut t_cmap, 65u32)
-    push_u32_be(mut t_cmap, 65u32)
-    push_u32_be(mut t_cmap, 1u32)
+    testfont.push_u32_be(mut t_cmap, 65u32)
+    testfont.push_u32_be(mut t_cmap, 65u32)
+    testfont.push_u32_be(mut t_cmap, 1u32)
     // Group 1: 86..86 -> 2
-    push_u32_be(mut t_cmap, 86u32)
-    push_u32_be(mut t_cmap, 86u32)
-    push_u32_be(mut t_cmap, 2u32)
+    testfont.push_u32_be(mut t_cmap, 86u32)
+    testfont.push_u32_be(mut t_cmap, 86u32)
+    testfont.push_u32_be(mut t_cmap, 2u32)
     // Group 2: 102..102 -> 3
-    push_u32_be(mut t_cmap, 102u32)
-    push_u32_be(mut t_cmap, 102u32)
-    push_u32_be(mut t_cmap, 3u32)
+    testfont.push_u32_be(mut t_cmap, 102u32)
+    testfont.push_u32_be(mut t_cmap, 102u32)
+    testfont.push_u32_be(mut t_cmap, 3u32)
     // Group 3: 105..105 -> 4
-    push_u32_be(mut t_cmap, 105u32)
-    push_u32_be(mut t_cmap, 105u32)
-    push_u32_be(mut t_cmap, 4u32)
+    testfont.push_u32_be(mut t_cmap, 105u32)
+    testfont.push_u32_be(mut t_cmap, 105u32)
+    testfont.push_u32_be(mut t_cmap, 4u32)
 
     // 6. glyf + loca: empty glyphs (valid for shaping/metrics test)
     let t_glyf: Bytes = list.new()
     let mut t_loca: Bytes = list.new()
     for _ in 0u64 .. 7 {
-        push_u32_be(mut t_loca, 0u32)
+        testfont.push_u32_be(mut t_loca, 0u32)
     }
 
     // 7. GPOS table:
@@ -344,44 +171,44 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     //   50..56: Coverage Format 1 (fmt=1, count=1, glyph=1)
     //   56..62: PairSet (count=1, secondGlyph=2, value1.xAdvance=-80)
     let mut t_gpos: Bytes = list.new()
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 0u16)
-    push_u16_be(mut t_gpos, 10u16)
-    push_u16_be(mut t_gpos, 12u16)
-    push_u16_be(mut t_gpos, 26u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 10u16)
+    testfont.push_u16_be(mut t_gpos, 12u16)
+    testfont.push_u16_be(mut t_gpos, 26u16)
     // scriptList @ 10
-    push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
     // featureList @ 12 (2 + 6 + 6 = 14 bytes -> ends at 26)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u32_be(mut t_gpos, 0x6b65726eu32)
-    push_u16_be(mut t_gpos, 8u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u32_be(mut t_gpos, 0x6b65726eu32)
+    testfont.push_u16_be(mut t_gpos, 8u16)
     // FeatureTable @ 20 (6 bytes)
-    push_u16_be(mut t_gpos, 0u16)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
     // lookupList @ 26 (4 bytes)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 4u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 4u16)
     // Lookup @ 30 (8 bytes -> subtable at 38)
-    push_u16_be(mut t_gpos, 2u16)
-    push_u16_be(mut t_gpos, 0u16)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 8u16)
+    testfont.push_u16_be(mut t_gpos, 2u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 8u16)
     // PairPos Format 1 @ 38 (12 bytes header -> cov @ +12 = 50, ps @ +18 = 56)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 12u16)
-    push_u16_be(mut t_gpos, 4u16)
-    push_u16_be(mut t_gpos, 0u16)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 18u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 12u16)
+    testfont.push_u16_be(mut t_gpos, 4u16)
+    testfont.push_u16_be(mut t_gpos, 0u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 18u16)
     // Coverage Format 1 @ 50 (6 bytes)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
     // PairSet @ 56 (6 bytes)
-    push_u16_be(mut t_gpos, 1u16)
-    push_u16_be(mut t_gpos, 2u16)
-    push_i16_be(mut t_gpos, -80i16)
+    testfont.push_u16_be(mut t_gpos, 1u16)
+    testfont.push_u16_be(mut t_gpos, 2u16)
+    testfont.push_i16_be(mut t_gpos, -80i16)
 
     // 8. GSUB table:
     //   0..10: header (v1.0, scriptList=10, featureList=12, lookupList=26)
@@ -393,53 +220,53 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     //   52..56: LigatureSet (ligCount=1, ligOff=4 -> at 56)
     //   56..62: Ligature (ligGlyph=5, compCount=2, comp[1]=4 'i')
     let mut t_gsub: Bytes = list.new()
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 0u16)
-    push_u16_be(mut t_gsub, 10u16)
-    push_u16_be(mut t_gsub, 12u16)
-    push_u16_be(mut t_gsub, 26u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 0u16)
+    testfont.push_u16_be(mut t_gsub, 10u16)
+    testfont.push_u16_be(mut t_gsub, 12u16)
+    testfont.push_u16_be(mut t_gsub, 26u16)
     // scriptList @ 10
-    push_u16_be(mut t_gsub, 0u16)
+    testfont.push_u16_be(mut t_gsub, 0u16)
     // featureList @ 12
-    push_u16_be(mut t_gsub, 1u16)
-    push_u32_be(mut t_gsub, 0x6c696761u32)
-    push_u16_be(mut t_gsub, 8u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u32_be(mut t_gsub, 0x6c696761u32)
+    testfont.push_u16_be(mut t_gsub, 8u16)
     // FeatureTable @ 20
-    push_u16_be(mut t_gsub, 0u16)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 0u16)
+    testfont.push_u16_be(mut t_gsub, 0u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 0u16)
     // lookupList @ 26
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 4u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 4u16)
     // Lookup @ 30 (type=4 Ligature)
-    push_u16_be(mut t_gsub, 4u16)
-    push_u16_be(mut t_gsub, 0u16)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 8u16)
+    testfont.push_u16_be(mut t_gsub, 4u16)
+    testfont.push_u16_be(mut t_gsub, 0u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 8u16)
     // LigatureSubst Format 1 @ 38 (8 bytes -> cov @ +8 = 46, lset @ +14 = 52)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 8u16)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 14u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 8u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 14u16)
     // Coverage Format 1 @ 46 (6 bytes)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 3u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 3u16)
     // LigatureSet @ 52 (4 bytes)
-    push_u16_be(mut t_gsub, 1u16)
-    push_u16_be(mut t_gsub, 4u16)
+    testfont.push_u16_be(mut t_gsub, 1u16)
+    testfont.push_u16_be(mut t_gsub, 4u16)
     // Ligature @ 56 (6 bytes): lig_gid=5, comp_count=2, comp[1]=4 ('i')
-    push_u16_be(mut t_gsub, 5u16)
-    push_u16_be(mut t_gsub, 2u16)
-    push_u16_be(mut t_gsub, 4u16)
+    testfont.push_u16_be(mut t_gsub, 5u16)
+    testfont.push_u16_be(mut t_gsub, 2u16)
+    testfont.push_u16_be(mut t_gsub, 4u16)
 
     // Assemble 9-table SFNT binary.
     let mut out: Bytes = list.new()
-    push_u32_be(mut out, 0x00010000u32)
-    push_u16_be(mut out, 9u16)
-    push_u16_be(mut out, 128u16)
-    push_u16_be(mut out, 3u16)
-    push_u16_be(mut out, 16u16)
+    testfont.push_u32_be(mut out, 0x00010000u32)
+    testfont.push_u16_be(mut out, 9u16)
+    testfont.push_u16_be(mut out, 128u16)
+    testfont.push_u16_be(mut out, 3u16)
+    testfont.push_u16_be(mut out, 16u16)
 
     let tags: Inline[u32, 9] = [
         0x47504f53u32, 0x47535542u32, 0x636d6170u32, 0x676c7966u32,
@@ -462,12 +289,12 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     for i in 0u64 .. 9 {
         let off: u32 = base_off + int.narrow(list.len(payload))
         let len: u32 = int.narrow(list.len(tables[i]))
-        push_u32_be(mut dir, tags[i])
-        push_u32_be(mut dir, 0u32)
-        push_u32_be(mut dir, off)
-        push_u32_be(mut dir, len)
+        testfont.push_u32_be(mut dir, tags[i])
+        testfont.push_u32_be(mut dir, 0u32)
+        testfont.push_u32_be(mut dir, off)
+        testfont.push_u32_be(mut dir, len)
         list.append(mut payload, tables[i])
-        pad4(mut payload)
+        testfont.pad4(mut payload)
     }
     list.append(mut out, dir)
     list.append(mut out, payload)
@@ -603,5 +430,44 @@ fn edit_redo_cut_word_and_line_selection() -> Result[(), ()] {
     // Triple-click on line 1 (byte 9 = 'm' in "gamma") selects "gamma delta".
     text.edit_select_line_at(mut ed, 9u64)
     assert(text.edit_selected_text(ed) == "gamma delta")
+    Ok(())
+}
+
+@test
+fn grapheme_clusters_keep_accents_flags_and_joined_emoji_whole() -> Result[(), ()] {
+    // e + combining acute, then x.
+    let accented = "e\u{301}x"
+    assert(grapheme.next_boundary(accented, 0u64) == 3u64)
+    assert(grapheme.next_boundary(accented, 3u64) == 4u64)
+    assert(grapheme.prev_boundary(accented, 3u64) == 0u64)
+    assert(grapheme.cluster_count(accented) == 2u64)
+
+    // Two flags: four regional indicators pair up two by two.
+    let flags = "\u{1F1EB}\u{1F1F7}\u{1F1E9}\u{1F1EA}"
+    assert(grapheme.next_boundary(flags, 0u64) == 8u64)
+    assert(grapheme.next_boundary(flags, 8u64) == 16u64)
+    assert(grapheme.prev_boundary(flags, 16u64) == 8u64)
+    assert(grapheme.cluster_count(flags) == 2u64)
+
+    // A family: man, joiner, woman, joiner, girl. Then a letter.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}a"
+    assert(grapheme.next_boundary(family, 0u64) == 18u64)
+    assert(grapheme.cluster_count(family) == 2u64)
+    assert(grapheme.floor_boundary(family, 9u64) == 0u64)
+
+    // A waving hand with a skin tone, and a heart with its variation selector.
+    let wave = "\u{1F44B}\u{1F3FD}!"
+    assert(grapheme.next_boundary(wave, 0u64) == 8u64)
+    let heart = "\u{2764}\u{FE0F}\u{2764}"
+    assert(grapheme.next_boundary(heart, 0u64) == 6u64)
+    assert(grapheme.cluster_count(heart) == 2u64)
+
+    // Two pictographs with no joiner between them are two clusters.
+    assert(grapheme.cluster_count("\u{1F600}\u{1F600}") == 2u64)
+    // Hangul jamo make one syllable; CR LF is one step; plain text is one per character.
+    assert(grapheme.cluster_count("\u{1112}\u{1161}\u{11AB}") == 1u64)
+    assert(grapheme.cluster_count("a\r\nb") == 3u64)
+    assert(grapheme.cluster_count("héllo") == 5u64)
+    assert(grapheme.cluster_count("") == 0u64)
     Ok(())
 }
