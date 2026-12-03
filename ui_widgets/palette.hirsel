@@ -1,0 +1,312 @@
+// A whole theme from three colours: background, text and accent.
+//
+// Surfaces are steps of OKLab lightness away from the background, at the hue of whichever
+// seed is more colourful, so a warm palette keeps warm greys. Secondary text is the text
+// colour dimmed toward the background, never below a contrast floor (4.5:1 muted, 3:1 faint)
+// when the seeds allow it. Borders, hover and press are the text colour at low alpha, with
+// opaque lightness steps beside them. Status colours are fixed hues tinted onto the surface.
+// The focus ring is a neutral blue unless asked otherwise.
+//
+// Colours here are opaque sRGB (`ui_core.geom.hex`); the translucent tokens come back
+// premultiplied, as `ui_core.geom.rgba` makes them.
+//
+// The derivation is ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/tokens/palette.rs and tokens/neutral.rs, with the colour maths of
+// crates/rune-core/src/color.rs and crates/rune-motion/src/value.rs.
+
+pub type Lab {
+    l: f32,
+    a: f32,
+    b: f32,
+}
+
+pub fn srgb_decode(c: f32) -> f32 noalloc {
+    if float.le(c, 0.04045f32) { c / 12.92f32 } else { std.float.pow_f32((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+pub fn srgb_encode(c: f32) -> f32 noalloc {
+    if float.le(c, 0.0031308f32) { c * 12.92f32 } else { 1.055f32 * std.float.pow_f32(c, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+fn unit(v: f32) -> f32 noalloc {
+    std.float.clamp_f32(v, 0.0f32, 1.0f32)
+}
+
+pub fn to_oklab(c: ui_core.geom.Color) -> Lab noalloc {
+    let r = srgb_decode(c.r)
+    let g = srgb_decode(c.g)
+    let b = srgb_decode(c.b)
+    let l = std.float.cbrt_f32(0.41222147f32 * r + 0.53633255f32 * g + 0.051445995f32 * b)
+    let m = std.float.cbrt_f32(0.2119035f32 * r + 0.6806995f32 * g + 0.10739696f32 * b)
+    let s = std.float.cbrt_f32(0.08830246f32 * r + 0.28171885f32 * g + 0.6299787f32 * b)
+    Lab(
+        l: 0.21045426f32 * l + 0.7936178f32 * m - 0.004072047f32 * s,
+        a: 1.9779985f32 * l - 2.4285922f32 * m + 0.4505937f32 * s,
+        b: 0.025904037f32 * l + 0.78277177f32 * m - 0.80867577f32 * s,
+    )
+}
+
+// The opaque sRGB colour nearest `lab`: channels outside the gamut are clamped.
+pub fn from_oklab(lab: Lab) -> ui_core.geom.Color noalloc {
+    let l0 = lab.l + 0.39633778f32 * lab.a + 0.21580376f32 * lab.b
+    let m0 = lab.l - 0.105561346f32 * lab.a - 0.06385417f32 * lab.b
+    let s0 = lab.l - 0.08948418f32 * lab.a - 1.2914855f32 * lab.b
+    let l = l0 * l0 * l0
+    let m = m0 * m0 * m0
+    let s = s0 * s0 * s0
+    ui_core.geom.Color(
+        r: srgb_encode(unit(4.0767417f32 * l - 3.3077116f32 * m + 0.23096994f32 * s)),
+        g: srgb_encode(unit(-1.268438f32 * l + 2.6097574f32 * m - 0.34131938f32 * s)),
+        b: srgb_encode(unit(-0.0041960863f32 * l - 0.7034186f32 * m + 1.7076147f32 * s)),
+        a: 1.0f32,
+    )
+}
+
+// Lightness 0..1, chroma, hue in degrees.
+pub fn oklch(l: f32, c: f32, h_deg: f32) -> ui_core.geom.Color noalloc {
+    let (s, co) = std.float.sin_cos_f32(std.float.to_radians_f32(h_deg))
+    from_oklab(Lab(l: l, a: c * co, b: c * s))
+}
+
+pub fn chroma(lab: Lab) -> f32 noalloc {
+    std.float.hypot_f32(lab.a, lab.b)
+}
+
+// Hue in degrees, 0..360.
+pub fn hue_deg(lab: Lab) -> f32 noalloc {
+    let h = std.float.to_degrees_f32(std.float.atan2_f32(lab.b, lab.a))
+    if float.lt(h, 0.0f32) { h + 360.0f32 } else { h }
+}
+
+// Relative luminance, 0 black to 1 white.
+pub fn luminance(c: ui_core.geom.Color) -> f32 noalloc {
+    0.2126f32 * srgb_decode(c.r) + 0.7152f32 * srgb_decode(c.g) + 0.0722f32 * srgb_decode(c.b)
+}
+
+// The WCAG contrast ratio of two opaque colours, 1 to 21.
+pub fn contrast(a: ui_core.geom.Color, b: ui_core.geom.Color) -> f32 noalloc {
+    let la = luminance(a)
+    let lb = luminance(b)
+    (std.float.max_f32(la, lb) + 0.05f32) / (std.float.min_f32(la, lb) + 0.05f32)
+}
+
+// `t` of the way from `a` to `b` in OKLab.
+pub fn mix_oklab(a: ui_core.geom.Color, b: ui_core.geom.Color, t: f32) -> ui_core.geom.Color noalloc {
+    let x = to_oklab(a)
+    let y = to_oklab(b)
+    from_oklab(Lab(l: x.l + (y.l - x.l) * t, a: x.a + (y.a - x.a) * t, b: x.b + (y.b - x.b) * t))
+}
+
+// `c` at `alpha`, premultiplied.
+pub fn ink(c: ui_core.geom.Color, alpha: f32) -> ui_core.geom.Color noalloc {
+    ui_core.geom.rgba(c.r, c.g, c.b, alpha)
+}
+
+// Premultiplied `top` drawn over opaque `bottom`.
+pub fn over(top: ui_core.geom.Color, bottom: ui_core.geom.Color) -> ui_core.geom.Color noalloc {
+    let k = 1.0f32 - top.a
+    ui_core.geom.Color(r: top.r + bottom.r * k, g: top.g + bottom.g * k, b: top.b + bottom.b * k, a: 1.0f32)
+}
+
+// Each channel as a byte.
+pub fn srgb8(c: ui_core.geom.Color) -> (u32, u32, u32) noalloc {
+    (byte_of(c.r), byte_of(c.g), byte_of(c.b))
+}
+
+fn byte_of(v: f32) -> u32 noalloc {
+    let res: Result[u32, FloatError] = float.to_int(float.round(unit(v) * 255.0f32))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u32,
+    }
+}
+
+// Where the focus ring's colour comes from.
+pub type PaletteFocus =
+    // A neutral blue that reads as focus on any palette.
+    FocusBlue
+    | FocusAccent
+    // The text colour.
+    | FocusInk
+    | FocusCustom(ui_core.geom.Color)
+
+// One status role: its text, the tinted surface behind it, and that surface's border.
+pub type StateColors {
+    fg: ui_core.geom.Color,
+    bg: ui_core.geom.Color,
+    border: ui_core.geom.Color,
+}
+
+pub type Palette {
+    dark: bool,
+    bg: ui_core.geom.Color,
+    fg: ui_core.geom.Color,
+    accent: ui_core.geom.Color,
+    // Surfaces, each a step further from `bg`.
+    layer_01: ui_core.geom.Color,
+    layer_02: ui_core.geom.Color,
+    layer_03: ui_core.geom.Color,
+    layer_04: ui_core.geom.Color,
+    text_muted: ui_core.geom.Color,
+    text_faint: ui_core.geom.Color,
+    // The text colour at 8%, about 10% and 20% alpha.
+    border_muted: ui_core.geom.Color,
+    border_base: ui_core.geom.Color,
+    border_strong: ui_core.geom.Color,
+    // Opaque borders, as lightness steps.
+    border_weak: ui_core.geom.Color,
+    border_solid: ui_core.geom.Color,
+    border_hover: ui_core.geom.Color,
+    border_active: ui_core.geom.Color,
+    border_disabled: ui_core.geom.Color,
+    border_focus: ui_core.geom.Color,
+    // Washes laid over a surface under the pointer and under a press.
+    hover: ui_core.geom.Color,
+    pressed: ui_core.geom.Color,
+    accent_hover: ui_core.geom.Color,
+    // Text drawn on the accent: whichever of `bg` and `fg` reads better there.
+    on_accent: ui_core.geom.Color,
+    success: StateColors,
+    warning: StateColors,
+    danger: StateColors,
+    info: StateColors,
+}
+
+const DARK_FLOOR: f32 = 0.145f32
+
+fn layer_step(dark: bool, i: u32) -> f32 noalloc {
+    if dark {
+        if i == 0u32 { 0.04f32 } else if i == 1u32 { 0.07f32 } else if i == 2u32 { 0.10f32 } else { 0.13f32 }
+    } else {
+        if i == 0u32 { 0.02f32 } else if i == 1u32 { 0.045f32 } else if i == 2u32 { 0.065f32 } else { 0.10f32 }
+    }
+}
+
+// `amount` of the way from `bg`'s lightness to `fg`'s at the palette's tint, moved further
+// toward `fg` until it has `minimum` contrast with `bg`; `fg` itself when even that has not.
+fn secondary(bg: ui_core.geom.Color, fg: ui_core.geom.Color, tint_a: f32, tint_b: f32, amount: f32, minimum: f32) -> ui_core.geom.Color noalloc {
+    let lb = to_oklab(bg).l
+    let lf = to_oklab(fg).l
+    let candidate = from_oklab(Lab(l: lb + (lf - lb) * amount, a: tint_a, b: tint_b))
+    if float.ge(contrast(bg, candidate), minimum) { return candidate }
+    if float.lt(contrast(bg, fg), minimum) { return fg }
+    let mut low = amount
+    let mut high = 1.0f32
+    for _ in 0u32 .. 24u32 {
+        let mid = (low + high) * 0.5f32
+        if float.ge(contrast(bg, from_oklab(Lab(l: lb + (lf - lb) * mid, a: tint_a, b: tint_b))), minimum) {
+            high = mid
+        } else {
+            low = mid
+        }
+    }
+    let out = from_oklab(Lab(l: lb + (lf - lb) * high, a: tint_a, b: tint_b))
+    // The tint can cost the last of the contrast at the very end of the range.
+    if float.ge(contrast(bg, out), minimum) { out } else { fg }
+}
+
+// `c` with its lightness moved toward `fg`'s until it has `minimum` contrast with `bg`, when
+// `fg` has that much itself.
+fn readable(bg: ui_core.geom.Color, fg: ui_core.geom.Color, c: ui_core.geom.Color, minimum: f32) -> ui_core.geom.Color noalloc {
+    if float.ge(contrast(bg, c), minimum) || float.lt(contrast(bg, fg), minimum) { return c }
+    let lc = to_oklab(c)
+    let lf = to_oklab(fg)
+    let mut low = 0.0f32
+    let mut high = 1.0f32
+    for _ in 0u32 .. 24u32 {
+        let mid = (low + high) * 0.5f32
+        let probe = from_oklab(Lab(l: lc.l + (lf.l - lc.l) * mid, a: lc.a + (lf.a - lc.a) * mid, b: lc.b + (lf.b - lc.b) * mid))
+        if float.ge(contrast(bg, probe), minimum) { high = mid } else { low = mid }
+    }
+    from_oklab(Lab(l: lc.l + (lf.l - lc.l) * high, a: lc.a + (lf.a - lc.a) * high, b: lc.b + (lf.b - lc.b) * high))
+}
+
+fn state_of(bg: ui_core.geom.Color, fg: ui_core.geom.Color, surface: ui_core.geom.Color, dark: bool, hue: f32) -> StateColors noalloc {
+    let role = readable(bg, fg, oklch(if dark { 0.75f32 } else { 0.5f32 }, 0.15f32, hue), 3.0f32)
+    StateColors(fg: role, bg: mix_oklab(surface, role, 0.12f32), border: mix_oklab(surface, role, 0.35f32))
+}
+
+// The palette of `bg`, `fg` and `accent`. It is dark when `fg` is lighter than `bg`.
+pub fn palette_from(bg: ui_core.geom.Color, fg: ui_core.geom.Color, accent: ui_core.geom.Color, focus: PaletteFocus) -> Palette noalloc {
+    let dark = float.gt(luminance(fg), luminance(bg))
+    let lab_bg = to_oklab(bg)
+    let lab_fg = to_oklab(fg)
+    let tinted = if float.ge(chroma(lab_bg), chroma(lab_fg)) { lab_bg } else { lab_fg }
+    let base = if dark { std.float.max_f32(lab_bg.l, DARK_FLOOR) } else { lab_bg.l }
+    let toward = if dark { 1.0f32 } else { -1.0f32 }
+    let surface = from_oklab(Lab(l: unit(base), a: tinted.a, b: tinted.b))
+    let ring = match focus {
+        FocusBlue => oklch(if dark { 0.70f32 } else { 0.58f32 }, 0.15f32, 264.0f32),
+        FocusAccent => accent,
+        FocusInk => fg,
+        FocusCustom(c) => c,
+    }
+    Palette(
+        dark: dark,
+        bg: bg,
+        fg: fg,
+        accent: accent,
+        layer_01: from_oklab(Lab(l: unit(base + toward * layer_step(dark, 0u32)), a: tinted.a, b: tinted.b)),
+        layer_02: from_oklab(Lab(l: unit(base + toward * layer_step(dark, 1u32)), a: tinted.a, b: tinted.b)),
+        layer_03: from_oklab(Lab(l: unit(base + toward * layer_step(dark, 2u32)), a: tinted.a, b: tinted.b)),
+        layer_04: from_oklab(Lab(l: unit(base + toward * layer_step(dark, 3u32)), a: tinted.a, b: tinted.b)),
+        text_muted: secondary(bg, fg, tinted.a, tinted.b, if dark { 0.72f32 } else { 0.57f32 }, 4.5f32),
+        text_faint: secondary(bg, fg, tinted.a, tinted.b, if dark { 0.54f32 } else { 0.36f32 }, 3.0f32),
+        border_muted: ink(fg, 0.08f32),
+        border_base: ink(fg, if dark { 0.11f32 } else { 0.10f32 }),
+        border_strong: ink(fg, 0.20f32),
+        border_weak: from_oklab(Lab(l: unit(base + toward * 0.12f32), a: tinted.a, b: tinted.b)),
+        border_solid: from_oklab(Lab(l: unit(base + toward * (if dark { 0.20f32 } else { 0.18f32 })), a: tinted.a, b: tinted.b)),
+        border_hover: from_oklab(Lab(l: unit(base + toward * 0.26f32), a: tinted.a, b: tinted.b)),
+        border_active: from_oklab(Lab(l: unit(base + toward * 0.28f32), a: tinted.a, b: tinted.b)),
+        border_disabled: from_oklab(Lab(l: unit(base + toward * 0.10f32), a: tinted.a, b: tinted.b)),
+        border_focus: ring,
+        hover: ink(fg, if dark { 0.06f32 } else { 0.05f32 }),
+        pressed: ink(fg, if dark { 0.10f32 } else { 0.08f32 }),
+        accent_hover: mix_oklab(accent, fg, 0.14f32),
+        on_accent: if float.ge(contrast(accent, bg), contrast(accent, fg)) { bg } else { fg },
+        success: state_of(bg, fg, surface, dark, 150.0f32),
+        warning: state_of(bg, fg, surface, dark, 80.0f32),
+        danger: state_of(bg, fg, surface, dark, 25.0f32),
+        info: state_of(bg, fg, surface, dark, 256.0f32),
+    )
+}
+
+// The widget theme of a palette: its three nearest surfaces, its opaque border, and each
+// status role's text colour. Radii and fonts are the stock theme's.
+pub fn theme_of(p: Palette) -> theme.Theme noalloc {
+    let stock = if p.dark { theme.theme_dark() } else { theme.theme_light() }
+    theme.Theme(
+        bg: p.bg,
+        surface: p.layer_01,
+        surface_alt: p.layer_02,
+        surface_raised: p.layer_03,
+        border: p.border_solid,
+        border_focus: p.border_focus,
+        text: p.fg,
+        text_muted: p.text_muted,
+        text_inverse: p.on_accent,
+        accent: p.accent,
+        accent_hover: p.accent_hover,
+        success: p.success.fg,
+        warning: p.warning.fg,
+        danger: p.danger.fg,
+        radius_sm: stock.radius_sm,
+        radius_md: stock.radius_md,
+        radius_lg: stock.radius_lg,
+        font_ui: stock.font_ui,
+        font_mono: stock.font_mono,
+    )
+}
+
+// A theme from three colours in the mode asked for: when `bg` and `fg` are the other way
+// round for it (a light pair asked to be dark), they change places.
+pub fn theme_from(bg: ui_core.geom.Color, fg: ui_core.geom.Color, accent: ui_core.geom.Color, dark: bool) -> theme.Theme noalloc {
+    theme_of(palette_for(bg, fg, accent, dark))
+}
+
+// `palette_from` in the mode asked for, as `theme_from` picks it.
+pub fn palette_for(bg: ui_core.geom.Color, fg: ui_core.geom.Color, accent: ui_core.geom.Color, dark: bool) -> Palette noalloc {
+    let seeds_dark = float.gt(luminance(fg), luminance(bg))
+    if seeds_dark == dark { palette_from(bg, fg, accent, FocusBlue) } else { palette_from(fg, bg, accent, FocusBlue) }
+}

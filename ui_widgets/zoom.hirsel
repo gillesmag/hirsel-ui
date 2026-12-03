@@ -1,0 +1,551 @@
+// An image in a stage that zooms and pans.
+//
+// The image is fitted into the stage with a margin and never grown past its own pixels;
+// zoom 1 is that fit. Ctrl or Cmd with the wheel, or a pinch, zooms about the pointer. A
+// zoomed image pans with a drag or the plain wheel, and a drag let go while moving carries on
+// and slows down. The image always covers the stage on an axis it is larger than, and is
+// centred on one it fits. A double click goes to actual size about the pointer, and back to
+// the fit. The buttons and keys (+, -, 0 for the fit, 1 for actual size, arrows to pan) ease
+// to where they are going; wheel, pinch and drag follow the hand at once.
+//
+// The app keeps a `Zoom`, tells it the stage's size (`measure`), hands it the stage's drag
+// (`dragged`, `drag_ended`), wheel (`wheel`) and keys (`key_pressed`), steps it each frame
+// while `animating` (`tick`), and shows it with `zoom_view`.
+//
+// The zoom-about-a-point and clamp rules, the stage's limits and the eased spring are ported
+// from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/image_zoom/
+// math.rs, stage.rs, gesture.rs and glide.rs.
+
+// One step of the zoom buttons and keys.
+pub const STEP: f32 = 1.25f32
+// Space kept around the fitted image.
+pub const FIT_MARGIN: f32 = 12.0f32
+// How far a press moves before it pans.
+const DRAG_THRESHOLD: f32 = 3.0f32
+// Two presses this close in time and place are a double click.
+const DOUBLE_CLICK_S: f64 = 0.4f64
+const DOUBLE_CLICK_PX: f32 = 5.0f32
+// Seconds an eased zoom takes.
+const GLIDE_S: f32 = 0.3f32
+// How fast a thrown pan loses speed, per second, and the speed it stops at.
+const FLING_FRICTION: f32 = 5.0f32
+const FLING_STOP: f32 = 12.0f32
+// Points an arrow key pans; Shift pans four times as far.
+const KEY_PAN: f32 = 40.0f32
+
+// Zoom relative to the fit, and the image centre's offset from the stage's centre in points.
+pub type ZoomAt {
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+
+// A value easing to a target, critically damped.
+type Spring {
+    value: f32,
+    target: f32,
+    velocity: f32,
+}
+
+fn spring_at(v: f32) -> Spring noalloc {
+    Spring(value: v, target: v, velocity: 0.0f32)
+}
+
+fn spring_resting(s: Spring) -> bool noalloc {
+    float.lt(float.abs(s.value - s.target), 0.005f32) && float.lt(float.abs(s.velocity), 0.02f32)
+}
+
+fn spring_step(mut s: Spring, dt: f32) noalloc {
+    let x0 = s.value - s.target
+    let v0 = s.velocity
+    let t = std.float.clamp_f32(dt, 0.0f32, 0.1f32)
+    if !float.gt(t, 0.0f32) { return }
+    let w = 6.2831855f32 / GLIDE_S
+    let e = std.float.exp_f32(-w * t)
+    let d = e * (1.0f32 + w * t) * x0 + e * t * v0
+    let velocity = -e * w * w * t * x0 + e * (1.0f32 - w * t) * v0
+    if float.lt(float.abs(d), 0.005f32) && float.lt(float.abs(velocity), 0.02f32) {
+        s.value = s.target
+        s.velocity = 0.0f32
+        return
+    }
+    s.value = s.target + d
+    s.velocity = velocity
+}
+
+pub type ZoomGesture: key =
+    ZoomIdle
+    // A press is held. `moved`: it has gone past the drag threshold and is panning.
+    | ZoomPressed(moved: bool)
+
+pub type Zoom {
+    // The image's own size in pixels.
+    natural_w: f32,
+    natural_h: f32,
+    stage_w: f32,
+    stage_h: f32,
+    // Points per image pixel at zoom 1.
+    fit: f32,
+    // Where the view is going, and the springs that show it getting there.
+    goal: ZoomAt,
+    scale: Spring,
+    x: Spring,
+    y: Spring,
+    gesture: ZoomGesture,
+    // The pan at the press, which a cancelled drag goes back to, and how far the press has travelled.
+    press_x: f32,
+    press_y: f32,
+    travel_x: f32,
+    travel_y: f32,
+    // When and where the last press landed, for the double click.
+    last_press_s: f64,
+    last_press_at_x: f32,
+    last_press_at_y: f32,
+    // The pan's speed in points per second, measured while dragging and spent after release.
+    vel_x: f32,
+    vel_y: f32,
+    last_move_s: f64,
+    flinging: bool,
+}
+
+pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
+    Zoom(
+        natural_w: std.float.max_f32(natural_w, 1.0f32),
+        natural_h: std.float.max_f32(natural_h, 1.0f32),
+        stage_w: 0.0f32,
+        stage_h: 0.0f32,
+        fit: 1.0f32,
+        goal: ZoomAt(scale: 1.0f32, x: 0.0f32, y: 0.0f32),
+        scale: spring_at(1.0f32),
+        x: spring_at(0.0f32),
+        y: spring_at(0.0f32),
+        gesture: ZoomIdle,
+        press_x: 0.0f32,
+        press_y: 0.0f32,
+        travel_x: 0.0f32,
+        travel_y: 0.0f32,
+        last_press_s: -10.0f64,
+        last_press_at_x: 0.0f32,
+        last_press_at_y: 0.0f32,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        last_move_s: 0.0f64,
+        flinging: false,
+    )
+}
+
+// The least and most zoom: a quarter of the fit (or actual size, if that is smaller) up to
+// eight times it (or actual size, if that is larger).
+pub fn min_zoom(z: Zoom) -> f32 noalloc {
+    std.float.min_f32(0.25f32, 1.0f32 / z.fit)
+}
+
+pub fn max_zoom(z: Zoom) -> f32 noalloc {
+    std.float.max_f32(8.0f32, 1.0f32 / z.fit)
+}
+
+// The zoom at which one image pixel is one point.
+pub fn actual_zoom(z: Zoom) -> f32 noalloc {
+    1.0f32 / z.fit
+}
+
+// The zoom at which the image covers the whole stage.
+pub fn fill_zoom(z: Zoom) -> f32 noalloc {
+    let fw = z.natural_w * z.fit
+    let fh = z.natural_h * z.fit
+    std.float.max_f32(z.stage_w / std.float.max_f32(fw, 1.0e-4f32), z.stage_h / std.float.max_f32(fh, 1.0e-4f32))
+}
+
+// What a double click zooms to: actual size, or twice the fit when actual size is barely
+// larger than the fit.
+pub fn detail_zoom(z: Zoom) -> f32 noalloc {
+    let actual = actual_zoom(z)
+    if float.ge(actual, 1.5f32) { actual } else { 2.0f32 }
+}
+
+// The zoom factor of one wheel event of `dy` points: bounded, so a coarse wheel notch is a
+// step and not a jump. A `dy` that is not a number changes nothing.
+pub fn wheel_factor(dy: f32) -> f32 noalloc {
+    if std.float.is_nan_f32(dy) { return 1.0f32 }
+    std.float.exp_f32(std.float.clamp_f32(dy, -30.0f32, 30.0f32) / 100.0f32)
+}
+
+// Keeps one axis of an image of `size` covering a `viewport` it overflows, and centred in
+// one it fits.
+pub fn clamp_axis(offset: f32, size: f32, viewport: f32) -> f32 noalloc {
+    let limit = std.float.max_f32((size - viewport) / 2.0f32, 0.0f32)
+    if std.float.is_nan_f32(offset) { return 0.0f32 }
+    std.float.clamp_f32(offset, -limit, limit)
+}
+
+fn clamped(z: Zoom, at: ZoomAt) -> ZoomAt noalloc {
+    ZoomAt(
+        scale: at.scale,
+        x: clamp_axis(at.x, z.natural_w * z.fit * at.scale, z.stage_w),
+        y: clamp_axis(at.y, z.natural_h * z.fit * at.scale, z.stage_h),
+    )
+}
+
+// `from` scaled to `scale` so that the image point under (`ax`, `ay`), measured from the
+// stage's centre, stays where it is.
+fn scaled_about(z: Zoom, from: ZoomAt, scale: f32, ax: f32, ay: f32) -> ZoomAt noalloc {
+    let next = std.float.clamp_f32(scale, min_zoom(z), max_zoom(z))
+    let ratio = next / from.scale
+    clamped(z, ZoomAt(scale: next, x: ax - (ax - from.x) * ratio, y: ay - (ay - from.y) * ratio))
+}
+
+// What is on screen now.
+pub fn shown(z: Zoom) -> ZoomAt noalloc {
+    ZoomAt(scale: z.scale.value, x: z.x.value, y: z.y.value)
+}
+
+// The image's box in the stage, as it shows now.
+pub fn image_rect(z: Zoom) -> ui_core.geom.Rect noalloc {
+    let w = z.natural_w * z.fit * z.scale.value
+    let h = z.natural_h * z.fit * z.scale.value
+    ui_core.geom.rect((z.stage_w - w) / 2.0f32 + z.x.value, (z.stage_h - h) / 2.0f32 + z.y.value, w, h)
+}
+
+// The image's size on screen as a percentage of its own pixels.
+pub fn percent(z: Zoom) -> u32 noalloc {
+    let res: Result[u32, FloatError] = float.to_int(float.round(z.goal.scale * z.fit * 100.0f32))
+    match res {
+        Ok(v) => v,
+        Error(_) => 0u32,
+    }
+}
+
+pub fn is_zoomed(z: Zoom) -> bool noalloc {
+    float.gt(z.goal.scale, 1.0001f32)
+}
+
+pub fn is_panning(z: Zoom) -> bool noalloc {
+    z.gesture == ZoomPressed(moved: true)
+}
+
+// The view is still moving: an eased zoom or a thrown pan. The app keeps frames coming and
+// calls `tick`.
+pub fn animating(z: Zoom) -> bool noalloc {
+    z.flinging || !(spring_resting(z.scale) && spring_resting(z.x) && spring_resting(z.y))
+}
+
+// Goes to `at` at once.
+fn snap(mut z: Zoom, at: ZoomAt) noalloc {
+    z.goal = at
+    z.scale = spring_at(at.scale)
+    z.x = spring_at(at.x)
+    z.y = spring_at(at.y)
+}
+
+// Eases to `at`, keeping the speed an ease already under way has.
+fn glide(mut z: Zoom, at: ZoomAt) noalloc {
+    z.goal = at
+    z.scale.target = at.scale
+    z.x.target = at.x
+    z.y.target = at.y
+    z.flinging = false
+}
+
+// The stage is `stage_w` by `stage_h` points. Refits the image and keeps the view inside its
+// limits. Returns true when anything changed.
+pub fn measure(mut z: Zoom, stage_w: f32, stage_h: f32) -> bool noalloc {
+    if float.to_bits32(stage_w) == float.to_bits32(z.stage_w) && float.to_bits32(stage_h) == float.to_bits32(z.stage_h) {
+        return false
+    }
+    z.stage_w = stage_w
+    z.stage_h = stage_h
+    let room_w = std.float.max_f32(stage_w - 2.0f32 * FIT_MARGIN, 1.0f32)
+    let room_h = std.float.max_f32(stage_h - 2.0f32 * FIT_MARGIN, 1.0f32)
+    z.fit = std.float.min_f32(1.0f32, std.float.min_f32(room_w / z.natural_w, room_h / z.natural_h))
+    let scale = std.float.clamp_f32(z.goal.scale, min_zoom(z), max_zoom(z))
+    let to = clamped(z, ZoomAt(scale: scale, x: z.goal.x, y: z.goal.y))
+    snap(mut z, to)
+    true
+}
+
+// Eases to `scale` about the stage's centre.
+pub fn zoom_to(mut z: Zoom, scale: f32) noalloc {
+    if std.float.is_nan_f32(scale) { return }
+    let to = scaled_about(z, z.goal, scale, 0.0f32, 0.0f32)
+    glide(mut z, to)
+}
+
+pub fn zoom_in(mut z: Zoom) noalloc {
+    let to = z.goal.scale * STEP
+    zoom_to(mut z, to)
+}
+
+pub fn zoom_out(mut z: Zoom) noalloc {
+    let to = z.goal.scale / STEP
+    zoom_to(mut z, to)
+}
+
+// Back to the fit, centred.
+pub fn zoom_fit(mut z: Zoom) noalloc {
+    glide(mut z, ZoomAt(scale: 1.0f32, x: 0.0f32, y: 0.0f32))
+}
+
+pub fn zoom_fill(mut z: Zoom) noalloc {
+    let to = clamped(z, ZoomAt(scale: std.float.clamp_f32(fill_zoom(z), min_zoom(z), max_zoom(z)), x: 0.0f32, y: 0.0f32))
+    glide(mut z, to)
+}
+
+pub fn zoom_actual(mut z: Zoom) noalloc {
+    let to = actual_zoom(z)
+    zoom_to(mut z, to)
+}
+
+// The wheel turned at (`x`, `y`) of the stage. With Ctrl or Cmd held (a pinch arrives so) it
+// zooms about that point; otherwise it pans a zoomed image. Returns true when the view moved.
+pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool noalloc {
+    let before = shown(z)
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
+        let next = scaled_about(z, z.goal, z.goal.scale * wheel_factor(dy), x - z.stage_w / 2.0f32, y - z.stage_h / 2.0f32)
+        z.flinging = false
+        snap(mut z, next)
+    } else {
+        if !is_zoomed(z) { return false }
+        if std.float.is_nan_f32(dx) || std.float.is_nan_f32(dy) { return false }
+        z.flinging = false
+        let to = clamped(z, ZoomAt(scale: z.goal.scale, x: z.goal.x + dx, y: z.goal.y + dy))
+        snap(mut z, to)
+    }
+    let after = shown(z)
+    float.gt(float.abs(after.scale - before.scale) + float.abs(after.x - before.x) + float.abs(after.y - before.y), 0.00001f32)
+}
+
+// One step of the stage's drag: the press (the first step after `drag_ended`) at (`x`, `y`)
+// of the stage, or the pointer's travel (`dx`, `dy`) since the last step. `now` is the clock
+// in seconds. Returns true when the view changed.
+pub fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, now: f64) -> bool noalloc {
+    match z.gesture {
+        ZoomIdle => {
+            z.gesture = ZoomPressed(moved: false)
+            z.flinging = false
+            z.press_x = z.goal.x
+            z.press_y = z.goal.y
+            z.travel_x = 0.0f32
+            z.travel_y = 0.0f32
+            z.vel_x = 0.0f32
+            z.vel_y = 0.0f32
+            z.last_move_s = now
+            let near = float.lt(float.abs(x - z.last_press_at_x), DOUBLE_CLICK_PX) && float.lt(float.abs(y - z.last_press_at_y), DOUBLE_CLICK_PX)
+            if near && float.lt(now - z.last_press_s, DOUBLE_CLICK_S) {
+                // A third press in a row starts over.
+                z.last_press_s = -10.0f64
+                if float.gt(float.abs(z.goal.scale - 1.0f32), 0.0001f32) {
+                    zoom_fit(mut z)
+                } else {
+                    let to = scaled_about(z, z.goal, detail_zoom(z), x - z.stage_w / 2.0f32, y - z.stage_h / 2.0f32)
+                    glide(mut z, to)
+                }
+                return true
+            }
+            z.last_press_s = now
+            z.last_press_at_x = x
+            z.last_press_at_y = y
+            false
+        },
+        ZoomPressed(moved) => {
+            if !is_zoomed(z) { return false }
+            z.travel_x += dx
+            z.travel_y += dy
+            let mut step_x = dx
+            let mut step_y = dy
+            if !moved {
+                if float.lt(std.float.hypot_f32(z.travel_x, z.travel_y), DRAG_THRESHOLD) { return false }
+                // The travel held back by the threshold is taken up in this step.
+                step_x = z.travel_x
+                step_y = z.travel_y
+                z.gesture = ZoomPressed(moved: true)
+                // A drag is no click: the next press does not double with this one.
+                z.last_press_s = -10.0f64
+            }
+            let dt: f32 = float.narrow(now - z.last_move_s)
+            if float.gt(dt, 0.0005f32) {
+                // Speed, smoothed over the last few moves.
+                z.vel_x = z.vel_x * 0.4f32 + (step_x / dt) * 0.6f32
+                z.vel_y = z.vel_y * 0.4f32 + (step_y / dt) * 0.6f32
+            }
+            z.last_move_s = now
+            let before = z.goal
+            let to = clamped(z, ZoomAt(scale: before.scale, x: before.x + step_x, y: before.y + step_y))
+            snap(mut z, to)
+            float.gt(float.abs(z.goal.x - before.x) + float.abs(z.goal.y - before.y), 0.00001f32)
+        },
+    }
+}
+
+// The drag ended at `now`. A pan let go while moving carries on (`tick`); a cancelled one
+// goes back to where it started. Returns true when the view changed or will move.
+pub fn drag_ended(mut z: Zoom, cancelled: bool, now: f64) -> bool noalloc {
+    let was = z.gesture
+    z.gesture = ZoomIdle
+    match was {
+        ZoomPressed(moved) => {
+            if !moved { return false }
+            if cancelled {
+                let to = clamped(z, ZoomAt(scale: z.goal.scale, x: z.press_x, y: z.press_y))
+                snap(mut z, to)
+                return true
+            }
+            // A pointer that rested before the release throws nothing.
+            let fresh = float.lt(now - z.last_move_s, 0.1f64)
+            if fresh && float.gt(std.float.hypot_f32(z.vel_x, z.vel_y), FLING_STOP * 4.0f32) {
+                z.flinging = true
+            }
+            true
+        },
+        ZoomIdle => false,
+    }
+}
+
+// A key press with the stage focused. Returns true when the key was the stage's.
+pub fn key_pressed(mut z: Zoom, codepoint: u32, key_code: u32, mods: u32) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 { return false }
+    // '+' and '=' share a key; '-' and '_' do.
+    if codepoint == 0x2Bu32 || codepoint == 0x3Du32 { zoom_in(mut z); return true }
+    if codepoint == 0x2Du32 || codepoint == 0x5Fu32 { zoom_out(mut z); return true }
+    if codepoint == 0x30u32 { zoom_fit(mut z); return true }
+    if codepoint == 0x31u32 { zoom_actual(mut z); return true }
+    let far = if (mods & ui_core.root.MOD_SHIFT) != 0u32 { KEY_PAN * 4.0f32 } else { KEY_PAN }
+    let mut px = 0.0f32
+    let mut py = 0.0f32
+    // An arrow moves the view that way, so the image goes the other.
+    if key_code == ui_core.root.KEY_LEFT { px = far }
+    else if key_code == ui_core.root.KEY_RIGHT { px = -far }
+    else if key_code == ui_core.root.KEY_UP { py = far }
+    else if key_code == ui_core.root.KEY_DOWN { py = -far }
+    else { return false }
+    let to = clamped(z, ZoomAt(scale: z.goal.scale, x: z.goal.x + px, y: z.goal.y + py))
+    glide(mut z, to)
+    true
+}
+
+// Steps the eased zoom and a thrown pan by `dt_s` seconds. Returns true while either moves.
+pub fn tick(mut z: Zoom, dt_s: f32) -> bool noalloc {
+    if z.flinging {
+        let dt = std.float.clamp_f32(dt_s, 0.0f32, 0.1f32)
+        let want_x = z.goal.x + z.vel_x * dt
+        let want_y = z.goal.y + z.vel_y * dt
+        let next = clamped(z, ZoomAt(scale: z.goal.scale, x: want_x, y: want_y))
+        // An axis that ran into its limit stops there.
+        if float.gt(float.abs(next.x - want_x), 0.0001f32) { z.vel_x = 0.0f32 }
+        if float.gt(float.abs(next.y - want_y), 0.0001f32) { z.vel_y = 0.0f32 }
+        snap(mut z, next)
+        let slow = std.float.exp_f32(-FLING_FRICTION * dt)
+        z.vel_x = z.vel_x * slow
+        z.vel_y = z.vel_y * slow
+        if float.lt(std.float.hypot_f32(z.vel_x, z.vel_y), FLING_STOP) { z.flinging = false }
+        return true
+    }
+    if spring_resting(z.scale) && spring_resting(z.x) && spring_resting(z.y) { return false }
+    spring_step(mut z.scale, dt_s)
+    spring_step(mut z.x, dt_s)
+    spring_step(mut z.y, dt_s)
+    true
+}
+
+// Key of the node that takes keyboard focus for the stage with `key`: compare it with
+// `ui_core.root.focused_key` to know when keys are the stage's.
+pub fn focus_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("zoom_focus", key)
+}
+
+fn bar_button[Msg](th: theme.Theme, key: u64, take text: String, disabled: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.button(
+        key,
+        take text,
+        [
+            PadXY(x: 8.0, y: 4.0),
+            Radius(th.radius_sm),
+            FontSize(11.5),
+            FontId(th.font_ui),
+            TextColor(if disabled { th.text_muted } else { th.text }),
+            Opacity(if disabled { 0.5 } else { 1.0 }),
+            Cursor(CursorPointer),
+        ],
+        [Bg(th.surface_raised)],
+        take msg,
+    )
+}
+
+// Which control of the bar a key is for, as `control_key` numbers them.
+pub const CTL_OUT: u64 = 0u64
+pub const CTL_IN: u64 = 1u64
+pub const CTL_FIT: u64 = 2u64
+pub const CTL_FILL: u64 = 3u64
+pub const CTL_ACTUAL: u64 = 4u64
+
+// Key of control `which` (CTL_*) of the stage with `key`.
+pub fn control_key(key: u64, which: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("zoom_ctl", key ^ int.wrapping_mul(which + 1, 0x9E3779B97F4A7C15u64))
+}
+
+// The stage, `w` by `h` points, with the image `image_id` and a bar of controls at its
+// bottom right. The node with `key` is the stage: it is `Draggable`, `TakesWheel` and can
+// take focus. `on_control(CTL_*)` is the message a control's press sends.
+pub fn zoom_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    z: Zoom,
+    image_id: u32,
+    w: f32,
+    h: f32,
+    focused: bool,
+    on_control: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let r = image_rect(z)
+    let pixels: ui_core.vnode.View[Msg] = ui_core.vnode.image(ui_core.vnode.key_indexed("zoom_pixels", key), image_id, [W(r.w), H(r.h)])
+    let picture = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("zoom_image", key),
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, r.x, r.y),
+        [],
+        take pixels,
+    )
+    let cursor: ui_core.style.CursorStyle = if is_zoomed(z) { CursorGrab } else { CursorDefault }
+    let stage = ui_core.vnode.focusable(focus_key(key), 0, 0u64, ui_core.vnode.keyed_box(
+        key,
+        [
+            W(w), H(h), Clip, Draggable, TakesWheel, Cursor(cursor),
+            Radius(th.radius_sm),
+            Bg(th.surface_alt),
+            Border(width: 1.0, color: if focused { th.border_focus } else { th.border }),
+        ],
+        [take picture],
+    ))
+
+    let mut label = string.new()
+    string.push_u64(mut label, int.widen(percent(z)))
+    string.push(mut label, "%")
+    let at_min = float.le(z.goal.scale, min_zoom(z) + 0.0001f32)
+    let at_max = float.ge(z.goal.scale, max_zoom(z) - 0.0001f32)
+    let bar = ui_core.vnode.row(
+        [
+            AlignItems(AlignCenter), Gap(2.0), Pad(3.0),
+            Radius(th.radius_md),
+            Bg(ui_core.geom.color_scale_alpha(th.surface, 0.94f32)),
+            Border(width: 1.0, color: th.border),
+            Shadow(blur: 8.0, dy: 3.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.30)),
+            BlockMouse,
+        ],
+        [
+            bar_button(th, control_key(key, CTL_OUT), string.from("-"), at_min, on_control(CTL_OUT)),
+            ui_core.vnode.row([W(44.0), JustifyContent(JustifyCenter)], [
+                ui_core.vnode.text_v(take label, [FontSize(11.5), FontId(th.font_mono), TextColor(th.text_muted)]),
+            ]),
+            bar_button(th, control_key(key, CTL_IN), string.from("+"), at_max, on_control(CTL_IN)),
+            bar_button(th, control_key(key, CTL_FIT), string.from("Fit"), false, on_control(CTL_FIT)),
+            bar_button(th, control_key(key, CTL_FILL), string.from("Fill"), false, on_control(CTL_FILL)),
+            bar_button(th, control_key(key, CTL_ACTUAL), string.from("100%"), false, on_control(CTL_ACTUAL)),
+        ],
+    )
+    let controls = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("zoom_bar", key),
+        ui_core.vnode.spec_inline(AnchorBottomRight, AnchorBottomRight, -8.0f32, -8.0f32),
+        [],
+        take bar,
+    )
+    // The bar sits beside the stage, not inside it, so a press on a button is not a drag.
+    ui_core.vnode.box_v([W(w), H(h)], [take stage, take controls])
+}

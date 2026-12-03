@@ -194,7 +194,7 @@ export async function mountHirselApp({
         schedule();
         return;
       }
-      if (ev.tag === 'EvWheel' && prev.tag === 'EvWheel') {
+      if (ev.tag === 'EvWheel' && prev.tag === 'EvWheel' && prev.values[4] === ev.values[4]) {
         prev.values[0] = ev.values[0];
         prev.values[1] = ev.values[1];
         prev.values[2] += ev.values[2];
@@ -304,7 +304,8 @@ export async function mountHirselApp({
     const [x, y] = canvasCoords(e);
     const scale = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? dims.cssH : 1);
     // ui_core moves content by the delta (positive dy shows what is above), the opposite of a DOM wheel delta.
-    pushEvent({ tag: 'EvWheel', values: [x, y, -e.deltaX * scale, -e.deltaY * scale] });
+    // A trackpad pinch arrives as a wheel with ctrlKey set.
+    pushEvent({ tag: 'EvWheel', values: [x, y, -e.deltaX * scale, -e.deltaY * scale, mapMods(e)] });
   }, { passive: false });
 
   let composing = false;

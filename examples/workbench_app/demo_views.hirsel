@@ -1,0 +1,713 @@
+// The Views demo: a theme generated from three colours, a diff of two texts, and an image
+// that zooms and pans. Each is a card showing one ui_widgets module in a state to try.
+//
+// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
+// keys to `on_key`, a `Draggable` node's drag to `on_drag` and `on_drag_end`, a `TakesWheel`
+// node's wheel to `on_wheel`. `sync` runs after each layout and `tick` each frame.
+
+pub type DemoMsg: key =
+    // Steps one seed colour to its next preset: 0 background, 1 text, 2 accent.
+    ThemeCycle(u32)
+    | ThemeToggleDark
+    | DiffSplit(bool)
+    | DiffExpand(u64)
+    | DiffExpandAll
+    | DiffCollapseAll
+    // A control of the zoom bar (`ui_widgets.zoom.CTL_*`).
+    | ZoomControl(u64)
+
+pub type Demo {
+    // Which preset each seed is on, and the mode asked for.
+    bg_i: u64,
+    fg_i: u64,
+    accent_i: u64,
+    dark: bool,
+    file: ui_widgets.diff.FileDiff,
+    diff_split: bool,
+    // The diff's scroll offset and size, read back from layout.
+    diff_scroll: f32,
+    diff_w: f32,
+    diff_h: f32,
+    zoom: ui_widgets.zoom.Zoom,
+    // The picture, once `sync` has given it to the root.
+    image_id: Option[u32],
+    // The stage has the keyboard.
+    zoom_focused: bool,
+}
+
+const GAP: f32 = 12.0f32
+const CARD_PAD: f32 = 12.0f32
+const HEAD_H: f32 = 24.0f32
+const PICTURE_W: u32 = 480u32
+const PICTURE_H: u32 = 360u32
+
+fn bg_presets() -> List[u32] { [0x0a0a0au32, 0x101826u32, 0x1b1511u32, 0xe8e4dcu32, 0xffffffu32] }
+fn fg_presets() -> List[u32] { [0xededebu32, 0xf3e7cfu32, 0xd6e4ffu32, 0x171717u32] }
+fn accent_presets() -> List[u32] { [0xe5484du32, 0x3b82f6u32, 0x30a46cu32, 0xf5a524u32, 0x8e4ec6u32] }
+
+pub fn demo_new() -> Demo {
+    Demo(
+        bg_i: 0u64,
+        fg_i: 0u64,
+        accent_i: 0u64,
+        dark: true,
+        file: ui_widgets.diff.diff_texts(old_text(), new_text(), 3u64),
+        diff_split: false,
+        diff_scroll: 0.0f32,
+        diff_w: 0.0f32,
+        diff_h: 0.0f32,
+        zoom: ui_widgets.zoom.zoom_new(float.from_int(PICTURE_W), float.from_int(PICTURE_H)),
+        image_id: None,
+        zoom_focused: false,
+    )
+}
+
+// ============================================================================
+// The two texts of the diff
+// ============================================================================
+
+fn push_block(mut s: String, name: String, arg: String, body: String) {
+    string.push(mut s, "pub fn ")
+    string.push(mut s, name)
+    string.push(mut s, "(")
+    string.push(mut s, arg)
+    string.push(mut s, ") -> f32 {\n")
+    string.push(mut s, "    ")
+    string.push(mut s, body)
+    string.push(mut s, "\n}\n\n")
+}
+
+fn stage_names() -> List[String] {
+    ["measure", "layout", "compose", "prepaint", "paint", "present", "hit_test", "scroll", "focus", "animate", "snapshot", "retire"]
+}
+
+fn old_text() -> String {
+    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"café ouvert\"\nconst MAX_RETRIES = 3\n\n")
+    for name in stage_names() {
+        let mut body = string.from("cost(")
+        string.push(mut body, name)
+        string.push(mut body, "_nodes(tree)) * 0.5")
+        push_block(mut s, name, "tree: Tree", body)
+    }
+    string.push(mut s, "// End of the pipeline.\n")
+    s
+}
+
+fn new_text() -> String {
+    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"thé servi\"\nconst MAX_ATTEMPTS = 5\n\n")
+    let names = stage_names()
+    for i in 0u64 .. list.len(names) {
+        let name = names[i]
+        // The scroll pass is gone.
+        if i == 7u64 { continue }
+        let mut body = string.from("cost(")
+        string.push(mut body, name)
+        if i == 2u64 {
+            string.push(mut body, "_nodes(tree), budget) * 0.75")
+            push_block(mut s, name, "tree: Tree, budget: f32", body)
+        } else {
+            string.push(mut body, "_nodes(tree)) * 0.5")
+            push_block(mut s, name, "tree: Tree", body)
+        }
+        if i == 4u64 {
+            string.push(mut s, "// Glyphs are uploaded once, before the first present.\n")
+            push_block(mut s, "upload_glyphs", "atlas: Atlas", string.from("atlas_bytes(atlas) / 1024.0"))
+        }
+    }
+    string.push(mut s, "// End of the pipeline.\n")
+    s
+}
+
+// ============================================================================
+// The picture
+// ============================================================================
+
+// A test card: a gradient with a grid, rings and a row of colour bars, so zooming has detail
+// to show.
+fn picture_pixels() -> Bytes {
+    let w: u64 = int.widen(PICTURE_W)
+    let h: u64 = int.widen(PICTURE_H)
+    let mut px: Bytes = list.with_capacity(w * h * 4)
+    for y in 0u64 .. h {
+        for x in 0u64 .. w {
+            let mut r: u64 = 30 + x * 90 / w
+            let mut g: u64 = 40 + y * 120 / h
+            let mut b: u64 = 110 + (x + y) * 100 / (w + h)
+            let cx: i64 = int.truncate(x)
+            let cy: i64 = int.truncate(y)
+            let dx = cx - 240i64
+            let dy = cy - 180i64
+            let d2: u64 = int.truncate(dx * dx + dy * dy)
+            // Rings every 40 pixels from the centre.
+            let mut ring = false
+            for k in 1u64 .. 5 {
+                let rad = k * 40
+                if d2 >= (rad - 1) * (rad - 1) && d2 <= (rad + 1) * (rad + 1) { ring = true }
+            }
+            if y >= h - 40 {
+                // Colour bars along the bottom.
+                let bar = x * 8 / w
+                r = if (bar & 1u64) != 0u64 { 235u64 } else { 30u64 }
+                g = if (bar & 2u64) != 0u64 { 235u64 } else { 30u64 }
+                b = if (bar & 4u64) != 0u64 { 235u64 } else { 30u64 }
+            } else if ring {
+                r = 250u64; g = 240u64; b = 200u64
+            } else if x % 40 == 0u64 || y % 40 == 0u64 {
+                r += 50; g += 50; b += 50
+            } else if (x / 4 + y / 4) % 2 == 0u64 && x >= 200u64 && x < 280u64 && y >= 140u64 && y < 220u64 {
+                // A fine checker in the middle.
+                r = 245u64; g = 245u64; b = 245u64
+            }
+            list.push(mut px, int.narrow(r))
+            list.push(mut px, int.narrow(g))
+            list.push(mut px, int.narrow(b))
+            list.push(mut px, 255u8)
+        }
+    }
+    px
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+pub fn diff_key() -> u64 noalloc { ui_core.vnode.key_str("views_diff") }
+pub fn diff_slot_key() -> u64 noalloc { ui_core.vnode.key_str("views_diff_slot") }
+pub fn zoom_key() -> u64 noalloc { ui_core.vnode.key_str("views_zoom") }
+pub fn zoom_slot_key() -> u64 noalloc { ui_core.vnode.key_str("views_zoom_slot") }
+pub fn seed_key(which: u32) -> u64 noalloc { ui_core.vnode.key_indexed("views_seed", int.widen(which)) }
+pub fn mode_key() -> u64 noalloc { ui_core.vnode.key_str("views_mode") }
+pub fn sample_key() -> u64 noalloc { ui_core.vnode.key_str("views_sample") }
+pub fn layout_key(split: bool) -> u64 noalloc { ui_core.vnode.key_indexed("views_layout", if split { 1u64 } else { 0u64 }) }
+pub fn expand_all_key() -> u64 noalloc { ui_core.vnode.key_str("views_expand_all") }
+pub fn collapse_all_key() -> u64 noalloc { ui_core.vnode.key_str("views_collapse_all") }
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color)])
+}
+
+fn pill(th: ui_widgets.theme.Theme, key: u64, take s: String, on: bool, msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.button(
+        key,
+        take s,
+        [
+            PadXY(x: 9.0, y: 4.0),
+            Radius(th.radius_sm),
+            FontSize(11.5),
+            FontId(th.font_ui),
+            TextColor(if on { th.text_inverse } else { th.text }),
+            Bg(if on { th.accent } else { th.surface_alt }),
+            Border(width: 1.0, color: if on { th.accent } else { th.border }),
+            Cursor(CursorPointer),
+        ],
+        [Bg(if on { th.accent_hover } else { th.surface_raised })],
+        msg,
+    )
+}
+
+fn card(
+    th: ui_widgets.theme.Theme,
+    w: f32,
+    h: f32,
+    take title: String,
+    take tools: List[ui_core.vnode.View[DemoMsg]],
+    take body: List[ui_core.vnode.View[DemoMsg]],
+) -> ui_core.vnode.View[DemoMsg] {
+    let mut head: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut head, text(th, take title, 13.0f32, th.text))
+    list.push(mut head, ui_core.vnode.row([AlignItems(AlignCenter), Gap(4.0)], take tools))
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([W(w - 2.0f32 * CARD_PAD), H(HEAD_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take head))
+    for take v in take body { list.push(mut kids, take v) }
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(CARD_PAD), Gap(8.0), Clip, Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+fn push_ratio(mut s: String, ratio: f32) {
+    let res: Result[u64, FloatError] = float.to_int(float.round(ratio * 10.0f32))
+    let t = match res {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+    string.push_u64(mut s, t / 10u64)
+    string.push(mut s, ".")
+    string.push_u64(mut s, t % 10u64)
+}
+
+// One colour of the generated palette: a swatch, its name, and its contrast with the
+// background.
+fn swatch(th: ui_widgets.theme.Theme, w: f32, name: String, c: ui_core.geom.Color, bg: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    let none: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let mut ratio = string.new()
+    push_ratio(mut ratio, ui_widgets.palette.contrast(bg, c))
+    ui_core.vnode.row(
+        [W(w), H(20.0), AlignItems(AlignCenter), Gap(6.0)],
+        [
+            ui_core.vnode.box_v([W(16.0), H(16.0), Radius(4.0), Bg(c), Border(width: 1.0, color: th.border)], take none),
+            ui_core.vnode.row([WGrow(1.0), Clip], [text(th, string.from(name), 11.0f32, th.text)]),
+            ui_core.vnode.text_v(take ratio, [FontSize(10.5), FontId(th.font_mono), TextColor(th.text_muted)]),
+        ],
+    )
+}
+
+fn seed_button(th: ui_widgets.theme.Theme, which: u32, name: String, c: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    let none: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    ui_core.vnode.clickable(
+        seed_key(which),
+        [Row, AlignItems(AlignCenter), Gap(5.0), PadXY(x: 6.0, y: 4.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border), Cursor(CursorPointer)],
+        [Bg(th.surface_raised)],
+        ThemeCycle(which),
+        [
+            ui_core.vnode.box_v([W(14.0), H(14.0), Radius(7.0), Bg(c), Border(width: 1.0, color: th.border)], take none),
+            text(th, string.from(name), 11.0f32, th.text),
+        ],
+    )
+}
+
+fn seeds(d: Demo) -> (ui_core.geom.Color, ui_core.geom.Color, ui_core.geom.Color) {
+    let bgs = bg_presets()
+    let fgs = fg_presets()
+    let accents = accent_presets()
+    (ui_core.geom.hex(bgs[d.bg_i % list.len(bgs)]), ui_core.geom.hex(fgs[d.fg_i % list.len(fgs)]), ui_core.geom.hex(accents[d.accent_i % list.len(accents)]))
+}
+
+// The palette the theme card shows.
+pub fn generated(d: Demo) -> ui_widgets.palette.Palette {
+    let (bg, fg, accent) = seeds(d)
+    ui_widgets.palette.palette_for(bg, fg, accent, d.dark)
+}
+
+fn theme_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let (bg, fg, accent) = seeds(d)
+    let p = generated(d)
+    let mut made = ui_widgets.palette.theme_of(p)
+    made.font_ui = th.font_ui
+    made.font_mono = th.font_mono
+    let inner = w - 2.0f32 * CARD_PAD
+
+    let seed_row = ui_core.vnode.row(
+        [W(inner), AlignItems(AlignCenter), Gap(6.0), Wrap],
+        [seed_button(th, 0u32, "Background", bg), seed_button(th, 1u32, "Text", fg), seed_button(th, 2u32, "Accent", accent)],
+    )
+
+    // What the generated theme looks like in use: a surface with text, muted text and a button.
+    let none: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let sample = ui_core.vnode.keyed_box(
+        sample_key(),
+        [Row, W(inner), H(34.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween), PadXY(x: 10.0, y: 0.0), Radius(made.radius_sm), Bg(made.bg), Border(width: 1.0, color: made.border)],
+        [
+            ui_core.vnode.row([AlignItems(AlignCenter), Gap(8.0)], [
+                text(made, string.from("Sample"), 12.0f32, made.text),
+                text(made, string.from("muted"), 11.0f32, made.text_muted),
+            ]),
+            ui_core.vnode.row([AlignItems(AlignCenter), Gap(6.0)], [
+                ui_core.vnode.box_v([W(10.0), H(10.0), Radius(5.0), Bg(made.border_focus)], take none),
+                ui_core.vnode.row([PadXY(x: 8.0, y: 3.0), Radius(made.radius_sm), Bg(made.accent)], [text(made, string.from("Accent"), 11.0f32, made.text_inverse)]),
+            ]),
+        ],
+    )
+
+    let col_w = (inner - 12.0f32) / 2.0f32
+    let names: List[String] = ["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Text", "Muted", "Faint", "Accent", "Success", "Warning", "Danger", "Info", "Border", "Focus"]
+    let colors: List[ui_core.geom.Color] = [
+        p.layer_01, p.layer_02, p.layer_03, p.layer_04, p.fg, p.text_muted, p.text_faint, p.accent,
+        p.success.fg, p.warning.fg, p.danger.fg, p.info.fg, p.border_solid, p.border_focus,
+    ]
+    let mut cells: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    for i in 0u64 .. list.len(names) {
+        list.push(mut cells, swatch(th, col_w, names[i], colors[i], p.bg))
+    }
+    let grid = ui_core.vnode.row([W(inner), Wrap, Gap(12.0)], take cells)
+
+    card(
+        th, w, h, string.from("Theme from three colours"),
+        [pill(th, mode_key(), string.from(if d.dark { "Dark" } else { "Light" }), false, ThemeToggleDark)],
+        [take seed_row, take sample, take grid],
+    )
+}
+
+fn expand_msg(gap: u64) -> DemoMsg noalloc { DiffExpand(gap) }
+fn control_msg(which: u64) -> DemoMsg noalloc { ZoomControl(which) }
+
+fn diff_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner_w = w - 2.0f32 * CARD_PAD
+    let inner_h = std.float.max_f32(h - 2.0f32 * CARD_PAD - HEAD_H - 8.0f32, 20.0f32)
+    let mut stats = string.from("+")
+    string.push_u64(mut stats, d.file.additions)
+    string.push(mut stats, " -")
+    string.push_u64(mut stats, d.file.deletions)
+    let mut slot_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    if float.gt(d.diff_h, 0.0f32) {
+        list.push(mut slot_kids, ui_widgets.diff.diff_view(th, diff_key(), d.file, d.diff_split, d.diff_w, d.diff_h, d.diff_scroll, expand_msg))
+    }
+    let slot = ui_core.vnode.keyed_box(diff_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
+    card(
+        th, w, h, string.from("Diff"),
+        [
+            ui_core.vnode.text_v(take stats, [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)]),
+            pill(th, layout_key(false), string.from("Unified"), !d.diff_split, DiffSplit(false)),
+            pill(th, layout_key(true), string.from("Split"), d.diff_split, DiffSplit(true)),
+            pill(th, expand_all_key(), string.from("Expand"), false, DiffExpandAll),
+            pill(th, collapse_all_key(), string.from("Fold"), false, DiffCollapseAll),
+        ],
+        [take slot],
+    )
+}
+
+fn zoom_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner_w = w - 2.0f32 * CARD_PAD
+    let inner_h = std.float.max_f32(h - 2.0f32 * CARD_PAD - HEAD_H - 8.0f32, 20.0f32)
+    let mut slot_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    if let Some(id) = d.image_id {
+        if float.gt(d.zoom.stage_w, 0.0f32) {
+            list.push(mut slot_kids, ui_widgets.zoom.zoom_view(th, zoom_key(), d.zoom, id, d.zoom.stage_w, d.zoom.stage_h, d.zoom_focused, control_msg))
+        }
+    }
+    let slot = ui_core.vnode.keyed_box(zoom_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
+    // The hint only where the heading leaves room for it.
+    let mut hint: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    if float.gt(w, 340.0f32) {
+        list.push(mut hint, text(th, string.from("Ctrl+wheel or pinch, drag, double click"), 10.5f32, th.text_muted))
+    }
+    card(th, w, h, string.from("Image zoom"), take hint, [take slot])
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let left_w = std.float.clamp_f32(w * 0.38f32, 250.0f32, 380.0f32)
+    let right_w = std.float.max_f32(w - left_w - GAP, 120.0f32)
+    // The theme card takes what its swatches need; the stage gets the rest.
+    let theme_h = std.float.min_f32(276.0f32, std.float.max_f32(h - GAP - 120.0f32, 120.0f32))
+    let zoom_h = std.float.max_f32(h - theme_h - GAP, 80.0f32)
+    ui_core.vnode.row(
+        [W(w), H(h), Gap(GAP)],
+        [
+            ui_core.vnode.col([W(left_w), H(h), Gap(GAP)], [theme_card(th, d, left_w, theme_h), zoom_card(th, d, left_w, zoom_h)]),
+            diff_card(th, d, right_w, h),
+        ],
+    )
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        ThemeCycle(which) => {
+            if which == 0u32 { d.bg_i = (d.bg_i + 1) % list.len(bg_presets()) }
+            else if which == 1u32 { d.fg_i = (d.fg_i + 1) % list.len(fg_presets()) }
+            else { d.accent_i = (d.accent_i + 1) % list.len(accent_presets()) }
+        },
+        ThemeToggleDark => { d.dark = !d.dark },
+        DiffSplit(on) => { d.diff_split = on },
+        DiffExpand(gap) => { let _ = ui_widgets.diff.expand_gap(mut d.file, gap) },
+        DiffExpandAll => { ui_widgets.diff.expand_all(mut d.file) },
+        DiffCollapseAll => { ui_widgets.diff.collapse_all(mut d.file) },
+        ZoomControl(which) => {
+            if which == ui_widgets.zoom.CTL_OUT { ui_widgets.zoom.zoom_out(mut d.zoom) }
+            else if which == ui_widgets.zoom.CTL_IN { ui_widgets.zoom.zoom_in(mut d.zoom) }
+            else if which == ui_widgets.zoom.CTL_FIT { ui_widgets.zoom.zoom_fit(mut d.zoom) }
+            else if which == ui_widgets.zoom.CTL_FILL { ui_widgets.zoom.zoom_fill(mut d.zoom) }
+            else if which == ui_widgets.zoom.CTL_ACTUAL { ui_widgets.zoom.zoom_actual(mut d.zoom) }
+        },
+    }
+}
+
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if focus_key != ui_widgets.zoom.focus_key(zoom_key()) { return false }
+    ui_widgets.zoom.key_pressed(mut d.zoom, codepoint, key_code, mods)
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    if drag.key != zoom_key() { return false }
+    let x = drag.rel_x * d.zoom.stage_w
+    let y = drag.rel_y * d.zoom.stage_h
+    let was_panning = ui_widgets.zoom.is_panning(d.zoom)
+    let moved = ui_widgets.zoom.dragged(mut d.zoom, x, y, drag.dx, drag.dy, now)
+    moved || was_panning != ui_widgets.zoom.is_panning(d.zoom)
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    if key != zoom_key() { return false }
+    // The stage's clock is the one its last drag step carried.
+    let at = d.zoom.last_move_s
+    ui_widgets.zoom.drag_ended(mut d.zoom, cancelled, at)
+}
+
+// A wheel over a `TakesWheel` node of this demo (`ui_core.root.SigWheel`).
+pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
+    if turn.key != zoom_key() { return false }
+    ui_widgets.zoom.wheel(mut d.zoom, turn.rel_x * d.zoom.stage_w, turn.rel_y * d.zoom.stage_h, turn.dx, turn.dy, turn.mods)
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    false
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    false
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    if d.image_id == None {
+        match ui_core.image.register_rgba8(mut rr.images, PICTURE_W, PICTURE_H, picture_pixels()) {
+            Ok(id) => { d.image_id = Some(id); changed = true },
+            Error(_) => {},
+        }
+    }
+    if let Some(r) = ui_core.root.rect_of_key(rr, zoom_slot_key()) {
+        if ui_widgets.zoom.measure(mut d.zoom, r.w, r.h) { changed = true }
+    }
+    if let Some(r) = ui_core.root.rect_of_key(rr, diff_slot_key()) {
+        if float.to_bits32(r.w) != float.to_bits32(d.diff_w) || float.to_bits32(r.h) != float.to_bits32(d.diff_h) {
+            d.diff_w = r.w
+            d.diff_h = r.h
+            changed = true
+        }
+    }
+    let node = ui_core.root.node_of_key(rr, diff_key())
+    if node != ui_core.arena.NONE_NODE {
+        let off = rr.tree.scrolls[int.widen(node)].offset_y
+        if float.gt(float.abs(off - d.diff_scroll), 0.01f32) {
+            d.diff_scroll = off
+            changed = true
+        }
+    }
+    let focused = ui_core.root.focused_key(rr) == ui_widgets.zoom.focus_key(zoom_key())
+    if focused != d.zoom_focused {
+        d.zoom_focused = focused
+        changed = true
+    }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    ui_widgets.zoom.tick(mut d.zoom, dt_s)
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    ui_widgets.zoom.animating(d.zoom)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0f32
+const TEST_H: f32 = 600.0f32
+
+fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(w), H(h)], [demo_view(th, d, w, h)]))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+}
+
+// Hands the root's signals to the demo as the app does, then lays the view out again.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    let focus = ui_core.root.focused_key(rr)
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(m) => { update(mut d, m, now) },
+            SigKey(codepoint, key_code, mods) => { let _ = on_key(mut d, focus, codepoint, key_code, mods, now) },
+            SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, now) },
+            SigPointerDragEnd(key, cancelled) => { let _ = on_drag_end(mut d, key, cancelled) },
+            SigWheel(turn) => { let _ = on_wheel(mut d, turn, now) },
+            _ => {},
+        }
+    }
+    // The app reads the root back before it builds the next view, so a wheel's scroll is kept.
+    let _ = sync(mut d, mut rr, now)
+    mount(mut rr, mut d, TEST_W, TEST_H)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, now: f64) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    press(mut rr, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32)
+    release(mut rr, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32)
+    route(mut rr, mut d, now)
+}
+
+fn bg_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Color {
+    rr.tree.visuals[int.widen(ui_core.root.node_of_key(rr, key))].bg
+}
+
+fn same_color(a: ui_core.geom.Color, b: ui_core.geom.Color) -> bool {
+    float.lt(float.abs(a.r - b.r) + float.abs(a.g - b.g) + float.abs(a.b - b.b), 0.004f32)
+}
+
+fn settle_stage(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    let mut guard: u64 = 0
+    while wants_frames(d, 0.0f64) && guard < 2000u64 {
+        let _ = tick(mut d, 0.0f64, 0.016f32)
+        guard += 1
+    }
+    mount(mut rr, mut d, TEST_W, TEST_H)
+}
+
+@test
+fn views_theme_card_regenerates_its_palette_from_the_seeds_and_the_mode() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    // The sample is drawn on the generated background.
+    assert(same_color(bg_of(rr, sample_key()), ui_core.geom.hex(0x0a0a0a)))
+
+    click_key(mut rr, mut d, seed_key(0u32), 0.0f64)
+    assert(d.bg_i == 1u64)
+    assert(same_color(bg_of(rr, sample_key()), ui_core.geom.hex(0x101826)))
+    click_key(mut rr, mut d, seed_key(2u32), 0.0f64)
+    assert(same_color(generated(d).accent, ui_core.geom.hex(0x3b82f6)))
+
+    // Light mode: the same seeds change places, and the floors still hold.
+    click_key(mut rr, mut d, mode_key(), 0.0f64)
+    assert(!d.dark)
+    let p = generated(d)
+    assert(!p.dark && same_color(bg_of(rr, sample_key()), p.bg))
+    assert(float.gt(ui_widgets.palette.luminance(p.bg), ui_widgets.palette.luminance(p.fg)))
+    assert(float.ge(ui_widgets.palette.contrast(p.bg, p.text_muted), 4.5f32))
+    Ok(())
+}
+
+@test
+fn views_diff_card_switches_layout_opens_gaps_and_follows_the_wheel() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let slot = rect_of(rr, diff_slot_key())
+    let shown = rect_of(rr, diff_key())
+    assert(float.gt(slot.h, 300.0f32) && float.lt(float.abs(shown.w - slot.w), 0.5f32) && float.lt(float.abs(shown.h - slot.h), 0.5f32))
+    assert(d.file.additions > 0u64 && d.file.deletions > 0u64 && list.len(d.file.gaps) > 0u64)
+
+    let unified = list.len(ui_widgets.diff.rows(d.file, false))
+    click_key(mut rr, mut d, layout_key(true), 0.0f64)
+    assert(d.diff_split)
+    // Paired lines share a row, so the split layout is shorter.
+    assert(list.len(ui_widgets.diff.rows(d.file, true)) < unified)
+    click_key(mut rr, mut d, layout_key(false), 0.0f64)
+
+    // A press on the first gap's row opens it.
+    let hidden = ui_widgets.diff.gap_hidden(d.file.gaps[0])
+    assert(hidden > 0u64)
+    click_key(mut rr, mut d, ui_widgets.diff.gap_key(diff_key(), 0u64), 0.0f64)
+    assert(ui_widgets.diff.gap_hidden(d.file.gaps[0]) == 0u64)
+    assert(list.len(ui_widgets.diff.rows(d.file, false)) == unified + hidden - 1)
+
+    click_key(mut rr, mut d, expand_all_key(), 0.0f64)
+    let all = list.len(ui_widgets.diff.rows(d.file, false))
+    assert(all == list.len(d.file.lines))
+    // The wheel scrolls it, and the rows drawn follow.
+    assert(float.gt(ui_widgets.diff.content_height(all), slot.h))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: shown.x + 40.0f32, y: shown.y + 40.0f32, dx: 0.0f32, dy: -200.0f32))
+    route(mut rr, mut d, 0.0f64)
+    assert(float.gt(d.diff_scroll, 150.0f32))
+    click_key(mut rr, mut d, collapse_all_key(), 0.0f64)
+    assert(list.len(ui_widgets.diff.rows(d.file, false)) == unified)
+    Ok(())
+}
+
+@test
+fn views_zoom_card_zooms_at_the_pointer_pans_by_drag_and_takes_keys_and_buttons() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let stage = rect_of(rr, zoom_key())
+    assert(float.gt(stage.w, 150.0f32) && float.gt(stage.h, 100.0f32))
+    let pixels = ui_core.vnode.key_indexed("zoom_pixels", zoom_key())
+    let fitted = rect_of(rr, pixels)
+    assert(float.ge(fitted.x, stage.x) && float.le(fitted.x + fitted.w, stage.x + stage.w + 0.5f32))
+
+    // A pinch near the stage's corner grows the picture about that point.
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    for _ in 0u32 .. 3u32 {
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: stage.x + 30.0f32, y: stage.y + 30.0f32, dx: 0.0f32, dy: 30.0f32))
+    }
+    ui_core.root.set_held_mods(mut rr, 0u32)
+    route(mut rr, mut d, 0.0f64)
+    assert(ui_widgets.zoom.is_zoomed(d.zoom))
+    let grown = rect_of(rr, pixels)
+    assert(float.gt(grown.w, fitted.w * 2.0f32))
+
+    // A drag pans it.
+    let before_x = d.zoom.goal.x
+    press(mut rr, stage.x + 100.0f32, stage.y + 60.0f32)
+    route(mut rr, mut d, 1.0f64)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: stage.x + 70.0f32, y: stage.y + 60.0f32))
+    route(mut rr, mut d, 1.5f64)
+    assert(ui_widgets.zoom.is_panning(d.zoom))
+    release(mut rr, stage.x + 70.0f32, stage.y + 60.0f32)
+    route(mut rr, mut d, 2.0f64)
+    assert(float.lt(d.zoom.goal.x, before_x - 20.0f32))
+    assert(float.lt(float.abs(rect_of(rr, pixels).x - (grown.x - 30.0f32)), 1.0f32))
+
+    // The press gave the stage the keyboard: 0 fits it again.
+    assert(d.zoom_focused)
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0x30u32, key_code: 48u32, mods: 0u32))
+    route(mut rr, mut d, 3.0f64)
+    assert(wants_frames(d, 3.0f64))
+    settle_stage(mut rr, mut d)
+    assert(!ui_widgets.zoom.is_zoomed(d.zoom))
+    assert(float.lt(float.abs(rect_of(rr, pixels).w - fitted.w), 0.5f32))
+
+    // The bar's buttons: actual size, then the fit.
+    click_key(mut rr, mut d, ui_widgets.zoom.control_key(zoom_key(), ui_widgets.zoom.CTL_ACTUAL), 4.0f64)
+    settle_stage(mut rr, mut d)
+    assert(ui_widgets.zoom.percent(d.zoom) == 100u32)
+    assert(float.lt(float.abs(rect_of(rr, pixels).w - 480.0f32), 0.5f32))
+    click_key(mut rr, mut d, ui_widgets.zoom.control_key(zoom_key(), ui_widgets.zoom.CTL_FIT), 5.0f64)
+    settle_stage(mut rr, mut d)
+    assert(!ui_widgets.zoom.is_zoomed(d.zoom))
+
+    // Two quick presses in one place go to actual size.
+    press(mut rr, stage.x + 50.0f32, stage.y + 50.0f32)
+    release(mut rr, stage.x + 50.0f32, stage.y + 50.0f32)
+    route(mut rr, mut d, 8.0f64)
+    press(mut rr, stage.x + 50.0f32, stage.y + 50.0f32)
+    release(mut rr, stage.x + 50.0f32, stage.y + 50.0f32)
+    route(mut rr, mut d, 8.2f64)
+    settle_stage(mut rr, mut d)
+    assert(ui_widgets.zoom.percent(d.zoom) == 100u32)
+    Ok(())
+}
+
+@test
+fn views_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 700.0f32, 420.0f32)
+    let stage = rect_of(rr, zoom_key())
+    let shown = rect_of(rr, diff_key())
+    let sample = rect_of(rr, sample_key())
+    // Every card is inside the pane, and the stage and the diff still have room to work in.
+    for r in [stage, shown, sample] {
+        assert(float.ge(r.x, 0.0f32) && float.ge(r.y, 0.0f32) && float.le(r.x + r.w, 700.5f32) && float.le(r.y + r.h, 420.5f32))
+    }
+    assert(float.gt(stage.w, 150.0f32) && float.gt(stage.h, 40.0f32) && float.gt(shown.w, 300.0f32) && float.gt(shown.h, 250.0f32))
+    Ok(())
+}

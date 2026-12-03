@@ -1,0 +1,831 @@
+// Unit tests for the palette, the diff and the zoom stage.
+
+type ViewsMsg: key =
+    Expand(u64)
+    | Control(u64)
+
+fn expand_msg(g: u64) -> ViewsMsg noalloc { Expand(g) }
+fn control_msg(c: u64) -> ViewsMsg noalloc { Control(c) }
+
+fn hex(v: u32) -> ui_core.geom.Color noalloc { ui_core.geom.hex(v) }
+
+fn near(a: f32, b: f32, eps: f32) -> bool noalloc { float.lt(float.abs(a - b), eps) }
+
+fn red_of(c: ui_core.geom.Color) -> u32 noalloc {
+    let (r, _, _) = palette.srgb8(c)
+    r
+}
+
+fn all_at_least(c: ui_core.geom.Color, floor: u32) -> bool noalloc {
+    let (r, g, b) = palette.srgb8(c)
+    r >= floor && g >= floor && b >= floor
+}
+
+fn all_at_most(c: ui_core.geom.Color, cap: u32) -> bool noalloc {
+    let (r, g, b) = palette.srgb8(c)
+    r <= cap && g <= cap && b <= cap
+}
+
+fn same_rgb(a: ui_core.geom.Color, b: ui_core.geom.Color) -> bool noalloc {
+    let (ar, ag, ab) = palette.srgb8(a)
+    let (br, bg, bb) = palette.srgb8(b)
+    ar == br && ag == bg && ab == bb
+}
+
+fn layers_of(p: palette.Palette) -> List[ui_core.geom.Color] {
+    [p.layer_01, p.layer_02, p.layer_03, p.layer_04]
+}
+
+// Near-black, off-white and a red accent; or their light counterparts.
+fn red_accent(dark: bool) -> palette.Palette {
+    if dark {
+        palette.palette_from(hex(0x0a0a0a), hex(0xededed), hex(0xe5484d), FocusBlue)
+    } else {
+        palette.palette_from(hex(0xffffff), hex(0x171717), hex(0xe5484d), FocusBlue)
+    }
+}
+
+// ============================================================================
+// Palette
+// ============================================================================
+
+@test
+fn colours_survive_the_trip_through_oklab_and_contrast_is_wcag() -> Result[(), ()] {
+    for v in [0x000000u32, 0xffffffu32, 0x89b4fau32, 0xe5484du32, 0x767676u32, 0x1e66f5u32] {
+        assert(same_rgb(palette.from_oklab(palette.to_oklab(hex(v))), hex(v)))
+    }
+    assert(near(palette.to_oklab(hex(0xffffff)).l, 1.0f32, 0.001f32))
+    assert(near(palette.contrast(hex(0x000000), hex(0xffffff)), 21.0f32, 0.01f32))
+    assert(near(palette.contrast(hex(0x767676), hex(0xffffff)), 4.54f32, 0.02f32))
+    // A hue asked for comes back out.
+    assert(near(palette.hue_deg(palette.to_oklab(palette.oklch(0.7f32, 0.1f32, 150.0f32))), 150.0f32, 1.0f32))
+    Ok(())
+}
+
+@test
+fn secondary_text_is_readable_on_light_dark_and_middle_backgrounds() -> Result[(), ()] {
+    let bgs: List[u32] = [0xffffffu32, 0x101010u32, 0x767676u32, 0x767676u32]
+    let fgs: List[u32] = [0x000000u32, 0xffffffu32, 0x000000u32, 0xffffffu32]
+    for i in 0u64 .. 4 {
+        let bg = hex(bgs[i])
+        let fg = hex(fgs[i])
+        let p = palette.palette_from(bg, fg, fg, FocusBlue)
+        assert(float.ge(palette.contrast(bg, p.text_muted), 4.5f32))
+        assert(float.ge(palette.contrast(bg, p.text_faint), 3.0f32))
+        assert(float.le(palette.contrast(bg, p.text_faint), palette.contrast(bg, p.text_muted)))
+        if p.dark && float.lt(palette.luminance(bg), 0.02f32) {
+            // Dimmer than the text it stands beside.
+            assert(float.lt(palette.luminance(p.text_muted), palette.luminance(fg) * 0.5f32))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn near_black_layers_step_gently_and_light_ones_mirror_them() -> Result[(), ()] {
+    let dark = layers_of(red_accent(true))
+    for i in 0u64 .. 4 {
+        assert(all_at_least(dark[i], 0x12u32) && all_at_most(dark[i], 0x2au32))
+        if i > 0u64 { assert(red_of(dark[i]) > red_of(dark[i - 1])) }
+    }
+    let light = layers_of(red_accent(false))
+    for i in 0u64 .. 4 {
+        assert(red_of(light[i]) >= 0xd8u32 && red_of(light[i]) < 0xffu32)
+        if i > 0u64 { assert(red_of(light[i]) < red_of(light[i - 1])) }
+    }
+    Ok(())
+}
+
+@test
+fn borders_are_low_alpha_text_colour_and_focus_is_not_the_accent() -> Result[(), ()] {
+    for dark in [true, false] {
+        let p = red_accent(dark)
+        for border in [p.border_muted, p.border_base, p.border_strong] {
+            assert(float.gt(border.a, 0.0f32) && float.lt(border.a, 0.4f32))
+            // Premultiplied: dividing the alpha out gives the text colour back.
+            assert(near(border.r / border.a, p.fg.r, 0.01f32) && near(border.b / border.a, p.fg.b, 0.01f32))
+        }
+        assert(float.lt(p.border_muted.a, p.border_base.a) && float.lt(p.border_base.a, p.border_strong.a))
+        let (r, _, b) = palette.srgb8(p.border_focus)
+        assert(b > r)
+        assert(!same_rgb(p.border_active, p.accent))
+    }
+    Ok(())
+}
+
+@test
+fn dark_secondary_text_is_dimmed_text_colour_not_mid_grey() -> Result[(), ()] {
+    let p = red_accent(true)
+    let muted = red_of(p.text_muted)
+    let faint = red_of(p.text_faint)
+    assert(muted >= 0x98u32 && muted < 0xd8u32)
+    assert(faint < muted && faint >= 0x68u32)
+    assert(float.ge(palette.contrast(p.bg, p.text_muted), 4.5f32) && float.ge(palette.contrast(p.bg, p.text_faint), 3.0f32))
+    Ok(())
+}
+
+@test
+fn pure_black_still_gets_visible_layers_borders_and_status_tints() -> Result[(), ()] {
+    for v in [0x000000u32, 0x0a0a0au32] {
+        let bg = hex(v)
+        let p = palette.palette_from(bg, hex(0xffffff), hex(0xff2a2a), FocusBlue)
+        let layers = layers_of(p)
+        assert(all_at_least(layers[0], 0x12u32))
+        for i in 1u64 .. 4 { assert(red_of(layers[i]) >= red_of(layers[i - 1]) + 4u32) }
+        assert(red_of(layers[3]) <= 0x2cu32)
+        for solid in [p.border_weak, p.border_solid, p.border_disabled] { assert(red_of(solid) >= 0x1cu32) }
+        for border in [p.border_muted, p.border_base, p.border_strong] { assert(red_of(palette.over(border, bg)) >= 0x14u32) }
+        for state in [p.danger, p.warning, p.success, p.info] {
+            let (r, g, b) = palette.srgb8(state.bg)
+            assert(r >= 0x1cu32 || g >= 0x1cu32 || b >= 0x1cu32)
+            // Status text is readable where it is drawn.
+            assert(float.ge(palette.contrast(bg, state.fg), 3.0f32))
+        }
+        let (dr, dg, _) = palette.srgb8(p.danger.bg)
+        assert(dr > dg)
+    }
+    let white = layers_of(palette.palette_from(hex(0xffffff), hex(0x000000), hex(0xd81414), FocusBlue))
+    assert(red_of(white[0]) < 0xffu32)
+    for i in 1u64 .. 4 { assert(red_of(white[i]) < red_of(white[i - 1])) }
+    Ok(())
+}
+
+fn oklab_distance(a: ui_core.geom.Color, b: ui_core.geom.Color) -> f32 noalloc {
+    let x = palette.to_oklab(a)
+    let y = palette.to_oklab(b)
+    float.sqrt((x.l - y.l) * (x.l - y.l) + (x.a - y.a) * (x.a - y.a) + (x.b - y.b) * (x.b - y.b))
+}
+
+@test
+fn warm_palettes_keep_their_hue_in_derived_neutrals() -> Result[(), ()] {
+    // A warm paper palette whose own inks are #4a463f and #857f74.
+    let bg = hex(0xe8e4dc)
+    let p = palette.palette_from(bg, hex(0x000000), hex(0xd81414), FocusBlue)
+    let tokens: List[ui_core.geom.Color] = [p.text_muted, p.text_faint, p.layer_03]
+    let sites: List[u32] = [0x4a463fu32, 0x857f74u32, 0xdcd7ccu32]
+    for i in 0u64 .. 3 {
+        let lab = palette.to_oklab(tokens[i])
+        let h = palette.hue_deg(lab)
+        assert(float.gt(palette.chroma(lab), 0.009f32) && float.gt(h, 70.0f32) && float.lt(h, 100.0f32))
+        assert(float.lt(oklab_distance(tokens[i], hex(sites[i])), 0.03f32))
+    }
+    assert(float.ge(palette.contrast(bg, p.text_muted), 4.5f32) && float.ge(palette.contrast(bg, p.text_faint), 3.0f32))
+    // A warm text colour on black tints the dark neutrals the same way.
+    let q = palette.palette_from(hex(0x000000), hex(0xf3e7cf), hex(0xffffff), FocusBlue)
+    let lab = palette.to_oklab(q.text_muted)
+    assert(float.gt(palette.chroma(lab), 0.02f32) && float.gt(palette.hue_deg(lab), 60.0f32) && float.lt(palette.hue_deg(lab), 100.0f32))
+    assert(float.ge(palette.contrast(hex(0x000000), q.text_muted), 4.5f32))
+    Ok(())
+}
+
+@test
+fn focus_can_follow_accent_text_or_a_custom_colour_and_a_theme_takes_the_mode_asked_for() -> Result[(), ()] {
+    let bg = hex(0x000000)
+    let fg = hex(0xffffff)
+    let accent = hex(0xff2a2a)
+    let blue = hex(0x3b82f6)
+    assert(same_rgb(palette.palette_from(bg, fg, accent, FocusInk).border_focus, fg))
+    assert(same_rgb(palette.palette_from(bg, fg, accent, FocusAccent).border_focus, accent))
+    assert(same_rgb(palette.palette_from(bg, fg, accent, FocusCustom(blue)).border_focus, blue))
+
+    // The same seeds asked for light change places, and every floor still holds.
+    for dark in [true, false] {
+        let th = palette.theme_from(bg, fg, accent, dark)
+        assert(float.gt(palette.luminance(th.text), palette.luminance(th.bg)) == dark)
+        assert(float.ge(palette.contrast(th.bg, th.text_muted), 4.5f32))
+        assert(float.ge(palette.contrast(th.bg, th.success), 3.0f32))
+        assert(float.ge(palette.contrast(th.bg, th.warning), 3.0f32))
+        assert(float.ge(palette.contrast(th.bg, th.danger), 3.0f32))
+        // Text on the accent is whichever seed reads better there.
+        assert(float.ge(palette.contrast(th.accent, th.text_inverse), palette.contrast(th.accent, th.text)) || same_rgb(th.text_inverse, th.text))
+        assert(!same_rgb(th.surface, th.bg) && !same_rgb(th.surface_alt, th.surface) && !same_rgb(th.surface_raised, th.surface_alt))
+        assert(float.to_bits32(th.radius_md) == float.to_bits32(theme.theme_dark().radius_md))
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Myers
+// ============================================================================
+
+// Rebuilds the new side from the script and counts the items it keeps.
+fn apply(a: List[u64], b: List[u64], ops: List[diff.DiffOp]) -> (List[u64], u64) {
+    let mut out: List[u64] = list.new()
+    let mut same: u64 = 0
+    for op in ops {
+        match op {
+            OpEqual(old, new, len) => {
+                for i in 0u64 .. len {
+                    assert(a[old + i] == b[new + i])
+                    list.push(mut out, a[old + i])
+                }
+                same += len
+            },
+            OpDelete(old: _, len: _) => {},
+            OpInsert(new, len) => { for i in 0u64 .. len { list.push(mut out, b[new + i]) } },
+        }
+    }
+    (out, same)
+}
+
+fn lcs(a: List[u64], b: List[u64]) -> u64 {
+    let la = list.len(a)
+    let lb = list.len(b)
+    let w = lb + 1
+    let mut dp: List[u64] = list.new()
+    list.fill(mut dp, (la + 1) * w, 0u64)
+    let mut i = la
+    while i > 0u64 {
+        i -= 1
+        let mut j = lb
+        while j > 0u64 {
+            j -= 1
+            let down = dp[(i + 1) * w + j]
+            let right = dp[i * w + j + 1]
+            dp[i * w + j] = if a[i] == b[j] { dp[(i + 1) * w + j + 1] + 1 } else if down > right { down } else { right }
+        }
+    }
+    dp[0]
+}
+
+fn same_list(a: List[u64], b: List[u64]) -> bool {
+    if list.len(a) != list.len(b) { return false }
+    for i in 0u64 .. list.len(a) { if a[i] != b[i] { return false } }
+    true
+}
+
+fn next_rand(mut seed: u64, n: u64) -> u64 noalloc {
+    seed = seed ^ int.wrapping_shl(seed, 13u32)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ int.wrapping_shl(seed, 17u32)
+    seed % n
+}
+
+fn ramp(from: u64, to: u64) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(to - from)
+    for i in from .. to { list.push(mut out, i) }
+    out
+}
+
+@test
+fn edit_scripts_are_minimal_and_rebuild_the_new_side() -> Result[(), ()] {
+    let mut seed: u64 = 0x2545f491u64
+    for round in 0u64 .. 600 {
+        let len: u64 = if round % 3 == 0u64 { 40u64 } else { 14u64 }
+        let alphabet: u64 = if round % 3 == 0u64 { 3u64 } else { 4u64 }
+        let la = next_rand(mut seed, len)
+        let lb = next_rand(mut seed, len)
+        let mut a: List[u64] = list.new()
+        for _ in 0u64 .. la { list.push(mut a, next_rand(mut seed, alphabet)) }
+        let mut b: List[u64] = list.new()
+        for _ in 0u64 .. lb { list.push(mut b, next_rand(mut seed, alphabet)) }
+        let ops = diff.myers(a, b)
+        let (rebuilt, same) = apply(a, b, ops)
+        assert(same_list(rebuilt, b))
+        assert(same == lcs(a, b))
+    }
+    Ok(())
+}
+
+@test
+fn many_scattered_edits_still_diff_line_by_line() -> Result[(), ()] {
+    // Far more edits than one search allows: every seventh line changed across 30,000.
+    let a = ramp(0u64, 30000u64)
+    let mut b: List[u64] = list.with_capacity(30000u64)
+    for i in 0u64 .. 30000 { list.push(mut b, if i % 7 == 3u64 { i + 1000000u64 } else { i }) }
+    let ops = diff.myers(a, b)
+    let (rebuilt, same) = apply(a, b, ops)
+    assert(same_list(rebuilt, b))
+    assert(same == 30000u64 - 4286u64)
+    Ok(())
+}
+
+@test
+fn awkward_inputs_stay_in_bounds_and_rebuild_the_new_side() -> Result[(), ()] {
+    let eq = ramp(0u64, 2500u64)
+    let ops_eq = diff.myers(eq, eq)
+    assert(list.len(ops_eq) == 1u64 && ops_eq[0] == OpEqual(old: 0u64, new: 0u64, len: 2500u64))
+
+    // Nothing in common, within one search and past it.
+    for n in [50u64, 2000u64] {
+        let a = ramp(0u64, n)
+        let b = ramp(n, 2 * n)
+        let (rebuilt, same) = apply(a, b, diff.myers(a, b))
+        assert(same_list(rebuilt, b) && same == 0u64)
+    }
+
+    // A short side found inside a much longer one, both ways round.
+    let short = ramp(1u64, 6u64)
+    for len in [20u64, 2500u64] {
+        let long = ramp(0u64, len)
+        let (r1, s1) = apply(short, long, diff.myers(short, long))
+        assert(same_list(r1, long) && s1 == 5u64)
+        let (r2, s2) = apply(long, short, diff.myers(long, short))
+        assert(same_list(r2, short) && s2 == 5u64)
+    }
+
+    // Repeated identical blocks.
+    let mut a: List[u64] = list.new()
+    let mut b: List[u64] = list.new()
+    for i in 0u64 .. 400 {
+        if i == 200u64 {
+            // The old side loses a block here and gains two odd items.
+            list.push(mut a, 9u64)
+            list.push(mut a, 9u64)
+        } else {
+            for v in 1u64 .. 5 { list.push(mut a, v) }
+        }
+        if i == 100u64 {
+            for v in 1u64 .. 5 { list.push(mut b, v) }
+            list.push(mut b, 8u64)
+            list.push(mut b, 8u64)
+        }
+        for v in 1u64 .. 5 { list.push(mut b, v) }
+    }
+    let (rebuilt, same) = apply(a, b, diff.myers(a, b))
+    assert(same_list(rebuilt, b))
+    assert(same >= 1596u64)
+
+    let none: List[u64] = list.new()
+    assert(list.len(diff.myers(none, none)) == 0u64)
+    Ok(())
+}
+
+@test
+fn runs_join_up_with_deletions_before_insertions() -> Result[(), ()] {
+    // a b c d  ->  a x y d e
+    let a: List[u64] = [1u64, 2u64, 3u64, 4u64]
+    let b: List[u64] = [1u64, 7u64, 8u64, 4u64, 5u64]
+    let ops = diff.myers(a, b)
+    assert(list.len(ops) == 5u64)
+    assert(ops[0] == OpEqual(old: 0u64, new: 0u64, len: 1u64))
+    assert(ops[1] == OpDelete(old: 1u64, len: 2u64))
+    assert(ops[2] == OpInsert(new: 1u64, len: 2u64))
+    assert(ops[3] == OpEqual(old: 3u64, new: 3u64, len: 1u64))
+    assert(ops[4] == OpInsert(new: 4u64, len: 1u64))
+    Ok(())
+}
+
+// ============================================================================
+// Words and lines
+// ============================================================================
+
+fn cut(s: String, r: Option[diff.ByteRange]) -> String {
+    match r {
+        Some(x) => string.from(string.slice(s, x.start, x.end)),
+        None => string.from("<none>"),
+    }
+}
+
+@test
+fn word_changes_run_from_the_first_changed_word_to_the_last() -> Result[(), ()] {
+    let old = "let total = price * count;"
+    let new = "let total = price * amount + tax;"
+    let (a, b) = diff.word_changes(old, new)
+    assert(cut(old, a) == "count")
+    assert(cut(new, b) == "amount + tax")
+
+    let (c, d) = diff.word_changes("fn main() {}", "SELECT * FROM users")
+    assert(cut("fn main() {}", c) == "fn main() {}")
+    assert(cut("SELECT * FROM users", d) == "SELECT * FROM users")
+
+    let (e, f) = diff.word_changes("same", "same")
+    assert(cut("same", e) == "<none>" && cut("same", f) == "<none>")
+
+    // Words outside ASCII are cut whole, never inside a character.
+    let fr_old = "le café était fermé"
+    let fr_new = "le thé était servi"
+    let (g, h) = diff.word_changes(fr_old, fr_new)
+    assert(cut(fr_old, g) == "café était fermé")
+    assert(cut(fr_new, h) == "thé était servi")
+    let (i, j) = diff.word_changes("名前 = 太郎", "名前 = 花子")
+    assert(cut("名前 = 太郎", i) == "太郎" && cut("名前 = 花子", j) == "花子")
+    Ok(())
+}
+
+fn numbered(prefix: String, from: u64, to: u64) -> String {
+    let mut s = string.new()
+    for i in from .. to {
+        string.push(mut s, prefix)
+        string.push_u64(mut s, i)
+        string.push(mut s, "\n")
+    }
+    s
+}
+
+@test
+fn a_changed_line_pairs_with_its_replacement_and_far_context_folds_into_gaps() -> Result[(), ()] {
+    // 60 lines; line 30 changes, and a line is added at the end.
+    let old = numbered("line ", 0u64, 60u64)
+    let mut new = numbered("line ", 0u64, 30u64)
+    string.push(mut new, "LINE 30 changed\n")
+    string.push(mut new, numbered("line ", 31u64, 60u64))
+    string.push(mut new, "tail")
+    let mut d = diff.diff_texts(old, new, 3u64)
+    assert(d.additions == 2u64 && d.deletions == 1u64)
+
+    // The removed line 30 sits before the added one, and each knows the other.
+    {
+        let removed = d.lines[30]
+        let added = d.lines[31]
+        assert(removed.kind == LineRemoved && removed.old_no == 31u64 && removed.new_no == 0u64)
+        assert(added.kind == LineAdded && added.new_no == 31u64 && added.old_no == 0u64)
+        assert(removed.pair == Some(31u64) && added.pair == Some(30u64))
+        assert(cut(removed.text, removed.change) == "line")
+        assert(cut(added.text, added.change) == "LINE 30 changed")
+    }
+
+    // Two gaps: before the change, and between it and the added last line.
+    assert(list.len(d.gaps) == 2u64)
+    assert(diff.gap_hidden(d.gaps[0]) == 27u64 && diff.gap_hidden(d.gaps[1]) == 23u64)
+    let hs = diff.hunks(d)
+    assert(list.len(hs) == 2u64)
+    assert(diff.hunk_header(hs[0]) == "@@ -28,7 +28,7 @@")
+    assert(diff.hunk_header(hs[1]) == "@@ -58,3 +58,4 @@")
+
+    // Unified: gap, 3 + 2 + 3 lines, gap, 3 + 1 lines. Split: the pair shares a row.
+    let unified = diff.rows(d, false)
+    assert(list.len(unified) == 14u64)
+    assert(unified[0] == RowGap(gap: 0u64, hidden: 27u64))
+    assert(unified[4] == RowLine(30u64) && unified[5] == RowLine(31u64))
+    let split = diff.rows(d, true)
+    assert(list.len(split) == 13u64)
+    assert(split[4] == RowPair(del: 30u64, add: 31u64))
+
+    // A gap opens a step at each end; a small one opens whole.
+    assert(diff.expand_gap(mut d, 0u64))
+    assert(diff.gap_hidden(d.gaps[0]) == 0u64)
+    assert(!diff.expand_gap(mut d, 0u64))
+    assert(list.len(diff.rows(d, false)) == 14u64 - 1u64 + 27u64)
+    diff.collapse_all(mut d)
+    assert(list.len(diff.rows(d, false)) == 14u64)
+    diff.expand_all(mut d)
+    assert(list.len(diff.rows(d, false)) == 62u64)
+    assert(list.len(diff.hunks(d)) == 1u64)
+    assert(diff.hunk_header(diff.hunks(d)[0]) == "@@ -1,60 +1,61 @@")
+    Ok(())
+}
+
+@test
+fn a_long_gap_opens_twenty_lines_at_each_end_and_crlf_lines_compare_equal() -> Result[(), ()] {
+    let mut old = numbered("row ", 0u64, 100u64)
+    string.push(mut old, "end\n")
+    let mut new = numbered("row ", 0u64, 100u64)
+    string.push(mut new, "END\n")
+    let mut d = diff.diff_texts(old, new, 2u64)
+    assert(list.len(d.gaps) == 1u64 && diff.gap_hidden(d.gaps[0]) == 98u64)
+    assert(diff.expand_gap(mut d, 0u64))
+    assert(diff.gap_hidden(d.gaps[0]) == 58u64)
+    let r = diff.rows(d, false)
+    // Twenty lines, the gap, twenty lines, two of context, then the change.
+    assert(r[19] == RowLine(19u64) && r[20] == RowGap(gap: 0u64, hidden: 58u64) && r[21] == RowLine(78u64))
+    assert(list.len(r) == 20u64 + 1u64 + 20u64 + 2u64 + 2u64)
+
+    // Line breaks of either kind are not part of a line.
+    let e = diff.diff_texts("a\r\nb\r\nc", "a\nb\nc\n", 3u64)
+    assert(e.additions == 0u64 && e.deletions == 0u64 && list.len(e.lines) == 3u64)
+    assert(list.len(diff.split_lines("")) == 0u64 && list.len(diff.split_lines("x\n\ny")) == 3u64)
+    Ok(())
+}
+
+@test
+fn a_run_with_more_lines_on_one_side_pairs_where_its_lines_match_best() -> Result[(), ()] {
+    // One line replaced by three: the old line is most like the third new one.
+    let old = "start\nlet answer = compute(input);\nfinish\n"
+    let new = "start\n// a note\n// another note\nlet answer = compute(input, extra);\nfinish\n"
+    let d = diff.diff_texts(old, new, 3u64)
+    // start, the two unpaired added lines, the removed line, its replacement, finish.
+    assert(list.len(d.lines) == 6u64)
+    assert(d.lines[1].kind == LineAdded && d.lines[1].pair == None)
+    assert(d.lines[2].kind == LineAdded && d.lines[2].pair == None)
+    assert(d.lines[3].kind == LineRemoved && d.lines[3].pair == Some(4u64))
+    assert(d.lines[4].kind == LineAdded && d.lines[4].new_no == 4u64 && d.lines[4].pair == Some(3u64))
+    assert(cut(d.lines[4].text, d.lines[4].change) == ", extra")
+    let split = diff.rows(d, true)
+    assert(list.len(split) == 5u64 && split[3] == RowPair(del: 3u64, add: 4u64))
+
+    // Unalike lines pair by position.
+    let f = diff.diff_texts("alpha\n", "beta\ngamma\n", 3u64)
+    assert(f.lines[0].kind == LineRemoved && f.lines[0].pair == Some(1u64))
+    assert(f.lines[2].kind == LineAdded && f.lines[2].pair == None)
+    Ok(())
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[ViewsMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn click(mut rr: ui_core.root.RenderRoot[ViewsMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+@test
+fn the_diff_view_draws_only_rows_in_view_and_a_press_on_a_gap_asks_to_open_it() -> Result[(), ()] {
+    let old = numbered("line ", 0u64, 400u64)
+    let mut new = numbered("line ", 0u64, 200u64)
+    string.push(mut new, "inserted\n")
+    string.push(mut new, numbered("line ", 200u64, 400u64))
+    let mut d = diff.diff_texts(old, new, 3u64)
+    diff.expand_all(mut d)
+    let key = ui_core.vnode.key_str("dv")
+    let th = theme.theme_dark()
+    let mut rr: ui_core.root.RenderRoot[ViewsMsg] = ui_core.root.root_new(600.0f32, 240.0f32, 1.0f32)
+    for split in [false, true] {
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(600.0), H(240.0)], [diff.diff_view(th, key, d, split, 600.0f32, 240.0f32, 0.0f32, expand_msg)]))
+        ui_core.root.redraw(mut rr)
+        // 401 rows of content, but only the dozen or so in view are in the tree.
+        assert(list.len(rr.tree.links) < 400u64)
+    }
+
+    diff.collapse_all(mut d)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(600.0), H(240.0)], [diff.diff_view(th, key, d, false, 600.0f32, 240.0f32, 0.0f32, expand_msg)]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.drain_signals(mut rr)
+    let bar = rect_of(rr, diff.gap_key(key, 0u64))
+    assert(float.gt(bar.w, 100.0f32) && near(bar.h, diff.ROW_H, 0.5f32))
+    click(mut rr, bar.x + bar.w / 2.0f32, bar.y + bar.h / 2.0f32)
+    let mut asked: u64 = 99
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(m) => { if m == Expand(0u64) { asked = 0u64 } },
+            _ => {},
+        }
+    }
+    assert(asked == 0u64)
+    let before = list.len(diff.rows(d, false))
+    assert(diff.expand_gap(mut d, asked))
+    assert(list.len(diff.rows(d, false)) == before + 40u64)
+    Ok(())
+}
+
+// ============================================================================
+// Zoom
+// ============================================================================
+
+// A 1600 by 1200 image in a 424 by 324 stage: fitted at a quarter of its size, so zoom runs
+// from 0.25 to 8 and actual size is zoom 4.
+fn stage() -> zoom.Zoom {
+    let mut z = zoom.zoom_new(1600.0f32, 1200.0f32)
+    assert(zoom.measure(mut z, 424.0f32, 324.0f32))
+    z
+}
+
+fn settle_zoom(mut z: zoom.Zoom) {
+    let mut guard: u64 = 0
+    while zoom.animating(z) && guard < 2000u64 {
+        let _ = zoom.tick(mut z, 0.016f32)
+        guard += 1
+    }
+}
+
+@test
+fn zoom_fits_with_a_margin_and_an_extreme_pinch_is_one_bounded_step() -> Result[(), ()] {
+    let mut z = stage()
+    assert(near(z.fit, 0.25f32, 0.0001f32))
+    let r = zoom.image_rect(z)
+    assert(near(r.x, 12.0f32, 0.01f32) && near(r.y, 12.0f32, 0.01f32) && near(r.w, 400.0f32, 0.01f32) && near(r.h, 300.0f32, 0.01f32))
+    assert(zoom.percent(z) == 25u32 && near(zoom.min_zoom(z), 0.25f32, 0.0001f32) && near(zoom.max_zoom(z), 8.0f32, 0.0001f32))
+
+    assert(zoom.wheel(mut z, 212.0f32, 162.0f32, 0.0f32, 1.0e6f32, ui_core.root.MOD_META))
+    assert(near(z.goal.scale, std.float.exp_f32(0.3f32), 0.0001f32))
+    let inf = 1.0e30f32 * 1.0e30f32
+    for dy in [inf, -1.0e9f32, -inf, inf - inf] {
+        let _ = zoom.wheel(mut z, 212.0f32, 162.0f32, 0.0f32, dy, ui_core.root.MOD_CTRL)
+        assert(std.float.is_finite_f32(z.goal.scale) && float.ge(z.goal.scale, zoom.min_zoom(z)) && float.le(z.goal.scale, zoom.max_zoom(z)))
+        assert(std.float.is_finite_f32(z.goal.x) && std.float.is_finite_f32(z.goal.y))
+    }
+
+    // An ordinary pinch keeps its factor, and the same back undoes it.
+    let mut y = stage()
+    let _ = zoom.wheel(mut y, 212.0f32, 162.0f32, 0.0f32, 10.0f32, ui_core.root.MOD_CTRL)
+    assert(near(y.goal.scale, std.float.exp_f32(0.1f32), 0.0001f32))
+    let _ = zoom.wheel(mut y, 212.0f32, 162.0f32, 0.0f32, -10.0f32, ui_core.root.MOD_CTRL)
+    assert(near(y.goal.scale, 1.0f32, 0.0001f32))
+    Ok(())
+}
+
+@test
+fn zoom_keeps_the_point_under_the_pointer_and_the_image_over_the_stage() -> Result[(), ()] {
+    let mut z = stage()
+    // The image point under (100, 80) before the pinch is still there after it.
+    let before = zoom.image_rect(z)
+    let u = (100.0f32 - before.x) / before.w
+    let v = (80.0f32 - before.y) / before.h
+    for _ in 0u32 .. 4u32 { let _ = zoom.wheel(mut z, 100.0f32, 80.0f32, 0.0f32, 30.0f32, ui_core.root.MOD_CTRL) }
+    let after = zoom.image_rect(z)
+    assert(float.gt(z.goal.scale, 3.0f32))
+    assert(near(after.x + u * after.w, 100.0f32, 0.05f32) && near(after.y + v * after.h, 80.0f32, 0.05f32))
+
+    // The plain wheel pans a zoomed image, and no further than its edge.
+    assert(zoom.wheel(mut z, 100.0f32, 80.0f32, 5000.0f32, 5000.0f32, 0u32))
+    let edge = zoom.image_rect(z)
+    assert(near(edge.x, 0.0f32, 0.01f32) && near(edge.y, 0.0f32, 0.01f32))
+    assert(!zoom.wheel(mut z, 100.0f32, 80.0f32, 50.0f32, 50.0f32, 0u32))
+    let _ = zoom.wheel(mut z, 100.0f32, 80.0f32, -50000.0f32, -50000.0f32, 0u32)
+    let far = zoom.image_rect(z)
+    assert(near(far.x + far.w, 424.0f32, 0.01f32) && near(far.y + far.h, 324.0f32, 0.01f32))
+
+    // At the fit the plain wheel is not the stage's.
+    let mut y = stage()
+    assert(!zoom.wheel(mut y, 100.0f32, 80.0f32, 0.0f32, 40.0f32, 0u32))
+
+    // A smaller stage refits the image and brings the pan back inside.
+    assert(zoom.measure(mut z, 224.0f32, 174.0f32))
+    let small = zoom.image_rect(z)
+    assert(float.le(small.x, 0.01f32) && float.ge(small.x + small.w, 223.99f32))
+    assert(!zoom.measure(mut z, 224.0f32, 174.0f32))
+    Ok(())
+}
+
+@test
+fn zoom_buttons_and_keys_ease_to_fit_fill_actual_size_and_steps() -> Result[(), ()] {
+    let mut z = stage()
+    zoom.zoom_in(mut z)
+    assert(zoom.animating(z) && near(zoom.shown(z).scale, 1.0f32, 0.0001f32))
+    // Part of the way after a frame, there once it settles.
+    let _ = zoom.tick(mut z, 0.05f32)
+    assert(float.gt(zoom.shown(z).scale, 1.0f32) && float.lt(zoom.shown(z).scale, 1.25f32))
+    settle_zoom(mut z)
+    assert(near(zoom.shown(z).scale, 1.25f32, 0.001f32) && !zoom.animating(z))
+    zoom.zoom_out(mut z)
+    settle_zoom(mut z)
+    assert(near(zoom.shown(z).scale, 1.0f32, 0.001f32))
+
+    zoom.zoom_actual(mut z)
+    settle_zoom(mut z)
+    assert(zoom.percent(z) == 100u32 && near(zoom.shown(z).scale, 4.0f32, 0.001f32))
+    zoom.zoom_fill(mut z)
+    settle_zoom(mut z)
+    let filled = zoom.image_rect(z)
+    assert(float.le(filled.x, 0.01f32) && float.le(filled.y, 0.01f32))
+    assert(float.ge(filled.x + filled.w, 423.99f32) && float.ge(filled.y + filled.h, 323.99f32))
+    assert(near(filled.w, 432.0f32, 0.1f32) || near(filled.h, 324.0f32, 0.1f32))
+    zoom.zoom_fit(mut z)
+    settle_zoom(mut z)
+    assert(near(zoom.shown(z).scale, 1.0f32, 0.001f32) && !zoom.is_zoomed(z))
+
+    // Keys: + and - step, 1 is actual size, 0 the fit, arrows pan, and a chord is not ours.
+    assert(zoom.key_pressed(mut z, 0x2Bu32, 0u32, 0u32))
+    settle_zoom(mut z)
+    assert(near(z.goal.scale, 1.25f32, 0.001f32))
+    assert(zoom.key_pressed(mut z, 0x2Du32, 0u32, 0u32))
+    assert(zoom.key_pressed(mut z, 0x31u32, 0u32, 0u32))
+    settle_zoom(mut z)
+    assert(zoom.percent(z) == 100u32)
+    assert(zoom.key_pressed(mut z, 0u32, ui_core.root.KEY_RIGHT, 0u32))
+    settle_zoom(mut z)
+    assert(near(z.goal.x, -40.0f32, 0.01f32))
+    assert(zoom.key_pressed(mut z, 0u32, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT))
+    settle_zoom(mut z)
+    assert(near(z.goal.y, -160.0f32, 0.01f32))
+    assert(!zoom.key_pressed(mut z, 0x2Bu32, 0u32, ui_core.root.MOD_CTRL))
+    assert(!zoom.key_pressed(mut z, 0x61u32, 65u32, 0u32))
+    assert(zoom.key_pressed(mut z, 0x30u32, 0u32, 0u32))
+    settle_zoom(mut z)
+    assert(!zoom.is_zoomed(z) && near(z.goal.x, 0.0f32, 0.01f32))
+    Ok(())
+}
+
+@test
+fn zoom_drag_pans_past_a_threshold_is_thrown_on_release_and_escape_puts_it_back() -> Result[(), ()] {
+    let mut z = stage()
+    zoom.zoom_actual(mut z)
+    settle_zoom(mut z)
+
+    // A press and a small wobble pan nothing.
+    assert(!zoom.dragged(mut z, 200.0f32, 150.0f32, 0.0f32, 0.0f32, 1.0f64))
+    assert(!zoom.dragged(mut z, 201.0f32, 151.0f32, 1.0f32, 1.0f32, 1.01f64))
+    assert(!zoom.is_panning(z))
+    // Past the threshold the held-back travel is taken up.
+    assert(zoom.dragged(mut z, 220.0f32, 160.0f32, 19.0f32, 9.0f32, 1.02f64))
+    assert(zoom.is_panning(z) && near(z.goal.x, 20.0f32, 0.01f32) && near(z.goal.y, 10.0f32, 0.01f32))
+    assert(zoom.dragged(mut z, 250.0f32, 160.0f32, 30.0f32, 0.0f32, 1.03f64))
+    // Escape puts the image back where the press found it.
+    assert(zoom.drag_ended(mut z, true, 1.04f64))
+    assert(near(z.goal.x, 0.0f32, 0.01f32) && near(z.goal.y, 0.0f32, 0.01f32) && !zoom.animating(z))
+
+    // A quick drag let go carries on and slows to a stop.
+    let _ = zoom.dragged(mut z, 200.0f32, 150.0f32, 0.0f32, 0.0f32, 2.0f64)
+    let _ = zoom.dragged(mut z, 230.0f32, 150.0f32, 30.0f32, 0.0f32, 2.016f64)
+    let _ = zoom.dragged(mut z, 260.0f32, 150.0f32, 30.0f32, 0.0f32, 2.032f64)
+    assert(zoom.drag_ended(mut z, false, 2.04f64))
+    let let_go = z.goal.x
+    assert(zoom.animating(z))
+    settle_zoom(mut z)
+    assert(float.gt(z.goal.x, let_go + 20.0f32) && !zoom.animating(z))
+
+    // A drag that rests before the release throws nothing.
+    let _ = zoom.dragged(mut z, 200.0f32, 150.0f32, 0.0f32, 0.0f32, 5.0f64)
+    let _ = zoom.dragged(mut z, 170.0f32, 150.0f32, -30.0f32, 0.0f32, 5.016f64)
+    assert(zoom.drag_ended(mut z, false, 6.0f64))
+    assert(!zoom.animating(z))
+
+    // A thrown pan stops at the image's edge.
+    let _ = zoom.dragged(mut z, 200.0f32, 150.0f32, 0.0f32, 0.0f32, 7.0f64)
+    let _ = zoom.dragged(mut z, 600.0f32, 150.0f32, 400.0f32, 0.0f32, 7.005f64)
+    let _ = zoom.drag_ended(mut z, false, 7.006f64)
+    settle_zoom(mut z)
+    assert(near(zoom.image_rect(z).x, 0.0f32, 0.01f32))
+    Ok(())
+}
+
+@test
+fn a_double_click_goes_to_actual_size_about_the_pointer_and_back_to_the_fit() -> Result[(), ()] {
+    let mut z = stage()
+    let before = zoom.image_rect(z)
+    let u = (300.0f32 - before.x) / before.w
+    assert(!zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 1.0f64))
+    assert(!zoom.drag_ended(mut z, false, 1.05f64))
+    assert(zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 1.2f64))
+    let _ = zoom.drag_ended(mut z, false, 1.25f64)
+    settle_zoom(mut z)
+    assert(zoom.percent(z) == 100u32)
+    let after = zoom.image_rect(z)
+    assert(near(after.x + u * after.w, 300.0f32, 0.5f32))
+
+    // Two more quick presses fit it again; slow or distant presses do nothing.
+    let _ = zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 3.0f64)
+    let _ = zoom.drag_ended(mut z, false, 3.05f64)
+    assert(zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 3.2f64))
+    let _ = zoom.drag_ended(mut z, false, 3.25f64)
+    settle_zoom(mut z)
+    assert(!zoom.is_zoomed(z))
+    let _ = zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 5.0f64)
+    let _ = zoom.drag_ended(mut z, false, 5.05f64)
+    assert(!zoom.dragged(mut z, 300.0f32, 100.0f32, 0.0f32, 0.0f32, 5.9f64))
+    let _ = zoom.drag_ended(mut z, false, 5.95f64)
+    assert(!zoom.dragged(mut z, 340.0f32, 100.0f32, 0.0f32, 0.0f32, 6.0f64))
+    let _ = zoom.drag_ended(mut z, false, 6.05f64)
+    assert(!zoom.is_zoomed(z) && !zoom.animating(z))
+
+    // A small image whose actual size is close to the fit doubles instead.
+    let mut small = zoom.zoom_new(100.0f32, 80.0f32)
+    let _ = zoom.measure(mut small, 424.0f32, 324.0f32)
+    assert(near(small.fit, 1.0f32, 0.0001f32) && near(zoom.detail_zoom(small), 2.0f32, 0.0001f32))
+    Ok(())
+}
+
+@test
+fn the_zoom_stage_hears_its_wheel_and_drag_and_its_buttons_do_not_drag_it() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("zv")
+    let th = theme.theme_dark()
+    let mut z = zoom.zoom_new(64.0f32, 48.0f32)
+    let _ = zoom.measure(mut z, 300.0f32, 200.0f32)
+    let mut rr: ui_core.root.RenderRoot[ViewsMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let mut px: Bytes = list.new()
+    list.fill(mut px, 64u64 * 48u64 * 4u64, 200u8)
+    let image_id = match ui_core.image.register_rgba8(mut rr.images, 64u32, 48u32, px) {
+        Ok(id) => id,
+        Error(_) => 0u32,
+    }
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(300.0), Pad(10.0)], [zoom.zoom_view(th, key, z, image_id, 300.0f32, 200.0f32, false, control_msg)]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.drain_signals(mut rr)
+    let st = rect_of(rr, key)
+    assert(near(st.w, 300.0f32, 0.5f32) && near(st.h, 200.0f32, 0.5f32))
+    // The picture is where the zoom says, inside the stage.
+    let pic = rect_of(rr, ui_core.vnode.key_indexed("zoom_pixels", key))
+    let want = zoom.image_rect(z)
+    assert(near(pic.x - st.x, want.x, 0.6f32) && near(pic.w, want.w, 0.6f32))
+
+    // A pinch over the stage reaches the app with its place in the stage.
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: st.x + 60.0f32, y: st.y + 50.0f32, dx: 0.0f32, dy: 20.0f32))
+    let mut wheels: u64 = 0
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigWheel(t) => {
+                wheels += 1
+                assert(t.key == key)
+                assert(zoom.wheel(mut z, t.rel_x * 300.0f32, t.rel_y * 200.0f32, t.dx, t.dy, t.mods))
+            },
+            _ => {},
+        }
+    }
+    assert(wheels == 1u64 && zoom.is_zoomed(z))
+
+    // A press on the stage is a drag; a press on a button is its message and no drag.
+    click(mut rr, st.x + 20.0f32, st.y + 20.0f32)
+    let plus = rect_of(rr, zoom.control_key(key, zoom.CTL_IN))
+    assert(float.gt(plus.w, 4.0f32))
+    click(mut rr, plus.x + plus.w / 2.0f32, plus.y + plus.h / 2.0f32)
+    let mut drags: u64 = 0
+    let mut controls: u64 = 0
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigPointerDrag(d) => { if d.key == key { drags += 1 } },
+            SigAction(m) => { if m == Control(zoom.CTL_IN) { controls += 1 } },
+            _ => {},
+        }
+    }
+    assert(drags == 1u64 && controls == 1u64)
+    // The stage takes the keyboard when pressed.
+    click(mut rr, st.x + 20.0f32, st.y + 20.0f32)
+    assert(ui_core.root.focused_key(rr) == zoom.focus_key(key))
+    Ok(())
+}
