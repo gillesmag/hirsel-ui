@@ -1,0 +1,603 @@
+// A table whose columns the user resizes: a header row that stays in place, uniform rows of
+// which only those on screen are built, and scrolling both ways.
+//
+// Each column has a default width and bounds. The handle on a header's right edge resizes
+// its column: a drag follows the pointer from where it began and Escape puts the width back;
+// a double press, or Enter or Space with the handle focused, returns the column to its
+// default; with the handle focused the arrows step the width (Shift for a larger step) and
+// Home and End send it to its bounds. A press on a sortable header sorts by that column,
+// and again reverses it. The table only records which column sorts and which way; the app
+// orders its rows.
+//
+// The app keeps a `Table`, hands it the drags (`on_drag`, `on_drag_end`) and keys (`on_key`)
+// of its nodes, calls `sync` after each layout, and builds the rows of `visible_rows` with
+// `table_row` for `table_view`.
+//
+// Column bounds, the edge drag and the double press follow anomalyco/rune (MIT, Copyright (c)
+// 2026 Anomaly): crates/rune-kit/src/containers/table.rs.
+
+// Width of the handle on a header's right edge.
+pub const HANDLE: f32 = 7.0f32
+pub const HEADER_H: f32 = 30.0f32
+pub const DEFAULT_MIN: f32 = 48.0f32
+// Keyboard steps of a focused handle.
+pub const FINE_STEP: f32 = 8.0f32
+pub const COARSE_STEP: f32 = 32.0f32
+// Two presses on a handle within this many seconds are a double press.
+pub const DOUBLE_PRESS: f64 = 0.4f64
+// Pointer travel that makes a press a drag, not half of a double press.
+const SLOP: f32 = 3.0f32
+// The horizontal bar under the rows.
+const HBAR: f32 = 10.0f32
+const HBAR_MIN_THUMB: f32 = 24.0f32
+
+pub type Column {
+    title: String,
+    // The width it starts at and resets to.
+    width: f32,
+    min: f32,
+    max: f32,
+    resizable: bool,
+    sortable: bool,
+    // Cells sit against the right edge (numbers).
+    align_end: bool,
+}
+
+// A resizable, sortable column `width` wide, no narrower than `DEFAULT_MIN` and with no
+// upper bound.
+pub fn column(take title: String, width: f32) -> Column noalloc {
+    Column(title: take title, width: width, min: DEFAULT_MIN, max: ui_core.style.INF_SIZE, resizable: true, sortable: true, align_end: false)
+}
+
+pub fn bounded(take c: Column, min: f32, max: f32) -> Column noalloc {
+    let mut out = take c
+    out.min = std.float.max_f32(min, HANDLE + 1.0f32)
+    out.max = std.float.max_f32(max, out.min)
+    out.width = std.float.clamp_f32(out.width, out.min, out.max)
+    out
+}
+
+pub fn fixed(take c: Column) -> Column noalloc {
+    let mut out = take c
+    out.resizable = false
+    out
+}
+
+pub fn unsortable(take c: Column) -> Column noalloc {
+    let mut out = take c
+    out.sortable = false
+    out
+}
+
+pub fn end_aligned(take c: Column) -> Column noalloc {
+    let mut out = take c
+    out.align_end = true
+    out
+}
+
+pub type ColDrag =
+    ColIdle
+    // The column being resized, its width at the press, and the pointer's travel since.
+    | ColResizing(col: u64, from: f32, travel: f32)
+
+pub type Table {
+    cols: List[Column],
+    // Current width of each column.
+    widths: List[f32],
+    sort_col: Option[u64],
+    sort_desc: bool,
+    drag: ColDrag,
+    // The handle last pressed and when, while that press can still become a double press.
+    pressed_col: Option[u64],
+    pressed_at: f64,
+    row_h: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    // Size of the area the rows scroll in, read back from layout.
+    view_w: f32,
+    view_h: f32,
+    // Where in the horizontal bar's thumb the pointer holds it.
+    hbar_grab: Option[f32],
+    // The scroll view's offsets as `sync` last found them: offsets that are neither these nor
+    // `scroll_x`, `scroll_y` were the user's doing.
+    seen_x: f32,
+    seen_y: f32,
+}
+
+pub fn table_new(take cols: List[Column], row_h: f32) -> Table {
+    let mut widths: List[f32] = list.with_capacity(list.len(cols))
+    for c in cols {
+        list.push(mut widths, std.float.clamp_f32(c.width, c.min, c.max))
+    }
+    Table(
+        cols: take cols, widths: take widths, sort_col: None, sort_desc: false, drag: ColIdle,
+        pressed_col: None, pressed_at: 0.0f64, row_h: std.float.max_f32(row_h, 1.0f32),
+        scroll_x: 0.0f32, scroll_y: 0.0f32, view_w: 0.0f32, view_h: 0.0f32, hbar_grab: None, seen_x: 0.0f32, seen_y: 0.0f32,
+    )
+}
+
+pub fn total_width(t: Table) -> f32 noalloc {
+    let mut w: f32 = 0.0
+    for x in t.widths { w += x }
+    w
+}
+
+pub fn is_resizing(t: Table) -> bool noalloc {
+    match t.drag {
+        ColIdle => false,
+        _ => true,
+    }
+}
+
+// The column being resized.
+pub fn resizing_col(t: Table) -> Option[u64] noalloc {
+    match t.drag {
+        ColResizing(col, from: _, travel: _) => Some(col),
+        ColIdle => None,
+    }
+}
+
+fn clamp_width(t: Table, col: u64, w: f32) -> f32 noalloc {
+    std.float.clamp_f32(w, t.cols[col].min, t.cols[col].max)
+}
+
+// Sets column `col`'s width within its bounds. True when it changed.
+pub fn set_width(mut t: Table, col: u64, w: f32) -> bool noalloc {
+    if col >= list.len(t.widths) { return false }
+    let next = clamp_width(t, col, w)
+    if !float.gt(float.abs(next - t.widths[col]), 0.001f32) { return false }
+    t.widths[col] = next
+    true
+}
+
+pub fn reset_width(mut t: Table, col: u64) -> bool noalloc {
+    if col >= list.len(t.widths) { return false }
+    set_width(mut t, col, t.cols[col].width)
+}
+
+// One step of a drag on column `col`'s handle: the press (`dx` zero, no drag under way) or
+// the pointer's travel since the last step. A second press soon after the first, with no
+// drag between, resets the width. True when the view must be rebuilt.
+pub fn resize_dragged(mut t: Table, col: u64, dx: f32, now: f64) -> bool noalloc {
+    if col >= list.len(t.widths) || !t.cols[col].resizable { return false }
+    match t.drag {
+        ColResizing(col: c, from, travel) => {
+            let moved = travel + dx
+            t.drag = ColResizing(col: c, from: from, travel: moved)
+            if float.gt(float.abs(moved), SLOP) { t.pressed_col = None }
+            set_width(mut t, c, from + moved)
+        },
+        ColIdle => {
+            let double = t.pressed_col == Some(col) && float.le(now - t.pressed_at, DOUBLE_PRESS)
+            if double {
+                t.pressed_col = None
+                let _ = reset_width(mut t, col)
+            } else {
+                t.pressed_col = Some(col)
+                t.pressed_at = now
+            }
+            t.drag = ColResizing(col: col, from: t.widths[col], travel: 0.0f32)
+            // The handle shows that it is held.
+            true
+        },
+    }
+}
+
+// The drag ended; a cancelled one puts the width back. True when the view must be rebuilt.
+pub fn resize_ended(mut t: Table, cancelled: bool) -> bool noalloc {
+    let was = t.drag
+    t.drag = ColIdle
+    match was {
+        ColResizing(col, from, travel: _) => {
+            if cancelled {
+                t.pressed_col = None
+                let _ = set_width(mut t, col, from)
+            }
+            true
+        },
+        ColIdle => false,
+    }
+}
+
+// A key press with column `col`'s handle focused. True when the key was the handle's.
+pub fn resize_key(mut t: Table, col: u64, key_code: u32, mods: u32) -> bool noalloc {
+    if col >= list.len(t.widths) || !t.cols[col].resizable { return false }
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
+        return false
+    }
+    let step = if (mods & ui_core.root.MOD_SHIFT) != 0u32 { COARSE_STEP } else { FINE_STEP }
+    if key_code == ui_core.root.KEY_LEFT {
+        let _ = set_width(mut t, col, t.widths[col] - step)
+        return true
+    }
+    if key_code == ui_core.root.KEY_RIGHT {
+        let _ = set_width(mut t, col, t.widths[col] + step)
+        return true
+    }
+    if key_code == ui_core.root.KEY_HOME {
+        let _ = set_width(mut t, col, t.cols[col].min)
+        return true
+    }
+    if key_code == ui_core.root.KEY_END {
+        // A column with no upper bound has no far end to go to.
+        if float.lt(t.cols[col].max, ui_core.style.INF_SIZE) {
+            let _ = set_width(mut t, col, t.cols[col].max)
+        }
+        return true
+    }
+    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE {
+        let _ = reset_width(mut t, col)
+        return true
+    }
+    false
+}
+
+// A press on column `col`'s header: sort by it ascending, or reverse it when it already
+// sorts. True when the sort changed.
+pub fn sort_clicked(mut t: Table, col: u64) -> bool noalloc {
+    if col >= list.len(t.cols) || !t.cols[col].sortable { return false }
+    if t.sort_col == Some(col) {
+        t.sort_desc = !t.sort_desc
+    } else {
+        t.sort_col = Some(col)
+        t.sort_desc = false
+    }
+    true
+}
+
+fn mix(key: u64, i: u64) -> u64 noalloc {
+    int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), i)
+}
+
+// Key of the node that takes drags for column `col`'s handle.
+pub fn handle_key(key: u64, col: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_handle", mix(key, col))
+}
+
+// Key of the node that takes keyboard focus for column `col`'s handle: compare it with
+// `ui_core.root.focused_key`.
+pub fn handle_focus_key(key: u64, col: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_handle_focus", mix(key, col))
+}
+
+// Key of the scroll node the rows are in, and of the horizontal bar under them.
+pub fn body_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_body", key)
+}
+
+pub fn hbar_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_hbar", key)
+}
+
+fn col_of_handle(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(t.cols) {
+        if handle_key(key, i) == node_key { return Some(i) }
+    }
+    None
+}
+
+fn col_of_focus(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
+    if node_key == 0u64 { return None }
+    for i in 0u64 .. list.len(t.cols) {
+        if handle_focus_key(key, i) == node_key { return Some(i) }
+    }
+    None
+}
+
+fn hbar_held(t: Table) -> bool noalloc {
+    match t.hbar_grab {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn max_scroll_x(t: Table) -> f32 noalloc {
+    std.float.max_f32(0.0f32, total_width(t) - t.view_w)
+}
+
+fn hpos(t: Table) -> scrollbar.ScrollPos noalloc {
+    scrollbar.scroll_pos(std.float.max_f32(t.view_w, 1.0f32), total_width(t), t.scroll_x)
+}
+
+// The columns are wider than the table, so the bar under the rows shows.
+pub fn overflows_x(t: Table) -> bool noalloc {
+    float.gt(t.view_w, 0.0f32) && scrollbar.shows(hpos(t), t.view_w)
+}
+
+// A drag step on one of the table's nodes: a column handle, or the horizontal bar. True when
+// the view must be rebuilt (false too when the drag is not the table's).
+pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag, now: f64) -> bool noalloc {
+    if d.key == hbar_key(key) {
+        let at = hpos(t)
+        let track = t.view_w
+        let along = d.rel_x * track
+        let th = scrollbar.thumb(at, track, HBAR_MIN_THUMB)
+        let grab = match t.hbar_grab {
+            Some(g) => g,
+            // A press on the thumb holds it there; one beside it brings its middle under the pointer.
+            None => if float.ge(along, th.top) && float.le(along, th.top + th.len) { along - th.top } else { th.len / 2.0f32 },
+        }
+        t.hbar_grab = Some(grab)
+        let to = scrollbar.offset_at(at, track, along - grab, HBAR_MIN_THUMB)
+        let moved = float.gt(float.abs(to - t.scroll_x), 0.01f32)
+        t.scroll_x = to
+        return moved
+    }
+    match col_of_handle(t, key, d.key) {
+        Some(col) => resize_dragged(mut t, col, d.dx, now),
+        None => false,
+    }
+}
+
+// The drag on the node with `drag_key` ended. True when the view must be rebuilt.
+pub fn on_drag_end(mut t: Table, key: u64, drag_key: u64, cancelled: bool) -> bool noalloc {
+    if drag_key == hbar_key(key) {
+        t.hbar_grab = None
+        return false
+    }
+    match col_of_handle(t, key, drag_key) {
+        Some(_) => resize_ended(mut t, cancelled),
+        None => false,
+    }
+}
+
+// A key press while the node with `focus_key` has the focus. True when the key was used: a
+// column handle has the focus and the key is one of its own.
+pub fn on_key(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) -> bool noalloc {
+    match col_of_focus(t, key, focus_key) {
+        Some(col) => resize_key(mut t, col, key_code, mods),
+        None => false,
+    }
+}
+
+// The rows to build of `total`, with two rows of overscan.
+pub fn visible_rows(t: Table, total: u64) -> vlist.VirtualRange noalloc {
+    vlist.visible_range(total, t.row_h, std.float.max_f32(t.view_h, t.row_h), t.scroll_y, 2u64)
+}
+
+// Scrolls just far enough to show row `i` whole.
+pub fn reveal_row(mut t: Table, i: u64) noalloc {
+    let fi: f32 = float.from_int(i)
+    let top = fi * t.row_h
+    if float.lt(top, t.scroll_y) {
+        t.scroll_y = top
+    } else if float.gt(top + t.row_h, t.scroll_y + t.view_h) {
+        t.scroll_y = std.float.max_f32(0.0f32, top + t.row_h - t.view_h)
+    }
+}
+
+// Takes in the last layout of the table with `key`: the size of the area its rows scroll in
+// and any scrolling the user did. Call it after every layout. True when the view must be
+// rebuilt.
+pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    let sid = ui_core.root.node_of_key(rr, body_key(key))
+    if sid == ui_core.arena.NONE_NODE { return false }
+    let idx: u64 = int.widen(sid)
+    let mut changed = false
+    let r = rr.tree.local_rects[idx]
+    if float.gt(float.abs(r.w - t.view_w), 0.01f32) || float.gt(float.abs(r.h - t.view_h), 0.01f32) {
+        t.view_w = r.w
+        t.view_h = r.h
+        changed = true
+    }
+    let sc = rr.tree.scrolls[idx]
+    if float.gt(float.abs(sc.offset_x - t.seen_x), 0.01f32) && float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) {
+        t.scroll_x = sc.offset_x
+    }
+    if float.gt(float.abs(sc.offset_y - t.seen_y), 0.01f32) && float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
+        t.scroll_y = sc.offset_y
+    }
+    t.seen_x = sc.offset_x
+    t.seen_y = sc.offset_y
+    // Narrowing a column can leave the offset past the new end.
+    t.scroll_x = std.float.clamp_f32(t.scroll_x, 0.0f32, max_scroll_x(t))
+    t.scroll_y = std.float.max_f32(t.scroll_y, 0.0f32)
+    if float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) || float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
+        changed = true
+    }
+    if hbar_held(t) && !ui_core.root.press_within(rr, hbar_key(key)) { t.hbar_grab = None }
+    changed
+}
+
+// A cell holding `text`.
+pub fn text_cell[Msg](th: theme.Theme, take text: String, strong: bool) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take text, [FontSize(12.5), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
+}
+
+// One row of the table: `cells` in column order, each clipped to its column.
+pub fn table_row[Msg](
+    th: theme.Theme,
+    row_key: u64,
+    t: Table,
+    striped: bool,
+    selected: bool,
+    take on_click: Msg,
+    take cells: List[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(t.cols))
+    let mut i: u64 = 0
+    let n = list.len(t.cols)
+    for take cell in take cells {
+        if i < n {
+            let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut one, take cell)
+            list.push(mut kids, ui_core.vnode.box_v(
+                [
+                    Row,
+                    AlignItems(AlignCenter),
+                    JustifyContent(if t.cols[i].align_end { JustifyEnd } else { JustifyStart }),
+                    W(t.widths[i]),
+                    H(t.row_h),
+                    PadXY(x: 8.0, y: 0.0),
+                    Clip,
+                ],
+                take one,
+            ))
+        }
+        i += 1u64
+    }
+    let bg = if selected {
+        th.surface_raised
+    } else if striped {
+        ui_core.geom.color_scale_alpha(th.surface_alt, 0.45f32)
+    } else {
+        ui_core.geom.transparent()
+    }
+    ui_core.vnode.clickable(
+        row_key,
+        [Row, W(total_width(t)), H(t.row_h), AlignItems(AlignCenter), Bg(bg), Cursor(CursorPointer)],
+        [Bg(th.surface_alt)],
+        take on_click,
+        take kids,
+    )
+}
+
+fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
+    let n = list.len(t.cols)
+    let mut cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(n * 2u64)
+    for i in 0u64 .. n {
+        let c = t.cols[i]
+        let sorted = t.sort_col == Some(i)
+        let mut cell: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut cell, ui_core.vnode.text_v(
+            string.from(c.title),
+            [FontSize(11.5), FontId(th.font_ui), TextColor(if sorted { th.accent } else { th.text_muted })],
+        ))
+        if sorted {
+            let ic = if t.sort_desc { ui_text.outline.ICON_CHEVRON_DOWN } else { ui_text.outline.ICON_CHEVRON_UP }
+            list.push(mut cell, ui_core.vnode.icon(ic, 9.0f32, th.accent))
+        }
+        let cell_w = std.float.max_f32(t.widths[i] - HANDLE, 1.0f32)
+        let cell_ops: List[ui_core.style.StyleOp] = [
+            Row,
+            AlignItems(AlignCenter),
+            JustifyContent(if c.align_end { JustifyEnd } else { JustifyStart }),
+            Gap(4.0),
+            W(cell_w),
+            H(HEADER_H),
+            PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 1.0f32, bottom: 0.0f32, left: 8.0f32)),
+            Clip,
+            Cursor(if c.sortable { CursorPointer } else { CursorDefault }),
+        ]
+        if c.sortable {
+            let col_idx: u32 = int.narrow(i)
+            list.push(mut cells, ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("table_head", mix(key, i)),
+                cell_ops,
+                [Bg(th.surface_raised)],
+                on_sort(col_idx),
+                take cell,
+            ))
+        } else {
+            list.push(mut cells, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("table_head", mix(key, i)), cell_ops, take cell))
+        }
+        // The handle: a hairline that thickens when it is focused or held.
+        let held = resizing_col(t) == Some(i)
+        let focused = focus_key != 0u64 && focus_key == handle_focus_key(key, i)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        let line = ui_core.vnode.box_v(
+            [
+                W(if held || focused { 3.0 } else { 1.0 }),
+                H(if held || focused { HEADER_H } else { HEADER_H - 12.0f32 }),
+                Bg(if held || focused { th.border_focus } else { th.border }),
+            ],
+            take none,
+        )
+        let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut one, take line)
+        if c.resizable {
+            let grip = ui_core.vnode.keyed_box(
+                handle_key(key, i),
+                [Row, W(HANDLE), H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyEnd), Cursor(CursorColResize), Draggable],
+                take one,
+            )
+            list.push(mut cells, ui_core.vnode.focusable(handle_focus_key(key, i), 0, 0u64, take grip))
+        } else {
+            list.push(mut cells, ui_core.vnode.box_v([Row, W(HANDLE), H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyEnd)], take one))
+        }
+    }
+    // The header keeps its place while the rows scroll down, and follows them sideways.
+    let strip = ui_core.vnode.row(
+        [W(total_width(t)), H(HEADER_H), Offset(x: 0.0f32 - t.scroll_x, y: 0.0f32)],
+        take cells,
+    )
+    let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut one, take strip)
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("table_header", key),
+        [H(HEADER_H), Clip, Bg(th.surface_alt)],
+        take one,
+    )
+}
+
+fn hbar_view[Msg](th: theme.Theme, key: u64, t: Table) -> ui_core.vnode.View[Msg] {
+    let track = t.view_w
+    let tm = scrollbar.thumb(hpos(t), track, HBAR_MIN_THUMB)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if float.gt(tm.top, 0.0f32) {
+        let gap: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.box_v([W(tm.top), H(1.0)], take gap))
+    }
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let held = hbar_held(t)
+    list.push(mut kids, ui_core.vnode.box_v(
+        [W(tm.len), H(HBAR - 4.0f32), Radius((HBAR - 4.0f32) / 2.0f32), Bg(if held { th.text } else { th.text_muted }), Opacity(0.7)],
+        take none,
+    ))
+    ui_core.vnode.keyed_box(
+        hbar_key(key),
+        [Row, H(HBAR), AlignItems(AlignCenter), Bg(th.surface_alt), Draggable, Clip],
+        take kids,
+    )
+}
+
+// The table: its header, the built rows `range.start .. range.end` (`visible_rows`,
+// `table_row`) and, when the columns are wider than the table, a bar to scroll them
+// sideways. `ops` size the whole. `focus_key` is the key of the node holding the keyboard
+// focus (`ui_core.root.focused_key`); `on_sort` makes the message for a press on a header.
+pub fn table_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    t: Table,
+    range: vlist.VirtualRange,
+    focus_key: u64,
+    on_sort: fn(u32) -> Msg,
+    take rows: List[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let total_w = total_width(t)
+    let mut body: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(rows) + 2u64)
+    if float.gt(range.top_spacer, 0.0f32) {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut body, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("table_top", key), [W(total_w), H(range.top_spacer)], take none))
+    }
+    for take row in take rows {
+        list.push(mut body, take row)
+    }
+    if float.gt(range.bottom_spacer, 0.0f32) {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut body, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("table_bot", key), [W(total_w), H(range.bottom_spacer)], take none))
+    }
+    let content = ui_core.vnode.col([W(total_w), AlignItems(AlignStart)], take body)
+    let scroller: ui_core.vnode.View[Msg] = ScrollNode(
+        key: body_key(key),
+        style: ui_core.style.resolve_ops([HGrow(1.0), ScrollXY]),
+        scroll_x: std.float.clamp_f32(t.scroll_x, 0.0f32, max_scroll_x(t)),
+        scroll_y: std.float.clamp_f32(t.scroll_y, 0.0f32, std.float.max_f32(0.0f32, range.total_height - t.view_h)),
+        child: box.new(take content),
+    )
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, header_view(th, key, t, focus_key, on_sort))
+    let rule: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.box_v([H(1.0), Bg(th.border)], take rule))
+    list.push(mut kids, take scroller)
+    if overflows_x(t) {
+        list.push(mut kids, hbar_view(th, key, t))
+    }
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 3u64)
+    list.push(mut all, Col)
+    list.push(mut all, AlignItems(AlignStretch))
+    list.push(mut all, Clip)
+    for op in ops { list.push(mut all, op) }
+    ui_core.vnode.keyed_box(key, take all, take kids)
+}

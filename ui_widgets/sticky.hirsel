@@ -1,0 +1,99 @@
+// Section headers that stay at the top of a scrolling list: the header of the section the
+// viewport's top edge is in is pinned there, and the next section's header pushes it out as
+// it arrives.
+//
+// The scrolled content keeps its own headers where they are; the pinned one is a second copy
+// drawn over the viewport's top edge (`sticky_view`). `pinned` says which section that is and
+// how far the next header has pushed it. For a `vrows` list use `vrows.pinned_header`, which
+// finds the same thing without a list of every header's position.
+//
+// The behaviour follows anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune/tests/integration/sticky.rs and virtual_sticky_headers.rs.
+
+pub type Pinned {
+    // Which header is pinned, counting headers from 0.
+    section: u64,
+    // Where its top sits against the viewport's top: 0, or negative while the next header is
+    // pushing it out.
+    dy: f32,
+}
+
+// The header to pin at `scroll_y`, given each header's top in the scrolled content (ascending)
+// and its height. None above the first header.
+pub fn pinned(tops: List[f32], heights: List[f32], scroll_y: f32) -> Option[Pinned] noalloc {
+    let n = list.len(tops)
+    let mut at: Option[u64] = None
+    for i in 0u64 .. n {
+        if float.le(tops[i], scroll_y) { at = Some(i) }
+    }
+    match at {
+        Some(i) => {
+            let h = if i < list.len(heights) { heights[i] } else { 0.0f32 }
+            let mut dy: f32 = 0.0
+            if i + 1u64 < n {
+                dy = std.float.min_f32(0.0f32, tops[i + 1u64] - scroll_y - h)
+            }
+            Some(Pinned(section: i, dy: dy))
+        },
+        None => None,
+    }
+}
+
+// Reads the headers' tops and heights from the last layout, for headers in a plain scroll
+// view: `scroll_key` is the scroll node, `keys` the headers' nodes in order. True when
+// either list changed.
+pub fn measure[Msg](rr: ui_core.root.RenderRoot[Msg], scroll_key: u64, keys: List[u64], mut tops: List[f32], mut heights: List[f32]) -> bool {
+    let sid = ui_core.root.node_of_key(rr, scroll_key)
+    if sid == ui_core.arena.NONE_NODE { return false }
+    let port = rr.tree.window_rects[int.widen(sid)]
+    let off = rr.tree.scrolls[int.widen(sid)].offset_y
+    let n = list.len(keys)
+    let mut changed = list.len(tops) != n || list.len(heights) != n
+    let mut new_tops: List[f32] = list.with_capacity(n)
+    let mut new_heights: List[f32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let (top, h) = match ui_core.root.rect_of_key(rr, keys[i]) {
+            Some(r) => (r.y - port.y + off, r.h),
+            None => (if i < list.len(tops) { tops[i] } else { 0.0f32 }, if i < list.len(heights) { heights[i] } else { 0.0f32 }),
+        }
+        if !changed && (float.gt(float.abs(top - tops[i]), 0.01f32) || float.gt(float.abs(h - heights[i]), 0.01f32)) {
+            changed = true
+        }
+        list.push(mut new_tops, top)
+        list.push(mut new_heights, h)
+    }
+    if changed {
+        tops = take new_tops
+        heights = take new_heights
+    }
+    changed
+}
+
+// `scroller` with `header` pinned over its top edge, `width` wide, when `pin` says one is.
+// `ops` size the whole; the scroller should fill it.
+pub fn sticky_view[Msg](
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    width: f32,
+    pin: Option[Pinned],
+    take scroller: ui_core.vnode.View[Msg],
+    take header: ui_core.vnode.View[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 1u64)
+    for op in ops { list.push(mut all, op) }
+    list.push(mut all, Clip)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take scroller)
+    match pin {
+        Some(p) => {
+            list.push(mut kids, ui_core.vnode.overlay(
+                ui_core.vnode.key_indexed("sticky_pin", key),
+                ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, p.dy),
+                [W(width)],
+                take header,
+            ))
+        },
+        None => {},
+    }
+    ui_core.vnode.keyed_box(key, take all, take kids)
+}

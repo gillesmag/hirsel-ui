@@ -1,0 +1,661 @@
+// Tests for the data widgets: rows of mixed heights (`vrows`), pinned section headers
+// (`sticky`), the resizable table (`table`) and the command palette (`palette_cmd`).
+
+type DataMsg =
+    Sort(u32)
+    | RowClick(u64)
+    | Pick(u32)
+    | Dismiss
+
+fn dbg(a: f32) -> u64 {
+    let r: Result[u64, FloatError] = float.to_int(float.round(a * 10.0f32 + 1000000.0f32))
+    match r { Ok(v) => v, Error(_) => 0u64 }
+}
+
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.51f32)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DataMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn live_nodes(rr: ui_core.root.RenderRoot[DataMsg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1u64 }
+    }
+    n
+}
+
+// ============================================================================
+// vrows
+// ============================================================================
+
+// What row `i` really measures: 20, 30 or 40 pixels, against an estimate of 24.
+fn real_h(i: u64) -> f32 {
+    let step: f32 = float.from_int(i % 3u64)
+    20.0f32 + step * 10.0f32
+}
+
+fn log_key() -> u64 {
+    ui_core.vnode.key_str("log")
+}
+
+fn log_view(r: vrows.Rows) -> ui_core.vnode.View[DataMsg] {
+    let win = vrows.window(r)
+    let mut rows: List[ui_core.vnode.View[DataMsg]] = list.new()
+    for i in win.start .. win.end {
+        let none: List[ui_core.vnode.View[DataMsg]] = list.new()
+        list.push(mut rows, ui_core.vnode.box_v([H(real_h(i))], take none))
+    }
+    vrows.rows_view(log_key(), [W(300.0), H(200.0)], win, take rows)
+}
+
+// As a host's loop goes: what the user scrolled is read back before the next view is built.
+fn settle_log(mut rr: ui_core.root.RenderRoot[DataMsg], mut r: vrows.Rows) {
+    for _ in 0u64 .. 6 {
+        let _ = vrows.sync(mut r, rr, log_key())
+        ui_core.root.set_view(mut rr, log_view(r))
+        ui_core.root.redraw(mut rr)
+        let _ = vrows.sync(mut r, rr, log_key())
+    }
+}
+
+@test
+fn rows_of_mixed_heights_are_found_by_offset_exactly_among_a_hundred_thousand() -> Result[(), ()] {
+    let mut r = vrows.rows_new(100000u64, 24.0f32, 2u64)
+    assert(near(vrows.total_height(r), 2400000.0f32))
+    assert(vrows.row_at(r, 0.0f32).index == 0u64)
+    assert(vrows.row_at(r, 2399.0f32).index == 99u64)
+    assert(near(vrows.row_at(r, 2399.0f32).inset, 23.0f32))
+
+    // The first 3,000 rows measured: each triple is 90 pixels where the estimate said 72.
+    for i in 0u64 .. 3000 {
+        let _ = vrows.set_height(mut r, i, real_h(i))
+    }
+    assert(near(vrows.offset_of(r, 3000u64), 90000.0f32))
+    assert(near(vrows.offset_of(r, 3001u64), 90024.0f32))
+    assert(near(vrows.offset_of(r, 1u64), 20.0f32) && near(vrows.offset_of(r, 2u64), 50.0f32))
+    assert(near(vrows.total_height(r), 2400000.0f32 + 18000.0f32))
+    // Offset 95 is 5 pixels into row 3 (rows 0..3 take 90).
+    assert(vrows.row_at(r, 95.0f32).index == 3u64 && near(vrows.row_at(r, 95.0f32).inset, 5.0f32))
+    assert(vrows.row_at(r, 89.9f32).index == 2u64)
+    // Past the end is the last row.
+    assert(vrows.row_at(r, 9000000.0f32).index == 99999u64)
+    assert(vrows.measured(r, 2999u64) && !vrows.measured(r, 3000u64))
+
+    // Rows added and removed at the end keep the sums right.
+    vrows.set_count(mut r, 100003u64)
+    assert(near(vrows.total_height(r), 2418000.0f32 + 72.0f32))
+    assert(vrows.set_height(mut r, 100002u64, 100.0f32))
+    assert(near(vrows.offset_of(r, 100003u64) - vrows.offset_of(r, 100002u64), 100.0f32))
+    vrows.set_count(mut r, 10u64)
+    assert(near(vrows.total_height(r), 290.0f32))
+    vrows.set_count(mut r, 0u64)
+    assert(near(vrows.total_height(r), 0.0f32) && vrows.window(r).end == 0u64)
+    Ok(())
+}
+
+@test
+fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(100000u64, 24.0f32, 2u64)
+    settle_log(mut rr, mut r)
+    // Only the rows on screen and the overscan exist.
+    assert(live_nodes(rr) < 40u64)
+    let top = rect_of(rr, log_key()).y
+
+    // Row 50,000 lands on the top edge although every row before it is still an estimate.
+    vrows.scroll_to_row(mut r, 50000u64, AlignRowStart)
+    settle_log(mut rr, mut r)
+    assert(near(rect_of(rr, vrows.row_key(log_key(), 50000u64)).y, top))
+    // Above it only the two overscan rows were laid out; the rest are still estimates.
+    assert(vrows.measured(r, 49998u64) && !vrows.measured(r, 49997u64))
+    let before_wheel = vrows.offset_of(r, 50000u64)
+    assert(live_nodes(rr) < 40u64)
+
+    // Wheel up: rows above come into view and are measured (they are not 24 high), yet the
+    // row the wheel left at the top edge stays exactly there.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: 90.0))
+    let _ = vrows.sync(mut r, rr, log_key())
+    let held = r.anchor
+    let inset = r.inset
+    assert(held < 50000u64)
+    settle_log(mut rr, mut r)
+    assert(near(rect_of(rr, vrows.row_key(log_key(), held)).y, top - inset))
+    // The rows above it were corrected, which moved every offset below.
+    assert(vrows.measured(r, 49997u64))
+    assert(float.gt(vrows.offset_of(r, 50000u64), before_wheel + 4.0f32))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), held)).h, real_h(held)))
+
+    // Bottom alignment, and "nearest" does nothing for a row already in view.
+    vrows.scroll_to_row(mut r, 70000u64, AlignRowEnd)
+    settle_log(mut rr, mut r)
+    let low = rect_of(rr, vrows.row_key(log_key(), 70000u64))
+    assert(near(low.y + low.h, top + 200.0f32))
+    let before = vrows.scroll_y(r)
+    vrows.scroll_to_row(mut r, 69999u64, AlignRowNearest)
+    assert(near(vrows.scroll_y(r), before))
+    vrows.scroll_to_row(mut r, 69000u64, AlignRowNearest)
+    settle_log(mut rr, mut r)
+    assert(near(rect_of(rr, vrows.row_key(log_key(), 69000u64)).y, top))
+    Ok(())
+}
+
+@test
+fn a_list_kept_at_its_end_follows_new_rows_until_the_user_scrolls_away() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(10u64, 24.0f32, 2u64)
+    vrows.set_stick(mut r, true)
+    settle_log(mut rr, mut r)
+    let top = rect_of(rr, log_key()).y
+
+    vrows.set_count(mut r, 50u64)
+    settle_log(mut rr, mut r)
+    assert(vrows.following(r) && vrows.at_end(r))
+    let last = rect_of(rr, vrows.row_key(log_key(), 49u64))
+    assert(near(last.y + last.h, top + 200.0f32))
+
+    // Scrolling up lets go of the end: new rows no longer move the view.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: 120.0))
+    settle_log(mut rr, mut r)
+    assert(!vrows.following(r))
+    let parked = vrows.scroll_y(r)
+    vrows.set_count(mut r, 60u64)
+    settle_log(mut rr, mut r)
+    assert(near(vrows.scroll_y(r), parked) && !vrows.at_end(r))
+
+    // Back at the end, it follows again.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: -100000.0))
+    settle_log(mut rr, mut r)
+    assert(vrows.following(r))
+    vrows.set_count(mut r, 61u64)
+    settle_log(mut rr, mut r)
+    let newest = rect_of(rr, vrows.row_key(log_key(), 60u64))
+    assert(near(newest.y + newest.h, top + 200.0f32))
+    Ok(())
+}
+
+// ============================================================================
+// sticky
+// ============================================================================
+
+fn pin_of(p: Option[sticky.Pinned]) -> (u64, f32) {
+    match p {
+        Some(x) => (x.section, x.dy),
+        None => (99u64, 0.0f32),
+    }
+}
+
+@test
+fn a_section_header_stays_pinned_until_the_next_one_pushes_it_out() -> Result[(), ()] {
+    // Three headers 30 high at 0, 500 and 1000.
+    let tops: List[f32] = [0.0, 500.0, 1000.0]
+    let heights: List[f32] = [30.0, 30.0, 30.0]
+    let (s0, d0) = pin_of(sticky.pinned(tops, heights, 0.0f32))
+    assert(s0 == 0u64 && near(d0, 0.0f32))
+    let (s1, d1) = pin_of(sticky.pinned(tops, heights, 460.0f32))
+    assert(s1 == 0u64 && near(d1, 0.0f32))
+    // The next header is 15 pixels below the top: it has pushed this one 15 out.
+    let (s2, d2) = pin_of(sticky.pinned(tops, heights, 485.0f32))
+    assert(s2 == 0u64 && near(d2, -15.0f32))
+    let (s3, d3) = pin_of(sticky.pinned(tops, heights, 500.0f32))
+    assert(s3 == 1u64 && near(d3, 0.0f32))
+    let (s4, _) = pin_of(sticky.pinned(tops, heights, 5000.0f32))
+    assert(s4 == 2u64)
+    let later: List[f32] = [40.0, 500.0]
+    let (s5, _) = pin_of(sticky.pinned(later, heights, 10.0f32))
+    assert(s5 == 99u64)
+
+    // The same in a list of rows: every 100th row is a header, 30 high among rows of 20.
+    let mut r = vrows.rows_new(1000u64, 20.0f32, 2u64)
+    let mut headers: List[u64] = list.new()
+    for s in 0u64 .. 10 {
+        list.push(mut headers, s * 100u64)
+        let _ = vrows.set_height(mut r, s * 100u64, 30.0f32)
+    }
+    r.viewport = 200.0f32
+    // Section 1 starts at 30 + 99 * 20 = 2010.
+    vrows.scrolled_to(mut r, 1000.0f32)
+    let (a, da) = pin_of(vrows.pinned_header(r, headers))
+    assert(a == 0u64 && near(da, 0.0f32))
+    vrows.scrolled_to(mut r, 1990.0f32)
+    let (b, db) = pin_of(vrows.pinned_header(r, headers))
+    assert(b == 0u64 && near(db, -10.0f32))
+    vrows.scrolled_to(mut r, 2010.0f32)
+    let (c, dc) = pin_of(vrows.pinned_header(r, headers))
+    assert(c == 1u64 && near(dc, 0.0f32))
+    Ok(())
+}
+
+fn section_key(i: u64) -> u64 {
+    ui_core.vnode.key_indexed("sec", i)
+}
+
+fn sections_view(scroll_y: f32, pin: Option[sticky.Pinned]) -> ui_core.vnode.View[DataMsg] {
+    let mut kids: List[ui_core.vnode.View[DataMsg]] = list.new()
+    for s in 0u64 .. 3 {
+        let none: List[ui_core.vnode.View[DataMsg]] = list.new()
+        list.push(mut kids, ui_core.vnode.keyed_box(section_key(s), [H(30.0)], take none))
+        let body: List[ui_core.vnode.View[DataMsg]] = list.new()
+        list.push(mut kids, ui_core.vnode.box_v([H(470.0)], take body))
+    }
+    let scroller = ui_core.vnode.scroll(ui_core.vnode.key_str("secs"), [W(300.0), H(200.0)], 0.0f32, scroll_y, ui_core.vnode.col([], take kids))
+    let none: List[ui_core.vnode.View[DataMsg]] = list.new()
+    let header = ui_core.vnode.keyed_box(ui_core.vnode.key_str("pinned"), [H(30.0)], take none)
+    sticky.sticky_view(ui_core.vnode.key_str("sticky"), [W(300.0), H(200.0)], 300.0f32, pin, take scroller, take header)
+}
+
+@test
+fn headers_in_a_plain_scroll_view_are_measured_and_the_pinned_copy_sits_on_the_top_edge() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    let keys: List[u64] = [section_key(0u64), section_key(1u64), section_key(2u64)]
+    let mut tops: List[f32] = list.new()
+    let mut heights: List[f32] = list.new()
+    ui_core.root.set_view(mut rr, sections_view(0.0f32, None))
+    ui_core.root.redraw(mut rr)
+    assert(sticky.measure(rr, ui_core.vnode.key_str("secs"), keys, mut tops, mut heights))
+    assert(near(tops[0u64], 0.0f32) && near(tops[1u64], 500.0f32) && near(tops[2u64], 1000.0f32))
+    assert(near(heights[1u64], 30.0f32))
+    // Nothing moved: a second measure reports no change.
+    assert(!sticky.measure(rr, ui_core.vnode.key_str("secs"), keys, mut tops, mut heights))
+
+    ui_core.root.set_view(mut rr, sections_view(480.0f32, sticky.pinned(tops, heights, 480.0f32)))
+    ui_core.root.redraw(mut rr)
+    let pin = rect_of(rr, ui_core.vnode.key_str("pinned"))
+    assert(near(pin.y, -10.0f32) && near(pin.w, 300.0f32) && near(pin.h, 30.0f32))
+    // Measured while scrolled, the tops are still positions in the content.
+    assert(!sticky.measure(rr, ui_core.vnode.key_str("secs"), keys, mut tops, mut heights))
+    Ok(())
+}
+
+// ============================================================================
+// table
+// ============================================================================
+
+fn sample_table() -> table.Table {
+    let mut cols: List[table.Column] = list.new()
+    list.push(mut cols, table.bounded(table.column(string.from("Name"), 120.0f32), 60.0f32, 240.0f32))
+    list.push(mut cols, table.column(string.from("Kind"), 160.0f32))
+    list.push(mut cols, table.end_aligned(table.column(string.from("Size"), 100.0f32)))
+    list.push(mut cols, table.fixed(table.unsortable(table.column(string.from("Flags"), 90.0f32))))
+    table.table_new(take cols, 24.0f32)
+}
+
+@test
+fn a_column_drag_keeps_its_bounds_and_escape_puts_the_width_back() -> Result[(), ()] {
+    let mut t = sample_table()
+    assert(near(table.total_width(t), 470.0f32))
+    // Press, then 50 right in two steps.
+    assert(table.resize_dragged(mut t, 0u64, 0.0f32, 1.0f64))
+    assert(table.is_resizing(t) && table.resizing_col(t) == Some(0u64))
+    assert(table.resize_dragged(mut t, 0u64, 20.0f32, 1.1f64))
+    assert(table.resize_dragged(mut t, 0u64, 30.0f32, 1.2f64))
+    assert(near(t.widths[0u64], 170.0f32))
+    // Past the maximum the width stops, and the pointer has to come all the way back
+    // before it shrinks again.
+    let _ = table.resize_dragged(mut t, 0u64, 200.0f32, 1.3f64)
+    assert(near(t.widths[0u64], 240.0f32))
+    let _ = table.resize_dragged(mut t, 0u64, -100.0f32, 1.4f64)
+    assert(near(t.widths[0u64], 240.0f32))
+    let _ = table.resize_dragged(mut t, 0u64, -100.0f32, 1.5f64)
+    assert(near(t.widths[0u64], 170.0f32))
+    let _ = table.resize_dragged(mut t, 0u64, -500.0f32, 1.6f64)
+    assert(near(t.widths[0u64], 60.0f32))
+    assert(table.resize_ended(mut t, true))
+    assert(near(t.widths[0u64], 120.0f32) && !table.is_resizing(t))
+
+    // A released drag keeps its width; a fixed column has no handle to drag.
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 5.0f64)
+    let _ = table.resize_dragged(mut t, 1u64, -30.0f32, 5.1f64)
+    assert(table.resize_ended(mut t, false))
+    assert(near(t.widths[1u64], 130.0f32))
+    assert(!table.resize_dragged(mut t, 3u64, 0.0f32, 6.0f64))
+    Ok(())
+}
+
+@test
+fn a_double_press_or_enter_resets_a_column_and_the_arrows_step_it() -> Result[(), ()] {
+    let mut t = sample_table()
+    assert(table.set_width(mut t, 1u64, 222.0f32))
+    // Two presses 0.3 seconds apart.
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 10.0f64)
+    let _ = table.resize_ended(mut t, false)
+    assert(near(t.widths[1u64], 222.0f32))
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 10.3f64)
+    let _ = table.resize_ended(mut t, false)
+    assert(near(t.widths[1u64], 160.0f32))
+
+    // Too slow, or with a drag between, they are two single presses.
+    assert(table.set_width(mut t, 1u64, 222.0f32))
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 20.0f64)
+    let _ = table.resize_ended(mut t, false)
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 20.9f64)
+    let _ = table.resize_ended(mut t, false)
+    assert(near(t.widths[1u64], 222.0f32))
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 30.0f64)
+    let _ = table.resize_dragged(mut t, 1u64, 10.0f32, 30.1f64)
+    let _ = table.resize_ended(mut t, false)
+    let _ = table.resize_dragged(mut t, 1u64, 0.0f32, 30.2f64)
+    let _ = table.resize_ended(mut t, false)
+    assert(near(t.widths[1u64], 232.0f32))
+
+    // Keys on a focused handle.
+    assert(table.resize_key(mut t, 0u64, ui_core.root.KEY_RIGHT, 0u32))
+    assert(near(t.widths[0u64], 128.0f32))
+    assert(table.resize_key(mut t, 0u64, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT))
+    assert(near(t.widths[0u64], 96.0f32))
+    assert(table.resize_key(mut t, 0u64, ui_core.root.KEY_HOME, 0u32))
+    assert(near(t.widths[0u64], 60.0f32))
+    assert(table.resize_key(mut t, 0u64, ui_core.root.KEY_END, 0u32))
+    assert(near(t.widths[0u64], 240.0f32))
+    assert(table.resize_key(mut t, 0u64, ui_core.root.KEY_ENTER, 0u32))
+    assert(near(t.widths[0u64], 120.0f32))
+    // End on a column with no upper bound is taken and does nothing.
+    assert(table.resize_key(mut t, 1u64, ui_core.root.KEY_END, 0u32))
+    assert(near(t.widths[1u64], 232.0f32))
+    assert(!table.resize_key(mut t, 0u64, ui_core.root.KEY_UP, 0u32))
+    assert(!table.resize_key(mut t, 0u64, ui_core.root.KEY_RIGHT, ui_core.root.MOD_CTRL))
+    assert(!table.resize_key(mut t, 3u64, ui_core.root.KEY_RIGHT, 0u32))
+
+    // Sorting: ascending first, a second press reverses, another column starts ascending.
+    assert(table.sort_clicked(mut t, 2u64))
+    assert(t.sort_col == Some(2u64) && !t.sort_desc)
+    assert(table.sort_clicked(mut t, 2u64))
+    assert(t.sort_desc)
+    assert(table.sort_clicked(mut t, 0u64))
+    assert(t.sort_col == Some(0u64) && !t.sort_desc)
+    assert(!table.sort_clicked(mut t, 3u64))
+    Ok(())
+}
+
+fn grid_key() -> u64 {
+    ui_core.vnode.key_str("grid")
+}
+
+fn make_sort(c: u32) -> DataMsg {
+    Sort(c)
+}
+
+fn grid_view(t: table.Table, focus_key: u64) -> ui_core.vnode.View[DataMsg] {
+    let th = theme.theme_dark()
+    let range = table.visible_rows(t, 5000u64)
+    let mut rows: List[ui_core.vnode.View[DataMsg]] = list.new()
+    for i in range.start .. range.end {
+        let mut cells: List[ui_core.vnode.View[DataMsg]] = list.new()
+        for _ in 0u64 .. 4 {
+            list.push(mut cells, table.text_cell(th, "cell", true))
+        }
+        list.push(mut rows, table.table_row(th, ui_core.vnode.key_indexed("grid_row", i), t, i % 2u64 == 1u64, false, RowClick(i), take cells))
+    }
+    table.table_view(th, grid_key(), [W(400.0), H(300.0)], t, range, focus_key, make_sort, take rows)
+}
+
+fn settle_grid(mut rr: ui_core.root.RenderRoot[DataMsg], mut t: table.Table, now: f64) {
+    for _ in 0u64 .. 3 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(Sort(c)) => { let _ = table.sort_clicked(mut t, int.widen(c)) },
+                SigPointerDrag(d) => { let _ = table.on_drag(mut t, grid_key(), d, now) },
+                SigPointerDragEnd(key: k, cancelled: c) => { let _ = table.on_drag_end(mut t, grid_key(), k, c) },
+                SigKey(codepoint: _, key_code: kc, mods: m) => {
+                    let _ = table.on_key(mut t, grid_key(), ui_core.root.focused_key(rr), kc, m)
+                },
+                _ => {},
+            }
+        }
+        let _ = table.sync(mut t, rr, grid_key())
+        let focus = ui_core.root.focused_key(rr)
+        ui_core.root.set_view(mut rr, grid_view(t, focus))
+        ui_core.root.redraw(mut rr)
+        let _ = table.sync(mut t, rr, grid_key())
+    }
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[DataMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn release_at(mut rr: ui_core.root.RenderRoot[DataMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn cx(r: ui_core.geom.Rect) -> f32 { r.x + r.w / 2.0f32 }
+fn cy(r: ui_core.geom.Rect) -> f32 { r.y + r.h / 2.0f32 }
+
+@test
+fn table_handles_drag_and_take_keys_headers_sort_and_the_header_follows_the_rows_sideways() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let mut t = sample_table()
+    settle_grid(mut rr, mut t, 0.0f64)
+    // 5,000 rows, a dozen or so built.
+    assert(live_nodes(rr) < 260u64)
+    assert(near(t.view_w, 400.0f32) && table.overflows_x(t))
+
+    // Drag the first handle 40 to the right.
+    let h0 = rect_of(rr, table.handle_key(grid_key(), 0u64))
+    assert(near(h0.x + h0.w, 120.0f32))
+    press_at(mut rr, cx(h0), cy(h0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cx(h0) + 40.0f32, y: cy(h0)))
+    settle_grid(mut rr, mut t, 1.0f64)
+    assert(near(t.widths[0u64], 160.0f32) && table.is_resizing(t))
+    // Escape mid-drag puts it back.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    settle_grid(mut rr, mut t, 1.1f64)
+    assert(near(t.widths[0u64], 120.0f32) && !table.is_resizing(t))
+    release_at(mut rr, cx(h0) + 40.0f32, cy(h0))
+    settle_grid(mut rr, mut t, 1.2f64)
+
+    // A drag that is released stays, and the cells of the rows take the new width.
+    press_at(mut rr, cx(h0), cy(h0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cx(h0) + 40.0f32, y: cy(h0)))
+    release_at(mut rr, cx(h0) + 40.0f32, cy(h0))
+    settle_grid(mut rr, mut t, 5.0f64)
+    assert(near(t.widths[0u64], 160.0f32))
+    let h0b = rect_of(rr, table.handle_key(grid_key(), 0u64))
+    assert(near(h0b.x + h0b.w, 160.0f32))
+
+    // Two presses on it reset the column.
+    press_at(mut rr, cx(h0b), cy(h0b))
+    release_at(mut rr, cx(h0b), cy(h0b))
+    settle_grid(mut rr, mut t, 8.0f64)
+    press_at(mut rr, cx(h0b), cy(h0b))
+    release_at(mut rr, cx(h0b), cy(h0b))
+    settle_grid(mut rr, mut t, 8.25f64)
+    assert(near(t.widths[0u64], 120.0f32))
+
+    // With a handle focused the arrows resize its column and Enter resets it.
+    assert(ui_core.root.focus_key(mut rr, table.handle_focus_key(grid_key(), 1u64)))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_RIGHT, mods: 0u32))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_RIGHT, mods: ui_core.root.MOD_SHIFT))
+    settle_grid(mut rr, mut t, 9.0f64)
+    assert(near(t.widths[1u64], 200.0f32))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ENTER, mods: 0u32))
+    settle_grid(mut rr, mut t, 9.5f64)
+    assert(near(t.widths[1u64], 160.0f32))
+
+    // A press on a header sorts by it.
+    let head = rect_of(rr, ui_core.vnode.key_indexed("table_head", int.wrapping_add(int.wrapping_mul(grid_key(), 0x100000001b3u64), 2u64)))
+    press_at(mut rr, cx(head), cy(head))
+    release_at(mut rr, cx(head), cy(head))
+    settle_grid(mut rr, mut t, 12.0f64)
+    assert(t.sort_col == Some(2u64) && !t.sort_desc)
+    press_at(mut rr, cx(head), cy(head))
+    release_at(mut rr, cx(head), cy(head))
+    settle_grid(mut rr, mut t, 13.0f64)
+    assert(t.sort_desc)
+
+    // Scrolling sideways moves the header with the rows; scrolling down leaves it.
+    let header_y = head.y
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 200.0, y: 150.0, dx: -50.0, dy: -480.0))
+    settle_grid(mut rr, mut t, 14.0f64)
+    assert(near(t.scroll_x, 50.0f32) && near(t.scroll_y, 480.0f32))
+    let head2 = rect_of(rr, ui_core.vnode.key_indexed("table_head", int.wrapping_add(int.wrapping_mul(grid_key(), 0x100000001b3u64), 2u64)))
+    assert(near(head2.x, head.x - 50.0f32) && near(head2.y, header_y))
+    let row20 = rect_of(rr, ui_core.vnode.key_indexed("grid_row", 20u64))
+    assert(near(row20.x, -50.0f32) && near(row20.w, 470.0f32))
+    assert(live_nodes(rr) < 260u64)
+
+    // The bar under the rows: a press at its far end scrolls to the end.
+    let bar = rect_of(rr, table.hbar_key(grid_key()))
+    assert(near(bar.w, 400.0f32))
+    press_at(mut rr, bar.x + bar.w - 2.0f32, cy(bar))
+    release_at(mut rr, bar.x + bar.w - 2.0f32, cy(bar))
+    settle_grid(mut rr, mut t, 15.0f64)
+    assert(near(t.scroll_x, 70.0f32))
+    Ok(())
+}
+
+// ============================================================================
+// palette_cmd
+// ============================================================================
+
+fn score_of(text: String, query: String) -> i32 {
+    match palette_cmd.fuzzy_match(text, query) {
+        Some(m) => m.score,
+        None => -99999,
+    }
+}
+
+fn hits_of(text: String, query: String) -> List[u64] {
+    match palette_cmd.fuzzy_match(text, query) {
+        Some(take m) => {
+            let palette_cmd.Match(score: _, hits: take h) = take m
+            h
+        },
+        None => list.new(),
+    }
+}
+
+@test
+fn fuzzy_match_prefers_word_starts_and_runs_and_marks_what_matched() -> Result[(), ()] {
+    // Missing characters, wrong order, or a query longer than the text: no match.
+    assert(score_of("Toggle Theme", "xyz") == -99999)
+    assert(score_of("Toggle Theme", "emt") == -99999)
+    assert(score_of("Run", "runs") == -99999)
+    assert(score_of("Anything", "") == 0)
+
+    // Word starts beat letters scattered inside words.
+    assert(score_of("Toggle Theme", "tt") > score_of("Settings: Fonts", "tt"))
+    // A run beats the same letters apart.
+    assert(score_of("Open File", "file") > score_of("Find in Selected Lines", "file"))
+    // A match at the start beats one later.
+    assert(score_of("Run Suite", "run") > score_of("Dry Run", "run"))
+    // Of two equal matches the shorter title wins.
+    assert(score_of("Close", "clo") > score_of("Close All Other Tabs", "clo"))
+    // Case does not matter, and spaces in the query are skipped.
+    assert(score_of("Toggle Theme", "TOG TH") == score_of("Toggle Theme", "togth"))
+
+    let h = hits_of("Toggle Theme", "tt")
+    assert(list.len(h) == 2u64 && h[0u64] == 0u64 && h[1u64] == 7u64)
+    let run = hits_of("Open File", "file")
+    assert(list.len(run) == 4u64 && run[0u64] == 5u64 && run[3u64] == 8u64)
+    let camel = hits_of("openRecentFile", "orf")
+    assert(camel[0u64] == 0u64 && camel[1u64] == 4u64 && camel[2u64] == 10u64)
+
+    // Runs for drawing: "Toggle Theme" with T and T marked.
+    let rs = palette_cmd.runs("Toggle Theme", h)
+    assert(list.len(rs) == 4u64)
+    assert(rs[0u64].hit && rs[0u64].lo == 0u64 && rs[0u64].hi == 1u64)
+    assert(!rs[1u64].hit && rs[1u64].hi == 7u64)
+    assert(rs[2u64].hit && rs[3u64].hi == 12u64)
+    // A matched character of several bytes is marked whole.
+    let wide = hits_of("Café Menu", "ém")
+    let wrs = palette_cmd.runs("Café Menu", wide)
+    assert(wrs[1u64].hit && wrs[1u64].lo == 3u64 && wrs[1u64].hi == 5u64)
+    Ok(())
+}
+
+fn sample_commands() -> List[palette_cmd.Command] {
+    let mut c: List[palette_cmd.Command] = list.new()
+    list.push(mut c, palette_cmd.command(1u32, string.from("Open File"), string.from("File"), string.from("Ctrl+O")))
+    list.push(mut c, palette_cmd.command(2u32, string.from("Save All"), string.from("File"), string.new()))
+    list.push(mut c, palette_cmd.command(3u32, string.from("Toggle Theme"), string.from("View"), string.from("Ctrl+T")))
+    list.push(mut c, palette_cmd.disabled(palette_cmd.command(4u32, string.from("Zoom In"), string.from("View"), string.new())))
+    list.push(mut c, palette_cmd.command(5u32, string.from("Run Suite"), string.from("Run"), string.from("F5")))
+    for i in 0u64 .. 20 {
+        let mut title = string.from("Task ")
+        string.push_u64(mut title, i)
+        let id: u32 = int.narrow(100u64 + i)
+        list.push(mut c, palette_cmd.command(id, take title, string.from("Tasks"), string.new()))
+    }
+    c
+}
+
+fn cmd_at(p: palette_cmd.Palette, cmds: List[palette_cmd.Command]) -> u32 {
+    match p.at {
+        Some(i) => cmds[p.rows[i].cmd].id,
+        None => 0u32,
+    }
+}
+
+@test
+fn palette_lists_groups_filters_by_score_and_remembers_what_ran() -> Result[(), ()] {
+    let cmds = sample_commands()
+    let mut p = palette_cmd.palette_new()
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0u32) == KeyIgnored)
+    palette_cmd.open(mut p, cmds)
+    // Four headings (File, View, Run, Tasks) over 25 commands; the highlight starts on the
+    // first command, not the heading above it.
+    assert(list.len(p.rows) == 29u64)
+    assert(p.rows[0u64].heading && p.at == Some(1u64) && cmd_at(p, cmds) == 1u32)
+
+    // Down steps over headings and the disabled command; Up from the top wraps to the end.
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0u32) == KeyMoved)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0u32) == KeyMoved)
+    assert(cmd_at(p, cmds) == 3u32)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0u32) == KeyMoved)
+    assert(cmd_at(p, cmds) == 5u32)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_HOME, 0u32) == KeyMoved)
+    assert(cmd_at(p, cmds) == 1u32)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_UP, 0u32) == KeyMoved)
+    assert(cmd_at(p, cmds) == 119u32)
+    // The last row is kept in view: the list shows ten rows of thirty pixels.
+    assert(near(p.scroll_y, 29.0f32 * 30.0f32 - 300.0f32))
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_PAGE_UP, 0u32) == KeyMoved)
+    assert(cmd_at(p, cmds) == 110u32)
+    assert(float.le(p.scroll_y, 19.0f32 * 30.0f32))
+    // Keys that are the text's are left alone.
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_LEFT, 0u32) == KeyIgnored)
+
+    // Typing filters and ranks; the highlight goes to the best match.
+    palette_cmd.set_query(mut p, cmds, string.from("tt"))
+    assert(cmd_at(p, cmds) == 3u32 && list.len(p.rows) == 1u64)
+    assert(!p.rows[0u64].heading)
+    palette_cmd.set_query(mut p, cmds, string.from("task 1"))
+    assert(cmd_at(p, cmds) == 101u32)
+    // "Task 1" and "Task 10" to "Task 19".
+    assert(list.len(p.rows) == 11u64)
+    // With text in the field Home is the text's.
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_END, 0u32) == KeyIgnored)
+    palette_cmd.set_query(mut p, cmds, string.from("qqq"))
+    assert(list.len(p.rows) == 0u64 && p.at == None)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_ENTER, 0u32) == KeyMoved)
+    assert(p.open)
+
+    // Enter runs the highlighted command and closes.
+    palette_cmd.set_query(mut p, cmds, string.from("run"))
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_ENTER, 0u32) == KeyRun(5u32))
+    assert(!p.open)
+    // A disabled command cannot be picked.
+    palette_cmd.open(mut p, cmds)
+    assert(!palette_cmd.picked(mut p, cmds, 4u32) && p.open)
+    assert(palette_cmd.picked(mut p, cmds, 3u32) && !p.open)
+
+    // Reopened: what ran is listed first under "Recent", the latest on top.
+    palette_cmd.open(mut p, cmds)
+    assert(string.byte_len(p.query) == 0u64)
+    assert(p.rows[0u64].heading && p.rows[0u64].recent)
+    assert(cmds[p.rows[1u64].cmd].id == 3u32 && cmds[p.rows[2u64].cmd].id == 5u32)
+    assert(p.rows[3u64].heading && !p.rows[3u64].recent)
+    assert(list.len(p.rows) == 32u64 && cmd_at(p, cmds) == 3u32)
+    assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_ESCAPE, 0u32) == KeyClosed)
+    assert(!p.open)
+    Ok(())
+}
