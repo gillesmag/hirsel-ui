@@ -1,0 +1,167 @@
+// Reproducible performance and memory stress benchmark suite for hirsel-ui.
+// Runs identically on Linux and macOS (pure Hirsel, zero FFI) and writes out/bench_report.txt.
+
+type BenchMsg = Tick(u64)
+
+fn bench_row(i: u64) -> ui_core.vnode.View[BenchMsg] {
+    let mut kids: List[ui_core.vnode.View[BenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v("Row #\(i)", [FontSize(12.0), TextColor(ui_core.geom.hex(0xCDD6F4))]))
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("vrow", i),
+        [H(28.0), PadXY(x: 10.0, y: 4.0), Bg(ui_core.geom.hex(0x1E1E2E))],
+        take kids,
+    )
+}
+
+fn build_large_tree(n_items: u64, accent_hex: u32, memo_hash: u64) -> ui_core.vnode.View[BenchMsg] {
+    let mut memo_kids: List[ui_core.vnode.View[BenchMsg]] = list.with_capacity(n_items)
+    for i in 0u64 .. n_items {
+        let e: List[ui_core.vnode.View[BenchMsg]] = list.new()
+        list.push(mut memo_kids, ui_core.vnode.keyed_box(
+            ui_core.vnode.key_indexed("item", i),
+            [W(120.0), H(24.0), Radius(6.0), Bg(ui_core.geom.hex(0x25273A))],
+            take e,
+        ))
+    }
+    let static_grid = ui_core.vnode.col([W(800.0), Gap(4.0), GridCols(6u32)], take memo_kids)
+    let memoized = ui_core.vnode.memo(ui_core.vnode.key_str("big_grid"), memo_hash, take static_grid)
+
+    let mut root_kids: List[ui_core.vnode.View[BenchMsg]] = list.new()
+    list.push(mut root_kids, ui_core.vnode.text_v(
+        string.from("Header Banner"),
+        [FontSize(16.0), TextColor(ui_core.geom.hex(accent_hex))],
+    ))
+    list.push(mut root_kids, take memoized)
+    ui_core.vnode.col([W(800.0), H(600.0), Gap(8.0)], take root_kids)
+}
+
+fn bench_tree_diff_and_memo(clk: Clock) -> (u64, u64, u64) {
+    let mut rr: ui_core.root.RenderRoot[BenchMsg] = ui_core.root.root_new(800.0f32, 600.0f32, 1.0f32)
+    rr.verify_cache_purity = false
+
+    let t0 = std.clock.boot_ns(clk)
+    ui_core.root.set_view(mut rr, build_large_tree(1200u64, 0x89B4FAu32, 1u64))
+    ui_core.root.redraw(mut rr)
+    let t1 = std.clock.boot_ns(clk)
+
+    // 100 incremental frames: only header color changes, MemoNode skips 1,200-node grid!
+    let t2 = std.clock.boot_ns(clk)
+    for f in 0u64 .. 100u64 {
+        let col = if (f & 1u64) == 0u64 { 0xA6E3A1u32 } else { 0x89B4FAu32 }
+        ui_core.root.set_view(mut rr, build_large_tree(1200u64, col, 1u64))
+        ui_core.root.redraw(mut rr)
+    }
+    let t3 = std.clock.boot_ns(clk)
+    let init_us = (t1 - t0) / 1000u64
+    let inc_us = ((t3 - t2) / 100u64) / 1000u64
+    (init_us, inc_us, rr.tree.memo_skips)
+}
+
+fn bench_virtual_list_scroll(clk: Clock) -> (u64, u64) {
+    let mut rr: ui_core.root.RenderRoot[BenchMsg] = ui_core.root.root_new(400.0f32, 420.0f32, 1.0f32)
+    rr.verify_cache_purity = false
+    let k = ui_core.vnode.key_str("bench_vlist")
+
+    let t0 = std.clock.boot_ns(clk)
+    let mut peak_alive: u64 = 0
+    for f in 0u64 .. 120u64 {
+        let sy_f: f32 = float.from_int(f * 2000u64)
+        let v = ui_widgets.vlist.virtual_list(
+            k, [W(400.0), H(420.0)], 10000u64, 28.0f32, 420.0f32, sy_f, 2u64, bench_row,
+        )
+        ui_core.root.set_view(mut rr, take v)
+        ui_core.root.redraw(mut rr)
+        let mut alive: u64 = 0
+        for lnk in rr.tree.links {
+            if lnk.alive { alive += 1 }
+        }
+        if alive > peak_alive { peak_alive = alive }
+    }
+    let t1 = std.clock.boot_ns(clk)
+    let avg_us = ((t1 - t0) / 120u64) / 1000u64
+    (avg_us, peak_alive)
+}
+
+fn bench_rich_text_1000_glyphs(clk: Clock) -> (u64, u64) {
+    let mut reg = ui_text.text.registry_new()
+    let mut spans: List[ui_text.text.StyledSpan] = list.new()
+    for i in 0u64 .. 40u64 {
+        let bi: u32 = int.narrow(i % 4u64)
+        list.push(mut spans, ui_text.text.StyledSpan(
+            text: string.from("hirsel_ui_windfoil_glyphs "),
+            font_id: 0u32,
+            size_px: 14.0f32,
+            brush_index: bi,
+            underline: (i % 5u64) == 0u64,
+        ))
+    }
+    let t0 = std.clock.boot_ns(clk)
+    let lay = ui_text.text.layout_rich_text(mut reg, spans, Some(480.0f32))
+    let t1 = std.clock.boot_ns(clk)
+    ((t1 - t0) / 1000u64, list.len(lay.glyphs))
+}
+
+fn bench_simd_bounds_and_springs(clk: Clock) -> (u64, u64, u32) {
+    let vp = ui_core.geom.rect(0.0, 0.0, 1280.0, 720.0)
+    let mut sc = ui_core.scene.scene_new(vp)
+    let t0 = std.clock.boot_ns(clk)
+    for i in 0u64 .. 2000u64 {
+        let col_f: f32 = float.from_int(i % 50u64)
+        let row_f: f32 = float.from_int(i / 50u64)
+        ui_core.scene.scene_push_rect(
+            mut sc,
+            ui_core.geom.rect(col_f * 24.0f32, row_f * 18.0f32, 20.0f32, 14.0f32),
+            ui_core.geom.corners_all(3.0f32),
+            false,
+            ui_core.geom.hex(0x89B4FA),
+            ui_core.geom.transparent(),
+            0.0f32,
+            int.narrow(i),
+        )
+    }
+    let t1 = std.clock.boot_ns(clk)
+    let bounds_us = (t1 - t0) / 1000u64
+    let inst_n = ui_core.scene.scene_instance_count(sc)
+
+    let mut rr: ui_core.root.RenderRoot[BenchMsg] = ui_core.root.root_new(400.0f32, 400.0f32, 1.0f32)
+    for i in 0u64 .. 50u64 {
+        let _ = ui_core.root.animate_spring(mut rr, i + 1u64, 0.0f32, 100.0f32, 280.0f32, 26.0f32)
+    }
+    let t2 = std.clock.boot_ns(clk)
+    for _ in 0u64 .. 240u64 {
+        let _ = ui_core.root.tick_animations(mut rr, 0.0083333f32)
+    }
+    let t3 = std.clock.boot_ns(clk)
+    let springs_us = (t3 - t2) / 1000u64
+    (bounds_us, springs_us, inst_n)
+}
+
+pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
+    let (init_us, inc_us, memo_skips) = bench_tree_diff_and_memo(clk)
+    let (vlist_us, peak_alive) = bench_virtual_list_scroll(clk)
+    let (text_us, glyph_count) = bench_rich_text_1000_glyphs(clk)
+    let (bounds_us, springs_us, inst_n) = bench_simd_bounds_and_springs(clk)
+
+    let mut report = string.from("hirsel-ui benchmark report (release)\n")
+    string.push(mut report, "1. 1,200-node grid initial layout: \(init_us) us | 1-node incremental + MemoNode: \(inc_us) us/frame (memo_skips=\(memo_skips))\n")
+    string.push(mut report, "2. 10,000-row virtual_list (120-frame scroll sweep): \(vlist_us) us/frame | peak live arena nodes: \(peak_alive)\n")
+    string.push(mut report, "3. RichText shaping + wrap (\(glyph_count) glyphs): \(text_us) us\n")
+    string.push(mut report, "4. Simd[f32, 8] BoundsTree (\(inst_n) instances): \(bounds_us) us | 50 springs x 240 frames @ 120 Hz: \(springs_us) us\n")
+
+    match std.file.write(out_dir, "bench_report.txt", string.as_bytes(report)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(()),
+    }
+}
+
+@test
+fn bench_invariants_hold() -> Result[(), ()] {
+    let (clk, _) = provide.clock(0u64, 0u64)
+    let (_, _, memo_skips) = bench_tree_diff_and_memo(clk)
+    assert(memo_skips == 100u64)
+    let (_, peak_alive) = bench_virtual_list_scroll(clk)
+    assert(peak_alive < 70u64)
+    let (_, glyph_count) = bench_rich_text_1000_glyphs(clk)
+    assert(glyph_count >= 1000u64)
+    Ok(())
+}

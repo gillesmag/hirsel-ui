@@ -11,20 +11,34 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 ## Packages
 
 - **`ui_text`** (pure Hirsel, `authority: []`): TrueType/SFNT parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound, `kern` format 0, OpenType `GPOS` pair kerning, and `GSUB` `liga` ligatures), font fallback chains, Windfoil 8-band quadratic Bezier outline store (`Rgba32Uint` texels), built-in resolution-independent vector icons, single-paragraph `layout_rich_text` styled spans with underline runs, word wrapping, `TextEdit` buffer (word jumps, undo, clipboard), and IME composition state machine.
-- **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `View[Msg]` value trees (`BoxNode`, `TextNode`, `RichTextNode`, `TextInputNode`, `ImageNode`, `IconNode`, `ScrollNode`, `OverlayNode`, `FocusableNode`, `MemoNode`), SoA `RetainedTree` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative layout (Flexbox, `FlexWrap`, equal-column `GridCols`, 4-slot `MeasureCache` with cache-purity verification, physical-pixel snapping), `ImageStore` with RFC 1950/1951 PNG decoding via `std.flate`, AccessKit-style `A11yTree`, deterministic `SpringState` animation loop, `ui_core.fps` frame-rate meter overlay (`Ctrl+F` / `Cmd+F`), two-tier `Hitbox` hit-testing, focus-path `Keymap` bubbling, 8-lane `Simd[f32, 8]` `BoundsTree` batching, opaque interior/edge splitting, 3-fragment paint caching, frosted-glass `KIND_BACKDROP_BLUR`, and offscreen `KIND_LAYER`/`KIND_LAYER_END` group opacity.
-- **`ui_widgets`** (pure Hirsel, `authority: []`): Dark and light `Theme` design tokens, O(visible) `virtual_list` (handles 10,000+ rows in constant arena size), multi-line `TextArea` state and renderer, `split_pane`, `slider`, `checkbox`, `toggle_switch`, `select_dropdown`, `tooltip`, `modal_dialog`, `tab_pill`, `icon_button`, `progress_bar`, `badge`, and dividers.
+- **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `View[Msg]` value trees (`BoxNode`, `TextNode`, `RichTextNode`, `TextInputNode`, `ImageNode`, `IconNode`, `ScrollNode`, `OverlayNode`, `FocusableNode`, `MemoNode`), SoA `RetainedTree` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative layout (Flexbox, `FlexWrap`, equal-column `GridCols`, 4-slot `MeasureCache` with cache-purity verification, physical-pixel snapping), `ImageStore` with RFC 1950/1951 PNG decoding via `std.flate`, AccessKit-style `A11yTree`, deterministic `SpringState` animation loop, `ui_core.fps` frame-rate meter overlay (`Ctrl+F` / `Cmd+F`), two-tier `Hitbox` hit-testing, automatic `CursorStyle` (`SigSetCursor`) resolution, pointer-capture `Draggable` (`SigPointerDrag` / `SigPointerDragEnd`) gestures, focus-path `Keymap` bubbling, 8-lane `Simd[f32, 8]` `BoundsTree` batching, opaque interior/edge splitting, 3-fragment paint caching, frosted-glass `KIND_BACKDROP_BLUR`, and offscreen `KIND_LAYER`/`KIND_LAYER_END` group opacity.
+- **`ui_widgets`** (pure Hirsel, `authority: []`): Dark and light `Theme` design tokens, O(visible) `virtual_list` (handles 10,000+ rows in constant arena size), interactive multi-line `TextArea` (keyboard + mouse click positioning), draggable `split_pane_draggable`, `slider`, `scrollbar_v`, `checkbox`, `toggle_switch`, `select_dropdown`, `tooltip`, `modal_dialog`, `tab_pill`, `icon_button`, `progress_bar`, `badge`, and dividers.
 - **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` + `ImageStore` buffers (including separable `KIND_BACKDROP_BLUR` and `KIND_LAYER` compositing), per-pixel `owners` provenance, RGBA8 PNG encoder, visual `diff_heatmap`, semantic `TestHarness` queries (`find_by_role`, `find_by_label`, `click_label`, `click_role`), virtual clock support, and `motion_gate` snap checks.
-- **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`) + XKB + `eventfd` on `thread: Initial`, paired with Vulkan 1.3 dynamic rendering (live swapchain + headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`.
+- **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`) + XKB + `eventfd` on `thread: Initial`, paired with multi-pass Vulkan 1.3 dynamic rendering (real GPU `BackdropBlur` + `KIND_LAYER` offscreen targets, live swapchain, and headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`.
 - **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink`, `CALayer` sublayers, live-resize transaction presentation) on `thread: Initial`, paired with Metal (`shaders/uber.metal`) + `NSEvent` wake on `thread: Any`.
 - **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland/Flatland2 + `zx_port_wait` + release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` + `zx_port_queue` on `thread: Any`.
 - **`examples/workbench`** & **`examples/workbench_darwin`**: Hirsel Studio desktop inspector sharing `examples/workbench/app.hirsel` across Linux (Wayland + Vulkan with automatic headless 2x HiDPI PNG output) and macOS (AppKit + Metal).
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
+- **`examples/gpu_diff`**: Differential Vulkan-vs-CPU golden test harness rendering every scene primitive (including `BackdropBlur` and `KIND_LAYER`) through both `ui_test.raster` and `ui_host_linux.host.render_offscreen_rgba`, emitting visual diff heatmaps.
+- **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring tree diff + `MemoNode`, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, SIMD `BoundsTree` batching, and 120 Hz spring stepping.
 
 ## Shaders and host protocol
 
-- `shaders/uber.vert`, `shaders/uber.frag`, `shaders/uber.vert.spv`, `shaders/uber.frag.spv`: Vulkan 1.3 GLSL 450 shaders and compiled SPIR-V binaries shared by Linux and Fuchsia (`./shaders/build.sh` compiles via `naga`).
-- `shaders/uber.metal`: Metal early-Z opaque pre-pass, alpha pass, SDF shapes, image sampler, and Windfoil band evaluator.
+- `shaders/uber.vert`, `shaders/uber.frag`, `shaders/post.vert`, `shaders/post.frag` (plus compiled `.spv` binaries): Vulkan 1.3 GLSL 450 uber-quad and multi-pass blur/layer post-process shaders (`./shaders/build.sh` compiles via `naga`).
+- `shaders/uber.metal`: Metal early-Z opaque pre-pass, alpha pass, SDF shapes, image sampler, Windfoil band evaluator, and `vs_post`/`fs_post` multi-pass blur/layer shaders.
 - `hosts/PROTOCOL.md`: Two-module `Initial`/`Any` `FFI-7` split and 8-word scalar event ring specification.
+
+## Benchmarks
+
+Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench` on Linux x86_64:
+
+| Workload | Result |
+| --- | --- |
+| 1,200-node grid incremental update (`MemoNode` skip) | 145 us/frame (13.1 ms initial build) |
+| 10,000-row `virtual_list` (120-frame scroll sweep) | 171 us/frame, 44 peak live arena nodes |
+| `RichText` shaping + wrapping (1,040 glyphs) | 386 us |
+| `Simd[f32, 8]` `BoundsTree` (2,000 instances) | 1,656 us |
+| 50 concurrent springs x 240 frames at 120 Hz | 71 us total (0.30 us/frame) |
 
 ## Commands
 

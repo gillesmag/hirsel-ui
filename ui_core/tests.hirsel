@@ -451,3 +451,62 @@ fn backdrop_blur_and_group_opacity_layer_emission() -> Result[(), ()] {
     assert(saw_blur && saw_layer_begin && saw_layer_end)
     Ok(())
 }
+
+@test
+fn cursor_styles_and_pointer_drag_capture_emit_signals() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 120.0f32, 1.0f32)
+    let k_drag = vnode.key_str("drag_handle")
+    let empty_d: List[vnode.View[TestMsg]] = list.new()
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.keyed_box(k_drag, [W(100.0), H(40.0), Cursor(CursorColResize), Draggable], take empty_d))
+    list.push(mut kids, vnode.button(vnode.key_str("btn_c"), string.from("Click"), [W(80.0), H(40.0)], [], Clicked(1u32)))
+    root.set_view(mut rr, vnode.row([W(300.0), H(120.0)], take kids))
+    let _ = root.drain_signals(mut rr)
+
+    // Hover over drag handle -> SigSetCursor(3u32) (CursorColResize).
+    root.handle_pointer_event(mut rr, PointerMove(x: 20.0f32, y: 20.0f32))
+    let sigs1 = root.drain_signals(mut rr)
+    let mut saw_col_resize = false
+    for s in sigs1 {
+        match s {
+            SigSetCursor(c) => { if c == 3u32 { saw_col_resize = true } },
+            _ => {},
+        }
+    }
+    assert(saw_col_resize)
+
+    // PointerDown + PointerMove beyond box edge (capture keeps dragging!) + PointerUp.
+    root.handle_pointer_event(mut rr, PointerDown(x: 25.0f32, y: 20.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerMove(x: 75.0f32, y: 20.0f32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 75.0f32, y: 20.0f32, button: 0u32))
+    let sigs2 = root.drain_signals(mut rr)
+    let mut saw_drag_mid = false
+    let mut saw_drag_end = false
+    for s in sigs2 {
+        match s {
+            SigPointerDrag(key, x: _, y: _, dx, dy: _, rel_x, rel_y: _) => {
+                if key == k_drag && float.gt(dx, 49.0f32) && float.gt(rel_x, 0.70f32) && float.lt(rel_x, 0.80f32) {
+                    saw_drag_mid = true
+                }
+            },
+            SigPointerDragEnd(key) => {
+                if key == k_drag { saw_drag_end = true }
+            },
+            _ => {},
+        }
+    }
+    assert(saw_drag_mid && saw_drag_end)
+
+    // Hover over button -> automatic SigSetCursor(1u32) (CursorPointer).
+    root.handle_pointer_event(mut rr, PointerMove(x: 130.0f32, y: 20.0f32))
+    let sigs3 = root.drain_signals(mut rr)
+    let mut saw_pointer = false
+    for s in sigs3 {
+        match s {
+            SigSetCursor(c) => { if c == 1u32 { saw_pointer = true } },
+            _ => {},
+        }
+    }
+    assert(saw_pointer)
+    Ok(())
+}

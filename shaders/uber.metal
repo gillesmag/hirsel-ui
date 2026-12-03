@@ -303,3 +303,77 @@ fragment float4 fs_main(
     }
     return float4(0.0f);
 }
+
+// ============================================================================
+// Multi-pass BackdropBlur & KIND_LAYER compositing shaders (parity with post.{vert,frag})
+// ============================================================================
+
+struct PostParams {
+    float4 rect;
+    float4 radii;
+    float2 viewport_sz;
+    float  scale_factor;
+    float  sigma;
+    uint   mode;
+    uint   _pad0;
+    uint   _pad1;
+    uint   _pad2;
+};
+
+struct PostVertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PostVertexOut vs_post(uint vid [[vertex_id]]) {
+    PostVertexOut out;
+    float2 uv = float2(float((vid << 1u) & 2u), float(vid & 2u));
+    out.uv = uv;
+    out.position = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 fs_post(
+    PostVertexOut in [[stage_in]],
+    constant PostParams& p [[buffer(0)]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler src_samp [[sampler(0)]]
+) {
+    if (p.mode == 2u) {
+        float4 layer = src_tex.sample(src_samp, in.uv);
+        return layer * clamp(p.sigma, 0.0f, 1.0f);
+    }
+
+    float2 tex_sz = float2(float(src_tex.get_width()), float(src_tex.get_height()));
+    float2 inv_tex = 1.0f / max(tex_sz, float2(1.0f));
+    int rad = clamp(int(round(p.sigma * max(p.scale_factor, 0.25f))), 1, 16);
+
+    if (p.mode == 0u) {
+        float3 acc = float3(0.0f);
+        float wsum = 0.0f;
+        for (int i = -rad; i <= rad; ++i) {
+            float2 suv = clamp(in.uv + float2(float(i) * inv_tex.x, 0.0f), float2(0.0f), float2(1.0f));
+            acc += src_tex.sample(src_samp, suv).rgb;
+            wsum += 1.0f;
+        }
+        return float4(acc / max(wsum, 1.0f), 1.0f);
+    }
+
+    float2 logical_pos = in.uv * p.viewport_sz;
+    float2 half_sz = p.rect.zw * 0.5f;
+    float2 center = p.rect.xy + half_sz;
+    float d = rounded_box_sdf(logical_pos - center, half_sz, p.radii);
+    float cov = clamp(0.5f - d * max(p.scale_factor, 0.25f), 0.0f, 1.0f);
+    if (cov <= 1e-4f) {
+        discard_fragment();
+    }
+    float3 acc = float3(0.0f);
+    float wsum = 0.0f;
+    for (int i = -rad; i <= rad; ++i) {
+        float2 suv = clamp(in.uv + float2(0.0f, float(i) * inv_tex.y), float2(0.0f), float2(1.0f));
+        acc += src_tex.sample(src_samp, suv).rgb;
+        wsum += 1.0f;
+    }
+    float3 blurred = acc / max(wsum, 1.0f);
+    return float4(blurred * cov, cov);
+}

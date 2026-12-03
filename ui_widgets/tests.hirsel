@@ -121,3 +121,49 @@ fn theme_dark_and_light_controls_layout_and_click_routing() -> Result[(), ()] {
     assert(ui_core.scene.scene_instance_count(rr.scene) > 20u32)
     Ok(())
 }
+
+@test
+fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()] {
+    let dark = theme.theme_dark()
+    let mut rr: ui_core.root.RenderRoot[WidgetMsg] = ui_core.root.root_new(400.0f32, 240.0f32, 1.0f32)
+    let k_sl = ui_core.vnode.key_str("vol_slider")
+    let k_sb = ui_core.vnode.key_str("main_sb")
+    let k_sp = ui_core.vnode.key_str("pane_split")
+
+    let left = controls.slider(dark, k_sl, string.new(), 50.0f32, 0.0f32, 100.0f32, 156.0f32, SliderDec, SliderInc)
+    let right: ui_core.vnode.View[WidgetMsg] = controls.scrollbar_v(dark, k_sb, 200.0f32, 1000.0f32, 200.0f32)
+    let split = controls.split_pane_draggable(dark, k_sp, true, 180.0f32, take left, take right)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(240.0)], [take split]))
+    let _ = ui_core.root.drain_signals(mut rr)
+
+    // Drag the split divider at x=182, y=100 right by 40px.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 182.0f32, y: 100.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 182.0f32, y: 100.0f32, button: 0u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 222.0f32, y: 100.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 222.0f32, y: 100.0f32, button: 0u32))
+    let sigs = ui_core.root.drain_signals(mut rr)
+    let mut saw_split_drag = false
+    for s in sigs {
+        match s {
+            SigPointerDrag(key, x: _, y: _, dx, dy: _, rel_x: _, rel_y: _) => {
+                if key == k_sp && float.gt(dx, 39.0f32) { saw_split_drag = true }
+            },
+            _ => {},
+        }
+    }
+    assert(saw_split_drag)
+
+    // Verify slider and scrollbar normalized helpers.
+    assert(float.lt(float.abs(controls.slider_value_from_rel(0.25f32, 0.0f32, 200.0f32) - 50.0f32), 0.01f32))
+    assert(float.lt(float.abs(controls.scroll_y_from_rel(0.5f32, 200.0f32, 1000.0f32) - 400.0f32), 0.01f32))
+
+    // Verify interactive TextArea keyboard dispatch + click positioning.
+    let mut ta = textarea.textarea_from_string(string.from("hello\nworld"))
+    textarea.textarea_click(mut ta, 16.0f32, 22.0f32, 8.0f32, 20.0f32)
+    assert(ta.cursor_line == 1u64 && ta.cursor_col == 2u64)
+    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_DELETE, 0u32))
+    assert(textarea.textarea_handle_key(mut ta, 0u32, ui_core.root.KEY_HOME, 0u32))
+    assert(textarea.textarea_handle_key(mut ta, 33u32, 33u32, 0u32))
+    assert(textarea.textarea_to_string(ta) == "hello\n!wold")
+    Ok(())
+}

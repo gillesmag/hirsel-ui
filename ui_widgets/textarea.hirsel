@@ -157,6 +157,122 @@ pub fn textarea_move_down(mut st: TextAreaState) noalloc {
     }
 }
 
+pub fn textarea_move_left(mut st: TextAreaState) noalloc {
+    if st.cursor_col > 0 {
+        st.cursor_col -= 1
+    } else if st.cursor_line > 0 {
+        st.cursor_line -= 1
+        st.cursor_col = string.byte_len(st.lines[st.cursor_line])
+    }
+}
+
+pub fn textarea_move_right(mut st: TextAreaState) noalloc {
+    let n = list.len(st.lines)
+    if n == 0 {
+        return
+    }
+    let cur_len = string.byte_len(st.lines[st.cursor_line])
+    if st.cursor_col < cur_len {
+        st.cursor_col += 1
+    } else if st.cursor_line + 1 < n {
+        st.cursor_line += 1
+        st.cursor_col = 0
+    }
+}
+
+pub fn textarea_move_home(mut st: TextAreaState) noalloc {
+    st.cursor_col = 0
+}
+
+pub fn textarea_move_end(mut st: TextAreaState) noalloc {
+    if st.cursor_line < list.len(st.lines) {
+        st.cursor_col = string.byte_len(st.lines[st.cursor_line])
+    }
+}
+
+pub fn textarea_delete_forward(mut st: TextAreaState) {
+    let n = list.len(st.lines)
+    if n == 0 || st.cursor_line >= n {
+        return
+    }
+    let line = string.from(st.lines[st.cursor_line])
+    let len = string.byte_len(line)
+    if st.cursor_col < len {
+        let left = slice_utf8(line, 0, st.cursor_col)
+        let right = slice_utf8(line, st.cursor_col + 1, len)
+        st.lines[st.cursor_line] = join_two(left, right)
+    } else if st.cursor_line + 1 < n {
+        let next_idx = st.cursor_line + 1
+        let merged = join_two(line, st.lines[next_idx])
+        let mut next_lines: List[String] = list.with_capacity(n - 1)
+        for i in 0u64 .. n {
+            if i == st.cursor_line {
+                list.push(mut next_lines, string.from(merged))
+            } else if i != next_idx {
+                list.push(mut next_lines, string.from(st.lines[i]))
+            }
+        }
+        st.lines = take next_lines
+    }
+}
+
+pub fn textarea_handle_key(mut st: TextAreaState, codepoint: u32, key_code: u32, mods: u32) -> bool {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0u32 {
+        return false
+    }
+    if key_code == ui_core.root.KEY_ENTER {
+        textarea_newline(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_BACKSPACE {
+        textarea_backspace(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_DELETE {
+        textarea_delete_forward(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_UP {
+        textarea_move_up(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_DOWN {
+        textarea_move_down(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_LEFT {
+        textarea_move_left(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_RIGHT {
+        textarea_move_right(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_HOME {
+        textarea_move_home(mut st)
+        return true
+    } else if key_code == ui_core.root.KEY_END {
+        textarea_move_end(mut st)
+        return true
+    } else if codepoint >= 32u32 && codepoint < 127u32 {
+        let ch: u8 = int.narrow(codepoint)
+        textarea_insert_ascii(mut st, ch)
+        return true
+    }
+    false
+}
+
+pub fn textarea_click(mut st: TextAreaState, local_x: f32, local_y: f32, char_w: f32, line_h: f32) noalloc {
+    let n = list.len(st.lines)
+    if n == 0 {
+        return
+    }
+    let lh = std.float.max_f32(line_h, 1.0f32)
+    let cw = std.float.max_f32(char_w, 1.0f32)
+    let row_f = std.float.max_f32(0.0f32, float.floor(local_y / lh))
+    let col_f = std.float.max_f32(0.0f32, float.round(local_x / cw))
+    let r_res: Result[u64, FloatError] = float.to_int(row_f)
+    let c_res: Result[u64, FloatError] = float.to_int(col_f)
+    let row = match r_res { Ok(v) => if v < n { v } else { n - 1 }, Error(_) => 0u64 }
+    let max_c = string.byte_len(st.lines[row])
+    let col = match c_res { Ok(v) => if v <= max_c { v } else { max_c }, Error(_) => 0u64 }
+    st.cursor_line = row
+    st.cursor_col = col
+}
+
 pub fn textarea_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -204,6 +320,7 @@ pub fn textarea_view[Msg](
             Radius(th.radius_md),
             Bg(th.surface),
             Border(width: 1.0, color: if focused { th.border_focus } else { th.border }),
+            Cursor(CursorText),
             Clip,
         ],
         take rows,
