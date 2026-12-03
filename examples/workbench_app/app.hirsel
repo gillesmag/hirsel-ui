@@ -45,6 +45,17 @@ pub type WorkbenchMsg =
     | WindowMinimize
     | WindowToggleMaximize
     | WindowClose
+    // The Widgets tab.
+    | GalToast(u32)
+    | GalOpenPopup(u32)
+    | GalClosePopup
+    | GalMenuPick(u32)
+    | GalOpenModal
+    | GalCloseModal
+    | GalToggleChoice
+    | GalCloseChoice
+    | GalChoose(u32)
+    | GalListPick(u64)
     | Noop
 
 // What a title bar button asked of the window; the host carries it out (`take_window_request`).
@@ -58,6 +69,7 @@ pub const ACTION_RUN_SUITE: u32 = 1u32
 pub const TAB_OVERVIEW: u32 = 0u32
 pub const TAB_TREE: u32 = 1u32
 pub const TAB_METRICS: u32 = 2u32
+pub const TAB_WIDGETS: u32 = 3u32
 
 pub const MODAL_NONE: u32 = 0u32
 pub const MODAL_CONFIRM: u32 = 1u32
@@ -136,6 +148,20 @@ pub type WorkbenchState {
     // Who draws the title bar and window buttons, as the host last reported it.
     chrome: ui_core.window.WindowChrome,
     window_request: u32,
+    // The Widgets tab: which demo popup is open (0 for none), its dialog and the dropdown
+    // inside it, and the keyboard list with its highlight, type-ahead and scrollbar.
+    gal_popup: u32,
+    gal_modal: bool,
+    gal_choice: u32,
+    gal_choice_open: bool,
+    gal_at: Option[u64],
+    gal_typed: ui_widgets.list_nav.TypeAhead,
+    gal_scroll: f32,
+    gal_h: f32,
+    gal_bar: ui_widgets.scrollbar.Bar,
+    // Where a key press wants the list scrolled; `sync_from_root` moves the retained node.
+    gal_scroll_want: Option[f32],
+    gal_sticky: u64,
 }
 
 pub type TreeRow {
@@ -414,6 +440,7 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     list.push(mut tabs, tab_pill(TAB_OVERVIEW, st.active_tab, string.from("Overview"), p, fonts))
     list.push(mut tabs, tab_pill(TAB_TREE, st.active_tab, string.from("Scene Tree"), p, fonts))
     list.push(mut tabs, tab_pill(TAB_METRICS, st.active_tab, string.from("Pass Metrics"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_WIDGETS, st.active_tab, string.from("Widgets"), p, fonts))
     let tabs_box = ui_core.vnode.row(
         [Gap(4.0), Pad(3.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
         take tabs,
@@ -1326,6 +1353,249 @@ fn tree_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_c
 }
 
 // ============================================================================
+// Widgets tab: the popup, list, scroll bar and toast behaviour in one place
+// ============================================================================
+
+const GAL_ROW_H: f32 = 30.0f32
+
+fn gal_labels() -> List[String] {
+    [
+        string.from("Apricot"), string.from("Avocado"), string.from("Banana"), string.from("Blackberry"),
+        string.from("Blueberry"), string.from("Cherry"), string.from("Clementine"), string.from("Cranberry"),
+        string.from("Date"), string.from("Elderberry"), string.from("Fig"), string.from("Grape"),
+        string.from("Grapefruit"), string.from("Guava"), string.from("Kiwi"), string.from("Lemon"),
+        string.from("Lime"), string.from("Mango"), string.from("Melon"), string.from("Nectarine"),
+        string.from("Orange"), string.from("Papaya"), string.from("Peach"), string.from("Pear"),
+    ]
+}
+
+// Rows the keys skip: out of season.
+fn gal_disabled() -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for i in 0u64 .. list.len(gal_labels()) {
+        list.push(mut out, i == 3u64 || i == 9u64 || i == 10u64 || i == 18u64)
+    }
+    out
+}
+
+fn gal_pos(st: WorkbenchState) -> ui_widgets.scrollbar.ScrollPos {
+    let total_f: f32 = float.from_int(list.len(gal_labels()))
+    ui_widgets.scrollbar.scroll_pos(st.gal_h, total_f * GAL_ROW_H, st.gal_scroll)
+}
+
+fn gal_menu_label(i: u32) -> String {
+    if i == 0u32 { string.from("Rename") } else if i == 1u32 { string.from("Duplicate") } else if i == 2u32 { string.from("Move to…") } else { string.from("Delete") }
+}
+
+fn gal_choice_label(i: u32) -> String {
+    if i == 0u32 { string.from("Every commit") } else if i == 1u32 { string.from("Nightly") } else { string.from("On request") }
+}
+
+fn gal_button(key_name: String, take text: String, take msg: WorkbenchMsg, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(key_name),
+        take text,
+        [PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(p.th.surface_alt), Border(width: 1.0, color: p.th.border), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)],
+        [Bg(p.th.surface_raised)],
+        take msg,
+    )
+}
+
+// A button with a menu hung below its left edge. Where the window leaves no room there, the
+// menu opens upward or slides back inside.
+fn gal_menu(st: WorkbenchState, p: Pal, fonts: FontSet, id: u32, key_name: String, take text: String, width: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    let mut trig: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut trig, label(take text, 12.5f32, fonts.regular, p.th.text))
+    let chevron: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, p.th.text_muted)
+    list.push(mut trig, take chevron)
+    let open = st.gal_popup == id
+    list.push(mut kids, ui_core.vnode.clickable(
+        ui_core.vnode.key_str(key_name),
+        [Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(p.th.surface_alt), Border(width: 1.0, color: if open { p.th.border_focus } else { p.th.border })],
+        [Bg(p.th.surface_raised)],
+        GalOpenPopup(id),
+        take trig,
+    ))
+    if open {
+        let mut items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        for i in 0u32 .. 4u32 {
+            let iw: u64 = int.widen(i)
+            list.push(mut items, ui_widgets.desktop.context_menu_item(
+                p.th, ui_core.vnode.key_indexed("gal_menu_item", iw), gal_menu_label(i), None, i == 3u32, false, GalMenuPick(i),
+            ))
+        }
+        let panel = ui_core.vnode.col(
+            [W(width), Pad(4.0), Gap(2.0), Radius(p.th.radius_md), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)), BlockMouse],
+            take items,
+        )
+        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 60, DismissLight)
+        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("gal_menu", int.widen(id)), spec, [], GalClosePopup, take panel))
+    }
+    ui_core.vnode.box_v([], take kids)
+}
+
+fn gal_card(st: WorkbenchState, p: Pal, fonts: FontSet, take title: String, take hint: String, take body: List[ui_core.vnode.View[WorkbenchMsg]], grow: bool) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, label(take title, 13.5f32, fonts.bold, p.th.text))
+    list.push(mut kids, label(take hint, 11.5f32, fonts.regular, p.th.text_muted))
+    for take v in take body {
+        list.push(mut kids, take v)
+    }
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, Gap(10.0))
+    if grow { list.push(mut ops, HGrow(1.0)) }
+    ui_core.vnode.col(take ops, take kids)
+}
+
+fn gal_list_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64, take name: String, disabled: bool) -> ui_core.vnode.View[WorkbenchMsg] {
+    let hot = match st.gal_at {
+        Some(at) => at == i,
+        None => false,
+    }
+    let key = ui_core.vnode.key_indexed("gal_row", i)
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if disabled {
+        list.push(mut kids, label(take name, 12.5f32, fonts.regular, p.th.text_muted))
+        list.push(mut kids, label(string.from("out of season"), 11.0f32, fonts.regular, p.th.text_muted))
+        return ui_core.vnode.keyed_box(
+            key,
+            [Row, H(GAL_ROW_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Opacity(0.55)],
+            take kids,
+        )
+    }
+    list.push(mut kids, label(take name, 12.5f32, if hot { fonts.bold } else { fonts.regular }, p.th.text))
+    ui_core.vnode.clickable(
+        key,
+        [Row, H(GAL_ROW_H), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Radius(6.0), Bg(if hot { ui_core.geom.color_scale_alpha(p.th.accent, 0.22f32) } else { ui_core.geom.transparent() })],
+        [Bg(p.th.surface_raised)],
+        GalListPick(i),
+        take kids,
+    )
+}
+
+fn gal_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let opt_ops: List[ui_core.style.StyleOp] = [PadXY(x: 8.0, y: 6.0), Radius(6.0), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)]
+    let mut options: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    for i in 0u32 .. 3u32 {
+        list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_indexed("gal_choice_opt", int.widen(i)), gal_choice_label(i), opt_ops, [Bg(p.th.surface_raised)], GalChoose(i)))
+    }
+    let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut body, label(string.from("The view behind is inert and Tab stays in here. With the menu open, Escape closes the menu first, then the dialog; focus returns to the button that opened it."), 12.5f32, fonts.regular, p.th.text))
+    let mut field: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut field, label(string.from("Run the suite"), 12.5f32, fonts.regular, p.th.text_muted))
+    list.push(mut field, ui_widgets.controls.select_dropdown(
+        p.th, ui_core.vnode.key_str("gal_choice"), 170.0f32, gal_choice_label(st.gal_choice), st.gal_choice_open, GalToggleChoice, GalCloseChoice, take options,
+    ))
+    list.push(mut body, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take field))
+    let mut buttons: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut buttons, ui_core.vnode.button(
+        ui_core.vnode.key_str("gal_modal_done"),
+        string.from("Done"),
+        [PadXY(x: 14.0, y: 7.0), Radius(7.0), Bg(p.th.accent), TextColor(p.th.text_inverse), FontSize(12.5), FontId(fonts.bold)],
+        [Bg(p.th.accent_hover)],
+        GalCloseModal,
+    ))
+    list.push(mut body, ui_core.vnode.row([JustifyContent(JustifyEnd)], take buttons))
+    ui_widgets.controls.modal_dialog(
+        p.th,
+        ui_core.vnode.key_str("gal_modal"),
+        string.from("Schedule"),
+        380.0f32,
+        GalCloseModal,
+        ui_core.vnode.col([Gap(14.0)], take body),
+    )
+}
+
+fn widgets_tab(st: WorkbenchState, p: Pal, fonts: FontSet) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    // Toasts.
+    let mut toast_btns: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_0"), string.from("Info"), GalToast(0u32), p, fonts))
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_1"), string.from("Success"), GalToast(1u32), p, fonts))
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_2"), string.from("Warning"), GalToast(2u32), p, fonts))
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_3"), string.from("Danger"), GalToast(3u32), p, fonts))
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_4"), string.from("Stays until closed"), GalToast(4u32), p, fonts))
+    list.push(mut toast_btns, gal_button(string.from("gal_toast_clear"), string.from("Clear all"), DismissToasts, p, fonts))
+    let mut toast_body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut toast_body, ui_core.vnode.row([Gap(8.0), Wrap], take toast_btns))
+    let toasts_card = gal_card(
+        st, p, fonts,
+        string.from("Toasts"),
+        string.from("Newest in front, two more peeking behind. Point at the stack to spread it out; timers wait while you do. The same toast shown twice updates the one on screen."),
+        take toast_body,
+        false,
+    )
+
+    // Popups and the dialog.
+    let mut pop_row: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut pop_row, gal_menu(st, p, fonts, 1u32, string.from("gal_pop_1"), string.from("Menu"), 200.0f32))
+    list.push(mut pop_row, gal_button(string.from("gal_open_modal"), string.from("Open dialog"), GalOpenModal, p, fonts))
+    let mut pop_body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut pop_body, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take pop_row))
+    let popups_card = gal_card(
+        st, p, fonts,
+        string.from("Popups and dialogs"),
+        string.from("Popups draw above everything and are not clipped by the panel they belong to. Escape or a press outside closes the top one, and that press does nothing else."),
+        take pop_body,
+        false,
+    )
+
+    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut left, take toasts_card)
+    list.push(mut left, take popups_card)
+
+    // The keyboard list, with a scroll bar that is always up.
+    let labels = gal_labels()
+    let disabled = gal_disabled()
+    let n = list.len(labels)
+    let mut rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut rows, gal_list_row(st, p, fonts, i, string.from(labels[i]), disabled[i]))
+    }
+    let gal_scroll = ui_core.vnode.scroll(
+        ui_core.vnode.key_str("gal_scroll"),
+        [HGrow(1.0)],
+        0.0f32,
+        st.gal_scroll,
+        ui_core.vnode.col([PadEdges(ui_core.geom.Edges(top: 0.0, right: 18.0, bottom: 0.0, left: 0.0))], take rows),
+    )
+    let total_f: f32 = float.from_int(n)
+    let mut well: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut well, take gal_scroll)
+    list.push(mut well, scrollbar(string.from("gal_track"), p, st.gal_bar, st.gal_h, total_f * GAL_ROW_H, st.gal_scroll))
+    let mut list_body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut list_body, ui_core.vnode.col(
+        [HGrow(1.0), Pad(6.0), Radius(10.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        take well,
+    ))
+    let list_card = gal_card(
+        st, p, fonts,
+        string.from("Keyboard list"),
+        string.from("Arrows, Home, End and Page keys move and skip the rows that are out of season; type a name to jump to it, the same letter again for the next; Enter or Space picks. This bar never hides: click its track to page."),
+        take list_body,
+        true,
+    )
+
+    let mut top: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut top, ui_core.vnode.col([WGrow(1.0), Gap(16.0)], take left))
+    list.push(mut top, ui_core.vnode.col([WGrow(1.0)], one_kid(take list_card)))
+
+    // Against the right edge a menu wider than its button slides back inside the window.
+    let mut head: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut head, label(string.from("Menus stay inside the window: the one on the right slides left, the one at the bottom opens upward."), 11.5f32, fonts.regular, p.th.text_muted))
+    list.push(mut head, gal_menu(st, p, fonts, 3u32, string.from("gal_pop_3"), string.from("No room to the right"), 260.0f32))
+    // Against the bottom edge it has no room below. (The left corner: toasts take the right.)
+    let mut foot: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut foot, gal_menu(st, p, fonts, 2u32, string.from("gal_pop_2"), string.from("No room below"), 200.0f32))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter), Gap(16.0)], take head))
+    list.push(mut kids, ui_core.vnode.row([HGrow(1.0), Gap(16.0), AlignItems(AlignStretch)], take top))
+    list.push(mut kids, ui_core.vnode.row([AlignItems(AlignCenter)], take foot))
+    kids
+}
+
+// ============================================================================
 // Pass Metrics tab
 // ============================================================================
 
@@ -1583,6 +1853,8 @@ fn render_with_memos(
         tree_tab(st, p, fonts, live)
     } else if st.active_tab == TAB_METRICS {
         metrics_tab(st, p, fonts, live)
+    } else if st.active_tab == TAB_WIDGETS {
+        widgets_tab(st, p, fonts)
     } else {
         overview_tab(st, p, fonts, live, memos, anim)
     }
@@ -1646,6 +1918,9 @@ fn render_with_memos(
     }
     if st.modal != MODAL_NONE {
         list.push(mut root, run_modal(st, p, fonts))
+    }
+    if st.gal_modal {
+        list.push(mut root, gal_modal(st, p, fonts))
     }
 
     let root_box = ui_core.vnode.col([W(st.view_w), H(st.view_h), Bg(p.th.bg)], take root)
@@ -1832,6 +2107,19 @@ pub fn handle_drag(
         st.tree_scroll = next
         return true
     }
+    if key == ui_core.vnode.key_str("gal_track") {
+        let at = gal_pos(st)
+        let track = st.gal_h
+        let now = st.now_s
+        let next = match ui_widgets.scrollbar.dragged(mut st.gal_bar, at, track, rel_y * track, false, now) {
+            Some(to) => to,
+            None => return false,
+        }
+        if !differs(next, st.gal_scroll) { return false }
+        ui_core.root.set_scroll(mut rr, find_key(rr, ui_core.vnode.key_str("gal_scroll")), 0.0f32, next)
+        st.gal_scroll = next
+        return true
+    }
     if key == ui_core.vnode.key_str("editor") {
         let node = find_key(rr, key)
         if node == ui_core.arena.NONE_NODE { return false }
@@ -1906,6 +2194,33 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         Some(to) => {
             if tree_node != ui_core.arena.NONE_NODE { ui_core.root.set_scroll(mut rr, tree_node, 0.0f32, to) }
             st.tree_scroll = to
+            changed = true
+        },
+        None => {},
+    }
+
+    // The Widgets tab's list: a key press may have asked for a row to be scrolled into view.
+    let gal_node = find_key(rr, ui_core.vnode.key_str("gal_scroll"))
+    if gal_node != ui_core.arena.NONE_NODE {
+        let idx: u64 = int.widen(gal_node)
+        match st.gal_scroll_want {
+            Some(to) => { ui_core.root.set_scroll(mut rr, gal_node, 0.0f32, to) },
+            None => {},
+        }
+        let off = rr.tree.scrolls[idx].offset_y
+        let h = rr.tree.local_rects[idx].h
+        if differs(off, st.gal_scroll) { st.gal_scroll = off; changed = true }
+        let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
+        if differs(bounded, st.gal_h) { st.gal_h = bounded; changed = true }
+    }
+    st.gal_scroll_want = None
+    let gal_at = gal_pos(st)
+    let gal_synced = ui_widgets.scrollbar.sync(mut st.gal_bar, rr, ui_core.vnode.key_str("gal_track"), gal_at, now)
+    if gal_synced.changed { changed = true }
+    match gal_synced.scroll_to {
+        Some(to) => {
+            if gal_node != ui_core.arena.NONE_NODE { ui_core.root.set_scroll(mut rr, gal_node, 0.0f32, to) }
+            st.gal_scroll = to
             changed = true
         },
         None => {},
@@ -2017,7 +2332,7 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         None => false,
     }
     // So does a scrollbar fading out or paging under a held press.
-    let bars = ui_widgets.scrollbar.animating(st.list_bar, st.now_s) || ui_widgets.scrollbar.animating(st.tree_bar, st.now_s)
+    let bars = ui_widgets.scrollbar.animating(st.list_bar, st.now_s) || ui_widgets.scrollbar.animating(st.tree_bar, st.now_s) || ui_widgets.scrollbar.animating(st.gal_bar, st.now_s)
     st.modal == MODAL_RUNNING || toast_due || bars
 }
 
@@ -2102,6 +2417,19 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
 }
 
 // A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
+// Puts the Widgets list's highlight on row `i` and asks for it to be scrolled into view.
+fn gal_move_to(mut st: WorkbenchState, i: u64) {
+    st.gal_at = Some(i)
+    let i_f: f32 = float.from_int(i)
+    let top = i_f * GAL_ROW_H
+    let bottom = top + GAL_ROW_H
+    if float.lt(top, st.gal_scroll) {
+        st.gal_scroll_want = Some(top)
+    } else if float.gt(bottom, st.gal_scroll + st.gal_h) {
+        st.gal_scroll_want = Some(bottom - st.gal_h)
+    }
+}
+
 pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
     // An open context menu takes the arrows, Home, End, Enter, Space and typed letters.
     if st.ctx_open && key_code != ui_core.root.KEY_ESCAPE {
@@ -2120,6 +2448,28 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
             },
             RovingActivate(i) => {
                 apply_msg(mut st, ctx_msg(i))
+                true
+            },
+            _ => false,
+        }
+    }
+    // On the Widgets tab the list takes the keys, unless a popup or a dialog is up.
+    let gal_keys = st.active_tab == TAB_WIDGETS && st.modal == MODAL_NONE && !st.gal_modal && st.gal_popup == 0u32
+    if gal_keys && key_code != ui_core.root.KEY_ESCAPE {
+        let mut cfg = ui_widgets.list_nav.roving_menu()
+        cfg.wrap = false
+        cfg.page = ui_widgets.list_nav.page_size(st.gal_h, GAL_ROW_H)
+        let outcome = ui_widgets.list_nav.roving_key(
+            cfg, mut st.gal_typed, st.gal_at, codepoint, key_code, mods, st.now_s, gal_labels(), gal_disabled(),
+        )
+        return match outcome {
+            RovingMoved(i) => {
+                gal_move_to(mut st, i)
+                true
+            },
+            RovingActivate(i) => {
+                let names = gal_labels()
+                push_toast(mut st, string.from("Picked"), string.from(names[i]), ToastSuccess)
                 true
             },
             _ => false,
@@ -2161,7 +2511,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
     if !keep_ctx { st.ctx_open = false }
     match msg {
         SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64; clear_toasts(mut st) },
-        SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false },
+        SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false; st.gal_popup = 0u32 },
         SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64; clear_toasts(mut st) },
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
@@ -2216,6 +2566,37 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         WindowMinimize => { st.window_request = WINDOW_REQ_MINIMIZE },
         WindowToggleMaximize => { st.window_request = WINDOW_REQ_TOGGLE_MAXIMIZE },
         WindowClose => { st.window_request = WINDOW_REQ_CLOSE },
+        GalToast(kind) => {
+            if kind == 0u32 {
+                push_toast(mut st, string.from("Build queued"), string.from("3 packages ahead of yours"), ToastInfo)
+            } else if kind == 1u32 {
+                push_toast(mut st, string.from("Suite passed"), string.from("10,000 pipeline rows verified"), ToastSuccess)
+            } else if kind == 2u32 {
+                push_toast(mut st, string.from("Cache nearly full"), string.from("412 MB of 512 MB in use"), ToastWarning)
+            } else if kind == 3u32 {
+                push_toast(mut st, string.from("Deploy failed"), string.from("The host refused the connection"), ToastDanger)
+            } else {
+                // Each one is its own toast, and none of them leaves by itself.
+                st.gal_sticky += 1u64
+                let mut title = string.from("Reminder ")
+                string.push_u64(mut title, st.gal_sticky)
+                let key = string.from(title)
+                let item = ui_widgets.toast.toast_item(take title, string.from("Stays until you close it"), ToastInfo)
+                let _ = ui_widgets.toast.step(mut st.toasts, ToastShown(key: take key, item: take item, secs: None), st.now_s)
+            }
+        },
+        GalOpenPopup(id) => { st.gal_popup = id },
+        GalClosePopup => { st.gal_popup = 0u32 },
+        GalMenuPick(i) => {
+            st.gal_popup = 0u32
+            push_toast(mut st, string.from("Menu"), gal_menu_label(i), if i == 3u32 { ToastDanger } else { ToastInfo })
+        },
+        GalOpenModal => { st.gal_modal = true; st.gal_choice_open = false },
+        GalCloseModal => { st.gal_modal = false; st.gal_choice_open = false },
+        GalToggleChoice => { st.gal_choice_open = !st.gal_choice_open },
+        GalCloseChoice => { st.gal_choice_open = false },
+        GalChoose(i) => { st.gal_choice = i; st.gal_choice_open = false },
+        GalListPick(i) => { gal_move_to(mut st, i) },
         Noop => {},
     }
 }
@@ -2292,6 +2673,17 @@ pub fn initial_state() -> WorkbenchState {
         search_gen: 0u64,
         chrome: ui_core.window.chrome_default(),
         window_request: WINDOW_REQ_NONE,
+        gal_popup: 0u32,
+        gal_modal: false,
+        gal_choice: 0u32,
+        gal_choice_open: false,
+        gal_at: None,
+        gal_typed: ui_widgets.list_nav.type_ahead_new(),
+        gal_scroll: 0.0f32,
+        gal_h: 240.0f32,
+        gal_bar: ui_widgets.scrollbar.bar_new(false, GAL_ROW_H),
+        gal_scroll_want: None,
+        gal_sticky: 0u64,
     )
 }
 
@@ -2402,5 +2794,146 @@ fn context_menu_follows_arrows_typed_letters_and_enter() -> Result[(), ()] {
     set_clock(mut st, 2.0f64)
     assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32))
     assert(st.light && !st.ctx_open)
+    Ok(())
+}
+
+// Renders `st` into `rr` and lets the app read layout back, twice, as a host's loop would.
+fn settle(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, fonts: FontSet, live: Live) {
+    for _ in 0u64 .. 2 {
+        ui_core.root.set_view(mut rr, render(st, fonts, live, settled_anim(st)))
+        ui_core.root.redraw(mut rr)
+        let _ = sync_from_root(mut rr, mut st, live)
+    }
+}
+
+// Applies every message the root has queued and says how many there were.
+fn pump(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState) -> u64 {
+    let sigs = ui_core.root.drain_signals(mut rr)
+    let mut n: u64 = 0
+    for take s in take sigs {
+        match s {
+            SigAction(m) => { apply_msg(mut st, m); n += 1 },
+            _ => {},
+        }
+    }
+    n
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[WorkbenchMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+@test
+fn widgets_tab_menus_flip_and_shift_at_the_window_edges() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+
+    // With room below, the menu hangs under its button.
+    apply_msg(mut st, GalOpenPopup(1u32))
+    settle(mut rr, mut st, fonts, live)
+    let trig1 = rect_of(rr, ui_core.vnode.key_str("gal_pop_1"))
+    let menu1 = rect_of(rr, ui_core.vnode.key_indexed("gal_menu", 1u64))
+    assert(float.gt(menu1.h, 60.0f32))
+    assert(float.ge(menu1.y, trig1.y + trig1.h))
+    assert(float.lt(float.abs(menu1.x - trig1.x), 1.0f32))
+
+    // Against the bottom edge it opens upward.
+    apply_msg(mut st, GalOpenPopup(2u32))
+    settle(mut rr, mut st, fonts, live)
+    let trig2 = rect_of(rr, ui_core.vnode.key_str("gal_pop_2"))
+    let menu2 = rect_of(rr, ui_core.vnode.key_indexed("gal_menu", 2u64))
+    assert(float.gt(trig2.y, 500.0f32))
+    assert(float.le(menu2.y + menu2.h, trig2.y))
+    assert(float.ge(menu2.y, 0.0f32))
+
+    // Against the right edge it stays below and slides left to fit.
+    apply_msg(mut st, GalOpenPopup(3u32))
+    settle(mut rr, mut st, fonts, live)
+    let trig3 = rect_of(rr, ui_core.vnode.key_str("gal_pop_3"))
+    let menu3 = rect_of(rr, ui_core.vnode.key_indexed("gal_menu", 3u64))
+    assert(float.ge(menu3.y, trig3.y + trig3.h))
+    assert(float.lt(menu3.x, trig3.x))
+    assert(float.le(menu3.x + menu3.w, 1040.0f32))
+
+    // Escape closes it and nothing else.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    assert(pump(mut rr, mut st) == 1u64)
+    assert(st.gal_popup == 0u32 && st.active_tab == TAB_WIDGETS)
+    Ok(())
+}
+
+@test
+fn widgets_tab_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+    apply_msg(mut st, GalOpenModal)
+    apply_msg(mut st, GalToggleChoice)
+    settle(mut rr, mut st, fonts, live)
+    // The dropdown's menu is above the dialog it lives in: a click on an option lands.
+    let opt = rect_of(rr, ui_core.vnode.key_indexed("gal_choice_opt", 2u64))
+    assert(float.gt(opt.w, 0.0f32))
+    let ox = opt.x + opt.w / 2.0f32
+    let oy = opt.y + opt.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: ox, y: oy))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: ox, y: oy, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: ox, y: oy, button: 0u32, mods: 0u32))
+    let _ = pump(mut rr, mut st)
+    assert(st.gal_choice == 2u32 && !st.gal_choice_open && st.gal_modal)
+
+    // Escape takes the menu first, then the dialog.
+    apply_msg(mut st, GalToggleChoice)
+    settle(mut rr, mut st, fonts, live)
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    let _ = pump(mut rr, mut st)
+    assert(!st.gal_choice_open && st.gal_modal)
+    settle(mut rr, mut st, fonts, live)
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    let _ = pump(mut rr, mut st)
+    assert(!st.gal_modal)
+    Ok(())
+}
+
+@test
+fn widgets_tab_list_follows_the_keys_and_scrolls_the_row_into_view() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+    settle(mut rr, mut st, fonts, live)
+    // The list is shorter than its 24 rows, so its bar shows, and stays.
+    assert(float.lt(st.gal_h, 24.0f32 * GAL_ROW_H))
+    assert(float.gt(st.gal_bar.alpha, 0.99f32))
+
+    set_clock(mut st, 1.0f64)
+    for _ in 0u64 .. 4 {
+        assert(handle_key(mut st, 0u32, ui_core.root.KEY_DOWN, 0u32))
+    }
+    // Apricot, Avocado, Banana, then over Blackberry to Blueberry.
+    assert(st.gal_at == Some(4u64))
+    // "g" finds Grape, "g" again Grapefruit.
+    set_clock(mut st, 3.0f64)
+    assert(handle_key(mut st, 103u32, 71u32, 0u32))
+    assert(st.gal_at == Some(11u64))
+    set_clock(mut st, 3.2f64)
+    assert(handle_key(mut st, 103u32, 71u32, 0u32))
+    assert(st.gal_at == Some(12u64))
+    // End goes to the last row, and the list scrolls to show it.
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_END, 0u32))
+    assert(st.gal_at == Some(23u64))
+    settle(mut rr, mut st, fonts, live)
+    assert(float.lt(float.abs(st.gal_scroll - (24.0f32 * GAL_ROW_H - st.gal_h)), 1.0f32))
+    // Enter picks it.
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32))
+    assert(list.len(st.toasts.entries) == 1u64)
     Ok(())
 }
