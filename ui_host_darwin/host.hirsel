@@ -44,6 +44,7 @@ pub opaque resource type DarwinWindow {
     uploaded_image_words: u64,
     // Scratch for text crossing the FFI boundary: IME payloads and the clipboard.
     io_buf: Bytes,
+    uploaded_a11y_update: u64,
     should_close: bool,
 }
     drop(w) {
@@ -112,10 +113,11 @@ pub fn open_window(
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
         io_buf: take io_buf,
+        uploaded_a11y_update: 0,
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -285,12 +287,26 @@ pub fn pump_into_root[Msg: plain](
     needs_redraw
 }
 
+// Syncs the retained accessibility tree to NSAccessibility (VoiceOver and other assistive
+// clients) when it changed. Returns the number of elements sent, 0 when it was up to date.
+pub fn sync_a11y_tree[Msg](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg]) -> u32 waits {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    if rr.a11y.update_count == w.uploaded_a11y_update {
+        return 0u32
+    }
+    let wire = ui_core.a11y.pack_wire(rr.a11y)
+    let cnt = win_native.sync_a11y(w.win_cap, w.win, wire.root_id, wire.focused_id, wire.words, wire.utf8)
+    w.uploaded_a11y_update = rr.a11y.update_count
+    cnt
+}
+
 pub fn present_root[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
     ui_core.root.redraw(mut rr)
+    let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {
         let rc = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels, gen)
