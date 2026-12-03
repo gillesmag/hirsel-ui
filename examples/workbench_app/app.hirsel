@@ -4827,3 +4827,69 @@ fn metrics_table_columns_resize_by_drag_reset_on_a_double_press_and_sort() -> Re
     assert(st.metrics_tbl.sort_col == Some(1u64) && st.metrics_tbl.sort_desc)
     Ok(())
 }
+
+@test
+fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+
+    // Every page mounts inside the main column, below the title bar and right of the sidebar.
+    let marks = [
+        ui_core.vnode.key_str("menus_page"),
+        ui_core.vnode.key_str("controls_scroll"),
+        ui_core.vnode.key_str("inputs_scroll"),
+        ui_core.vnode.key_str("data_log"),
+        ui_core.vnode.key_str("views_diff"),
+    ]
+    for i in 0u64 .. 5 {
+        let tab: u32 = TAB_MENUS + int.narrow(i)
+        apply_msg(mut st, SelectTab(tab))
+        settle(mut rr, mut st, fonts, live)
+        let r = rect_of(rr, marks[i])
+        assert(float.gt(r.w, 100.0f32) && float.gt(r.h, 40.0f32))
+        assert(float.ge(r.x, SIDEBAR_W) && float.ge(r.y, TITLEBAR_H))
+        assert(float.le(r.x + r.w, 1040.0f32 + 0.5f32))
+    }
+
+    // Menus: a click on the File button opens its menu, Escape closes it and leaves the tab.
+    apply_msg(mut st, SelectTab(TAB_MENUS))
+    settle(mut rr, mut st, fonts, live)
+    let file = rect_of(rr, ui_core.vnode.key_str("menus_file_trigger"))
+    press(mut rr, mid_x(file), mid_y(file), 0u32)
+    release(mut rr, mid_x(file), mid_y(file))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.pg_menus.file_state.open)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!st.pg_menus.file_state.open && st.active_tab == TAB_MENUS)
+
+    // Data: Ctrl+K opens the command palette, and typing reaches its field.
+    apply_msg(mut st, SelectTab(TAB_DATA))
+    settle(mut rr, mut st, fonts, live)
+    key_down(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.pg_data.pal.open)
+    key_down(mut rr, 116u32, 84u32, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(string.byte_len(st.pg_data.pal.query) == 1u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!st.pg_data.pal.open)
+
+    // Views: a Ctrl+wheel over the image zooms it.
+    apply_msg(mut st, SelectTab(TAB_VIEWS))
+    settle(mut rr, mut st, fonts, live)
+    settle(mut rr, mut st, fonts, live)
+    let stage = rect_of(rr, ui_core.vnode.key_str("views_zoom"))
+    assert(float.gt(stage.w, 50.0f32))
+    let before = st.pg_views.zoom.scale.target
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: mid_x(stage), y: mid_y(stage)))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: mid_x(stage), y: mid_y(stage), dx: 0.0f32, dy: -40.0f32))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(float.gt(float.abs(st.pg_views.zoom.scale.target - before), 0.001f32))
+    Ok(())
+}
