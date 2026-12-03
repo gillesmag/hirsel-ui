@@ -1,0 +1,242 @@
+// Panels that hang off a trigger: a popover opened by a click and a hover card opened by
+// resting the pointer.
+//
+// A popover is toggled by its trigger, closes on Escape or a press outside it, takes
+// keyboard focus when it opens and gives it back to where it was when it closes. The app
+// keeps a `Popover`, flips it from its trigger's message, calls `popover_sync` after each
+// layout and shows it with `popover_view`.
+//
+// A hover card opens once the pointer has rested on its trigger for CARD_OPEN_DELAY and
+// stays open while the pointer is on the trigger or on the card. Leaving both starts
+// CARD_CLOSE_DELAY, which is also what lets the pointer cross the gap between them. The app
+// keeps a `HoverCard`, calls `hover_card_sync` after each layout, polls `hover_card_poll` on
+// its clock and shows it with `hover_card_view`.
+//
+// Placement names and the surface follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/overlays/overlay.rs, overlays/popover.rs and overlays/hover_card.rs.
+// Rune leaves the hover card's timers to its app; they are kept here.
+
+// Seconds the pointer rests on a hover card's trigger before the card opens.
+pub const CARD_OPEN_DELAY: f64 = 0.6f64
+// Seconds an open hover card outlives the pointer leaving it and its trigger.
+pub const CARD_CLOSE_DELAY: f64 = 0.3f64
+
+// Which side of the trigger the panel is on, and which edges line up: `Start` the left or
+// top edges, `End` the right or bottom ones, neither for centred. The window's edge moves it
+// to the opposite side or alignment when it only fits there.
+pub type Placement: key =
+    PlaceTop
+    | PlaceTopStart
+    | PlaceTopEnd
+    | PlaceBottom
+    | PlaceBottomStart
+    | PlaceBottomEnd
+    | PlaceLeft
+    | PlaceLeftStart
+    | PlaceLeftEnd
+    | PlaceRight
+    | PlaceRightStart
+    | PlaceRightEnd
+
+// The overlay spec that puts a panel at `placement`, `gap` pixels off its trigger.
+pub fn place_spec(placement: Placement, gap: f32, z_index: i32, dismiss: ui_core.vnode.OverlayDismiss) -> ui_core.vnode.OverlaySpec noalloc {
+    let up = 0.0f32 - gap
+    match placement {
+        PlaceTop => ui_core.vnode.spec_popup(AnchorTopCenter, AnchorBottomCenter, 0.0f32, up, z_index, dismiss),
+        PlaceTopStart => ui_core.vnode.spec_popup(AnchorTopLeft, AnchorBottomLeft, 0.0f32, up, z_index, dismiss),
+        PlaceTopEnd => ui_core.vnode.spec_popup(AnchorTopRight, AnchorBottomRight, 0.0f32, up, z_index, dismiss),
+        PlaceBottom => ui_core.vnode.spec_popup(AnchorBottomCenter, AnchorTopCenter, 0.0f32, gap, z_index, dismiss),
+        PlaceBottomStart => ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, gap, z_index, dismiss),
+        PlaceBottomEnd => ui_core.vnode.spec_popup(AnchorBottomRight, AnchorTopRight, 0.0f32, gap, z_index, dismiss),
+        PlaceLeft => ui_core.vnode.spec_popup(AnchorCenterLeft, AnchorCenterRight, up, 0.0f32, z_index, dismiss),
+        PlaceLeftStart => ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopRight, up, 0.0f32, z_index, dismiss),
+        PlaceLeftEnd => ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorBottomRight, up, 0.0f32, z_index, dismiss),
+        PlaceRight => ui_core.vnode.spec_popup(AnchorCenterRight, AnchorCenterLeft, gap, 0.0f32, z_index, dismiss),
+        PlaceRightStart => ui_core.vnode.spec_popup(AnchorTopRight, AnchorTopLeft, gap, 0.0f32, z_index, dismiss),
+        PlaceRightEnd => ui_core.vnode.spec_popup(AnchorBottomRight, AnchorBottomLeft, gap, 0.0f32, z_index, dismiss),
+    }
+}
+
+// The raised card every panel here is drawn on.
+fn surface[Msg](th: theme.Theme, key: u64, width: f32, take body: List[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.keyed_box(
+        key,
+        [
+            Col,
+            W(width),
+            Pad(12.0),
+            Gap(8.0),
+            Radius(th.radius_md),
+            Bg(ui_core.geom.color_scale_alpha(th.surface, 0.96f32)),
+            BackdropBlur(10.0),
+            Border(width: 1.0, color: th.border),
+            Shadow(blur: 16.0, dy: 8.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+            BlockMouse,
+        ],
+        take body,
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Popover
+// ---------------------------------------------------------------------------------------
+
+pub type Popover {
+    open: bool,
+    // It opened and focus has not been moved into it yet.
+    focus_pending: bool,
+}
+
+pub fn popover_new() -> Popover noalloc {
+    Popover(open: false, focus_pending: false)
+}
+
+pub fn popover_open(mut p: Popover) noalloc {
+    if !p.open {
+        p.open = true
+        p.focus_pending = true
+    }
+}
+
+// Escape, a press outside (the popover's `on_dismiss`), or its own close button.
+pub fn popover_close(mut p: Popover) noalloc {
+    p.open = false
+    p.focus_pending = false
+}
+
+// The trigger was clicked. A click on the trigger of an open popover reaches the app as the
+// dismissal instead, so this only ever opens it; it closes one opened by other means.
+pub fn popover_toggle(mut p: Popover) noalloc {
+    if p.open { popover_close(mut p) } else { popover_open(mut p) }
+}
+
+// Key of the panel of the popover with `key`.
+pub fn panel_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("popover_panel", key)
+}
+
+// Call after each layout. Moves keyboard focus to the node with `first_focus` once the panel
+// that just opened is in the view. Focus goes back to where it was by itself when the panel
+// leaves the view. True when focus moved.
+pub fn popover_sync[Msg](mut p: Popover, mut rr: ui_core.root.RenderRoot[Msg], key: u64, first_focus: u64) -> bool {
+    if !p.open || !p.focus_pending {
+        return false
+    }
+    if ui_core.root.node_of_key(rr, panel_key(key)) == ui_core.arena.NONE_NODE {
+        return false
+    }
+    p.focus_pending = false
+    ui_core.root.focus_key(mut rr, first_focus)
+}
+
+// `trigger` (the app's own clickable, sending the message that toggles the popover) with the
+// panel beside it while open. `on_dismiss` is sent on Escape or a press outside the panel,
+// the trigger included.
+pub fn popover_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    p: Popover,
+    placement: Placement,
+    width: f32,
+    take trigger: ui_core.vnode.View[Msg],
+    take on_dismiss: Msg,
+    take body: List[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take trigger)
+    if p.open {
+        let card = surface(th, panel_key(key), width, take body)
+        let spec = place_spec(placement, 6.0f32, 70, DismissLight)
+        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("popover_layer", key), spec, [], take on_dismiss, take card))
+    }
+    ui_core.vnode.keyed_box(key, [], take kids)
+}
+
+// ---------------------------------------------------------------------------------------
+// Hover card
+// ---------------------------------------------------------------------------------------
+
+pub type HoverCard {
+    open: bool,
+    // The pointer is on the trigger or the card.
+    over: bool,
+    // When `over` last changed.
+    since: f64,
+    // Closed by Escape with the pointer still there: stays shut until the pointer leaves.
+    muted: bool,
+}
+
+pub fn hover_card_new() -> HoverCard noalloc {
+    HoverCard(open: false, over: false, since: 0.0f64, muted: false)
+}
+
+// Whether the pointer is on the trigger or the card. True when that restarted a timer.
+pub fn hover_card_point(mut c: HoverCard, over: bool, now: f64) -> bool noalloc {
+    if over == c.over {
+        return false
+    }
+    c.over = over
+    c.since = now
+    if !over { c.muted = false }
+    true
+}
+
+// Opens or closes the card when its delay has run out. True when it did.
+pub fn hover_card_poll(mut c: HoverCard, now: f64) -> bool noalloc {
+    if c.over && !c.open && !c.muted && float.ge(now + 0.0005f64, c.since + CARD_OPEN_DELAY) {
+        c.open = true
+        return true
+    }
+    if !c.over && c.open && float.ge(now + 0.0005f64, c.since + CARD_CLOSE_DELAY) {
+        c.open = false
+        return true
+    }
+    false
+}
+
+// When `hover_card_poll` will next do something, if a delay is running.
+pub fn hover_card_wake(c: HoverCard) -> Option[f64] noalloc {
+    if c.over && !c.open && !c.muted {
+        return Some(c.since + CARD_OPEN_DELAY)
+    }
+    if !c.over && c.open {
+        return Some(c.since + CARD_CLOSE_DELAY)
+    }
+    None
+}
+
+// Escape: closes the card at once. True when it was open.
+pub fn hover_card_close(mut c: HoverCard) -> bool noalloc {
+    let was = c.open
+    c.open = false
+    c.muted = c.over
+    was
+}
+
+// Reads the pointer from the root for the hover card with `key` and steps it. Call after
+// each layout. True when the card opened or closed.
+pub fn hover_card_sync[Msg](mut c: HoverCard, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+    let _ = hover_card_point(mut c, ui_core.root.hover_within(rr, key), now)
+    hover_card_poll(mut c, now)
+}
+
+// `trigger` with the card beside it while open. The node with `key` holds both, so the
+// pointer counts as over the hover card on either.
+pub fn hover_card_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    c: HoverCard,
+    placement: Placement,
+    width: f32,
+    take trigger: ui_core.vnode.View[Msg],
+    take body: List[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take trigger)
+    if c.open {
+        let card = surface(th, ui_core.vnode.key_indexed("hover_card_panel", key), width, take body)
+        let spec = place_spec(placement, 6.0f32, 55, DismissNone)
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("hover_card_layer", key), spec, [], take card))
+    }
+    ui_core.vnode.keyed_box(key, [], take kids)
+}

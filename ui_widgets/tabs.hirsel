@@ -1,0 +1,340 @@
+// A row or column of tabs: which one is selected, how the keyboard moves among them, and the
+// bar that slides to the selected one.
+//
+// The tabs share one tab stop (the selected tab). With focus on a tab, the arrows along the
+// list move it to the next enabled tab, going round at the ends, and Home and End go to the
+// first and last. Moving focus selects the tab, unless the list is `manual`: then Enter or
+// Space selects the focused one. Delete closes a closable tab. A list longer than its strip
+// scrolls, and the selected or focused tab is brought into view.
+//
+// The app keeps a `Tabs`, sends its tabs' clicks to `tabs_select` and closes to
+// `tabs_closed`, hands key presses to `tabs_key_pressed` with the root's focused key, calls
+// `tabs_sync` after each layout and shows the list with `tabs_view`. The panels are the
+// app's: it draws the one for `selected`.
+//
+// Roving focus, the activation modes and Home/End follow anomalyco/rune (MIT, Copyright (c)
+// 2026 Anomaly): crates/rune-kit/src/headless/tabs.rs and headless/roving.rs; closing and
+// keeping the active tab in view follow crates/rune-kit/src/shell/tab_strip.rs.
+
+pub type TabItem {
+    label: String,
+    disabled: bool,
+    closable: bool,
+}
+
+pub fn tab_item(take label: String, disabled: bool, closable: bool) -> TabItem noalloc {
+    TabItem(label: take label, disabled: disabled, closable: closable)
+}
+
+pub type Tabs {
+    selected: u64,
+    // The tabs are stacked: Up and Down move among them. Otherwise Left and Right do.
+    vertical: bool,
+    // Arrows move focus only; Enter or Space selects.
+    manual: bool,
+    wrap: bool,
+    // How far the strip is scrolled along its length.
+    scroll: f32,
+    // A tab to focus, and one to bring into view, once the next layout is in.
+    focus_want: Option[u64],
+    reveal_want: Option[u64],
+    // The selection bar: offset along the strip and length.
+    bar: slide.Slide,
+}
+
+pub fn tabs_new(selected: u64, vertical: bool, manual: bool) -> Tabs noalloc {
+    Tabs(
+        selected: selected, vertical: vertical, manual: manual, wrap: true, scroll: 0.0f32,
+        focus_want: None, reveal_want: Some(selected), bar: slide.slide_new(),
+    )
+}
+
+// Key of tab `i` of the list with `key`: the node that takes focus and clicks.
+pub fn tab_key(key: u64, i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("tabs_tab", key ^ ui_core.vnode.key_indexed("tabs_index", i))
+}
+
+pub fn close_key(key: u64, i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("tabs_close", key ^ ui_core.vnode.key_indexed("tabs_index", i))
+}
+
+// Key of the scrolling strip of the list with `key`.
+pub fn strip_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("tabs_strip", key)
+}
+
+fn row_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("tabs_row", key)
+}
+
+// The tab with keyboard focus, when `focus_key` is one of the `count` tabs.
+pub fn focused_tab(key: u64, focus_key: u64, count: u64) -> Option[u64] noalloc {
+    if focus_key == 0u64 { return None }
+    for i in 0u64 .. count {
+        if tab_key(key, i) == focus_key { return Some(i) }
+    }
+    None
+}
+
+// A tab was clicked.
+pub fn tabs_select(mut t: Tabs, i: u64) noalloc {
+    t.selected = i
+    t.reveal_want = Some(i)
+}
+
+pub type TabsOutcome =
+    // The key selected this tab (and focus goes to it).
+    TabsSelected(u64)
+    // Focus moved to this tab; the selection stays (a manual list).
+    | TabsFocused(u64)
+    // Delete on this closable tab: the app removes it and calls `tabs_closed`.
+    | TabsClose(u64)
+    // Not the list's key.
+    | TabsIgnored
+
+// A key press while `focus_key` holds keyboard focus.
+pub fn tabs_key_pressed(mut t: Tabs, key: u64, focus_key: u64, key_code: u32, mods: u32, items: List[TabItem]) -> TabsOutcome {
+    let n = list.len(items)
+    let at = match focused_tab(key, focus_key, n) {
+        Some(i) => i,
+        None => { return TabsIgnored },
+    }
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META)) != 0u32 {
+        return TabsIgnored
+    }
+    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE {
+        if items[at].disabled { return TabsIgnored }
+        tabs_select(mut t, at)
+        return TabsSelected(at)
+    }
+    if key_code == ui_core.root.KEY_DELETE {
+        return if items[at].closable && !items[at].disabled { TabsClose(at) } else { TabsIgnored }
+    }
+    let back = if t.vertical { ui_core.root.KEY_UP } else { ui_core.root.KEY_LEFT }
+    let fwd = if t.vertical { ui_core.root.KEY_DOWN } else { ui_core.root.KEY_RIGHT }
+    let mut step: Option[list_nav.NavStep] = None
+    if key_code == back { step = Some(StepUp) }
+    if key_code == fwd { step = Some(StepDown) }
+    if key_code == ui_core.root.KEY_HOME { step = Some(StepHome) }
+    if key_code == ui_core.root.KEY_END { step = Some(StepEnd) }
+    let s = match step {
+        Some(v) => v,
+        None => { return TabsIgnored },
+    }
+    let mut disabled: List[bool] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut disabled, items[i].disabled)
+    }
+    match list_nav.step_target(s, Some(at), n, t.wrap, disabled) {
+        Some(i) => {
+            t.focus_want = Some(i)
+            t.reveal_want = Some(i)
+            if t.manual {
+                TabsFocused(i)
+            } else {
+                t.selected = i
+                TabsSelected(i)
+            }
+        },
+        None => TabsIgnored,
+    }
+}
+
+// The app removed tab `closed`; `items` are the tabs left. The selection stays on the same
+// tab, or moves to the neighbour that took a closed selected tab's place (the next enabled
+// one, else the one before). `refocus`: the close came from the keyboard, so focus follows
+// the selection.
+pub fn tabs_closed(mut t: Tabs, closed: u64, items: List[TabItem], refocus: bool) noalloc {
+    let n = list.len(items)
+    if n == 0u64 {
+        t.selected = 0u64
+        t.focus_want = None
+        t.reveal_want = None
+        return
+    }
+    if closed < t.selected {
+        t.selected -= 1u64
+    } else if closed == t.selected {
+        let mut pick: Option[u64] = None
+        let mut i = if closed < n { closed } else { n - 1u64 }
+        while i < n {
+            match pick {
+                None => { if !items[i].disabled { pick = Some(i) } },
+                Some(_) => {},
+            }
+            i += 1u64
+        }
+        let mut j = if closed < n { closed } else { n }
+        while j > 0u64 {
+            j -= 1u64
+            match pick {
+                None => { if !items[j].disabled { pick = Some(j) } },
+                Some(_) => {},
+            }
+        }
+        t.selected = match pick {
+            Some(p) => p,
+            None => if closed < n { closed } else { n - 1u64 },
+        }
+    }
+    t.reveal_want = Some(t.selected)
+    if refocus { t.focus_want = Some(t.selected) }
+}
+
+// The selection bar is still travelling: the app keeps frames coming.
+pub fn tabs_moving(t: Tabs, now: f64) -> bool noalloc {
+    slide.slide_moving(t.bar, now)
+}
+
+// Call after each layout. Measures the selected tab for the bar, takes in how far the strip
+// was scrolled, moves focus and brings a tab into view when asked. True when the view must
+// be rebuilt.
+pub fn tabs_sync[Msg](mut t: Tabs, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+    let mut changed = false
+    let sid = ui_core.root.node_of_key(rr, strip_key(key))
+    if sid == ui_core.arena.NONE_NODE {
+        return false
+    }
+    let sidx: u64 = int.widen(sid)
+    let sc = rr.tree.scrolls[sidx]
+    let at = if t.vertical { sc.offset_y } else { sc.offset_x }
+    if float.gt(float.abs(at - t.scroll), 0.01f32) {
+        t.scroll = at
+    }
+    if let Some(i) = replace(mut t.focus_want, None) {
+        let _ = ui_core.root.focus_key(mut rr, tab_key(key, i))
+        changed = true
+    }
+    if let Some(i) = replace(mut t.reveal_want, None) {
+        if let Some(r) = ui_core.root.rect_of_key(rr, tab_key(key, i)) {
+            let v = rr.tree.window_rects[sidx]
+            let lo = if t.vertical { r.y - v.y } else { r.x - v.x }
+            let len = if t.vertical { r.h } else { r.w }
+            let room = if t.vertical { v.h } else { v.w }
+            let mut by: f32 = 0.0
+            if float.lt(lo, 0.0f32) {
+                by = lo
+            } else if float.gt(lo + len, room) {
+                by = std.float.min_f32(lo + len - room, lo)
+            }
+            if float.gt(float.abs(by), 0.01f32) {
+                if t.vertical {
+                    ui_core.root.set_scroll(mut rr, sid, sc.offset_x, sc.offset_y + by)
+                } else {
+                    ui_core.root.set_scroll(mut rr, sid, sc.offset_x + by, sc.offset_y)
+                }
+                let after = rr.tree.scrolls[sidx]
+                t.scroll = if t.vertical { after.offset_y } else { after.offset_x }
+                changed = true
+            }
+        }
+    }
+    let row = ui_core.root.rect_of_key(rr, row_key(key))
+    let tab = ui_core.root.rect_of_key(rr, tab_key(key, t.selected))
+    match (row, tab) {
+        (Some(rw), Some(tb)) => {
+            let pos = if t.vertical { tb.y - rw.y } else { tb.x - rw.x }
+            let len = if t.vertical { tb.h } else { tb.w }
+            if slide.slide_to(mut t.bar, pos, len, now) { changed = true }
+        },
+        _ => {},
+    }
+    if tabs_moving(t, now) { changed = true }
+    changed
+}
+
+fn tab_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    t: Tabs,
+    i: u64,
+    item: TabItem,
+    on_select: fn(u64) -> Msg,
+    on_close: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let on = i == t.selected
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(
+        string.from(item.label),
+        [FontSize(12.5), FontId(th.font_ui), TextColor(if on { th.text } else { th.text_muted })],
+    ))
+    if item.closable && !item.disabled {
+        list.push(mut kids, ui_core.vnode.clickable(
+            close_key(key, i),
+            [W(16.0), H(16.0), Row, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0), Cursor(CursorPointer), NoTabStop],
+            [Bg(th.border)],
+            on_close(i),
+            [ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 8.0f32, th.text_muted)],
+        ))
+    }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row,
+        AlignItems(AlignCenter),
+        Gap(6.0),
+        PadXY(x: 12.0, y: 6.0),
+        Radius(th.radius_sm),
+        Shrink(0.0),
+    ]
+    if item.disabled {
+        list.push(mut ops, Opacity(0.45))
+        return ui_core.vnode.keyed_box(tab_key(key, i), ops, take kids)
+    }
+    list.push(mut ops, Cursor(CursorPointer))
+    // The selected tab is the list's one tab stop.
+    if !on { list.push(mut ops, NoTabStop) }
+    ui_core.vnode.clickable(tab_key(key, i), ops, [Bg(th.surface_raised)], on_select(i), take kids)
+}
+
+// The tab list with `key`, `length` pixels along its tabs and `thickness` across them.
+// `on_select` and `on_close` make the messages for a click on tab `i` and on its close button.
+pub fn tabs_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    t: Tabs,
+    items: List[TabItem],
+    length: f32,
+    thickness: f32,
+    now: f64,
+    on_select: fn(u64) -> Msg,
+    on_close: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let n = list.len(items)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(n + 1u64)
+    for i in 0u64 .. n {
+        list.push(mut kids, tab_view(th, key, t, i, items[i], on_select, on_close))
+    }
+    if t.bar.placed && t.selected < n {
+        let at = slide.slide_at(t.bar, now)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        let bar_key = ui_core.vnode.key_indexed("tabs_bar", key)
+        if t.vertical {
+            list.push(mut kids, ui_core.vnode.overlay(
+                bar_key,
+                ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, at.pos),
+                [W(2.0), H(at.len), Radius(1.0), Bg(th.accent)],
+                ui_core.vnode.box_v([], take none),
+            ))
+        } else {
+            list.push(mut kids, ui_core.vnode.overlay(
+                bar_key,
+                ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, at.pos, 0.0f32),
+                [W(at.len), H(2.0), Radius(1.0), Bg(th.accent)],
+                ui_core.vnode.box_v([], take none),
+            ))
+        }
+    }
+    if t.vertical {
+        let column = ui_core.vnode.keyed_box(row_key(key), [Col, AlignItems(AlignStretch), Gap(2.0), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 4.0f32))], take kids)
+        let mut st = ui_core.style.resolve_ops([W(thickness), H(length)])
+        st.layout.overflow_x = OverflowClip
+        st.layout.overflow_y = OverflowScroll
+        ScrollNode(key: strip_key(key), style: st, scroll_x: 0.0f32, scroll_y: t.scroll, child: box.new(take column))
+    } else {
+        let line = ui_core.vnode.keyed_box(row_key(key), [Row, AlignItems(AlignCenter), Gap(2.0), H(thickness)], take kids)
+        // A row, so that its one child keeps its full width and the strip scrolls along it.
+        let mut st = ui_core.style.resolve_ops([Row, W(length), H(thickness)])
+        st.layout.overflow_x = OverflowScroll
+        st.layout.overflow_y = OverflowClip
+        ScrollNode(key: strip_key(key), style: st, scroll_x: t.scroll, scroll_y: 0.0f32, child: box.new(take line))
+    }
+}
