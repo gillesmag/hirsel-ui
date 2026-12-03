@@ -137,6 +137,7 @@ static void *g_fiber_sp = NULL;
 static void *g_main_sp = NULL;
 static int g_on_fiber = 0;       // the fiber's stack is the running one
 static int g_dispatching = 0;    // depth of sendEvent calls in progress on the fiber
+static int g_waiting = 0;        // the fiber is inside nextEventMatchingMask:, waiting for an event
 static uint32_t g_poll_timeout_ms = 0;
 
 // Saves the callee-saved registers on the current stack, stores its sp in *save_sp, then
@@ -237,6 +238,19 @@ static BOOL view_is_flipped(id self, SEL _cmd) {
     return 1;
 }
 
+typedef struct { float minimum; float maximum; float preferred; } CAFrameRateRange;
+
+// Asks the display link for the screen's full refresh rate. Without a range, a ProMotion
+// display serves it at 60 Hz.
+static void request_full_frame_rate(DarwinWinState *st) {
+    if (!st->display_link || !st->window) return;
+    id screen = MSG0(id, st->window, sel_registerName("screen"));
+    int64_t max_fps = screen ? MSG0(int64_t, screen, sel_registerName("maximumFramesPerSecond")) : 0;
+    if (max_fps < 60) max_fps = 60;
+    CAFrameRateRange range = { (float)max_fps * 0.5f, (float)max_fps, (float)max_fps };
+    MSG1(void, st->display_link, sel_registerName("setPreferredFrameRateRange:"), CAFrameRateRange, range);
+}
+
 // Reports live resizes and display changes so layout, hit-testing and the drawable follow.
 static void note_geometry(DarwinWinState *st) {
     if (!st->view || st->closed) return;
@@ -248,6 +262,8 @@ static void note_geometry(DarwinWinState *st) {
         st->scale = (float)backing;
         MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, backing);
         push_event(st, EV_SCALE, (uint32_t)(st->scale * 120.0f), 0, 0, 0);
+        // A new backing scale usually means a new screen, which may refresh at another rate.
+        request_full_frame_rate(st);
     }
     if (bw != st->width || bh != st->height) {
         st->width = bw;
@@ -263,6 +279,12 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
     push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
     // A tick inside sendEvent means AppKit is in a nested tracking loop (live resize, drag,
     // menu): let the app lay out and draw this frame, then come back here.
+    if (g_on_fiber && g_dispatching == 0 && g_waiting) {
+        // The pump is idle in its event wait, which only an NSEvent or its timeout would end:
+        // hand the tick to the app now, so frames follow the display and not that timeout.
+        fiber_yield();
+        return;
+    }
     if (g_on_fiber && g_dispatching > 0) {
         // A resize step already drew a frame for this display interval.
         BOOL drawn = st->sync_present && st->resized_since_tick;
@@ -440,6 +462,7 @@ void *hdarw_open(
         MSG2(void, st->display_link, sel_registerName("addToRunLoop:forMode:"),
              id, main_rl, id, (id)NSRunLoopCommonModes);
     }
+    request_full_frame_rate(st);
 
     hdarw_set_title(st, title_ptr, title_len);
     MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
@@ -479,8 +502,8 @@ void hdarw_close(void *win) {
         }
         if (st->view) MSG0(void, st->view, sel_registerName("release"));
         if (g_active_win == st) g_active_win = NULL;
-        // A fiber suspended inside a tracking loop still has frames that point at `st`.
-        if (g_dispatching == 0) free(st);
+        // A fiber suspended inside a tracking loop or an event wait still has frames that point at `st`.
+        if (g_dispatching == 0 && !g_waiting) free(st);
     }
     objc_autoreleasePoolPop(pool);
 }
@@ -502,8 +525,12 @@ static void pump_once(void) {
     Class ns_app_cls = objc_getClass("NSApplication");
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     for (int i = 0; i < 64; i++) {
+        g_waiting = 1;
         id ev = MSG4(id, app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"),
                      uint64_t, ~0ull, id, until, id, (id)NSDefaultRunLoopMode, BOOL, 1);
+        g_waiting = 0;
+        // The window may have been closed while this wait was suspended.
+        if (g_active_win != st) break;
         if (!ev) break;
         until = MSG0(id, ns_date, sel_registerName("distantPast"));
 
