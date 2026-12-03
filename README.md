@@ -18,6 +18,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink`, `CALayer` sublayers, live-resize transaction presentation) on `thread: Initial`, paired with Metal (`shaders/uber.metal`) + `NSEvent` wake on `thread: Any`.
 - **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland/Flatland2 + `zx_port_wait` + release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` + `zx_port_queue` on `thread: Any`.
 - **`examples/workbench`** & **`examples/workbench_darwin`**: Hirsel Studio desktop inspector sharing `examples/workbench/app.hirsel` across Linux (Wayland + Vulkan with automatic headless 2x HiDPI PNG output) and macOS (AppKit + Metal).
+  The workbench inspects its own UI: three live tabs (Overview with an editable code panel and a 10,000-row virtual list, Scene Tree, Pass Metrics), light and dark themes, spring animations, a draggable divider, slider and scrollbars, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle; the Linux entry renders the same view without the per-frame glue (`animate`, `sync_from_root`, `snapshot`).
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
 
 ## Shaders and host protocol

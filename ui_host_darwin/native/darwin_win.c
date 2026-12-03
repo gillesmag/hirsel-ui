@@ -92,6 +92,7 @@ typedef struct {
     BOOL closed;
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL resized_since_tick;
+    BOOL ticks_paused;
     CGRect ime_rect;
 
     uint32_t ring[RING_CAP * EV_WORDS];
@@ -608,6 +609,18 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     }
 
     return emitted;
+}
+
+// Pauses or resumes the display link. A live resize draws from its own notifications, so it
+// does not depend on ticks.
+void hdarw_set_frame_ticks(void *win, uint32_t on) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || !st->display_link) return;
+    BOOL paused = on ? 0 : 1;
+    if (paused != st->ticks_paused) {
+        st->ticks_paused = paused;
+        MSG1(void, st->display_link, sel_registerName("setPaused:"), BOOL, paused);
+    }
 }
 
 void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {

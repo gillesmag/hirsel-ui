@@ -1,13 +1,14 @@
-// Hirsel Studio: Multi-pane desktop workspace inspector built with hirsel-ui.
-// Exercises:
-//   - 3 simultaneous TrueType fonts (LiberationSans Regular + Bold, NotoSansMono Regular)
-//     parsed in pure Hirsel and rendered via Windfoil Rgba32Uint quadratic Bezier bands
-//   - Multi-column Flexbox layout (titlebar, sidebar, 3 KPI cards, split code/pipeline panes)
-//   - Squircle SDF cards, vertical gradients, hairline borders, analytic Gaussian shadows
-//   - Interactive sidebar selection, segmented tabs, filter pills, toggle switches,
-//     clipped scroll viewport (vnode.scroll), MemoNode subtree skip, and floating vnode.overlay
-// Host-independent: the view, its messages and state. Each host package supplies `main`.
-
+// Hirsel Studio: a multi-pane inspector of its own UI, built with hirsel-ui.
+// Host-independent: the view, its messages and state, and the per-frame glue a host loop calls
+// (`animate`, `sync_from_root`, `snapshot`, `handle_key`, `tick`). Each host package supplies `main`.
+//
+//   - Three tabs: Overview (live KPI cards, an editable code panel, a 10,000-row virtual list),
+//     Scene Tree (the retained node tree of this very window; hover a row to outline its node)
+//     and Pass Metrics (pass counters and a frame-time graph).
+//   - ui_widgets themes and controls: theme switch, select dropdown, modal dialog, progress bar,
+//     plus a draggable slider and frosted tooltips.
+//   - Spring animations (toggle knobs, the sidebar selection, the status toast).
+//   - The layout follows the window; the editor/pipeline divider and the scrollbar drag.
 
 pub type FontSet {
     regular: u32,
@@ -24,8 +25,37 @@ pub type WorkbenchMsg =
     | ToggleSquircle
     | ToggleMemo
     | RunSuite
+    | ConfirmRun
+    | CloseModal
+    | ToggleTheme
+    | RadiusDec
+    | RadiusInc
+    | ToggleDensityMenu
+    | SelectDensity(u32)
+    | FocusEditor
+    | Noop
 
 pub const ACTION_RUN_SUITE: u32 = 1u32
+
+pub const TAB_OVERVIEW: u32 = 0u32
+pub const TAB_TREE: u32 = 1u32
+pub const TAB_METRICS: u32 = 2u32
+
+pub const MODAL_NONE: u32 = 0u32
+pub const MODAL_CONFIRM: u32 = 1u32
+pub const MODAL_RUNNING: u32 = 2u32
+pub const MODAL_DONE: u32 = 3u32
+
+pub const TIP_NONE: u32 = 0u32
+pub const TIP_THEME: u32 = 1u32
+pub const TIP_RUN: u32 = 2u32
+
+const SIDEBAR_W: f32 = 228.0f32
+const MAIN_PAD: f32 = 20.0f32
+const NAV_ROW_H: f32 = 32.0f32
+const NAV_GAP: f32 = 3.0f32
+const LIST_TOTAL: u64 = 10000u64
+const HISTORY_MAX: u64 = 90u64
 
 pub type WorkbenchState {
     selected_pkg: u32,
@@ -37,218 +67,164 @@ pub type WorkbenchState {
     runs_completed: u64,
     scroll_y: f32,
     search_query: String,
+    // Window size in points; the whole layout derives from it.
+    view_w: f32,
+    view_h: f32,
+    light: bool,
+    corner: f32,
+    density: u32,
+    density_open: bool,
+    modal: u32,
+    run_progress: f32,
+    // Width of the editor panel; the divider drags it.
+    split_px: f32,
+    editor: ui_widgets.textarea.TextAreaState,
+    editor_focused: bool,
+    tip: u32,
+    tree_scroll: f32,
+    // Viewport heights of the two virtual lists, read back from layout.
+    list_h: f32,
+    tree_h: f32,
+    // The node outlined from the Scene Tree tab.
+    inspect_on: bool,
+    inspect_rect: ui_core.geom.Rect,
+    inspect_row: u64,
+    toast_gen: u64,
+}
+
+pub type TreeRow {
+    id: u32,
+    depth: u32,
+    kind: ui_core.arena.NodeKind,
+    rect: ui_core.geom.Rect,
+}
+
+// What the host loop measured about the last frames; the view only reads it.
+pub type Live {
+    fps: u64,
+    frame_us: u64,
+    instances: u64,
+    nodes: u64,
+    hitboxes: u64,
+    memo_skips: u64,
+    stats: ui_core.root.PassStats,
+    history_ms: List[f32],
+    tree_rows: List[TreeRow],
+}
+
+// Spring-driven values for one frame.
+pub type Anim {
+    knob_ez: f32,
+    knob_sq: f32,
+    knob_mm: f32,
+    nav_y: f32,
+    toast_dy: f32,
+}
+
+// Colours of one theme: the ui_widgets tokens plus what the code panel needs.
+type Pal {
+    th: ui_widgets.theme.Theme,
+    panel_top: ui_core.geom.Color,
+    panel_bot: ui_core.geom.Color,
+    well: ui_core.geom.Color,
+    shadow: ui_core.geom.Color,
+    kw: ui_core.geom.Color,
+    num: ui_core.geom.Color,
+    cmt: ui_core.geom.Color,
+    violet: ui_core.geom.Color,
+}
+
+fn pal_of(light: bool, fonts: FontSet) -> Pal {
+    let mut th = if light { ui_widgets.theme.theme_light() } else { ui_widgets.theme.theme_dark() }
+    th.font_ui = fonts.regular
+    th.font_mono = fonts.mono
+    if light {
+        Pal(
+            th: th,
+            panel_top: ui_core.geom.hex(0xFFFFFF),
+            panel_bot: ui_core.geom.hex(0xF4F5F9),
+            well: ui_core.geom.hex(0xF7F8FB),
+            shadow: ui_core.geom.rgba_u8(60, 70, 100, 46),
+            kw: ui_core.geom.hex(0x8839EF),
+            num: ui_core.geom.hex(0xFE640B),
+            cmt: ui_core.geom.hex(0x8C8FA1),
+            violet: ui_core.geom.hex(0x8839EF),
+        )
+    } else {
+        Pal(
+            th: th,
+            panel_top: ui_core.geom.hex(0x1A1D2B),
+            panel_bot: ui_core.geom.hex(0x202436),
+            well: ui_core.geom.hex(0x0F111A),
+            shadow: ui_core.geom.rgba_u8(0, 0, 0, 110),
+            kw: ui_core.geom.hex(0xCBA6F7),
+            num: ui_core.geom.hex(0xFAB387),
+            cmt: ui_core.geom.hex(0x6C7086),
+            violet: ui_core.geom.hex(0xCBA6F7),
+        )
+    }
 }
 
 // ============================================================================
-// Reusable UI building blocks (pure View[WorkbenchMsg] functions)
+// Small helpers
 // ============================================================================
+
+fn no_kids() -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    kids
+}
+
+fn one_kid(take v: ui_core.vnode.View[WorkbenchMsg]) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, take v)
+    kids
+}
+
+fn spacer(w: f32, h: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+    ui_core.vnode.box_v([W(w), H(h)], no_kids())
+}
 
 fn dot(size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
-    let empty_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    ui_core.vnode.box_v([W(size), H(size), Radius(size * 0.5f32), Bg(color)], take empty_kids)
+    ui_core.vnode.box_v([W(size), H(size), Radius(size * 0.5f32), Bg(color)], no_kids())
 }
 
-fn h_divider() -> ui_core.vnode.View[WorkbenchMsg] {
-    let empty_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    ui_core.vnode.box_v([H(1.0), Bg(ui_core.geom.hex(0x313244))], take empty_kids)
+fn label(take text: String, size: f32, font_id: u32, color: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
+    ui_core.vnode.text_v(take text, [FontSize(size), FontId(font_id), TextColor(color)])
 }
 
-fn badge(
-    take text: String,
-    fg: ui_core.geom.Color,
-    bg: ui_core.geom.Color,
-    font_id: u32,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.text_v(take text, [FontSize(11.0), FontId(font_id), TextColor(fg)]))
-    ui_core.vnode.box_v([PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(bg)], take kids)
+fn chip(take text: String, fg: ui_core.geom.Color, bg: ui_core.geom.Color, font_id: u32) -> ui_core.vnode.View[WorkbenchMsg] {
+    ui_core.vnode.box_v([PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(bg)], one_kid(label(take text, 11.0f32, font_id, fg)))
 }
 
-fn progress_bar(width: f32, frac: f32, fill: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
-    let fill_w = std.float.clamp_f32(width * frac, 4.0f32, width)
-    let empty_inner: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.box_v([W(fill_w), H(5.0), Radius(3.0), Bg(fill)], take empty_inner))
-    ui_core.vnode.box_v([W(width), H(5.0), Radius(3.0), Bg(ui_core.geom.hex(0x313244))], take kids)
-}
-
-fn nav_item(
-    idx: u32,
-    selected: u32,
-    take name: String,
-    take count_label: String,
-    dot_color: ui_core.geom.Color,
-    fonts: FontSet,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let is_sel = idx == selected
-    let row_bg = if is_sel { ui_core.geom.hex(0x2A2B3D) } else { ui_core.geom.transparent() }
-    let hover_bg = if is_sel { ui_core.geom.hex(0x313244) } else { ui_core.geom.hex(0x232434) }
-    let text_col = if is_sel { ui_core.geom.hex(0xCDD6F4) } else { ui_core.geom.hex(0xA6ADC8) }
-    let label_font = if is_sel { fonts.bold } else { fonts.regular }
-
-    let mut left_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    if is_sel {
-        let e: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        list.push(mut left_kids, ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(ui_core.geom.hex(0x89B4FA))], take e))
-    } else {
-        let e: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        list.push(mut left_kids, ui_core.vnode.box_v([W(3.0), H(16.0)], take e))
+fn to_u64(v: f32) -> u64 {
+    let res: Result[u64, FloatError] = float.to_int(float.round(std.float.max_f32(v, 0.0f32)))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0u64,
     }
-    list.push(mut left_kids, dot(7.0, dot_color))
-    list.push(mut left_kids, ui_core.vnode.text_v(take name, [FontSize(13.0), FontId(label_font), TextColor(text_col)]))
-
-    let mut row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut row_kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take left_kids))
-    list.push(mut row_kids, badge(take count_label, ui_core.geom.hex(0x9399B2), ui_core.geom.hex(0x1E1E2E), fonts.mono))
-
-    let k = ui_core.vnode.key_indexed("nav", int.widen(idx))
-    ui_core.vnode.clickable(
-        k,
-        [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 7.0), Radius(8.0), Bg(row_bg)],
-        [Bg(hover_bg)],
-        SelectPackage(idx),
-        take row_kids,
-    )
 }
 
-fn tab_pill(
-    idx: u32,
-    active: u32,
-    take label: String,
-    fonts: FontSet,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let is_on = idx == active
-    let bg = if is_on { ui_core.geom.hex(0x313244) } else { ui_core.geom.transparent() }
-    let fg = if is_on { ui_core.geom.hex(0xCDD6F4) } else { ui_core.geom.hex(0x9399B2) }
-    let f = if is_on { fonts.bold } else { fonts.regular }
-    ui_core.vnode.button(
-        ui_core.vnode.key_indexed("tab", int.widen(idx)),
-        take label,
-        [PadXY(x: 12.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(12.0), FontId(f)],
-        [Bg(ui_core.geom.hex(0x3B3D52))],
-        SelectTab(idx),
-    )
+// "12.3"
+fn push_tenths(mut s: String, v: f32) {
+    let t = to_u64(v * 10.0f32)
+    string.push_u64(mut s, t / 10u64)
+    string.push(mut s, ".")
+    string.push_u64(mut s, t % 10u64)
 }
 
-fn kpi_card(
-    take title: String,
-    take big_val: String,
-    take sub: String,
-    accent: ui_core.geom.Color,
-    frac: f32,
-    squircle: bool,
-    fonts: FontSet,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut header_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut header_kids, ui_core.vnode.text_v(take title, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x9399B2))]))
-    list.push(mut header_kids, dot(8.0, accent))
-
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take header_kids))
-    list.push(mut kids, ui_core.vnode.text_v(take big_val, [FontSize(24.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-    list.push(mut kids, ui_core.vnode.text_v(take sub, [FontSize(11.5), FontId(fonts.regular), TextColor(ui_core.geom.hex(0xA6ADC8))]))
-    list.push(mut kids, progress_bar(196.0, frac, accent))
-
-    let corner_op: ui_core.style.StyleOp = if squircle { Squircle(14.0) } else { Radius(10.0) }
-    ui_core.vnode.col(
-        [
-            WGrow(1.0),
-            Pad(16.0),
-            Gap(8.0),
-            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x25253A)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
-            corner_op,
-            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
-        ],
-        take kids,
-    )
+fn corner_op(st: WorkbenchState) -> ui_core.style.StyleOp {
+    if st.squircle_cards { Squircle(st.corner) } else { Radius(st.corner) }
 }
 
-fn code_line(
-    take ln: String,
-    take tok1: String,
-    col1: ui_core.geom.Color,
-    take tok2: String,
-    col2: ui_core.geom.Color,
-    ul2: bool,
-    take tok3: String,
-    col3: ui_core.geom.Color,
-    mono_id: u32,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut spans: List[ui_core.vnode.RichSpan] = list.new()
-    if string.byte_len(tok1) > 0 {
-        list.push(mut spans, ui_core.vnode.span(take tok1, mono_id, 12.0f32, col1, false))
-    }
-    if string.byte_len(tok2) > 0 {
-        list.push(mut spans, ui_core.vnode.span(take tok2, mono_id, 12.0f32, col2, ul2))
-    }
-    if string.byte_len(tok3) > 0 {
-        list.push(mut spans, ui_core.vnode.span(take tok3, mono_id, 12.0f32, col3, false))
-    }
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.text_v(take ln, [W(28.0), FontSize(12.0), FontId(mono_id), TextColor(ui_core.geom.hex(0x585B70))]))
-    list.push(mut kids, ui_core.vnode.rich_text(take spans, []))
-    ui_core.vnode.row([AlignItems(AlignCenter)], take kids)
-}
-
-fn toggle_row(
-    key_name: String,
-    take label: String,
-    on: bool,
-    take msg: WorkbenchMsg,
-    fonts: FontSet,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let track_bg = if on { ui_core.geom.hex(0x89B4FA) } else { ui_core.geom.hex(0x45475A) }
-    let thumb_col = if on { ui_core.geom.hex(0x11111B) } else { ui_core.geom.hex(0xBAC2DE) }
-    let justify: ui_core.style.Justify = if on { JustifyEnd } else { JustifyStart }
-
-    let mut track_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut track_kids, dot(12.0, thumb_col))
-    let track = ui_core.vnode.row(
-        [W(34.0), H(18.0), PadXY(x: 3.0, y: 3.0), JustifyContent(justify), AlignItems(AlignCenter), Radius(9.0), Bg(track_bg)],
-        take track_kids,
-    )
-
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.text_v(take label, [FontSize(12.5), FontId(fonts.regular), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-    list.push(mut kids, take track)
-
-    ui_core.vnode.clickable(
-        ui_core.vnode.key_str(key_name),
-        [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 5.0), Radius(7.0)],
-        [Bg(ui_core.geom.hex(0x28293D))],
-        take msg,
-        take kids,
-    )
-}
-
-fn timeline_entry(
-    take stage: String,
-    take detail: String,
-    take pill: String,
-    pill_fg: ui_core.geom.Color,
-    pill_bg: ui_core.geom.Color,
-    fonts: FontSet,
-) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut left_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut left_kids, ui_core.vnode.text_v(take stage, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-    list.push(mut left_kids, ui_core.vnode.text_v(take detail, [FontSize(11.0), FontId(fonts.regular), TextColor(ui_core.geom.hex(0x9399B2))]))
-
-    let mut row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut row_kids, ui_core.vnode.col([Gap(2.0)], take left_kids))
-    list.push(mut row_kids, badge(take pill, pill_fg, pill_bg, fonts.mono))
-
-    ui_core.vnode.row(
-        [
-            JustifyContent(JustifyBetween),
-            AlignItems(AlignCenter),
-            PadXY(x: 10.0, y: 8.0),
-            Radius(8.0),
-            Bg(ui_core.geom.hex(0x181825)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
-        ],
-        take row_kids,
-    )
+fn panel_ops(st: WorkbenchState, p: Pal) -> List[ui_core.style.StyleOp] {
+    [
+        Pad(16.0),
+        Gap(12.0),
+        BgGradient(top: p.panel_top, bottom: p.panel_bot),
+        Border(width: 1.0, color: p.th.border),
+        corner_op(st),
+        Shadow(blur: 14.0, dy: 6.0, color: p.shadow),
+    ]
 }
 
 fn pkg_name(idx: u32) -> String {
@@ -261,235 +237,112 @@ fn pkg_name(idx: u32) -> String {
     else { string.from("ui_host_fuchsia") }
 }
 
-fn build_code_panel(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let kw = ui_core.geom.hex(0xCBA6F7)
-    let fn_col = ui_core.geom.hex(0x89B4FA)
-    let ty = ui_core.geom.hex(0xF9E2AF)
-    let str_c = ui_core.geom.hex(0xA6E3A1)
-    let num = ui_core.geom.hex(0xFAB387)
-    let txt = ui_core.geom.hex(0xCDD6F4)
-    let cmt = ui_core.geom.hex(0x6C7086)
-
-    let mut fname = pkg_name(st.selected_pkg)
-    if st.selected_pkg == 0u32 { string.push(mut fname, "/outline.hirsel") }
-    else if st.selected_pkg == 1u32 { string.push(mut fname, "/scene.hirsel") }
-    else if st.selected_pkg == 2u32 { string.push(mut fname, "/vlist.hirsel") }
-    else if st.selected_pkg == 3u32 { string.push(mut fname, "/raster.hirsel") }
-    else { string.push(mut fname, "/host.hirsel") }
-
-    let mut header_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut header_left, ui_core.vnode.icon(ui_text.outline.ICON_CODE, 14.0f32, ui_core.geom.hex(0x89B4FA)))
-    list.push(mut header_left, ui_core.vnode.text_v(take fname, [FontSize(12.5), FontId(fonts.mono), TextColor(txt)]))
-
-    let mut header_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut header_kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take header_left))
-    list.push(mut header_kids, badge(string.from("RichText · Hirsel 0.4.4"), ui_core.geom.hex(0xB4BEFE), ui_core.geom.hex(0x2A2B3D), fonts.mono))
-
-    let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut lines, code_line(string.from("01"), string.from("// 128 B Instance + 8-lane Simd BoundsTree"), cmt, string.new(), txt, false, string.new(), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("02"), string.from("pub const "), kw, string.from("INSTANCE_WORDS"), ty, false, string.from(": u64 = 32"), num, fonts.mono))
-    list.push(mut lines, code_line(string.from("03"), string.from("pub fn "), kw, string.from("bounds_insert"), fn_col, true, string.from("(mut t: Tree, r: Rect) -> u32 {"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("04"), string.from("    let "), kw, string.from("v_rx0: Simd[f32, 8]"), ty, false, string.from(" = simd.splat(r.x)"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("05"), string.from("    let "), kw, string.from("v_ry0: Simd[f32, 8]"), ty, false, string.from(" = simd.splat(r.y)"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("06"), string.from("    let "), kw, string.from("v_rx1: Simd[f32, 8]"), ty, false, string.from(" = simd.splat(r.x+r.w)"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("07"), string.from("    // Early-Z opaque interior split (GPUI)"), cmt, string.new(), txt, false, string.new(), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("08"), string.from("    if "), kw, string.from("can_split_opaque"), fn_col, false, string.from("(r, radii, fill) {"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("09"), string.from("        push_raw"), fn_col, string.from("(mut sc, inner, FLAG_OPAQUE)"), num, false, string.new(), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("10"), string.from("    }"), txt, string.from(" else "), kw, false, string.from("{ push_sdf_quad(mut sc, r) }"), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("11"), string.from("    let "), kw, string.from("cov = "), txt, false, string.from("eval_outline(texels, em_x, em_y)"), str_c, fonts.mono))
-    list.push(mut lines, code_line(string.from("12"), string.from("    max_order"), txt, string.new(), txt, false, string.new(), txt, fonts.mono))
-    list.push(mut lines, code_line(string.from("13"), string.from("}"), txt, string.new(), txt, false, string.new(), txt, fonts.mono))
-
-    let code_well = ui_core.vnode.col(
-        [
-            HGrow(1.0),
-            Clip,
-            Pad(14.0),
-            Gap(7.0),
-            Radius(10.0),
-            Bg(ui_core.geom.hex(0x11111B)),
-            InsetShadow(blur: 8.0, color: ui_core.geom.rgba_u8(0, 0, 0, 145)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
-        ],
-        take lines,
-    )
-
-    let mut panel_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut panel_kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take header_kids))
-    list.push(mut panel_kids, take code_well)
-
-    let corner_op: ui_core.style.StyleOp = if st.squircle_cards { Squircle(14.0) } else { Radius(10.0) }
-    ui_core.vnode.col(
-        [
-            WGrow(1.42),
-            Pad(16.0),
-            Gap(12.0),
-            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x232336)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
-            corner_op,
-            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
-        ],
-        take panel_kids,
-    )
+fn row_height(st: WorkbenchState) -> f32 {
+    if st.density == 1u32 { 44.0f32 } else { 58.0f32 }
 }
 
-fn filter_chip(idx: u32, cur: u32, take label: String, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let on = idx == cur
-    let bg = if on { ui_core.geom.hex(0x89B4FA) } else { ui_core.geom.hex(0x2A2B3D) }
-    let fg = if on { ui_core.geom.hex(0x11111B) } else { ui_core.geom.hex(0xBAC2DE) }
-    let f = if on { fonts.bold } else { fonts.regular }
+fn tree_row_height(st: WorkbenchState) -> f32 {
+    if st.density == 1u32 { 20.0f32 } else { 26.0f32 }
+}
+
+fn list_total(st: WorkbenchState) -> u64 {
+    if st.filter_mode == 1u32 { 7500u64 } else if st.filter_mode == 2u32 { 2500u64 } else { LIST_TOTAL }
+}
+
+// Width left for the main column's content.
+fn main_inner_w(st: WorkbenchState) -> f32 {
+    std.float.max_f32(st.view_w - SIDEBAR_W - MAIN_PAD * 2.0f32, 320.0f32)
+}
+
+fn clamp_split(st: WorkbenchState, px: f32) -> f32 {
+    let hi = std.float.max_f32(main_inner_w(st) - 300.0f32, 260.0f32)
+    std.float.clamp_f32(px, 260.0f32, hi)
+}
+
+// ============================================================================
+// Title bar
+// ============================================================================
+
+fn tab_pill(idx: u32, active: u32, take text: String, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let is_on = idx == active
+    let bg = if is_on { p.th.surface_raised } else { ui_core.geom.transparent() }
+    let fg = if is_on { p.th.text } else { p.th.text_muted }
+    let f = if is_on { fonts.bold } else { fonts.regular }
     ui_core.vnode.button(
-        ui_core.vnode.key_indexed("flt", int.widen(idx)),
-        take label,
-        [PadXY(x: 10.0, y: 4.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(11.5), FontId(f)],
-        [Bg(if on { ui_core.geom.hex(0xB4BEFE) } else { ui_core.geom.hex(0x383A4E) })],
-        SelectFilter(idx),
+        ui_core.vnode.key_indexed("tab", int.widen(idx)),
+        take text,
+        [PadXY(x: 12.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(12.0), FontId(f)],
+        [Bg(p.th.surface_alt)],
+        SelectTab(idx),
     )
 }
 
-fn build_pipeline_panel(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut filter_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut filter_kids, filter_chip(0u32, st.filter_mode, string.from("All"), fonts))
-    list.push(mut filter_kids, filter_chip(1u32, st.filter_mode, string.from("Passed"), fonts))
-    list.push(mut filter_kids, filter_chip(2u32, st.filter_mode, string.from("Cached"), fonts))
-
-    let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_SPARKLE, 14.0f32, ui_core.geom.hex(0xCBA6F7)))
-    list.push(mut hdr_left, ui_core.vnode.text_v(string.from("Pipeline"), [FontSize(13.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-
-    let mut hdr_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut hdr_kids, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_left))
-    list.push(mut hdr_kids, ui_core.vnode.row([Gap(6.0)], take filter_kids))
-
-    let mut toggles: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut toggles, toggle_row(string.from("tog_ez"), string.from("Early-Z opaque split"), st.early_z, ToggleEarlyZ, fonts))
-    list.push(mut toggles, toggle_row(string.from("tog_sq"), string.from("Continuous squircle SDF"), st.squircle_cards, ToggleSquircle, fonts))
-    list.push(mut toggles, toggle_row(string.from("tog_mm"), string.from("MemoNode O(1) skip"), st.memo_enabled, ToggleMemo, fonts))
-
-    let vr = ui_widgets.vlist.visible_range(10000u64, 52.0f32, 230.0f32, st.scroll_y, 1u64)
-    let mut log_items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    if float.gt(vr.top_spacer, 0.0f32) {
-        let empty_top: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        list.push(mut log_items, ui_core.vnode.keyed_box(ui_core.vnode.key_str("vl_top"), [H(vr.top_spacer)], take empty_top))
-    }
-    for row_i in vr.start .. vr.end {
-        if row_i == 0u64 {
-            list.push(mut log_items, timeline_entry(
-                string.from("ui_text::ttf"),
-                string.from("3 TrueType faces + vector icons"),
-                string.from("cached"),
-                ui_core.geom.hex(0xA6E3A1),
-                ui_core.geom.hex(0x1E2F26),
-                fonts,
-            ))
-        } else if row_i == 1u64 {
-            list.push(mut log_items, timeline_entry(
-                string.from("ui_core::layout"),
-                string.from("FlexWrap + GridCols + MeasureCache"),
-                string.from("0.08 ms"),
-                ui_core.geom.hex(0x89B4FA),
-                ui_core.geom.hex(0x1E283B),
-                fonts,
-            ))
-        } else if row_i == 2u64 {
-            list.push(mut log_items, timeline_entry(
-                string.from("ui_widgets::vlist"),
-                string.from("10,000 rows -> O(visible) window"),
-                string.from("6 nodes"),
-                ui_core.geom.hex(0xCBA6F7),
-                ui_core.geom.hex(0x2B223B),
-                fonts,
-            ))
-        } else if row_i == 3u64 {
-            list.push(mut log_items, timeline_entry(
-                string.from("ui_core::scene"),
-                string.from("BackdropBlur + Group Opacity"),
-                string.from("2 orders"),
-                ui_core.geom.hex(0xF9E2AF),
-                ui_core.geom.hex(0x332D1F),
-                fonts,
-            ))
-        } else if row_i == 4u64 {
-            list.push(mut log_items, timeline_entry(
-                string.from("ui_host_linux"),
-                string.from("Vulkan 1.3 + offscreen readback"),
-                string.from("admitted"),
-                ui_core.geom.hex(0xA6E3A1),
-                ui_core.geom.hex(0x1E2F26),
-                fonts,
-            ))
-        } else {
-            list.push(mut log_items, timeline_entry(
-                "frame::trace #\(row_i)",
-                string.from("Virtualized pipeline event"),
-                string.from("0.04 ms"),
-                ui_core.geom.hex(0x9399B2),
-                ui_core.geom.hex(0x1E1E2E),
-                fonts,
-            ))
-        }
-    }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        let empty_bot: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        list.push(mut log_items, ui_core.vnode.keyed_box(ui_core.vnode.key_str("vl_bot"), [H(vr.bottom_spacer)], take empty_bot))
-    }
-
-    let log_col = ui_core.vnode.col([Gap(7.0)], take log_items)
-    let log_scroll = ui_core.vnode.scroll(
-        ui_core.vnode.key_str("timeline_scroll"),
-        [HGrow(1.0)],
-        0.0f32,
-        st.scroll_y,
-        take log_col,
-    )
-
-    let mut panel_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut panel_kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr_kids))
-    list.push(mut panel_kids, ui_core.vnode.col([Gap(2.0)], take toggles))
-    list.push(mut panel_kids, h_divider())
-    list.push(mut panel_kids, take log_scroll)
-
-    let corner_op: ui_core.style.StyleOp = if st.squircle_cards { Squircle(14.0) } else { Radius(10.0) }
-    ui_core.vnode.col(
-        [
-            WGrow(1.0),
-            Pad(16.0),
-            Gap(10.0),
-            BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x232336)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x383A4E)),
-            corner_op,
-            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba_u8(0, 0, 0, 110)),
-        ],
-        take panel_kids,
-    )
-}
-
-pub fn render_workbench(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    // --- 1. Top titlebar ---
-    let mut lights: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xF38BA8)))
-    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xF9E2AF)))
-    list.push(mut lights, dot(11.0, ui_core.geom.hex(0xA6E3A1)))
-
-    let mut title_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut title_left, ui_core.vnode.row([Gap(7.0), AlignItems(AlignCenter)], take lights))
-    if fonts.logo_img != 0u32 {
-        list.push(mut title_left, ui_core.vnode.image(
-            ui_core.vnode.key_str("studio_emblem"),
-            fonts.logo_img,
-            [W(22.0), H(22.0), Squircle(6.0)],
+// A frosted tooltip below its anchor. ui_widgets.controls.tooltip opens upward, which the
+// title bar has no room for.
+fn tip_below(p: Pal, fonts: FontSet, key_name: String, take text: String, width: f32, visible: bool, take anchor: ui_core.vnode.View[WorkbenchMsg]) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, take anchor)
+    if visible {
+        let bubble = ui_core.vnode.box_v(
+            [
+                W(width),
+                PadXY(x: 9.0, y: 6.0),
+                Radius(p.th.radius_sm),
+                BackdropBlur(8.0),
+                Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.72f32)),
+                Border(width: 1.0, color: p.th.border),
+                Shadow(blur: 10.0, dy: 4.0, color: p.shadow),
+            ],
+            one_kid(label(take text, 11.5f32, fonts.regular, p.th.text)),
+        )
+        list.push(mut kids, ui_core.vnode.overlay(
+            ui_core.vnode.key_str(key_name),
+            ui_core.vnode.OverlaySpec(
+                target_anchor: AnchorBottomRight,
+                self_anchor: AnchorTopRight,
+                offset_x: 0.0f32,
+                offset_y: 8.0f32,
+                z_index: 50,
+                capture_pointer: false,
+            ),
+            [W(width)],
+            take bubble,
         ))
     }
-    list.push(mut title_left, ui_core.vnode.text_v(string.from("Hirsel Studio"), [FontSize(14.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-    list.push(mut title_left, badge(string.from("Vulkan 1.3 · SPIR-V"), ui_core.geom.hex(0x89B4FA), ui_core.geom.hex(0x1E283B), fonts.mono))
+    ui_core.vnode.box_v([], take kids)
+}
 
-    let mut tab_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut tab_kids, tab_pill(0u32, st.active_tab, string.from("Overview"), fonts))
-    list.push(mut tab_kids, tab_pill(1u32, st.active_tab, string.from("Scene Tree"), fonts))
-    list.push(mut tab_kids, tab_pill(2u32, st.active_tab, string.from("Pass Metrics"), fonts))
+fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut lights: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut lights, dot(11.0, p.th.danger))
+    list.push(mut lights, dot(11.0, p.th.warning))
+    list.push(mut lights, dot(11.0, p.th.success))
+
+    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut left, ui_core.vnode.row([Gap(7.0), AlignItems(AlignCenter)], take lights))
+    if fonts.logo_img != 0u32 {
+        list.push(mut left, ui_core.vnode.image(ui_core.vnode.key_str("studio_emblem"), fonts.logo_img, [W(22.0), H(22.0), Squircle(6.0)]))
+    }
+    list.push(mut left, label(string.from("Hirsel Studio"), 14.0f32, fonts.bold, p.th.text))
+    list.push(mut left, chip(string.from("uber-quad · Windfoil"), p.th.accent, p.th.surface_alt, fonts.mono))
+
+    let mut tabs: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tabs, tab_pill(TAB_OVERVIEW, st.active_tab, string.from("Overview"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_TREE, st.active_tab, string.from("Scene Tree"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_METRICS, st.active_tab, string.from("Pass Metrics"), p, fonts))
     let tabs_box = ui_core.vnode.row(
-        [Gap(4.0), Pad(3.0), Radius(8.0), Bg(ui_core.geom.hex(0x11111B)), Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D))],
-        take tab_kids,
+        [Gap(4.0), Pad(3.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        take tabs,
+    )
+
+    let theme_btn = tip_below(
+        p,
+        fonts,
+        string.from("tip_theme"),
+        if st.light { string.from("Switch to dark theme") } else { string.from("Switch to light theme") },
+        146.0f32,
+        st.tip == TIP_THEME,
+        ui_widgets.controls.icon_button(p.th, ui_core.vnode.key_str("btn_theme"), ui_text.outline.ICON_SPARKLE, 14.0f32, p.violet, ToggleTheme),
     )
 
     let mut run_label = string.from("Run Suite")
@@ -498,35 +351,67 @@ pub fn render_workbench(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.Vie
         string.push_u64(mut run_label, st.runs_completed)
         string.push(mut run_label, ")")
     }
-    let mut run_btn_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut run_btn_kids, ui_core.vnode.icon(ui_text.outline.ICON_PLAY, 12.0f32, ui_core.geom.hex(0x11111B)))
-    list.push(mut run_btn_kids, ui_core.vnode.text_v(take run_label, [FontSize(12.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x11111B))]))
-    let run_btn = ui_core.vnode.clickable(
-        ui_core.vnode.key_str("run_suite"),
-        [Row, Gap(6.0), AlignItems(AlignCenter), PadXY(x: 13.0, y: 6.0), Radius(7.0), Bg(ui_core.geom.hex(0x89B4FA))],
-        [Bg(ui_core.geom.hex(0xB4BEFE))],
-        RunSuite,
-        take run_btn_kids,
+    let mut run_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut run_kids, ui_core.vnode.icon(ui_text.outline.ICON_PLAY, 12.0f32, p.th.text_inverse))
+    list.push(mut run_kids, label(take run_label, 12.5f32, fonts.bold, p.th.text_inverse))
+    let run_btn = tip_below(
+        p,
+        fonts,
+        string.from("tip_run"),
+        string.from("Run the test suite (Ctrl+R)"),
+        176.0f32,
+        st.tip == TIP_RUN,
+        ui_core.vnode.clickable(
+            ui_core.vnode.key_str("run_suite"),
+            [Row, Gap(6.0), AlignItems(AlignCenter), PadXY(x: 13.0, y: 6.0), Radius(7.0), Bg(p.th.accent)],
+            [Bg(p.th.accent_hover)],
+            RunSuite,
+            take run_kids,
+        ),
     )
 
-    let mut top_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut top_kids, ui_core.vnode.row([Gap(14.0), AlignItems(AlignCenter)], take title_left))
-    list.push(mut top_kids, take tabs_box)
-    list.push(mut top_kids, take run_btn)
+    let mut right: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut right, take theme_btn)
+    list.push(mut right, take run_btn)
 
-    let titlebar = ui_core.vnode.row(
-        [
-            H(48.0),
-            PadXY(x: 18.0, y: 8.0),
-            JustifyContent(JustifyBetween),
-            AlignItems(AlignCenter),
-            Bg(ui_core.geom.hex(0x181825)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
-        ],
-        take top_kids,
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([Gap(14.0), AlignItems(AlignCenter)], take left))
+    list.push(mut kids, take tabs_box)
+    list.push(mut kids, ui_core.vnode.row([Gap(10.0), AlignItems(AlignCenter)], take right))
+    ui_core.vnode.row(
+        [H(48.0), PadXY(x: 18.0, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border)],
+        take kids,
     )
+}
 
-    // --- 2. Left Sidebar ---
+// ============================================================================
+// Sidebar
+// ============================================================================
+
+fn nav_item(idx: u32, selected: u32, take count_label: String, dot_color: ui_core.geom.Color, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let is_sel = idx == selected
+    let text_col = if is_sel { p.th.text } else { p.th.text_muted }
+    let label_font = if is_sel { fonts.bold } else { fonts.regular }
+
+    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut left, spacer(3.0, 16.0))
+    list.push(mut left, dot(7.0, dot_color))
+    list.push(mut left, label(pkg_name(idx), 13.0f32, label_font, text_col))
+
+    let mut row: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut row, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take left))
+    list.push(mut row, chip(take count_label, p.th.text_muted, p.th.surface_alt, fonts.mono))
+
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_indexed("nav", int.widen(idx)),
+        [Row, H(NAV_ROW_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0), Radius(8.0)],
+        [Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.55f32))],
+        SelectPackage(idx),
+        take row,
+    )
+}
+
+fn sidebar(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
     let search_input = ui_core.vnode.text_input(
         ui_core.vnode.key_str("pkg_search"),
         string.from(st.search_query),
@@ -536,163 +421,1211 @@ pub fn render_workbench(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.Vie
             H(32.0),
             PadXY(x: 8.0, y: 6.0),
             Radius(7.0),
-            Bg(ui_core.geom.hex(0x11111B)),
-            InsetShadow(blur: 5.0, color: ui_core.geom.rgba_u8(0, 0, 0, 130)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x313244)),
+            Bg(p.well),
+            Border(width: 1.0, color: p.th.border),
             FontSize(12.0),
             FontId(fonts.mono),
-            TextColor(ui_core.geom.hex(0xCDD6F4)),
+            TextColor(p.th.text),
         ],
-        [
-            Border(width: 1.5, color: ui_core.geom.hex(0x89B4FA)),
-        ],
+        [Border(width: 1.5, color: p.th.border_focus)],
         Some(RunSuite),
     )
-    let mut search_row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut search_row_kids, ui_core.vnode.icon(ui_text.outline.ICON_SEARCH, 14.0f32, ui_core.geom.hex(0x9399B2)))
-    list.push(mut search_row_kids, take search_input)
-    let search_row = ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take search_row_kids)
+    let mut search_row: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut search_row, ui_core.vnode.icon(ui_text.outline.ICON_SEARCH, 14.0f32, p.th.text_muted))
+    list.push(mut search_row, take search_input)
 
-    let mut pkg_hdr_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut pkg_hdr_kids, ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 12.0f32, ui_core.geom.hex(0x6C7086)))
-    list.push(mut pkg_hdr_kids, ui_core.vnode.text_v(string.from("PACKAGES"), [FontSize(10.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x6C7086))]))
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr, ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 12.0f32, p.th.text_muted))
+    list.push(mut hdr, label(string.from("PACKAGES"), 10.5f32, fonts.bold, p.th.text_muted))
 
-    let mut nav_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut nav_kids, take search_row)
-    list.push(mut nav_kids, ui_core.vnode.row([Gap(6.0), PadXY(x: 6.0, y: 5.0), AlignItems(AlignCenter)], take pkg_hdr_kids))
-    list.push(mut nav_kids, nav_item(0u32, st.selected_pkg, string.from("ui_text"), string.from("7"), ui_core.geom.hex(0xA6E3A1), fonts))
-    list.push(mut nav_kids, nav_item(1u32, st.selected_pkg, string.from("ui_core"), string.from("15"), ui_core.geom.hex(0xA6E3A1), fonts))
-    list.push(mut nav_kids, nav_item(2u32, st.selected_pkg, string.from("ui_widgets"), string.from("3"), ui_core.geom.hex(0xA6E3A1), fonts))
-    list.push(mut nav_kids, nav_item(3u32, st.selected_pkg, string.from("ui_test"), string.from("8"), ui_core.geom.hex(0xA6E3A1), fonts))
-    list.push(mut nav_kids, nav_item(4u32, st.selected_pkg, string.from("ui_host_linux"), string.from("VK"), ui_core.geom.hex(0x89B4FA), fonts))
-    list.push(mut nav_kids, nav_item(5u32, st.selected_pkg, string.from("ui_host_darwin"), string.from("MTL"), ui_core.geom.hex(0xCBA6F7), fonts))
-    list.push(mut nav_kids, nav_item(6u32, st.selected_pkg, string.from("ui_host_fuchsia"), string.from("VK"), ui_core.geom.hex(0xFAB387), fonts))
+    // The selection is a pill that slides between rows on a spring; the rows themselves only
+    // change their text weight.
+    let mut items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut items, ui_core.vnode.overlay(
+        ui_core.vnode.key_str("nav_pill"),
+        ui_core.vnode.OverlaySpec(
+            target_anchor: AnchorTopLeft,
+            self_anchor: AnchorTopLeft,
+            offset_x: 0.0f32,
+            offset_y: anim.nav_y,
+            z_index: 1,
+            capture_pointer: false,
+        ),
+        [W(SIDEBAR_W - 28.0f32), H(NAV_ROW_H), Row, AlignItems(AlignCenter), Radius(8.0), Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.16f32))],
+        ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(p.th.accent)], no_kids()),
+    ))
+    list.push(mut items, nav_item(0u32, st.selected_pkg, string.from("7"), p.th.success, p, fonts))
+    list.push(mut items, nav_item(1u32, st.selected_pkg, string.from("16"), p.th.success, p, fonts))
+    list.push(mut items, nav_item(2u32, st.selected_pkg, string.from("3"), p.th.success, p, fonts))
+    list.push(mut items, nav_item(3u32, st.selected_pkg, string.from("8"), p.th.success, p, fonts))
+    list.push(mut items, nav_item(4u32, st.selected_pkg, string.from("VK"), p.th.accent, p, fonts))
+    list.push(mut items, nav_item(5u32, st.selected_pkg, string.from("MTL"), p.violet, p, fonts))
+    list.push(mut items, nav_item(6u32, st.selected_pkg, string.from("VK"), p.num, p, fonts))
 
-    // Memoized static render-tier info card (exercises MemoNode O(1) skip + DashedBorder SDF!).
-    let mut tier_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("RENDER TIER"), [FontSize(10.5), FontId(fonts.bold), TextColor(ui_core.geom.hex(0x6C7086))]))
-    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("128 B uber-quad + SPIR-V"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0xBAC2DE))]))
-    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("ImageStore + A11yTree"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0xBAC2DE))]))
-    list.push(mut tier_kids, ui_core.vnode.text_v(string.from("GPOS kern + GSUB liga"), [FontSize(11.5), FontId(fonts.mono), TextColor(ui_core.geom.hex(0x89B4FA))]))
+    let mut nav: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut nav, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take search_row))
+    list.push(mut nav, ui_core.vnode.row([Gap(6.0), PadXY(x: 6.0, y: 5.0), AlignItems(AlignCenter)], take hdr))
+    list.push(mut nav, ui_core.vnode.col([Gap(NAV_GAP)], take items))
+
+    // Memoized static card (MemoNode O(1) skip + dashed border SDF). The hash carries the theme.
+    let mut tier: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tier, label(string.from("RENDER TIER"), 10.5f32, fonts.bold, p.th.text_muted))
+    list.push(mut tier, label(string.from("128 B uber-quad stream"), 11.5f32, fonts.mono, p.th.text))
+    list.push(mut tier, label(string.from("ImageStore + A11yTree"), 11.5f32, fonts.mono, p.th.text))
+    list.push(mut tier, label(string.from("GPOS kern + GSUB liga"), 11.5f32, fonts.mono, p.th.accent))
     let tier_card: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.col(
-        [Pad(12.0), Gap(6.0), Radius(10.0), Bg(ui_core.geom.hex(0x1E1E2E)), DashedBorder(width: 1.25, dash: 6.0, gap: 4.0, color: ui_core.geom.hex(0x585B70))],
-        take tier_kids,
+        [Pad(12.0), Gap(6.0), Radius(10.0), Bg(p.panel_top), DashedBorder(width: 1.25, dash: 6.0, gap: 4.0, color: p.th.text_muted)],
+        take tier,
     )
-    let memo_tier = ui_core.vnode.memo(ui_core.vnode.key_str("tier_memo"), 0xA1B2C3D4u64, take tier_card)
+    let memo_hash: u64 = if st.light { 0xA1B2C3D5u64 } else { 0xA1B2C3D4u64 }
+    let memo_tier = ui_core.vnode.memo(ui_core.vnode.key_str("tier_memo"), memo_hash, take tier_card)
 
-    let mut side_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut side_kids, ui_core.vnode.col([Gap(3.0)], take nav_kids))
-    list.push(mut side_kids, take memo_tier)
-
-    let sidebar = ui_core.vnode.col(
-        [
-            W(228.0),
-            Pad(14.0),
-            JustifyContent(JustifyBetween),
-            Bg(ui_core.geom.hex(0x181825)),
-            Border(width: 1.0, color: ui_core.geom.hex(0x2A2B3D)),
-        ],
-        take side_kids,
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.col([Gap(3.0)], take nav))
+    list.push(mut kids, take memo_tier)
+    ui_core.vnode.col(
+        [W(SIDEBAR_W), Pad(14.0), JustifyContent(JustifyBetween), Bg(p.th.surface), Border(width: 1.0, color: p.th.border)],
+        take kids,
     )
+}
 
-    // --- 3. Main Content Column ---
-    let mut kpi_row_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kpi_row_kids, kpi_card(
-        string.from("TESTS PASSING"),
-        string.from("39 / 39"),
-        string.from("100% cached pass reuse (FFI-8)"),
-        ui_core.geom.hex(0xA6E3A1),
-        1.0f32,
-        st.squircle_cards,
-        fonts,
-    ))
-    list.push(mut kpi_row_kids, kpi_card(
-        string.from("FRAME PIPELINE"),
-        string.from("0.34 ms"),
-        string.from("Vulkan 1.3 · BackdropBlur + SDF"),
-        ui_core.geom.hex(0x89B4FA),
-        0.78f32,
-        st.squircle_cards,
-        fonts,
-    ))
-    list.push(mut kpi_row_kids, kpi_card(
-        string.from("TEXT & ICONS"),
-        string.from("Windfoil"),
-        string.from("GPOS/GSUB + RichText + vector"),
-        ui_core.geom.hex(0xCBA6F7),
-        0.86f32,
-        st.squircle_cards,
-        fonts,
-    ))
-    let kpi_row = ui_core.vnode.row([Gap(16.0)], take kpi_row_kids)
+// ============================================================================
+// Overview tab
+// ============================================================================
 
-    let mut lower_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut lower_kids, build_code_panel(st, fonts))
-    list.push(mut lower_kids, build_pipeline_panel(st, fonts))
-    let lower_row = ui_core.vnode.row([HGrow(1.0), Gap(16.0)], take lower_kids)
+fn kpi_card(st: WorkbenchState, p: Pal, fonts: FontSet, take title: String, take big: String, take sub: String, accent: ui_core.geom.Color, frac: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut header: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut header, label(take title, 12.0f32, fonts.bold, p.th.text_muted))
+    list.push(mut header, dot(8.0, accent))
 
-    let mut main_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut main_kids, take kpi_row)
-    list.push(mut main_kids, take lower_row)
-
-    let main_col = ui_core.vnode.col([WGrow(1.0), Pad(20.0), Gap(16.0)], take main_kids)
-
-    // --- 4. Body row ---
-    let mut body_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut body_kids, take sidebar)
-    list.push(mut body_kids, take main_col)
-    let body = ui_core.vnode.row([HGrow(1.0)], take body_kids)
-
-    // --- 5. Floating Overlay Status Toast (exercises vnode.overlay + AnchorBottomRight) ---
-    let mut toast_msg = string.from("Selected ")
-    string.push(mut toast_msg, pkg_name(st.selected_pkg))
-    if string.byte_len(st.search_query) > 0 {
-        string.push(mut toast_msg, " · query \"")
-        string.push(mut toast_msg, st.search_query)
-        string.push(mut toast_msg, "\"")
+    let f = std.float.clamp_f32(frac, 0.02f32, 1.0f32)
+    let mut bar: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut bar, ui_core.vnode.box_v([WGrow(f), H(5.0), Radius(3.0), Bg(accent)], no_kids()))
+    if float.lt(f, 0.999f32) {
+        list.push(mut bar, ui_core.vnode.box_v([WGrow(1.0f32 - f), H(5.0)], no_kids()))
     }
-    string.push(mut toast_msg, " · 39/39 cached · ")
-    if st.filter_mode == 0u32 { string.push(mut toast_msg, "All") }
-    else if st.filter_mode == 1u32 { string.push(mut toast_msg, "Passed") }
-    else { string.push(mut toast_msg, "Cached") }
 
-    let mut toast_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut toast_kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 13.0f32, ui_core.geom.hex(0xA6E3A1)))
-    list.push(mut toast_kids, ui_core.vnode.text_v(take toast_msg, [FontSize(12.0), FontId(fonts.bold), TextColor(ui_core.geom.hex(0xCDD6F4))]))
-    let toast_inner: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take toast_kids)
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take header))
+    list.push(mut kids, label(take big, 24.0f32, fonts.bold, p.th.text))
+    list.push(mut kids, label(take sub, 11.5f32, fonts.regular, p.th.text_muted))
+    list.push(mut kids, ui_core.vnode.row([H(5.0), Radius(3.0), Bg(p.th.surface_raised), Clip], take bar))
 
-    let toast_overlay = ui_core.vnode.overlay(
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, WGrow(1.0))
+    list.push(mut ops, Gap(8.0))
+    ui_core.vnode.col(take ops, take kids)
+}
+
+fn kpi_row(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut frame_big = string.new()
+    let frame_ms: f32 = float.from_int(live.frame_us)
+    push_tenths(mut frame_big, frame_ms / 1000.0f32)
+    string.push(mut frame_big, " ms")
+    let mut frame_sub = string.new()
+    string.push_u64(mut frame_sub, live.fps)
+    string.push(mut frame_sub, " fps while drawing")
+    let fps_f: f32 = float.from_int(live.fps)
+
+    let mut scene_big = string.new()
+    string.push_u64(mut scene_big, live.instances)
+    let mut scene_sub = string.new()
+    string.push_u64(mut scene_sub, live.nodes)
+    string.push(mut scene_sub, " retained nodes · ")
+    string.push_u64(mut scene_sub, live.hitboxes)
+    string.push(mut scene_sub, " hitboxes")
+    let inst_f: f32 = float.from_int(live.instances)
+
+    let mut pass_big = string.new()
+    string.push_u64(mut pass_big, live.stats.painted_nodes)
+    string.push(mut pass_big, " painted")
+    let mut pass_sub = string.new()
+    string.push_u64(mut pass_sub, live.stats.reused_fragments)
+    string.push(mut pass_sub, " fragments reused · ")
+    string.push_u64(mut pass_sub, live.memo_skips)
+    string.push(mut pass_sub, " memo skips")
+    let painted_f: f32 = float.from_int(live.stats.painted_nodes)
+    let reused_f: f32 = float.from_int(live.stats.reused_fragments)
+    let reuse_frac = reused_f / std.float.max_f32(painted_f + reused_f, 1.0f32)
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, kpi_card(st, p, fonts, string.from("FRAME TIME"), take frame_big, take frame_sub, p.th.accent, fps_f / 120.0f32))
+    list.push(mut kids, kpi_card(st, p, fonts, string.from("SCENE INSTANCES"), take scene_big, take scene_sub, p.th.success, inst_f / 2000.0f32))
+    list.push(mut kids, kpi_card(st, p, fonts, string.from("LAST PASS"), take pass_big, take pass_sub, p.violet, reuse_frac))
+    ui_core.vnode.row([Gap(16.0)], take kids)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn bytes_to_string(raw: Bytes, lo: u64, hi: u64) -> String {
+    let mut out: List[u8] = list.with_capacity(hi - lo)
+    for i in lo .. hi {
+        list.push(mut out, raw[i])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+fn is_keyword(w: String) -> bool {
+    w == "pub" || w == "fn" || w == "let" || w == "mut" || w == "if" || w == "else" || w == "const" || w == "for" || w == "in" || w == "match" || w == "type" || w == "return" || w == "take" || w == "while"
+}
+
+// A tiny highlighter: comments, keywords and numbers. Good enough to show RichText spans
+// following live edits.
+fn highlight(text: String, p: Pal, mono: u32) -> List[ui_core.vnode.RichSpan] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut spans: List[ui_core.vnode.RichSpan] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        if raw[i] == 47u8 && i + 1 < n && raw[i + 1] == 47u8 {
+            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, n), mono, 12.0f32, p.cmt, false))
+            i = n
+        } else if is_word_byte(raw[i]) {
+            let mut j = i
+            while j < n && is_word_byte(raw[j]) {
+                j += 1
+            }
+            let word = bytes_to_string(raw, i, j)
+            let is_num = raw[i] >= 48u8 && raw[i] <= 57u8
+            let is_call = j < n && raw[j] == 40u8
+            let col = if is_num { p.num } else if is_keyword(word) { p.kw } else if is_call { p.th.accent } else { p.th.text }
+            list.push(mut spans, ui_core.vnode.span(take word, mono, 12.0f32, col, false))
+            i = j
+        } else {
+            let mut j = i
+            while j < n && !is_word_byte(raw[j]) && !(raw[j] == 47u8 && j + 1 < n && raw[j + 1] == 47u8) {
+                j += 1
+            }
+            list.push(mut spans, ui_core.vnode.span(bytes_to_string(raw, i, j), mono, 12.0f32, p.th.text_muted, false))
+            i = j
+        }
+    }
+    spans
+}
+
+fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.vnode.View[WorkbenchMsg] {
+    let line = st.editor.lines[idx]
+    let is_cur = st.editor_focused && idx == st.editor.cursor_line
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    let ln = idx + 1
+    list.push(mut kids, ui_core.vnode.text_v(
+        "\(ln)",
+        [W(26.0), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })],
+    ))
+    if is_cur {
+        let raw = string.as_bytes(line)
+        let n = list.len(raw)
+        let col = if st.editor.cursor_col < n { st.editor.cursor_col } else { n }
+        if col > 0 {
+            list.push(mut kids, ui_core.vnode.rich_text(highlight(bytes_to_string(raw, 0, col), p, fonts.mono), []))
+        }
+        list.push(mut kids, ui_core.vnode.box_v([W(1.5), H(15.0), Bg(p.th.accent)], no_kids()))
+        if col < n {
+            list.push(mut kids, ui_core.vnode.rich_text(highlight(bytes_to_string(raw, col, n), p, fonts.mono), []))
+        }
+    } else if string.byte_len(line) > 0 {
+        list.push(mut kids, ui_core.vnode.rich_text(highlight(line, p, fonts.mono), []))
+    }
+    let row_bg = if is_cur { ui_core.geom.color_scale_alpha(p.th.accent, 0.10f32) } else { ui_core.geom.transparent() }
+    // Wider than any line, so the text never wraps; the well clips what does not fit.
+    ui_core.vnode.row([W(2400.0), H(20.0), PadXY(x: 6.0, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter)], take kids)
+}
+
+fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut fname = pkg_name(st.selected_pkg)
+    if st.selected_pkg == 0u32 { string.push(mut fname, "/outline.hirsel") }
+    else if st.selected_pkg == 1u32 { string.push(mut fname, "/scene.hirsel") }
+    else if st.selected_pkg == 2u32 { string.push(mut fname, "/vlist.hirsel") }
+    else if st.selected_pkg == 3u32 { string.push(mut fname, "/raster.hirsel") }
+    else { string.push(mut fname, "/host.hirsel") }
+
+    let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_CODE, 14.0f32, p.th.accent))
+    list.push(mut hdr_left, label(take fname, 12.5f32, fonts.mono, p.th.text))
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left))
+    list.push(mut hdr, chip(
+        if st.editor_focused { string.from("editing · Esc to leave") } else { string.from("click to edit") },
+        if st.editor_focused { p.th.success } else { p.th.text_muted },
+        p.th.surface_alt,
+        fonts.mono,
+    ))
+
+    let n = list.len(st.editor.lines)
+    let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut lines, editor_line(st, p, fonts, i))
+    }
+    let well = ui_core.vnode.clickable(
+        ui_core.vnode.key_str("editor"),
+        [
+            Col,
+            HGrow(1.0),
+            Clip,
+            Pad(10.0),
+            Gap(1.0),
+            Radius(10.0),
+            Bg(p.well),
+            Border(width: if st.editor_focused { 1.5f32 } else { 1.0f32 }, color: if st.editor_focused { p.th.border_focus } else { p.th.border }),
+        ],
+        [],
+        FocusEditor,
+        take lines,
+    )
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
+    list.push(mut kids, take well)
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, W(clamp_split(st, st.split_px)))
+    ui_core.vnode.col(take ops, take kids)
+}
+
+// The draggable divider between the two lower panels: `sync_from_root` moves `split_px` while
+// the pointer is captured on it.
+fn divider(p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
+    let grip = ui_core.vnode.box_v([W(3.0), H(36.0), Radius(2.0), Bg(p.th.border)], no_kids())
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_str("split_divider"),
+        [W(16.0), Col, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0)],
+        [Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.18f32))],
+        Noop,
+        one_kid(take grip),
+    )
+}
+
+fn knob_row(key_name: String, take text: String, on: bool, knob: f32, take msg: WorkbenchMsg, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    // `knob` runs 0..1 on a spring; the track colour follows it past the midpoint.
+    let lit = float.gt(knob, 0.5f32)
+    let track_bg = if lit { p.th.accent } else { p.th.surface_raised }
+    let thumb = if lit { p.th.text_inverse } else { p.th.text_muted }
+    let mut track: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut track, spacer(std.float.clamp_f32(knob, 0.0f32, 1.0f32) * 16.0f32, 1.0))
+    list.push(mut track, dot(12.0, thumb))
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, label(take text, 12.5f32, fonts.regular, p.th.text))
+    list.push(mut kids, ui_core.vnode.row([W(34.0), H(18.0), PadXY(x: 3.0, y: 3.0), AlignItems(AlignCenter), Radius(9.0), Bg(track_bg)], take track))
+    let _ = on
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_str(key_name),
+        [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 5.0), Radius(7.0)],
+        [Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.6f32))],
+        take msg,
+        take kids,
+    )
+}
+
+fn filter_chip(idx: u32, cur: u32, take text: String, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let on = idx == cur
+    ui_core.vnode.button(
+        ui_core.vnode.key_indexed("flt", int.widen(idx)),
+        take text,
+        [
+            PadXY(x: 10.0, y: 4.0),
+            Radius(6.0),
+            Bg(if on { p.th.accent } else { p.th.surface_alt }),
+            TextColor(if on { p.th.text_inverse } else { p.th.text_muted }),
+            FontSize(11.5),
+            FontId(if on { fonts.bold } else { fonts.regular }),
+        ],
+        [Bg(if on { p.th.accent_hover } else { p.th.surface_raised })],
+        SelectFilter(idx),
+    )
+}
+
+// Corner-radius slider. The +/- buttons step it; the track also drags (see `sync_from_root`).
+fn radius_slider(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let ratio = std.float.clamp_f32((st.corner - 2.0f32) / 22.0f32, 0.0f32, 1.0f32)
+    let mut track: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if float.gt(ratio, 0.01f32) {
+        list.push(mut track, ui_core.vnode.box_v([WGrow(ratio), H(6.0), Radius(3.0), Bg(p.th.accent)], no_kids()))
+    }
+    list.push(mut track, ui_core.vnode.box_v([W(12.0), H(12.0), Radius(6.0), Bg(ui_core.geom.hex(0xFFFFFF)), Border(width: 2.0, color: p.th.accent)], no_kids()))
+    if float.lt(ratio, 0.99f32) {
+        list.push(mut track, ui_core.vnode.box_v([WGrow(1.0f32 - ratio), H(6.0)], no_kids()))
+    }
+    let track_view = ui_core.vnode.clickable(
+        ui_core.vnode.key_str("radius_track"),
+        [Row, WGrow(1.0), H(16.0), Radius(8.0), PadXY(x: 2.0, y: 0.0), Bg(p.th.surface_raised), AlignItems(AlignCenter)],
+        [],
+        Noop,
+        take track,
+    )
+    let btn_ops: List[ui_core.style.StyleOp] = [W(22.0), H(22.0), Radius(5.0), Bg(p.th.surface_alt), Border(width: 1.0, color: p.th.border), TextColor(p.th.text), FontSize(13.0), FontId(fonts.bold), AlignItems(AlignCenter), JustifyContent(JustifyCenter)]
+    let mut text = string.from("Corner radius ")
+    string.push_u64(mut text, to_u64(st.corner))
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(take text, [W(104.0), FontSize(12.5), FontId(fonts.regular), TextColor(p.th.text)]))
+    list.push(mut kids, ui_core.vnode.button(ui_core.vnode.key_str("radius_dec"), string.from("-"), btn_ops, [Bg(p.th.surface_raised)], RadiusDec))
+    list.push(mut kids, take track_view)
+    list.push(mut kids, ui_core.vnode.button(ui_core.vnode.key_str("radius_inc"), string.from("+"), btn_ops, [Bg(p.th.surface_raised)], RadiusInc))
+    ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 4.0)], take kids)
+}
+
+fn stage_name(i: u64) -> String {
+    let k = i % 6u64
+    if k == 0u64 { string.from("ui_text::shape") }
+    else if k == 1u64 { string.from("ui_core::layout") }
+    else if k == 2u64 { string.from("ui_core::compose") }
+    else if k == 3u64 { string.from("ui_core::paint") }
+    else if k == 4u64 { string.from("ui_core::scene") }
+    else { string.from("host::submit") }
+}
+
+fn pipeline_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.vnode.View[WorkbenchMsg] {
+    let rh = row_height(st)
+    let cached = st.filter_mode == 2u32 || (st.filter_mode == 0u32 && i % 4u64 == 3u64)
+    // A stable pseudo-duration per row, 0.02 .. 0.97 ms.
+    let us = 20u64 + (i * 37u64 + (i / 7u64) * 11u64) % 950u64
+    let mut pill = string.new()
+    if cached {
+        string.push(mut pill, "cached")
+    } else {
+        string.push(mut pill, "0.")
+        if us < 100u64 { string.push(mut pill, "0") }
+        string.push_u64(mut pill, us / 10u64)
+        string.push(mut pill, " ms")
+    }
+    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    let mut title = stage_name(i)
+    string.push(mut title, " #")
+    string.push_u64(mut title, i + 1)
+    list.push(mut left, label(take title, 12.0f32, fonts.bold, p.th.text))
+    if st.density == 0u32 {
+        list.push(mut left, label(string.from("frame trace event"), 11.0f32, fonts.regular, p.th.text_muted))
+    }
+    let mut card: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut card, ui_core.vnode.col([Gap(2.0)], take left))
+    list.push(mut card, chip(take pill, if cached { p.th.success } else { p.th.accent }, p.th.surface_alt, fonts.mono))
+    let inner = ui_core.vnode.row(
+        [HGrow(1.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        take card,
+    )
+    ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("pl_row", i), [Col, H(rh), PadEdges(ui_core.geom.Edges(top: 0.0, right: 16.0, bottom: 6.0, left: 0.0))], one_kid(take inner))
+}
+
+// A scrollbar for a virtual list: the thumb's size and position follow the scroll offset, and
+// dragging anywhere on the track scrolls (see `sync_from_root`).
+fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+    let vh = std.float.max_f32(viewport_h, 1.0f32)
+    let max_scroll = std.float.max_f32(total_h - vh, 1.0f32)
+    let thumb_h = std.float.clamp_f32(vh * vh / std.float.max_f32(total_h, vh), 28.0f32, vh)
+    let top = (vh - thumb_h) * std.float.clamp_f32(scroll / max_scroll, 0.0f32, 1.0f32)
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, spacer(1.0, top))
+    list.push(mut kids, ui_core.vnode.box_v([W(6.0), H(thumb_h), Radius(3.0), Bg(p.th.text_muted)], no_kids()))
+    let track = ui_core.vnode.clickable(
+        ui_core.vnode.key_str(key_name),
+        [Col, W(10.0), H(vh), AlignItems(AlignCenter), Radius(5.0), Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.5f32))],
+        [Bg(p.th.surface_raised)],
+        Noop,
+        take kids,
+    )
+    // An overlay on the list's wrapper, so the scroll node stays a main-axis child of a column
+    // and layout bounds its height (in a row its cross size would be its whole content).
+    ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
+        ui_core.vnode.OverlaySpec(
+            target_anchor: AnchorTopRight,
+            self_anchor: AnchorTopRight,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            z_index: 5,
+            capture_pointer: false,
+        ),
+        [],
+        take track,
+    )
+}
+
+fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut filters: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut filters, filter_chip(0u32, st.filter_mode, string.from("All"), p, fonts))
+    list.push(mut filters, filter_chip(1u32, st.filter_mode, string.from("Passed"), p, fonts))
+    list.push(mut filters, filter_chip(2u32, st.filter_mode, string.from("Cached"), p, fonts))
+
+    let total = list_total(st)
+    let mut count = string.new()
+    string.push_u64(mut count, total)
+    string.push(mut count, " rows")
+    let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_SPARKLE, 14.0f32, p.violet))
+    list.push(mut hdr_left, label(string.from("Pipeline"), 13.5f32, fonts.bold, p.th.text))
+    list.push(mut hdr_left, chip(take count, p.th.text_muted, p.th.surface_alt, fonts.mono))
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_left))
+    list.push(mut hdr, ui_core.vnode.row([Gap(6.0)], take filters))
+
+    let mut toggles: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut toggles, knob_row(string.from("tog_ez"), string.from("Early-Z opaque split"), st.early_z, anim.knob_ez, ToggleEarlyZ, p, fonts))
+    list.push(mut toggles, knob_row(string.from("tog_sq"), string.from("Continuous squircle SDF"), st.squircle_cards, anim.knob_sq, ToggleSquircle, p, fonts))
+    list.push(mut toggles, knob_row(string.from("tog_mm"), string.from("MemoNode O(1) skip"), st.memo_enabled, anim.knob_mm, ToggleMemo, p, fonts))
+    list.push(mut toggles, radius_slider(st, p, fonts))
+
+    let rh = row_height(st)
+    let vr = ui_widgets.vlist.visible_range(total, rh, st.list_h, st.scroll_y, 2u64)
+    let mut rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if float.gt(vr.top_spacer, 0.0f32) {
+        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_top"), [H(vr.top_spacer)], no_kids()))
+    }
+    for i in vr.start .. vr.end {
+        list.push(mut rows, pipeline_row(st, p, fonts, i))
+    }
+    if float.gt(vr.bottom_spacer, 0.0f32) {
+        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_bot"), [H(vr.bottom_spacer)], no_kids()))
+    }
+    let list_scroll = ui_core.vnode.scroll(
+        ui_core.vnode.key_str("timeline_scroll"),
+        [HGrow(1.0)],
+        0.0f32,
+        st.scroll_y,
+        ui_core.vnode.col([], take rows),
+    )
+    let mut list_box: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut list_box, take list_scroll)
+    list.push(mut list_box, scrollbar(string.from("list_track"), p, st.list_h, vr.total_height, st.scroll_y))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
+    list.push(mut kids, ui_core.vnode.col([Gap(2.0)], take toggles))
+    list.push(mut kids, ui_core.vnode.box_v([H(1.0), Bg(p.th.border)], no_kids()))
+    list.push(mut kids, ui_core.vnode.col([HGrow(1.0)], take list_box))
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, WGrow(1.0))
+    list.push(mut ops, Gap(10.0))
+    ui_core.vnode.col(take ops, take kids)
+}
+
+fn overview_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, anim: Anim) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let mut lower: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut lower, code_panel(st, p, fonts))
+    list.push(mut lower, divider(p))
+    list.push(mut lower, pipeline_panel(st, p, fonts, anim))
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, kpi_row(st, p, fonts, live))
+    list.push(mut kids, ui_core.vnode.row([HGrow(1.0)], take lower))
+    kids
+}
+
+// ============================================================================
+// Scene Tree tab
+// ============================================================================
+
+fn kind_name(k: ui_core.arena.NodeKind) -> String {
+    match k {
+        KindEmpty => string.from("Empty"),
+        KindBox => string.from("Box"),
+        KindText => string.from("Text"),
+        KindRichText => string.from("RichText"),
+        KindTextInput => string.from("TextInput"),
+        KindImage => string.from("Image"),
+        KindIcon => string.from("Icon"),
+        KindScroll => string.from("Scroll"),
+        KindOverlay => string.from("Overlay"),
+        KindFocusable => string.from("Focusable"),
+        KindMemo => string.from("Memo"),
+    }
+}
+
+fn tree_row(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, i: u64) -> ui_core.vnode.View[WorkbenchMsg] {
+    let r = live.tree_rows[i]
+    let depth_f: f32 = float.from_int(r.depth)
+    let is_container = r.kind == KindBox || r.kind == KindScroll || r.kind == KindOverlay || r.kind == KindFocusable || r.kind == KindMemo
+    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut left, spacer(depth_f * 12.0f32, 1.0))
+    list.push(mut left, ui_core.vnode.icon(
+        if is_container { ui_text.outline.ICON_CHEVRON_DOWN } else { ui_text.outline.ICON_CHEVRON_RIGHT },
+        10.0f32,
+        p.th.text_muted,
+    ))
+    list.push(mut left, label(kind_name(r.kind), 12.0f32, fonts.mono, if is_container { p.th.text } else { p.th.accent }))
+    let mut id_text = string.from("#")
+    string.push_u64(mut id_text, int.widen(r.id))
+    list.push(mut left, label(take id_text, 11.0f32, fonts.mono, p.cmt))
+
+    let mut size = string.new()
+    string.push_u64(mut size, to_u64(r.rect.w))
+    string.push(mut size, " x ")
+    string.push_u64(mut size, to_u64(r.rect.h))
+    string.push(mut size, "  at ")
+    string.push_u64(mut size, to_u64(r.rect.x))
+    string.push(mut size, ", ")
+    string.push_u64(mut size, to_u64(r.rect.y))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take left))
+    list.push(mut kids, label(take size, 11.0f32, fonts.mono, p.th.text_muted))
+    let on = st.inspect_on && st.inspect_row == i
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_indexed("tree_row", i),
+        [
+            Row,
+            H(tree_row_height(st)),
+            JustifyContent(JustifyBetween),
+            AlignItems(AlignCenter),
+            PadXY(x: 8.0, y: 0.0),
+            Radius(5.0),
+            Bg(if on { ui_core.geom.color_scale_alpha(p.th.accent, 0.16f32) } else { ui_core.geom.transparent() }),
+        ],
+        [Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.16f32))],
+        Noop,
+        take kids,
+    )
+}
+
+fn density_select(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let opt_ops: List[ui_core.style.StyleOp] = [PadXY(x: 8.0, y: 6.0), Radius(6.0), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)]
+    let mut options: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_str("dens_0"), string.from("Comfortable"), opt_ops, [Bg(p.th.surface_raised)], SelectDensity(0u32)))
+    list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_str("dens_1"), string.from("Compact"), opt_ops, [Bg(p.th.surface_raised)], SelectDensity(1u32)))
+    ui_widgets.controls.select_dropdown(
+        p.th,
+        ui_core.vnode.key_str("density"),
+        150.0f32,
+        if st.density == 1u32 { string.from("Compact") } else { string.from("Comfortable") },
+        st.density_open,
+        ToggleDensityMenu,
+        take options,
+    )
+}
+
+fn tree_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let total = list.len(live.tree_rows)
+    let mut title = string.from("Retained tree · ")
+    string.push_u64(mut title, total)
+    string.push(mut title, " nodes")
+    let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 14.0f32, p.th.accent))
+    list.push(mut hdr_left, label(take title, 13.5f32, fonts.bold, p.th.text))
+    list.push(mut hdr_left, label(string.from("hover a row to outline its node"), 11.5f32, fonts.regular, p.th.text_muted))
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left))
+    list.push(mut hdr, density_select(st, p, fonts))
+
+    let rh = tree_row_height(st)
+    let vr = ui_widgets.vlist.visible_range(total, rh, st.tree_h, st.tree_scroll, 2u64)
+    let mut rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if float.gt(vr.top_spacer, 0.0f32) {
+        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("tr_top"), [H(vr.top_spacer)], no_kids()))
+    }
+    for i in vr.start .. vr.end {
+        list.push(mut rows, tree_row(st, p, fonts, live, i))
+    }
+    if float.gt(vr.bottom_spacer, 0.0f32) {
+        list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_str("tr_bot"), [H(vr.bottom_spacer)], no_kids()))
+    }
+    let tree_scroll = ui_core.vnode.scroll(
+        ui_core.vnode.key_str("tree_scroll"),
+        [HGrow(1.0)],
+        0.0f32,
+        st.tree_scroll,
+        ui_core.vnode.col([PadEdges(ui_core.geom.Edges(top: 0.0, right: 16.0, bottom: 0.0, left: 0.0))], take rows),
+    )
+    let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut body, take tree_scroll)
+    list.push(mut body, scrollbar(string.from("tree_track"), p, st.tree_h, vr.total_height, st.tree_scroll))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
+    list.push(mut kids, ui_core.vnode.col(
+        [HGrow(1.0), Pad(8.0), Radius(10.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        take body,
+    ))
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, HGrow(1.0))
+    one_kid(ui_core.vnode.col(take ops, take kids))
+}
+
+// ============================================================================
+// Pass Metrics tab
+// ============================================================================
+
+fn stat_tile(st: WorkbenchState, p: Pal, fonts: FontSet, take name: String, value: u64, accent: ui_core.geom.Color) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut big = string.new()
+    string.push_u64(mut big, value)
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, label(take name, 11.0f32, fonts.bold, p.th.text_muted))
+    list.push(mut kids, label(take big, 22.0f32, fonts.bold, accent))
+    let mut ops = panel_ops(st, p)
+    list.push(mut ops, WGrow(1.0))
+    list.push(mut ops, Gap(4.0))
+    ui_core.vnode.col(take ops, take kids)
+}
+
+fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let mut tiles_a: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tiles_a, stat_tile(st, p, fonts, string.from("LAYOUT NODES"), live.stats.layout_nodes, p.th.accent))
+    list.push(mut tiles_a, stat_tile(st, p, fonts, string.from("COMPOSE NODES"), live.stats.compose_nodes, p.th.success))
+    list.push(mut tiles_a, stat_tile(st, p, fonts, string.from("PAINTED NODES"), live.stats.painted_nodes, p.violet))
+    list.push(mut tiles_a, stat_tile(st, p, fonts, string.from("REUSED FRAGMENTS"), live.stats.reused_fragments, p.num))
+    let mut tiles_b: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tiles_b, stat_tile(st, p, fonts, string.from("REWRITE ROUNDS"), live.stats.rewrite_rounds, p.th.accent))
+    list.push(mut tiles_b, stat_tile(st, p, fonts, string.from("GPU INSTANCES"), live.instances, p.th.success))
+    list.push(mut tiles_b, stat_tile(st, p, fonts, string.from("HITBOXES"), live.hitboxes, p.violet))
+    list.push(mut tiles_b, stat_tile(st, p, fonts, string.from("MEMO SKIPS"), live.memo_skips, p.num))
+
+    // Frame-time graph: one bar per presented frame, newest on the right, 0 .. 20 ms tall.
+    let graph_h: f32 = 120.0f32
+    let n = list.len(live.history_ms)
+    let mut bars: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
+    let mut worst: f32 = 0.0f32
+    for i in 0u64 .. n {
+        let ms = live.history_ms[i]
+        if float.gt(ms, worst) { worst = ms }
+        let h = std.float.clamp_f32(ms / 20.0f32, 0.02f32, 1.0f32) * graph_h
+        let col = if float.gt(ms, 16.7f32) { p.th.danger } else if float.gt(ms, 8.4f32) { p.th.warning } else { p.th.success }
+        list.push(mut bars, ui_core.vnode.box_v([WGrow(1.0), H(h), Radius(1.5), Bg(col)], no_kids()))
+    }
+    let mut graph_title = string.from("Frame time · last ")
+    string.push_u64(mut graph_title, n)
+    string.push(mut graph_title, " frames · worst ")
+    push_tenths(mut graph_title, worst)
+    string.push(mut graph_title, " ms")
+    let mut graph_hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut graph_hdr, label(take graph_title, 13.5f32, fonts.bold, p.th.text))
+    list.push(mut graph_hdr, label(string.from("green ≤ 8.4 ms · amber ≤ 16.7 ms · red above"), 11.0f32, fonts.regular, p.th.text_muted))
+    let mut graph: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut graph, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take graph_hdr))
+    list.push(mut graph, ui_core.vnode.row(
+        [H(graph_h + 16.0f32), Gap(2.0), Pad(8.0), AlignItems(AlignEnd), Radius(10.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        take bars,
+    ))
+    let mut graph_ops = panel_ops(st, p)
+    list.push(mut graph_ops, HGrow(1.0))
+
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_a))
+    list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_b))
+    list.push(mut kids, ui_core.vnode.col(take graph_ops, take graph))
+    kids
+}
+
+// ============================================================================
+// Overlays: status toast, node outline, Run Suite dialog
+// ============================================================================
+
+fn toast(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut msg = string.from("Selected ")
+    string.push(mut msg, pkg_name(st.selected_pkg))
+    if string.byte_len(st.search_query) > 0 {
+        string.push(mut msg, " · query \"")
+        string.push(mut msg, st.search_query)
+        string.push(mut msg, "\"")
+    }
+    string.push(mut msg, " · ")
+    if st.filter_mode == 0u32 { string.push(mut msg, "All") }
+    else if st.filter_mode == 1u32 { string.push(mut msg, "Passed") }
+    else { string.push(mut msg, "Cached") }
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 13.0f32, p.th.success))
+    list.push(mut kids, label(take msg, 12.0f32, fonts.bold, p.th.text))
+    let inner: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take kids)
+    ui_core.vnode.overlay(
         ui_core.vnode.key_str("status_toast"),
         ui_core.vnode.OverlaySpec(
             target_anchor: AnchorBottomRight,
             self_anchor: AnchorBottomRight,
             offset_x: -24.0f32,
-            offset_y: -20.0f32,
+            offset_y: anim.toast_dy,
             z_index: 10,
             capture_pointer: false,
         ),
         [
             PadXY(x: 14.0, y: 9.0),
             Squircle(10.0),
-            BackdropBlur(8.0),
-            Bg(ui_core.geom.rgba_u8(30, 30, 46, 178)),
-            Border(width: 1.0, color: ui_core.geom.rgba_u8(137, 180, 250, 120)),
-            Shadow(blur: 22.0, dy: 10.0, color: ui_core.geom.rgba_u8(0, 0, 0, 175)),
+            BackdropBlur(10.0),
+            Bg(ui_core.geom.color_scale_alpha(p.th.surface, 0.62f32)),
+            Border(width: 1.0, color: ui_core.geom.color_scale_alpha(p.th.accent, 0.5f32)),
+            Shadow(blur: 22.0, dy: 10.0, color: p.shadow),
         ],
-        take toast_inner,
+        take inner,
     )
+}
 
-    let mut root_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut root_kids, take titlebar)
-    list.push(mut root_kids, take body)
-    list.push(mut root_kids, take toast_overlay)
+fn inspect_outline(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
+    let r = st.inspect_rect
+    ui_core.vnode.overlay(
+        ui_core.vnode.key_str("inspect_outline"),
+        ui_core.vnode.OverlaySpec(
+            target_anchor: AnchorTopLeft,
+            self_anchor: AnchorTopLeft,
+            offset_x: r.x,
+            offset_y: r.y,
+            z_index: 40,
+            capture_pointer: false,
+        ),
+        [
+            W(std.float.max_f32(r.w, 2.0f32)),
+            H(std.float.max_f32(r.h, 2.0f32)),
+            Radius(3.0),
+            Bg(ui_core.geom.color_scale_alpha(p.th.danger, 0.14f32)),
+            Border(width: 1.5, color: p.th.danger),
+        ],
+        ui_core.vnode.empty(),
+    )
+}
 
-    let root_box = ui_core.vnode.col([W(1040.0), H(640.0), Bg(ui_core.geom.hex(0x11111B))], take root_kids)
+fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let width: f32 = 380.0f32
+    let btn_ops: List[ui_core.style.StyleOp] = [PadXY(x: 14.0, y: 7.0), Radius(7.0), Bg(p.th.accent), TextColor(p.th.text_inverse), FontSize(12.5), FontId(fonts.bold)]
+    let quiet_ops: List[ui_core.style.StyleOp] = [PadXY(x: 14.0, y: 7.0), Radius(7.0), Bg(p.th.surface_alt), Border(width: 1.0, color: p.th.border), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)]
+    let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    let mut buttons: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if st.modal == MODAL_CONFIRM {
+        list.push(mut body, label(string.from("Run all 10,000 pipeline rows through the suite?"), 12.5f32, fonts.regular, p.th.text))
+        list.push(mut buttons, ui_core.vnode.button(ui_core.vnode.key_str("modal_cancel"), string.from("Cancel"), quiet_ops, [Bg(p.th.surface_raised)], CloseModal))
+        list.push(mut buttons, ui_core.vnode.button(ui_core.vnode.key_str("modal_run"), string.from("Run"), btn_ops, [Bg(p.th.accent_hover)], ConfirmRun))
+    } else {
+        let done = st.modal == MODAL_DONE
+        let pct = to_u64(st.run_progress * 100.0f32)
+        let rows = to_u64(st.run_progress * 10000.0f32)
+        let mut line = string.new()
+        if done {
+            string.push(mut line, "Passed · 10000 / 10000 rows")
+        } else {
+            string.push(mut line, "Running · ")
+            string.push_u64(mut line, rows)
+            string.push(mut line, " / 10000 rows · ")
+            string.push_u64(mut line, pct)
+            string.push(mut line, "%")
+        }
+        list.push(mut body, label(take line, 12.5f32, fonts.regular, p.th.text))
+        list.push(mut body, ui_widgets.controls.progress_bar(p.th, width - 32.0f32, 8.0f32, st.run_progress, if done { p.th.success } else { p.th.accent }))
+        if done {
+            list.push(mut buttons, ui_core.vnode.button(ui_core.vnode.key_str("modal_close"), string.from("Close"), btn_ops, [Bg(p.th.accent_hover)], CloseModal))
+        }
+    }
+    list.push(mut body, ui_core.vnode.row([Gap(8.0), JustifyContent(JustifyEnd)], take buttons))
+    ui_widgets.controls.modal_dialog(
+        p.th,
+        ui_core.vnode.key_str("run_modal"),
+        string.from("Run Suite"),
+        width,
+        CloseModal,
+        ui_core.vnode.col([Gap(12.0)], take body),
+    )
+}
+
+// ============================================================================
+// Root view
+// ============================================================================
+
+pub fn render(st: WorkbenchState, fonts: FontSet, live: Live, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
+    let p = pal_of(st.light, fonts)
+    let content = if st.active_tab == TAB_TREE {
+        tree_tab(st, p, fonts, live)
+    } else if st.active_tab == TAB_METRICS {
+        metrics_tab(st, p, fonts, live)
+    } else {
+        overview_tab(st, p, fonts, live, anim)
+    }
+    let main_col = ui_core.vnode.col([WGrow(1.0), Pad(MAIN_PAD), Gap(16.0)], take content)
+
+    let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut body, sidebar(st, p, fonts, anim))
+    list.push(mut body, take main_col)
+
+    let mut root: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut root, titlebar(st, p, fonts))
+    list.push(mut root, ui_core.vnode.row([HGrow(1.0)], take body))
+    list.push(mut root, toast(st, p, fonts, anim))
+    if st.inspect_on && st.active_tab == TAB_TREE {
+        list.push(mut root, inspect_outline(st, p))
+    }
+    if st.modal != MODAL_NONE {
+        list.push(mut root, run_modal(st, p, fonts))
+    }
+
+    let root_box = ui_core.vnode.col([W(st.view_w), H(st.view_h), Bg(p.th.bg)], take root)
     ui_core.vnode.focusable(
         ui_core.vnode.key_str("workbench_scope"),
         0,
         ui_core.keymap.context_id("Workbench"),
         take root_box,
+    )
+}
+
+fn nav_target_y(st: WorkbenchState) -> f32 {
+    let idx: f32 = float.from_int(st.selected_pkg)
+    idx * (NAV_ROW_H + NAV_GAP)
+}
+
+// The animated values at rest, for a host loop that does not run springs.
+pub fn settled_anim(st: WorkbenchState) -> Anim {
+    Anim(
+        knob_ez: if st.early_z { 1.0f32 } else { 0.0f32 },
+        knob_sq: if st.squircle_cards { 1.0f32 } else { 0.0f32 },
+        knob_mm: if st.memo_enabled { 1.0f32 } else { 0.0f32 },
+        nav_y: nav_target_y(st),
+        toast_dy: -20.0f32,
+    )
+}
+
+pub fn live_new() -> Live {
+    let history: List[f32] = list.new()
+    let rows: List[TreeRow] = list.new()
+    Live(
+        fps: 0u64,
+        frame_us: 0u64,
+        instances: 0u64,
+        nodes: 0u64,
+        hitboxes: 0u64,
+        memo_skips: 0u64,
+        stats: ui_core.root.PassStats(layout_nodes: 0, compose_nodes: 0, painted_nodes: 0, reused_fragments: 0, rewrite_rounds: 0),
+        history_ms: take history,
+        tree_rows: take rows,
+    )
+}
+
+// The view with nothing measured and every animation at rest.
+pub fn render_workbench(st: WorkbenchState, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    render(st, fonts, live_new(), settled_anim(st))
+}
+
+// ============================================================================
+// Per-frame glue for a host loop
+// ============================================================================
+
+// Advances the springs toward the state's targets and returns this frame's values. A spring
+// that is still moving asks for another frame through `ui_core.root.tick_animations`.
+pub fn animate(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState) -> Anim {
+    let rest = settled_anim(st)
+    Anim(
+        knob_ez: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_ez"), rest.knob_ez, rest.knob_ez, 420.0f32, 30.0f32),
+        knob_sq: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_sq"), rest.knob_sq, rest.knob_sq, 420.0f32, 30.0f32),
+        knob_mm: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_mm"), rest.knob_mm, rest.knob_mm, 420.0f32, 30.0f32),
+        nav_y: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_str("sp_nav"), rest.nav_y, rest.nav_y, 300.0f32, 26.0f32),
+        // A new spring per toast message: it starts below the window edge and rises into place.
+        toast_dy: ui_core.root.animate_spring(mut rr, ui_core.vnode.key_indexed("sp_toast", st.toast_gen), 44.0f32, rest.toast_dy, 260.0f32, 22.0f32),
+    )
+}
+
+fn find_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], key: u64) -> u32 {
+    let n = list.len(rr.tree.links)
+    for i in 0u64 .. n {
+        if rr.tree.links[i].alive && rr.tree.links[i].key == key {
+            return int.narrow(i)
+        }
+    }
+    ui_core.arena.NONE_NODE
+}
+
+// The nearest ancestor of `node` (inclusive) that carries `key`.
+fn ancestor_with_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], node: u32, key: u64) -> u32 {
+    let mut cur = node
+    while cur != ui_core.arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        if idx >= list.len(rr.tree.links) {
+            return ui_core.arena.NONE_NODE
+        }
+        if rr.tree.links[idx].key == key {
+            return cur
+        }
+        cur = rr.tree.links[idx].parent
+    }
+    ui_core.arena.NONE_NODE
+}
+
+fn differs(a: f32, b: f32) -> bool {
+    float.gt(float.abs(a - b), 0.01f32)
+}
+
+// Scroll offset for a pointer at `y` on a scrollbar track of a list `total_h` tall.
+fn scroll_from_track(track: ui_core.geom.Rect, y: f32, total_h: f32) -> f32 {
+    let vh = std.float.max_f32(track.h, 1.0f32)
+    let max_scroll = std.float.max_f32(total_h - vh, 0.0f32)
+    let thumb_h = std.float.clamp_f32(vh * vh / std.float.max_f32(total_h, vh), 28.0f32, vh)
+    let span = std.float.max_f32(vh - thumb_h, 1.0f32)
+    std.float.clamp_f32((y - track.y - thumb_h * 0.5f32) / span, 0.0f32, 1.0f32) * max_scroll
+}
+
+// Reads back what only the retained tree knows: wheel scroll offsets, list viewport heights,
+// the hovered tooltip target or tree row, and pointer drags on the divider, the slider and the
+// scrollbars. Returns true when the state changed and the view must be rebuilt.
+pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, live: Live) -> bool {
+    let mut changed = false
+
+    // Window size.
+    if differs(st.view_w, rr.viewport.w) || differs(st.view_h, rr.viewport.h) {
+        st.view_w = rr.viewport.w
+        st.view_h = rr.viewport.h
+        changed = true
+    }
+
+    // Wheel scrolling and viewport heights of the two virtual lists.
+    let list_node = find_key(rr, ui_core.vnode.key_str("timeline_scroll"))
+    if list_node != ui_core.arena.NONE_NODE {
+        let idx: u64 = int.widen(list_node)
+        let off = rr.tree.scrolls[idx].offset_y
+        let h = rr.tree.local_rects[idx].h
+        if differs(off, st.scroll_y) { st.scroll_y = off; changed = true }
+        let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
+        if differs(bounded, st.list_h) { st.list_h = bounded; changed = true }
+    }
+    let tree_node = find_key(rr, ui_core.vnode.key_str("tree_scroll"))
+    if tree_node != ui_core.arena.NONE_NODE {
+        let idx: u64 = int.widen(tree_node)
+        let off = rr.tree.scrolls[idx].offset_y
+        let h = rr.tree.local_rects[idx].h
+        if differs(off, st.tree_scroll) { st.tree_scroll = off; changed = true }
+        let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
+        if differs(bounded, st.tree_h) { st.tree_h = bounded; changed = true }
+    }
+
+    // Drags: the pointer is captured on the node it went down on.
+    let cap = rr.captured_node
+    if cap != ui_core.arena.NONE_NODE {
+        let mouse = rr.mouse_pos
+        if ancestor_with_key(rr, cap, ui_core.vnode.key_str("split_divider")) != ui_core.arena.NONE_NODE {
+            let px = clamp_split(st, mouse.x - SIDEBAR_W - MAIN_PAD - 8.0f32)
+            if differs(px, st.split_px) { st.split_px = px; changed = true }
+        }
+        let slider = ancestor_with_key(rr, cap, ui_core.vnode.key_str("radius_track"))
+        if slider != ui_core.arena.NONE_NODE {
+            let r = rr.tree.window_rects[int.widen(slider)]
+            let t = std.float.clamp_f32((mouse.x - r.x - 8.0f32) / std.float.max_f32(r.w - 16.0f32, 1.0f32), 0.0f32, 1.0f32)
+            let corner = float.round(2.0f32 + t * 22.0f32)
+            if differs(corner, st.corner) { st.corner = corner; changed = true }
+        }
+        let list_track = ancestor_with_key(rr, cap, ui_core.vnode.key_str("list_track"))
+        if list_track != ui_core.arena.NONE_NODE {
+            let total_f: f32 = float.from_int(list_total(st))
+            let next = scroll_from_track(rr.tree.window_rects[int.widen(list_track)], mouse.y, total_f * row_height(st))
+            if differs(next, st.scroll_y) { st.scroll_y = next; changed = true }
+        }
+        let tree_track = ancestor_with_key(rr, cap, ui_core.vnode.key_str("tree_track"))
+        if tree_track != ui_core.arena.NONE_NODE {
+            let total_f: f32 = float.from_int(list.len(live.tree_rows))
+            let next = scroll_from_track(rr.tree.window_rects[int.widen(tree_track)], mouse.y, total_f * tree_row_height(st))
+            if differs(next, st.tree_scroll) { st.tree_scroll = next; changed = true }
+        }
+    }
+
+    // Hover: tooltips and the Scene Tree outline.
+    let mut tip = TIP_NONE
+    let mut inspect_on = false
+    let mut inspect_row = st.inspect_row
+    let mut inspect_rect = st.inspect_rect
+    let hov = rr.hovered_node
+    if hov != ui_core.arena.NONE_NODE {
+        if ancestor_with_key(rr, hov, ui_core.vnode.key_str("btn_theme")) != ui_core.arena.NONE_NODE {
+            tip = TIP_THEME
+        } else if ancestor_with_key(rr, hov, ui_core.vnode.key_str("run_suite")) != ui_core.arena.NONE_NODE {
+            tip = TIP_RUN
+        }
+        if st.active_tab == TAB_TREE {
+            let total = list.len(live.tree_rows)
+            let vr = ui_widgets.vlist.visible_range(total, tree_row_height(st), st.tree_h, st.tree_scroll, 2u64)
+            for i in vr.start .. vr.end {
+                if ancestor_with_key(rr, hov, ui_core.vnode.key_indexed("tree_row", i)) != ui_core.arena.NONE_NODE {
+                    inspect_on = true
+                    inspect_row = i
+                    inspect_rect = live.tree_rows[i].rect
+                }
+            }
+        }
+    }
+    if tip != st.tip { st.tip = tip; changed = true }
+    if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
+        st.inspect_on = inspect_on
+        st.inspect_row = inspect_row
+        st.inspect_rect = inspect_rect
+        changed = true
+    }
+    changed
+}
+
+fn push_tree_rows(rr: ui_core.root.RenderRoot[WorkbenchMsg], node: u32, depth: u32, mut out: List[TreeRow]) {
+    let mut cur = node
+    while cur != ui_core.arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        let link = rr.tree.links[idx]
+        // The inspector's own outline is left out, so it does not list itself while it moves.
+        if link.key != ui_core.vnode.key_str("inspect_outline") {
+            list.push(mut out, TreeRow(id: cur, depth: depth, kind: link.kind, rect: rr.tree.window_rects[idx]))
+            if link.first_child != ui_core.arena.NONE_NODE && depth < 48u32 {
+                push_tree_rows(rr, link.first_child, depth + 1u32, mut out)
+            }
+        }
+        cur = link.next_sibling
+    }
+}
+
+// Copies the root's counters into `live`, and its node tree when the Scene Tree tab shows it.
+// Call after a frame has been drawn, then reset the root's pass statistics.
+pub fn snapshot(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, mut live: Live) {
+    live.instances = int.widen(ui_core.scene.scene_instance_count(rr.scene))
+    live.hitboxes = list.len(rr.hitboxes)
+    live.memo_skips = rr.tree.memo_skips
+    live.stats = rr.stats
+    let n = list.len(rr.tree.links)
+    let mut alive: u64 = 0
+    for i in 0u64 .. n {
+        if rr.tree.links[i].alive { alive += 1 }
+    }
+    live.nodes = alive
+    if st.active_tab == TAB_TREE {
+        let mut rows: List[TreeRow] = list.with_capacity(alive)
+        if rr.tree.root != ui_core.arena.NONE_NODE {
+            push_tree_rows(rr, rr.tree.root, 0u32, mut rows)
+        }
+        live.tree_rows = take rows
+    }
+}
+
+// Records the interval since the previous frame, for the KPI card and the frame-time graph.
+// The host leaves out frames that follow an idle wait, so the averages describe continuous
+// drawing only.
+pub fn record_frame(mut live: Live, last_frame_us: u64) {
+    let ms: f32 = float.from_int(last_frame_us)
+    if list.len(live.history_ms) >= HISTORY_MAX {
+        let mut next: List[f32] = list.with_capacity(HISTORY_MAX)
+        let n = list.len(live.history_ms)
+        for i in 1u64 .. n {
+            list.push(mut next, live.history_ms[i])
+        }
+        live.history_ms = take next
+    }
+    list.push(mut live.history_ms, ms / 1000.0f32)
+    let count = list.len(live.history_ms)
+    let mut sum: f32 = 0.0f32
+    for i in 0u64 .. count {
+        sum += live.history_ms[i]
+    }
+    let count_f: f32 = float.from_int(count)
+    let avg_ms = sum / count_f
+    live.frame_us = to_u64(avg_ms * 1000.0f32)
+    live.fps = if float.gt(avg_ms, 0.01f32) { to_u64(1000.0f32 / avg_ms) } else { 0u64 }
+}
+
+// True while something on screen is changing on its own and the loop should keep drawing.
+pub fn wants_frames(st: WorkbenchState) -> bool {
+    st.modal == MODAL_RUNNING
+}
+
+// Advances time-based state by `dt_s` seconds. Returns true when the view must be rebuilt.
+pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
+    if st.modal != MODAL_RUNNING {
+        return false
+    }
+    st.run_progress = st.run_progress + dt_s / 2.5f32
+    if float.ge(st.run_progress, 1.0f32) {
+        st.run_progress = 1.0f32
+        st.modal = MODAL_DONE
+        st.runs_completed += 1u64
+    }
+    true
+}
+
+// A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
+pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
+    if key_code == ui_core.root.KEY_ESCAPE {
+        if st.modal != MODAL_NONE && st.modal != MODAL_RUNNING {
+            st.modal = MODAL_NONE
+            return true
+        }
+        if st.density_open {
+            st.density_open = false
+            return true
+        }
+        if st.editor_focused {
+            st.editor_focused = false
+            return true
+        }
+        return false
+    }
+    if !st.editor_focused || (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
+        return false
+    }
+    if key_code == ui_core.root.KEY_ENTER {
+        ui_widgets.textarea.textarea_newline(mut st.editor)
+    } else if key_code == ui_core.root.KEY_BACKSPACE {
+        ui_widgets.textarea.textarea_backspace(mut st.editor)
+    } else if key_code == ui_core.root.KEY_UP {
+        ui_widgets.textarea.textarea_move_up(mut st.editor)
+    } else if key_code == ui_core.root.KEY_DOWN {
+        ui_widgets.textarea.textarea_move_down(mut st.editor)
+    } else if key_code == ui_core.root.KEY_LEFT {
+        if st.editor.cursor_col > 0 { st.editor.cursor_col -= 1 }
+    } else if key_code == ui_core.root.KEY_RIGHT {
+        let len = string.byte_len(st.editor.lines[st.editor.cursor_line])
+        if st.editor.cursor_col < len { st.editor.cursor_col += 1 }
+    } else if codepoint >= 32u32 && codepoint < 127u32 {
+        let ch: u8 = int.narrow(codepoint)
+        ui_widgets.textarea.textarea_insert_ascii(mut st.editor, ch)
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
+    // Any click other than on the editor takes the keyboard away from it.
+    let keep_editor = match msg {
+        FocusEditor => true,
+        Noop => true,
+        _ => false,
+    }
+    if !keep_editor { st.editor_focused = false }
+    match msg {
+        SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64 },
+        SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false },
+        SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64 },
+        ToggleEarlyZ => { st.early_z = !st.early_z },
+        ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
+        ToggleMemo => { st.memo_enabled = !st.memo_enabled },
+        RunSuite => { if st.modal == MODAL_NONE { st.modal = MODAL_CONFIRM } },
+        ConfirmRun => { st.modal = MODAL_RUNNING; st.run_progress = 0.0f32 },
+        CloseModal => { if st.modal != MODAL_RUNNING { st.modal = MODAL_NONE } },
+        ToggleTheme => { st.light = !st.light },
+        RadiusDec => { st.corner = std.float.max_f32(st.corner - 2.0f32, 2.0f32) },
+        RadiusInc => { st.corner = std.float.min_f32(st.corner + 2.0f32, 24.0f32) },
+        ToggleDensityMenu => { st.density_open = !st.density_open },
+        SelectDensity(d) => { st.density = d; st.density_open = false; st.scroll_y = 0.0f32; st.tree_scroll = 0.0f32 },
+        FocusEditor => { st.editor_focused = true },
+        Noop => {},
+    }
+}
+
+pub fn initial_state() -> WorkbenchState {
+    let code = "// 128 B Instance + 8-lane Simd BoundsTree\npub const INSTANCE_WORDS: u64 = 32\npub fn bounds_insert(mut t: Tree, r: Rect) -> u32 {\n    let v_rx0 = simd.splat(r.x)\n    let v_ry0 = simd.splat(r.y)\n    // Early-Z opaque interior split\n    if can_split_opaque(r, radii, fill) {\n        push_raw(mut sc, inner, FLAG_OPAQUE)\n    } else {\n        push_sdf_quad(mut sc, r)\n    }\n    max_order\n}"
+    let mut editor = ui_widgets.textarea.textarea_from_string(string.from(code))
+    editor.cursor_line = 3u64
+    editor.cursor_col = string.byte_len(editor.lines[3])
+    WorkbenchState(
+        selected_pkg: 0u32,
+        active_tab: TAB_OVERVIEW,
+        filter_mode: 0u32,
+        early_z: true,
+        squircle_cards: true,
+        memo_enabled: true,
+        runs_completed: 0u64,
+        scroll_y: 0.0f32,
+        search_query: string.new(),
+        view_w: 1040.0f32,
+        view_h: 640.0f32,
+        light: false,
+        corner: 14.0f32,
+        density: 0u32,
+        density_open: false,
+        modal: MODAL_NONE,
+        run_progress: 0.0f32,
+        split_px: 420.0f32,
+        editor: take editor,
+        editor_focused: false,
+        tip: TIP_NONE,
+        tree_scroll: 0.0f32,
+        list_h: 230.0f32,
+        tree_h: 420.0f32,
+        inspect_on: false,
+        inspect_rect: ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
+        inspect_row: 0u64,
+        toast_gen: 0u64,
     )
 }
 
@@ -706,7 +1639,6 @@ pub fn load_font_or_zero(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], fonts_ro
         Error(_) => 0u32,
     }
 }
-
 // Builds a crisp 32x32 studio emblem via PNG encode -> pure-Hirsel std.flate PNG decode into ImageStore.
 pub fn register_studio_emblem(mut rr: ui_core.root.RenderRoot[WorkbenchMsg]) -> u32 {
     let mut fb = ui_test.raster.fb_new(32u32, 32u32, ui_core.geom.hex(0x1E1E2E))
@@ -743,30 +1675,4 @@ pub fn register_studio_emblem(mut rr: ui_core.root.RenderRoot[WorkbenchMsg]) -> 
         Ok(id) => id,
         Error(_) => 0u32,
     }
-}
-
-pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
-    match msg {
-        SelectPackage(i) => { st.selected_pkg = i },
-        SelectTab(i) => { st.active_tab = i },
-        SelectFilter(i) => { st.filter_mode = i },
-        ToggleEarlyZ => { st.early_z = !st.early_z },
-        ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
-        ToggleMemo => { st.memo_enabled = !st.memo_enabled },
-        RunSuite => { st.runs_completed += 1u64 },
-    }
-}
-
-pub fn initial_state() -> WorkbenchState {
-    WorkbenchState(
-        selected_pkg: 0u32,
-        active_tab: 0u32,
-        filter_mode: 0u32,
-        early_z: true,
-        squircle_cards: true,
-        memo_enabled: true,
-        runs_completed: 0u64,
-        scroll_y: 0.0f32,
-        search_query: string.new(),
-    )
 }

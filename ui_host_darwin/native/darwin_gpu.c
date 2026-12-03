@@ -41,11 +41,14 @@ extern void dispatch_release(void *object);
 #define MSG2(ret, obj, sel, t1, a1, t2, a2) ((ret (*)(id, SEL, t1, t2))(void *)objc_msgSend)((obj), (sel), (a1), (a2))
 #define MSG3(ret, obj, sel, t1, a1, t2, a2, t3, a3) ((ret (*)(id, SEL, t1, t2, t3))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3))
 #define MSG4(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4) ((ret (*)(id, SEL, t1, t2, t3, t4))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4))
+#define MSG5(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4, t5, a5) ((ret (*)(id, SEL, t1, t2, t3, t4, t5))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4), (a5))
 #define SEL_(name) sel_registerName(name)
+#define KIND_BACKDROP_BLUR 11u // ui_core.scene.KIND_BACKDROP_BLUR
 
 enum {
     PIXEL_BGRA8_UNORM = 80,
     PIXEL_DEPTH32_FLOAT = 252,
+    LOAD_LOAD = 1,
     LOAD_CLEAR = 2,
     STORE_DONT_CARE = 0,
     STORE_STORE = 1,
@@ -54,6 +57,7 @@ enum {
     BLEND_ONE = 1,
     BLEND_ONE_MINUS_SRC_ALPHA = 5,
     PRIMITIVE_TRIANGLE_STRIP = 4,
+    TEXTURE_USAGE_SHADER_READ = 1,
     TEXTURE_USAGE_RENDER_TARGET = 4,
     STORAGE_PRIVATE = 2,
 };
@@ -78,6 +82,10 @@ typedef struct {
     id depth_tex;
     uint64_t depth_w;
     uint64_t depth_h;
+    id backdrop_tex;
+    uint64_t backdrop_w;
+    uint64_t backdrop_h;
+    id dummy_tex;
     id outline_buf;
     uint64_t outline_gen;
     id image_buf;
@@ -185,6 +193,84 @@ static void set_drawable_size(DarwinGpuState *st) {
     MSG1(void, st->layer, SEL_("setDrawableSize:"), CGSize, sz);
 }
 
+static id make_color_texture(DarwinGpuState *st, uint64_t w, uint64_t h) {
+    id desc = MSG4(id, (id)objc_getClass("MTLTextureDescriptor"),
+                   SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                   uint64_t, (uint64_t)PIXEL_BGRA8_UNORM, uint64_t, w, uint64_t, h, BOOL, 0);
+    MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)TEXTURE_USAGE_SHADER_READ);
+    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_PRIVATE);
+    return MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+}
+
+// Copy of the frame beneath the frosted panels, the size of the drawable.
+static id backdrop_texture_for(DarwinGpuState *st, id color_tex) {
+    uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
+    uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
+    if (st->backdrop_tex && st->backdrop_w == w && st->backdrop_h == h) return st->backdrop_tex;
+    release(&st->backdrop_tex);
+    st->backdrop_tex = make_color_texture(st, w, h);
+    st->backdrop_w = w;
+    st->backdrop_h = h;
+    return st->backdrop_tex;
+}
+
+// fs_main always has texture 0 bound; this stands in when a pass has no backdrop to sample.
+static id dummy_texture(DarwinGpuState *st) {
+    if (!st->dummy_tex) st->dummy_tex = make_color_texture(st, 1u, 1u);
+    return st->dummy_tex;
+}
+
+typedef struct {
+    id instances;
+    id outlines;
+    id images;
+} FrameBuffers;
+
+// One render pass over instances [base, base + count): the early-Z opaque pre-pass, then the
+// premultiplied alpha pass in instance order. The first pass of a frame clears; a later one
+// loads what the first stored.
+static void encode_pass(
+    DarwinGpuState *st, id cmd, id color_tex, id depth_tex,
+    BOOL first, BOOL more_follow, MTLClearColor clear,
+    const Globals *g, const FrameBuffers *bufs,
+    uint64_t base, uint64_t count, id backdrop)
+{
+    id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+    id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
+    MSG1(void, color, SEL_("setTexture:"), id, color_tex);
+    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)(first ? LOAD_CLEAR : LOAD_LOAD));
+    MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
+    MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, clear);
+    id depth = MSG0(id, pass, SEL_("depthAttachment"));
+    MSG1(void, depth, SEL_("setTexture:"), id, depth_tex);
+    MSG1(void, depth, SEL_("setLoadAction:"), uint64_t, (uint64_t)(first ? LOAD_CLEAR : LOAD_LOAD));
+    MSG1(void, depth, SEL_("setStoreAction:"), uint64_t, (uint64_t)(more_follow ? STORE_STORE : STORE_DONT_CARE));
+    MSG1(void, depth, SEL_("setClearDepth:"), double, 1.0);
+
+    id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
+    if (!enc) return;
+    if (count > 0u && bufs->instances && bufs->outlines && bufs->images) {
+        MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, g, size_t, sizeof(*g), uint64_t, 0ull);
+        MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, g, size_t, sizeof(*g), uint64_t, 0ull);
+        MSG3(void, enc, SEL_("setVertexBuffer:offset:atIndex:"), id, bufs->instances, uint64_t, 0ull, uint64_t, 1ull);
+        MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->instances, uint64_t, 0ull, uint64_t, 1ull);
+        MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->outlines, uint64_t, 0ull, uint64_t, 2ull);
+        MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->images, uint64_t, 0ull, uint64_t, 3ull);
+        MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, backdrop, uint64_t, 0ull);
+
+        MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_opaque);
+        MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_opaque);
+        MSG5(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+             uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
+
+        MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_alpha);
+        MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_alpha);
+        MSG5(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+             uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
+    }
+    MSG0(void, enc, SEL_("endEncoding"));
+}
+
 // The depth buffer always matches the drawable it is paired with.
 static id depth_texture_for(DarwinGpuState *st, id color_tex) {
     uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
@@ -206,6 +292,8 @@ static void destroy_state(DarwinGpuState *st) {
     release(&st->image_buf);
     release(&st->outline_buf);
     release(&st->depth_tex);
+    release(&st->backdrop_tex);
+    release(&st->dummy_tex);
     release(&st->depth_alpha);
     release(&st->depth_opaque);
     release(&st->pipe_alpha);
@@ -243,6 +331,8 @@ void *hdarg_create(
     if (st->layer) {
         MSG1(void, st->layer, SEL_("setDevice:"), id, st->device);
         MSG1(void, st->layer, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
+        // The frosted-glass pass copies the drawable into a sampled texture.
+        MSG1(void, st->layer, SEL_("setFramebufferOnly:"), BOOL, 0);
         set_drawable_size(st);
     }
     build_pipelines(st, metallib_ptr, metallib_len);
@@ -347,66 +437,58 @@ int32_t hdarg_submit_frame(
     id color_tex = MSG0(id, drawable, SEL_("texture"));
     id depth_tex = depth_texture_for(st, color_tex);
 
-    id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
-    id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
     MTLClearColor clear = {
         (double)((bg_rgba >> 24) & 0xffu) / 255.0,
         (double)((bg_rgba >> 16) & 0xffu) / 255.0,
         (double)((bg_rgba >> 8) & 0xffu) / 255.0,
         (double)(bg_rgba & 0xffu) / 255.0,
     };
-    MSG1(void, color, SEL_("setTexture:"), id, color_tex);
-    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)LOAD_CLEAR);
-    MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
-    MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, clear);
-    id depth = MSG0(id, pass, SEL_("depthAttachment"));
-    MSG1(void, depth, SEL_("setTexture:"), id, depth_tex);
-    MSG1(void, depth, SEL_("setLoadAction:"), uint64_t, (uint64_t)LOAD_CLEAR);
-    MSG1(void, depth, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_DONT_CARE);
-    MSG1(void, depth, SEL_("setClearDepth:"), double, 1.0);
-
-    id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
     uint64_t inst_count = instances_len / 32u;
-    if (enc && inst_count > 0u) {
-        // MTLResourceStorageModeShared = 0. The command buffer retains both buffers until it completes.
-        id inst_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
-                           const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
-        id outline_buf = st->outline_buf;
-        id image_buf = st->image_buf;
-        id placeholder = NULL;
-        if (!outline_buf || !image_buf) {
+
+    // A KIND_BACKDROP_BLUR instance samples what was drawn beneath it. Everything before the
+    // first one is drawn, copied to `backdrop_tex`, and the rest is drawn on top with that copy
+    // bound. A later frosted panel does not see an earlier one's own content.
+    uint64_t split = inst_count;
+    for (uint64_t i = 0; i < inst_count; i++) {
+        if (instances_ptr[i * 32u + 17u] == KIND_BACKDROP_BLUR) {
+            split = i;
+            break;
+        }
+    }
+    BOOL frosted = split < inst_count;
+    id backdrop = frosted ? backdrop_texture_for(st, color_tex) : NULL;
+    if (!backdrop) {
+        frosted = 0;
+        split = inst_count;
+    }
+
+    FrameBuffers bufs = { NULL, st->outline_buf, st->image_buf };
+    id placeholder = NULL;
+    if (inst_count > 0u) {
+        // MTLResourceStorageModeShared = 0. The command buffer retains the buffers until it completes.
+        bufs.instances = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
+                              const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
+        if (!bufs.outlines || !bufs.images) {
             // fs_main always binds buffers 2 and 3, even for a scene without glyphs or images.
             static const uint32_t zero[4] = { 0u, 0u, 0u, 0u };
             placeholder = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
                                const void *, zero, size_t, sizeof(zero), uint64_t, 0ull);
-            if (!outline_buf) outline_buf = placeholder;
-            if (!image_buf) image_buf = placeholder;
+            if (!bufs.outlines) bufs.outlines = placeholder;
+            if (!bufs.images) bufs.images = placeholder;
         }
-        if (inst_buf && outline_buf && image_buf) {
-            Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
-            MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
-            MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, &g, size_t, sizeof(g), uint64_t, 0ull);
-            MSG3(void, enc, SEL_("setVertexBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
-            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, inst_buf, uint64_t, 0ull, uint64_t, 1ull);
-            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, outline_buf, uint64_t, 0ull, uint64_t, 2ull);
-            MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, image_buf, uint64_t, 0ull, uint64_t, 3ull);
-
-            // Pass 1: early-Z opaque pre-pass.
-            MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_opaque);
-            MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_opaque);
-            MSG4(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
-                 uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, inst_count);
-
-            // Pass 2: premultiplied alpha pass, in instance order.
-            MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_alpha);
-            MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_alpha);
-            MSG4(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
-                 uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, inst_count);
-        }
-        if (inst_buf) MSG0(void, inst_buf, SEL_("release"));
-        if (placeholder) MSG0(void, placeholder, SEL_("release"));
     }
-    if (enc) MSG0(void, enc, SEL_("endEncoding"));
+    Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
+
+    encode_pass(st, cmd, color_tex, depth_tex, 1, frosted, clear, &g, &bufs, 0u, split, dummy_texture(st));
+    if (frosted) {
+        id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
+        MSG2(void, blit, SEL_("copyFromTexture:toTexture:"), id, color_tex, id, backdrop);
+        MSG0(void, blit, SEL_("endEncoding"));
+        encode_pass(st, cmd, color_tex, depth_tex, 0, 0, clear, &g, &bufs, split, inst_count - split, backdrop);
+    }
+    if (bufs.instances) MSG0(void, bufs.instances, SEL_("release"));
+    if (placeholder) MSG0(void, placeholder, SEL_("release"));
+
     if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
         // frame. Render it now and leave the present to the pump (see g_pending_drawable).

@@ -11,7 +11,7 @@ constant uint KIND_GLYPH        = 2u;
 constant uint KIND_INSET_SHADOW = 3u;
 constant uint KIND_GRADIENT     = 4u;
 constant uint KIND_SEGMENT       = 5u;
-constant uint KIND_BACKDROP_BLUR = 6u;
+constant uint KIND_BACKDROP_BLUR = 11u; // ui_core.scene.KIND_BACKDROP_BLUR
 constant uint KIND_IMAGE         = 7u;
 constant uint KIND_LAYER         = 8u;
 constant uint KIND_LAYER_END     = 9u;
@@ -214,7 +214,8 @@ fragment float4 fs_main(
     constant Globals& g [[buffer(0)]],
     device const Instance* insts [[buffer(1)]],
     device const uint4* outlines [[buffer(2)]],
-    device const uint* image_pixels [[buffer(3)]]
+    device const uint* image_pixels [[buffer(3)]],
+    texture2d<float> backdrop [[texture(0)]]
 ) {
     Instance inst = insts[in.inst_id];
     float2 p = in.local_pos;
@@ -289,8 +290,24 @@ fragment float4 fs_main(
     } else if (kind == KIND_BACKDROP_BLUR) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
-        float frost = clamp(sigma * 0.012f, 0.0f, 0.14f) * cov;
-        return float4(float3(0.85f, 0.90f, 1.0f) * frost, frost);
+        // Gaussian blur of the frame beneath this panel (the host binds a copy of it), with a
+        // faint cool tint. 7 x 7 taps spread over 2.5 sigma; bilinear sampling fills the gaps.
+        constexpr sampler smp(filter::linear, address::clamp_to_edge);
+        float2 tex_size = float2(float(backdrop.get_width()), float(backdrop.get_height()));
+        float sigma_px = max(sigma * g.scale_factor, 0.5f);
+        float tap = sigma_px * 2.5f / 3.0f;
+        float3 acc = float3(0.0f);
+        float wsum = 0.0f;
+        for (int j = -3; j <= 3; ++j) {
+            for (int i = -3; i <= 3; ++i) {
+                float2 o = float2(float(i), float(j)) * tap;
+                float w = exp(-0.5f * dot(o, o) / (sigma_px * sigma_px));
+                acc += backdrop.sample(smp, (in.position.xy + o) / tex_size).rgb * w;
+                wsum += w;
+            }
+        }
+        float3 frosted = mix(acc / wsum, float3(0.85f, 0.90f, 1.0f), 0.06f);
+        return float4(frosted, 1.0f) * cov;
     } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
         discard_fragment();
     } else if (kind == KIND_GLYPH) {

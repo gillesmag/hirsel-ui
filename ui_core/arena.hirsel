@@ -364,6 +364,29 @@ pub fn bubble_paint[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     }
 }
 
+fn anchor_index(a: vnode.OverlayAnchor) -> u32 noalloc {
+    match a {
+        AnchorTopLeft => 0u32,
+        AnchorTopCenter => 1u32,
+        AnchorTopRight => 2u32,
+        AnchorCenterLeft => 3u32,
+        AnchorCenter => 4u32,
+        AnchorCenterRight => 5u32,
+        AnchorBottomLeft => 6u32,
+        AnchorBottomCenter => 7u32,
+        AnchorBottomRight => 8u32,
+    }
+}
+
+fn overlay_spec_eq(a: vnode.OverlaySpec, b: vnode.OverlaySpec) -> bool noalloc {
+    anchor_index(a.target_anchor) == anchor_index(b.target_anchor)
+        && anchor_index(a.self_anchor) == anchor_index(b.self_anchor)
+        && float.to_bits32(a.offset_x) == float.to_bits32(b.offset_x)
+        && float.to_bits32(a.offset_y) == float.to_bits32(b.offset_y)
+        && a.z_index == b.z_index
+        && a.capture_pointer == b.capture_pointer
+}
+
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
     std.bitset.set(mut t.dirty_layout, idx)
@@ -715,7 +738,16 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }
+            // An overlay is placed during layout, so a moved or re-anchored one must be laid out
+            // again even when its style is unchanged (an animated offset, for example).
+            let moved = match t.overlays[idx] {
+                Some(prev) => !overlay_spec_eq(prev, spec),
+                None => true,
+            }
             t.overlays[idx] = Some(spec)
+            if moved {
+                mark_dirty_layout(mut t, id)
+            }
             let mut one_kid: List[vnode.View[Msg]] = list.new()
             list.push(mut one_kid, box.unbox(take ch))
             reconcile_children(mut t, id, take one_kid)

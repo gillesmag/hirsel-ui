@@ -8,6 +8,9 @@ pub const REWRITE_PASSES_MAX: u32 = 4
 pub type RenderRootSignal[Msg] =
     SigAction(Msg)
     | SigKeyAction(u32)
+    // A key press nothing in the tree consumed (no text input, binding or Tab traversal),
+    // for views that keep their own editing state.
+    | SigKey(codepoint: u32, key_code: u32, mods: u32)
     | SigTextChanged(key: u64, value: String)
     | SigRequestRedraw
     | SigRequestAnimFrame
@@ -34,6 +37,9 @@ pub type KeyEvent =
 pub const KEY_BACKSPACE: u32 = 8
 pub const KEY_TAB: u32 = 9
 pub const KEY_ENTER: u32 = 13
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_UP: u32 = 38
+pub const KEY_DOWN: u32 = 40
 pub const KEY_END: u32 = 35
 pub const KEY_HOME: u32 = 36
 pub const KEY_LEFT: u32 = 37
@@ -925,6 +931,9 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                     set_focus(mut rr, foc[next_idx])
                 }
             }
+            if !consumed && key_code != KEY_TAB {
+                list.push(mut rr.signals, SigKey(codepoint: codepoint, key_code: key_code, mods: mods))
+            }
         },
         KeyUp(..) => {},
     }
@@ -1337,8 +1346,47 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
 }
 
+fn copy_fragment(src: List[u32], mut dst: List[u32], start: u32, count: u32) -> u32 {
+    let base: u32 = int.narrow(list.len(dst) / scene.INSTANCE_WORDS)
+    let start64: u64 = int.widen(start)
+    let count64: u64 = int.widen(count)
+    let lo: u64 = start64 * scene.INSTANCE_WORDS
+    let hi: u64 = lo + count64 * scene.INSTANCE_WORDS
+    if hi <= list.len(src) {
+        for i in lo .. hi {
+            list.push(mut dst, src[i])
+        }
+    }
+    base
+}
+
+// Every repaint of a node appends its fragment to the `frag_words` slab and leaves the previous
+// one behind. This copies the fragments still referenced by a live node into a fresh slab.
+fn compact_fragments[Msg](mut t: arena.RetainedTree[Msg]) {
+    let old = replace(mut t.frag_words, list.new())
+    let n = list.len(t.links)
+    for i in 0u64 .. n {
+        let fr = t.frag_ranges[i]
+        if t.links[i].alive && fr.valid {
+            let pre = copy_fragment(old, mut t.frag_words, fr.pre_start, fr.pre_count)
+            let content = copy_fragment(old, mut t.frag_words, fr.content_start, fr.content_count)
+            let post = copy_fragment(old, mut t.frag_words, fr.post_start, fr.post_count)
+            t.frag_ranges[i].pre_start = pre
+            t.frag_ranges[i].content_start = content
+            t.frag_ranges[i].post_start = post
+        } else {
+            t.frag_ranges[i].valid = false
+        }
+    }
+}
+
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
+    // The slab holds roughly one scene's worth of live fragments; well past that it is mostly
+    // garbage from earlier repaints.
+    if list.len(rr.tree.frag_words) > list.len(rr.scene.words) * 4 + 262144 {
+        compact_fragments(mut rr.tree)
+    }
     scene.scene_reset(mut rr.scene, vp)
     if rr.tree.root != arena.NONE_NODE {
         stitch_paint_tree(mut rr, rr.tree.root)
