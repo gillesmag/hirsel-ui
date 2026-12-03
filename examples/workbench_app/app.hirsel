@@ -2119,7 +2119,7 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
         order = [4u64, 3u64, 2u64, 1u64, 0u64]
     }
 
-    let range = ui_widgets.table.visible_rows(st.metrics_tbl, METRICS_ROWS)
+    let range = ui_widgets.table.visible_rows(st.metrics_tbl)
     let mut tbl_rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     for r_i in range.start .. range.end {
         let idx = order[r_i]
@@ -2180,6 +2180,7 @@ fn metrics_table() -> ui_widgets.table.Table {
     list.push(mut cols, ui_widgets.table.bounded(ui_widgets.table.column(string.from("Count"), 140.0f32), 70.0f32, 260.0f32))
     list.push(mut cols, ui_widgets.table.unsortable(ui_widgets.table.bounded(ui_widgets.table.column(string.from("Cache Policy"), 220.0f32), 120.0f32, 420.0f32)))
     let mut t = ui_widgets.table.table_new(take cols, METRICS_ROW_H)
+    ui_widgets.table.set_row_count(mut t, METRICS_ROWS)
     t.sort_col = Some(0u64)
     t
 }
@@ -2728,10 +2729,16 @@ pub fn on_signal(
         SigTextChanged(key: k, value: take v) => RoutedApp(changed: handle_text_changed(mut st, k, take v)),
         SigPaste(take t) => RoutedApp(changed: handle_paste(mut st, t)),
         SigDoubleClick(key: k) => RoutedApp(changed: handle_double_click(mut st, k)),
-        // Only the zoom stage on the Views page takes the wheel.
+        // Only the zoom stage on the Views page takes the wheel; a turn it has no use for
+        // scrolls whatever is around it.
         SigWheel(turn) => {
             let now = st.now_s
-            RoutedApp(changed: st.active_tab == TAB_VIEWS && demo_views.on_wheel(mut st.pg_views, turn, now))
+            if st.active_tab == TAB_VIEWS && demo_views.wheel_wanted(st.pg_views, turn) {
+                RoutedApp(changed: demo_views.on_wheel(mut st.pg_views, turn, now))
+            } else {
+                ui_core.root.pass_wheel(mut rr, turn)
+                RoutedApp(changed: false)
+            }
         },
         other => RoutedHost(other),
     }
@@ -3101,7 +3108,8 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     }
     if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key()) { changed = true }
     if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key()) { changed = true }
-    if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key()) { changed = true }
+    let metrics_now = st.now_s
+    if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key(), metrics_now) { changed = true }
     if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
         st.inspect_on = inspect_on
         st.inspect_row = inspect_row
@@ -3203,7 +3211,7 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         Some(_) => true,
         None => false,
     }
-    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || tip_due || ctx_due || gal_due
+    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || (st.active_tab == TAB_METRICS && ui_widgets.table.animating(st.metrics_tbl, st.now_s)) || tip_due || ctx_due || gal_due
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it before handing

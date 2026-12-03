@@ -314,6 +314,16 @@ pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool n
     float.gt(float.abs(after.scale - before.scale) + float.abs(after.x - before.x) + float.abs(after.y - before.y), 0.00001f32)
 }
 
+// Whether the stage has a use for a wheel turn: with Ctrl or Cmd held it zooms; otherwise it
+// pans a zoomed image as far as its edge. A turn it has no use for belongs to whatever
+// scrolls around the stage (`ui_core.root.pass_wheel`).
+pub fn wheel_wanted(z: Zoom, dx: f32, dy: f32, mods: u32) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 { return true }
+    if !is_zoomed(z) || std.float.is_nan_f32(dx) || std.float.is_nan_f32(dy) { return false }
+    let to = clamped(z, ZoomAt(scale: z.goal.scale, x: z.goal.x + dx, y: z.goal.y + dy))
+    float.gt(float.abs(to.x - z.goal.x) + float.abs(to.y - z.goal.y), 0.00001f32)
+}
+
 // One step of the stage's drag: the press (the first step after `drag_ended`) at (`x`, `y`)
 // of the stage, or the pointer's travel (`dx`, `dy`) since the last step. `now` is the clock
 // in seconds. Returns true when the view changed.
@@ -483,7 +493,9 @@ pub fn control_key(key: u64, which: u64) -> u64 noalloc {
 }
 
 // The stage, `w` by `h` points, with the image `image_id` and a bar of controls at its
-// bottom right. The node with `key` is the stage: it is `Draggable`, `TakesWheel` and can
+// bottom right. The image is fitted and kept inside its limits for this `w` and `h` even
+// when `measure` has not yet heard of them, so a stage that has just changed size never
+// shows the image where the old size put it. The node with `key` is the stage: it is `Draggable`, `TakesWheel` and can
 // take focus. `on_control(CTL_*)` is the message a control's press sends.
 pub fn zoom_view[Msg](
     th: theme.Theme,
@@ -495,7 +507,9 @@ pub fn zoom_view[Msg](
     focused: bool,
     on_control: fn(u64) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
-    let r = image_rect(z)
+    let mut fitted = z
+    let _ = measure(mut fitted, w, h)
+    let r = image_rect(fitted)
     let pixels: ui_core.vnode.View[Msg] = ui_core.vnode.image(ui_core.vnode.key_indexed("zoom_pixels", key), image_id, [W(r.w), H(r.h)])
     let picture = ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("zoom_image", key),

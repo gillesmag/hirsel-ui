@@ -10,7 +10,14 @@
 // in the split layout a paired removed and added line share one. `diff_view` draws either,
 // only the rows in view, with line numbers, tinted backgrounds and word highlights. In the
 // split layout both halves are in one scroll view, so they move together. Lines longer than
-// the view are clipped.
+// the view scroll sideways under the line numbers, which stay where they are: both halves
+// of the split layout by the same amount. The app keeps a `DiffScroll` for the position and
+// the bar along the bottom edge, and hands it the layout (`sync`) and the bar's drag
+// (`on_drag`, `on_drag_end`).
+//
+// The view cannot measure text, so the width of the longest line is its character count
+// times `DiffScroll.cell_w`, the advance of one monospace character. Set it from the font
+// in use when that is not 0.6 of the font size.
 //
 // Lines and words are cut on Unicode scalars: a word is a run of letters, digits and `_`.
 //
@@ -350,6 +357,8 @@ pub type FileDiff {
     gaps: List[Gap],
     additions: u64,
     deletions: u64,
+    // Characters in the longest line.
+    widest: u64,
 }
 
 // Lines a gap gives back at each end per `expand_gap`; a gap this small or smaller opens
@@ -546,7 +555,17 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
             }
         }
     }
-    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions)
+    let mut widest: u64 = 0
+    for l in lines {
+        let mut n: u64 = 0
+        let mut tat: u64 = 0
+        while let Some((_, next)) = string.next_scalar(l.text, tat) {
+            n += 1
+            tat = next
+        }
+        if n > widest { widest = n }
+    }
+    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions, widest: widest)
 }
 
 // Lines of gap `g` still folded away.
@@ -728,6 +747,101 @@ fn look_of(th: theme.Theme) -> Look noalloc {
     )
 }
 
+// Where a diff view is scrolled to, and the bar along its bottom edge.
+pub type DiffScroll {
+    x: f32,
+    y: f32,
+    // The offsets last read from the scroll view, to tell the user's scrolling from the app's.
+    seen_x: f32,
+    seen_y: f32,
+    // Advance of one character of the monospace font at the view's size.
+    cell_w: f32,
+    bar: scrollbar.Bar,
+}
+
+pub fn scroll_new() -> DiffScroll noalloc {
+    DiffScroll(x: 0.0f32, y: 0.0f32, seen_x: 0.0f32, seen_y: 0.0f32, cell_w: FONT * 0.6f32, bar: scrollbar.bar_new(true, 0.0f32))
+}
+
+// Width a line's text has to itself in a view `w` wide: what the line numbers leave, halved
+// in the split layout.
+pub fn text_room(w: f32, split: bool) -> f32 noalloc {
+    let room = std.float.max_f32(w - 2.0f32 * NUM_W, 0.0f32)
+    if split { room / 2.0f32 } else { room }
+}
+
+// Width of the longest line with its sign and a little room after it.
+pub fn text_width(d: FileDiff, cell_w: f32) -> f32 noalloc {
+    let n: f32 = float.from_int(d.widest)
+    SIGN_W + n * cell_w + TEXT_END
+}
+
+// How far the text can scroll sideways in a view `w` wide.
+pub fn max_scroll_x(d: FileDiff, split: bool, w: f32, cell_w: f32) -> f32 noalloc {
+    std.float.max_f32(text_width(d, cell_w) - text_room(w, split), 0.0f32)
+}
+
+// Key of the bar's node: its drags go to `on_drag` and `on_drag_end`.
+pub fn bar_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("diff_hbar", key)
+}
+
+fn bar_pos(s: DiffScroll, d: FileDiff, split: bool, w: f32) -> scrollbar.ScrollPos noalloc {
+    scrollbar.scroll_pos(w, w + max_scroll_x(d, split, w, s.cell_w), s.x)
+}
+
+pub fn animating(s: DiffScroll, now: f64) -> bool noalloc {
+    scrollbar.animating(s.bar, now)
+}
+
+// Takes in the last layout of the diff view with `key`, `w` wide: any scrolling the user did
+// and where the pointer is against the bar. Call it after every layout and on every frame
+// while `animating`. True when the view must be rebuilt.
+pub fn sync[Msg](mut s: DiffScroll, rr: ui_core.root.RenderRoot[Msg], key: u64, d: FileDiff, split: bool, w: f32, now: f64) -> bool {
+    let sid = ui_core.root.node_of_key(rr, key)
+    if sid == ui_core.arena.NONE_NODE { return false }
+    let sc = rr.tree.scrolls[int.widen(sid)]
+    let before_x = s.x
+    let before_y = s.y
+    if float.gt(float.abs(sc.offset_x - s.seen_x), 0.01f32) { s.x = sc.offset_x }
+    if float.gt(float.abs(sc.offset_y - s.seen_y), 0.01f32) { s.y = sc.offset_y }
+    s.seen_x = sc.offset_x
+    s.seen_y = sc.offset_y
+    // A wider pane or the other layout can leave the offset past the new end.
+    s.x = std.float.clamp_f32(s.x, 0.0f32, max_scroll_x(d, split, w, s.cell_w))
+    let pos = bar_pos(s, d, split, w)
+    let bs = scrollbar.sync_h(mut s.bar, rr, bar_key(key), pos, now)
+    match bs.scroll_to {
+        Some(x) => { s.x = x },
+        None => {},
+    }
+    bs.changed || float.gt(float.abs(s.x - before_x), 0.01f32) || float.gt(float.abs(s.y - before_y), 0.01f32)
+        || float.gt(float.abs(sc.offset_x - s.x), 0.01f32)
+}
+
+// A drag step on the bar of the diff view with `key`: the thumb follows from where it was
+// taken, a press on the track pages, and with Alt held the thumb jumps to the press. True
+// when the drag was the bar's.
+pub fn on_drag(mut s: DiffScroll, key: u64, d: FileDiff, split: bool, w: f32, drag: ui_core.root.PointerDrag, now: f64) -> bool noalloc {
+    if drag.key != bar_key(key) { return false }
+    let pos = bar_pos(s, d, split, w)
+    let jump = (drag.mods & ui_core.root.MOD_ALT) != 0u32
+    match scrollbar.dragged(mut s.bar, pos, w, drag.rel_x * w, jump, now) {
+        Some(x) => { s.x = x },
+        None => {},
+    }
+    true
+}
+
+// The drag on the node with `drag_key` ended. True when it was the bar's.
+pub fn on_drag_end(mut s: DiffScroll, key: u64, drag_key: u64) -> bool noalloc {
+    if drag_key != bar_key(key) { return false }
+    scrollbar.released(mut s.bar)
+    true
+}
+
+// Room after the end of the longest line when scrolled all the way.
+const TEXT_END: f32 = 12.0f32
 // Width of the strip a line's text is laid out on, so it is never wrapped.
 const LINE_STRIP_W: f32 = 16000.0
 
@@ -762,7 +876,7 @@ fn text_cells[Msg](th: theme.Theme, look: Look, l: DiffLine, mut out: List[ui_co
 }
 
 // One side of a row: its number, its sign and its text. `side`: 0 the old side, 1 the new.
-fn half[Msg](th: theme.Theme, look: Look, line: Option[DiffLine], side: u32, mut out: List[ui_core.vnode.View[Msg]]) {
+fn half[Msg](th: theme.Theme, look: Look, line: Option[DiffLine], side: u32, shift: f32, mut out: List[ui_core.vnode.View[Msg]]) {
     match line {
         Some(l) => {
             let bg = if l.kind == LineAdded { look.added_bg } else if l.kind == LineRemoved { look.removed_bg } else { ui_core.geom.transparent() }
@@ -772,9 +886,9 @@ fn half[Msg](th: theme.Theme, look: Look, line: Option[DiffLine], side: u32, mut
             let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
             list.push(mut cells, ui_core.vnode.row([W(SIGN_W), H(ROW_H), JustifyContent(JustifyCenter), AlignItems(AlignCenter)], [mono(th, string.from(sign), sign_col)]))
             text_cells(th, look, l, mut cells)
-            // Lines never wrap: the cells sit on a strip wider than any pane, and the row
-            // clips what does not fit.
-            let strip: ui_core.vnode.View[Msg] = ui_core.vnode.row([W(LINE_STRIP_W), H(ROW_H), Shrink(0.0), AlignItems(AlignCenter)], take cells)
+            // Lines never wrap: the cells sit on a strip wider than any pane, slid left by
+            // the sideways scroll, and the row clips what does not fit.
+            let strip: ui_core.vnode.View[Msg] = ui_core.vnode.row([W(LINE_STRIP_W), H(ROW_H), Shrink(0.0), AlignItems(AlignCenter), Offset(x: 0.0f32 - shift, y: 0.0f32)], take cells)
             list.push(mut out, ui_core.vnode.row([WGrow(1.0), H(ROW_H), AlignItems(AlignCenter), Clip, Bg(bg)], [take strip]))
         },
         None => {
@@ -795,13 +909,13 @@ pub fn gap_key(key: u64, gap: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("diff_gap", key ^ int.wrapping_mul(gap + 1, 0x9E3779B97F4A7C15u64))
 }
 
-fn gap_row[Msg](th: theme.Theme, look: Look, key: u64, gap: u64, hidden: u64, take on_expand: Msg) -> ui_core.vnode.View[Msg] {
+fn gap_row[Msg](th: theme.Theme, look: Look, key: u64, gap: u64, hidden: u64, w: f32, shift: f32, take on_expand: Msg) -> ui_core.vnode.View[Msg] {
     let mut s = string.new()
     string.push_u64(mut s, hidden)
     string.push(mut s, if hidden == 1u64 { " unchanged line" } else { " unchanged lines" })
     ui_core.vnode.clickable(
         gap_key(key, gap),
-        [Row, H(ROW_H), AlignItems(AlignCenter), Gap(8.0), PadXY(x: 10.0, y: 0.0), Bg(look.gutter), Cursor(CursorPointer)],
+        [Row, W(w), H(ROW_H), Offset(x: shift, y: 0.0f32), AlignItems(AlignCenter), Gap(8.0), PadXY(x: 10.0, y: 0.0), Bg(look.gutter), Cursor(CursorPointer)],
         [Bg(th.surface_raised)],
         take on_expand,
         [
@@ -811,9 +925,13 @@ fn gap_row[Msg](th: theme.Theme, look: Look, key: u64, gap: u64, hidden: u64, ta
     )
 }
 
-// The diff as a scroll view of `w` by `h` points with the node key `key`, drawing only the rows in
-// view at `scroll_y`. `split`: old on the left, new on the right; otherwise one column with
+// The diff, `w` by `h` points, drawing only the rows in view at `at`. The node with `key` is
+// its scroll view. `split`: old on the left, new on the right; otherwise one column with
 // both line numbers. A press on a gap's row sends `on_expand(gap)`.
+//
+// The scroll view's content is wider than the view by what the text can scroll, so a
+// sideways wheel moves it; each row is slid back by the same amount to stay in place, and
+// only the text inside it moves.
 pub fn diff_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -821,9 +939,12 @@ pub fn diff_view[Msg](
     split: bool,
     w: f32,
     h: f32,
-    scroll_y: f32,
+    at: DiffScroll,
     on_expand: fn(u64) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
+    let max_x = max_scroll_x(d, split, w, at.cell_w)
+    let shift = std.float.clamp_f32(at.x, 0.0f32, max_x)
+    let scroll_y = at.y
     let look = look_of(th)
     let all = rows(d, split)
     let vr = vlist.visible_range(list.len(all), ROW_H, h, scroll_y, 4u64)
@@ -834,28 +955,28 @@ pub fn diff_view[Msg](
     }
     for i in vr.start .. vr.end {
         match all[i] {
-            RowGap(gap, hidden) => { list.push(mut kids, gap_row(th, look, key, gap, hidden, on_expand(gap))) },
-            RowLine(at) => {
-                let l = d.lines[at]
+            RowGap(gap, hidden) => { list.push(mut kids, gap_row(th, look, key, gap, hidden, w, shift, on_expand(gap))) },
+            RowLine(line) => {
+                let l = d.lines[line]
                 let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
                 if split {
                     let on_old: Option[DiffLine] = if l.kind == LineAdded { None } else { Some(line_copy(l)) }
                     let on_new: Option[DiffLine] = if l.kind == LineRemoved { None } else { Some(line_copy(l)) }
-                    half(th, look, on_old, 0u32, mut cells)
-                    half(th, look, on_new, 1u32, mut cells)
+                    half(th, look, on_old, 0u32, shift, mut cells)
+                    half(th, look, on_new, 1u32, shift, mut cells)
                 } else {
                     list.push(mut cells, number_cell(th, look, l.old_no))
                     let mut rest: List[ui_core.vnode.View[Msg]] = list.new()
-                    half(th, look, Some(line_copy(l)), 1u32, mut rest)
+                    half(th, look, Some(line_copy(l)), 1u32, shift, mut rest)
                     for take c in take rest { list.push(mut cells, take c) }
                 }
-                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, H(ROW_H)], take cells))
+                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, W(w), H(ROW_H), Offset(x: shift, y: 0.0f32)], take cells))
             },
             RowPair(del, add) => {
                 let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
-                half(th, look, Some(line_copy(d.lines[del])), 0u32, mut cells)
-                half(th, look, Some(line_copy(d.lines[add])), 1u32, mut cells)
-                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, H(ROW_H)], take cells))
+                half(th, look, Some(line_copy(d.lines[del])), 0u32, shift, mut cells)
+                half(th, look, Some(line_copy(d.lines[add])), 1u32, shift, mut cells)
+                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, W(w), H(ROW_H), Offset(x: shift, y: 0.0f32)], take cells))
             },
         }
     }
@@ -863,6 +984,21 @@ pub fn diff_view[Msg](
         let none: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_bot", key), [H(vr.bottom_spacer)], take none))
     }
-    let content = ui_core.vnode.col([AlignItems(AlignStretch)], take kids)
-    ui_core.vnode.scroll(key, [W(w), H(h), Bg(th.surface), Radius(th.radius_sm)], 0.0f32, scroll_y, take content)
+    let content = ui_core.vnode.col([W(w + max_x), AlignItems(AlignStart)], take kids)
+    let scroller: ui_core.vnode.View[Msg] = ScrollNode(
+        key: key,
+        style: ui_core.style.resolve_ops([W(w), H(h), ScrollXY, Bg(th.surface), Radius(th.radius_sm)]),
+        scroll_x: shift,
+        scroll_y: scroll_y,
+        child: box.new(take content),
+    )
+    // The bar lies over the bottom edge.
+    let thumb: ui_core.vnode.View[Msg] = scrollbar.scrollbar_h(th, bar_key(key), at.bar, bar_pos(at, d, split, w), w)
+    let bar: ui_core.vnode.View[Msg] = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("diff_hbar_at", key),
+        ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0f32, 0.0f32),
+        [],
+        take thumb,
+    )
+    ui_core.vnode.col([W(w), H(h), AlignItems(AlignStretch)], [take scroller, take bar])
 }

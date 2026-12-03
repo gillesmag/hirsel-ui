@@ -25,7 +25,7 @@ pub type Demo {
     file: ui_widgets.diff.FileDiff,
     diff_split: bool,
     // The diff's scroll offset and size, read back from layout.
-    diff_scroll: f32,
+    diff_at: ui_widgets.diff.DiffScroll,
     diff_w: f32,
     diff_h: f32,
     zoom: ui_widgets.zoom.Zoom,
@@ -53,7 +53,7 @@ pub fn demo_new() -> Demo {
         dark: true,
         file: ui_widgets.diff.diff_texts(old_text(), new_text(), 3u64),
         diff_split: false,
-        diff_scroll: 0.0f32,
+        diff_at: ui_widgets.diff.scroll_new(),
         diff_w: 0.0f32,
         diff_h: 0.0f32,
         zoom: ui_widgets.zoom.zoom_new(float.from_int(PICTURE_W), float.from_int(PICTURE_H)),
@@ -82,7 +82,7 @@ fn stage_names() -> List[String] {
 }
 
 fn old_text() -> String {
-    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"café ouvert\"\nconst MAX_RETRIES = 3\n\n")
+    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"café ouvert\"\n// Budget note: every pass reports its cost in milliseconds and the frame is dropped to half rate when the sum of the passes goes over the budget twice in a row.\nconst MAX_RETRIES = 3\n\n")
     for name in stage_names() {
         let mut body = string.from("cost(")
         string.push(mut body, name)
@@ -94,7 +94,7 @@ fn old_text() -> String {
 }
 
 fn new_text() -> String {
-    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"thé servi\"\nconst MAX_ATTEMPTS = 5\n\n")
+    let mut s = string.from("// Frame pipeline: one function per pass.\n// Greeting shown in the title bar: \"thé servi\"\n// Budget note: every pass reports its cost in milliseconds and the frame is dropped to half rate when the sum of the passes goes over the budget three times in a row.\nconst MAX_ATTEMPTS = 5\n\n")
     let names = stage_names()
     for i in 0u64 .. list.len(names) {
         let name = names[i]
@@ -344,7 +344,7 @@ fn diff_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     string.push_u64(mut stats, d.file.deletions)
     let mut slot_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
     if float.gt(d.diff_h, 0.0f32) {
-        list.push(mut slot_kids, ui_widgets.diff.diff_view(th, diff_key(), d.file, d.diff_split, d.diff_w, d.diff_h, d.diff_scroll, expand_msg))
+        list.push(mut slot_kids, ui_widgets.diff.diff_view(th, diff_key(), d.file, d.diff_split, d.diff_w, d.diff_h, d.diff_at, expand_msg))
     }
     let slot = ui_core.vnode.keyed_box(diff_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
     card(
@@ -364,10 +364,9 @@ fn zoom_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     let inner_w = w - 2.0f32 * CARD_PAD
     let inner_h = std.float.max_f32(h - 2.0f32 * CARD_PAD - HEAD_H - 8.0f32, 20.0f32)
     let mut slot_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    // The stage is as large as its slot is about to be, not as it was last measured.
     if let Some(id) = d.image_id {
-        if float.gt(d.zoom.stage_w, 0.0f32) {
-            list.push(mut slot_kids, ui_widgets.zoom.zoom_view(th, zoom_key(), d.zoom, id, d.zoom.stage_w, d.zoom.stage_h, d.zoom_focused, control_msg))
-        }
+        list.push(mut slot_kids, ui_widgets.zoom.zoom_view(th, zoom_key(), d.zoom, id, inner_w, inner_h, d.zoom_focused, control_msg))
     }
     let slot = ui_core.vnode.keyed_box(zoom_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
     // The hint only where the heading leaves room for it.
@@ -425,6 +424,9 @@ pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: 
 }
 
 pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let diff_w = d.diff_w
+    let split = d.diff_split
+    if ui_widgets.diff.on_drag(mut d.diff_at, diff_key(), d.file, split, diff_w, drag, now) { return true }
     if drag.key != zoom_key() { return false }
     let x = drag.rel_x * d.zoom.stage_w
     let y = drag.rel_y * d.zoom.stage_h
@@ -434,10 +436,17 @@ pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
 }
 
 pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    if ui_widgets.diff.on_drag_end(mut d.diff_at, diff_key(), key) { return true }
     if key != zoom_key() { return false }
     // The stage's clock is the one its last drag step carried.
     let at = d.zoom.last_move_s
     ui_widgets.zoom.drag_ended(mut d.zoom, cancelled, at)
+}
+
+// Whether this demo has a use for a wheel turn it was sent; one it has not goes back to the
+// root (`ui_core.root.pass_wheel`).
+pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
+    turn.key == zoom_key() && ui_widgets.zoom.wheel_wanted(d.zoom, turn.dx, turn.dy, turn.mods)
 }
 
 // A wheel over a `TakesWheel` node of this demo (`ui_core.root.SigWheel`).
@@ -472,14 +481,7 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
             changed = true
         }
     }
-    let node = ui_core.root.node_of_key(rr, diff_key())
-    if node != ui_core.arena.NONE_NODE {
-        let off = rr.tree.scrolls[int.widen(node)].offset_y
-        if float.gt(float.abs(off - d.diff_scroll), 0.01f32) {
-            d.diff_scroll = off
-            changed = true
-        }
-    }
+    if ui_widgets.diff.sync(mut d.diff_at, rr, diff_key(), d.file, d.diff_split, d.diff_w, now) { changed = true }
     let focused = ui_core.root.focused_key(rr) == ui_widgets.zoom.focus_key(zoom_key())
     if focused != d.zoom_focused {
         d.zoom_focused = focused
@@ -493,7 +495,7 @@ pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
 }
 
 pub fn wants_frames(d: Demo, now: f64) -> bool {
-    ui_widgets.zoom.animating(d.zoom)
+    ui_widgets.zoom.animating(d.zoom) || ui_widgets.diff.animating(d.diff_at, now)
 }
 
 // ============================================================================
@@ -521,13 +523,26 @@ fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
             SigKey(codepoint, key_code, mods) => { let _ = on_key(mut d, focus, codepoint, key_code, mods, now) },
             SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, now) },
             SigPointerDragEnd(key, cancelled) => { let _ = on_drag_end(mut d, key, cancelled) },
-            SigWheel(turn) => { let _ = on_wheel(mut d, turn, now) },
+            SigWheel(turn) => {
+                if wheel_wanted(d, turn) { let _ = on_wheel(mut d, turn, now) } else { ui_core.root.pass_wheel(mut rr, turn) }
+            },
             _ => {},
         }
     }
     // The app reads the root back before it builds the next view, so a wheel's scroll is kept.
     let _ = sync(mut d, mut rr, now)
     mount(mut rr, mut d, TEST_W, TEST_H)
+}
+
+// The children of a node, in order.
+fn kids_of(rr: ui_core.root.RenderRoot[DemoMsg], node: u32) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    let mut ch = rr.tree.links[int.widen(node)].first_child
+    while ch != ui_core.arena.NONE_NODE {
+        list.push(mut out, ch)
+        ch = rr.tree.links[int.widen(ch)].next_sibling
+    }
+    out
 }
 
 fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
@@ -564,7 +579,7 @@ fn same_color(a: ui_core.geom.Color, b: ui_core.geom.Color) -> bool {
 
 fn settle_stage(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
     let mut guard: u64 = 0
-    while wants_frames(d, 0.0f64) && guard < 2000u64 {
+    while ui_widgets.zoom.animating(d.zoom) && guard < 2000u64 {
         let _ = tick(mut d, 0.0f64, 0.016f32)
         guard += 1
     }
@@ -626,7 +641,7 @@ fn views_diff_card_switches_layout_opens_gaps_and_follows_the_wheel() -> Result[
     assert(float.gt(ui_widgets.diff.content_height(all), slot.h))
     ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: shown.x + 40.0f32, y: shown.y + 40.0f32, dx: 0.0f32, dy: -200.0f32))
     route(mut rr, mut d, 0.0f64)
-    assert(float.gt(d.diff_scroll, 150.0f32))
+    assert(float.gt(d.diff_at.y, 150.0f32))
     click_key(mut rr, mut d, collapse_all_key(), 0.0f64)
     assert(list.len(ui_widgets.diff.rows(d.file, false)) == unified)
     Ok(())
@@ -709,5 +724,149 @@ fn views_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
         assert(float.ge(r.x, 0.0f32) && float.ge(r.y, 0.0f32) && float.le(r.x + r.w, 700.5f32) && float.le(r.y + r.h, 420.5f32))
     }
     assert(float.gt(stage.w, 150.0f32) && float.gt(stage.h, 40.0f32) && float.gt(shown.w, 300.0f32) && float.gt(shown.h, 250.0f32))
+    Ok(())
+}
+
+@test
+fn views_diff_card_scrolls_long_lines_sideways_under_fixed_line_numbers() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let shown = rect_of(rr, diff_key())
+    let far = ui_widgets.diff.max_scroll_x(d.file, false, d.diff_w, d.diff_at.cell_w)
+    assert(float.gt(far, 100.0f32))
+    // The row of the long line: its number cells are its first two children.
+    let row = ui_core.vnode.key_indexed("diff_row", diff_key() ^ int.wrapping_mul(3u64, 0xBF58476D1CE4E5B9u64))
+    let row_before = rect_of(rr, row)
+    assert(float.lt(float.abs(row_before.x - shown.x), 0.5f32) && float.lt(float.abs(row_before.w - shown.w), 0.5f32))
+
+    // A sideways wheel moves the text and leaves the row, with its numbers, where it was.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: shown.x + 200.0f32, y: shown.y + 40.0f32, dx: -80.0f32, dy: 0.0f32))
+    route(mut rr, mut d, 0.0f64)
+    assert(float.lt(float.abs(d.diff_at.x - 80.0f32), 0.5f32))
+    let row_after = rect_of(rr, row)
+    assert(float.lt(float.abs(row_after.x - row_before.x), 0.5f32))
+    let kids = kids_of(rr, ui_core.root.node_of_key(rr, row))
+    assert(list.len(kids) >= 3u64)
+    let number = rr.tree.window_rects[int.widen(kids[0])]
+    assert(float.lt(float.abs(number.x - shown.x), 0.5f32))
+    // The text's strip is 80 to the left of where its clipping cell starts.
+    let cell = rr.tree.window_rects[int.widen(kids[2])]
+    let strip = rr.tree.window_rects[int.widen(kids_of(rr, kids[2])[0])]
+    assert(float.lt(float.abs((cell.x - strip.x) - 80.0f32), 0.5f32))
+
+    // It stops at the end of the longest line.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: shown.x + 200.0f32, y: shown.y + 40.0f32, dx: -5000.0f32, dy: 0.0f32))
+    route(mut rr, mut d, 0.1f64)
+    assert(float.lt(float.abs(d.diff_at.x - far), 0.5f32))
+
+    // The bar along the bottom: a press on its track before the thumb pages back.
+    let bar = rect_of(rr, ui_widgets.diff.bar_key(diff_key()))
+    assert(float.lt(float.abs(bar.w - shown.w), 0.5f32) && float.lt(float.abs((bar.y + bar.h) - (shown.y + shown.h)), 0.5f32))
+    press(mut rr, bar.x + 4.0f32, bar.y + bar.h / 2.0f32)
+    route(mut rr, mut d, 0.2f64)
+    release(mut rr, bar.x + 4.0f32, bar.y + bar.h / 2.0f32)
+    route(mut rr, mut d, 0.3f64)
+    assert(float.lt(d.diff_at.x, far - 50.0f32))
+
+    // Both halves of the split layout move by the same amount, and less room means more to scroll.
+    click_key(mut rr, mut d, layout_key(true), 0.4f64)
+    assert(float.gt(ui_widgets.diff.max_scroll_x(d.file, true, d.diff_w, d.diff_at.cell_w), far))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: shown.x + 200.0f32, y: shown.y + 40.0f32, dx: -5000.0f32, dy: 0.0f32))
+    route(mut rr, mut d, 0.5f64)
+    let at = d.diff_at.x
+    let pair = kids_of(rr, ui_core.root.node_of_key(rr, row))
+    assert(list.len(pair) == 4u64)
+    let old_cell = rr.tree.window_rects[int.widen(pair[1])]
+    let old_strip = rr.tree.window_rects[int.widen(kids_of(rr, pair[1])[0])]
+    let new_cell = rr.tree.window_rects[int.widen(pair[3])]
+    let new_strip = rr.tree.window_rects[int.widen(kids_of(rr, pair[3])[0])]
+    assert(float.gt(at, 100.0f32))
+    assert(float.lt(float.abs((old_cell.x - old_strip.x) - at), 0.5f32) && float.lt(float.abs((new_cell.x - new_strip.x) - at), 0.5f32))
+    Ok(())
+}
+
+// Zooms in by `steps` pinches, then draws one frame of a smaller pane before the app has
+// measured anything, and checks the stage and the picture in it.
+fn check_first_small_frame(steps: u32) {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let stage = rect_of(rr, zoom_key())
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    for _ in 0u32 .. steps {
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: stage.x + 30.0f32, y: stage.y + 30.0f32, dx: 0.0f32, dy: 30.0f32))
+    }
+    ui_core.root.set_held_mods(mut rr, 0u32)
+    route(mut rr, mut d, 0.0f64)
+    settle_stage(mut rr, mut d)
+    assert(ui_widgets.zoom.is_zoomed(d.zoom) == (steps > 0u32))
+    // Panned to the far corner, where a smaller stage leaves the least room.
+    let _ = ui_widgets.zoom.wheel(mut d.zoom, 10.0f32, 10.0f32, -9000.0f32, -9000.0f32, 0u32)
+    settle_stage(mut rr, mut d)
+
+    // The first frame of a smaller pane, before the app has measured anything.
+    let th = ui_widgets.theme.theme_dark()
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(700.0), H(420.0)], [demo_view(th, d, 700.0f32, 420.0f32)]))
+    ui_core.root.redraw(mut rr)
+    let slot = rect_of(rr, zoom_slot_key())
+    let small = rect_of(rr, zoom_key())
+    assert(float.lt(slot.h, stage.h - 20.0f32))
+    assert(float.ge(small.y, slot.y - 0.5f32) && float.le(small.y + small.h, slot.y + slot.h + 0.5f32))
+    assert(float.ge(small.x, slot.x - 0.5f32) && float.le(small.x + small.w, slot.x + slot.w + 0.5f32))
+    // The picture covers the stage along an axis it overflows, with no bare strip at
+    // either end, and is centred (to the pixel it is drawn on) along one it fits in.
+    let pixels = rect_of(rr, ui_core.vnode.key_indexed("zoom_pixels", zoom_key()))
+    if float.ge(pixels.h, small.h) {
+        assert(float.ge(pixels.y + pixels.h, small.y + small.h - 0.5f32) && float.le(pixels.y, small.y + 0.5f32))
+    } else {
+        assert(float.lt(float.abs((pixels.y + pixels.h / 2.0f32) - (small.y + small.h / 2.0f32)), 1.01f32))
+    }
+    if float.ge(pixels.w, small.w) {
+        assert(float.ge(pixels.x + pixels.w, small.x + small.w - 0.5f32) && float.le(pixels.x, small.x + 0.5f32))
+    } else {
+        assert(float.lt(float.abs((pixels.x + pixels.w / 2.0f32) - (small.x + small.w / 2.0f32)), 1.01f32))
+    }
+}
+
+@test
+fn views_zoom_stage_stays_in_its_slot_with_the_picture_placed_for_it_on_the_first_frame_of_a_smaller_pane() -> Result[(), ()] {
+    check_first_small_frame(0u32)
+    check_first_small_frame(1u32)
+    check_first_small_frame(3u32)
+    Ok(())
+}
+
+@test
+fn views_zoom_wheel_pans_a_zoomed_picture_to_its_edge_and_is_not_wanted_at_fit() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let stage = rect_of(rr, zoom_key())
+    // At fit a plain turn is the page's, and a pinch is the stage's.
+    assert(!ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, -30.0f32, 0u32))
+    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, -30.0f32, ui_core.root.MOD_CTRL))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: stage.x + 30.0f32, y: stage.y + 30.0f32, dx: 0.0f32, dy: -30.0f32))
+    route(mut rr, mut d, 0.0f64)
+    assert(!ui_widgets.zoom.is_zoomed(d.zoom) && !ui_widgets.zoom.animating(d.zoom))
+
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    for _ in 0u32 .. 3u32 {
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: stage.x + 30.0f32, y: stage.y + 30.0f32, dx: 0.0f32, dy: 30.0f32))
+    }
+    ui_core.root.set_held_mods(mut rr, 0u32)
+    route(mut rr, mut d, 0.0f64)
+    settle_stage(mut rr, mut d)
+    // Zoomed, a plain turn pans until the edge, and then is the page's again.
+    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, -30.0f32, 0u32))
+    let mut guard: u32 = 0
+    while ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, -400.0f32, 0u32) && guard < 100u32 {
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: stage.x + 30.0f32, y: stage.y + 30.0f32, dx: 0.0f32, dy: -400.0f32))
+        route(mut rr, mut d, 0.0f64)
+        guard += 1
+    }
+    assert(guard > 0u32 && guard < 100u32)
+    assert(!ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, -30.0f32, 0u32))
+    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0f32, 30.0f32, 0u32))
     Ok(())
 }

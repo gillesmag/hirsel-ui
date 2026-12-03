@@ -1307,6 +1307,62 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
     )))
 }
 
+// A wheel turn of (`dx`, `dy`) at (`x`, `y`) scrolls what is under it: a text area that
+// overflows, else the nearest scroll view.
+fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) {
+    // First check if pointer is over a scrollable multiline TextInputNode.
+    let mut handled_ta = false
+    let n_hb = list.len(rr.hitboxes)
+    let wheel_floor = modal_floor(rr)
+    let mut hi = n_hb
+    while hi > wheel_floor {
+        hi -= 1
+        let hb = rr.hitboxes[hi]
+        let eff = geom.rect_intersect(hb.bounds, hb.clip)
+        if geom.rect_contains(eff, geom.pt(x, y)) {
+            let idx: u64 = int.widen(hb.node_id)
+            if rr.tree.links[idx].kind == KindTextInput && rr.tree.styles[idx].multiline {
+                let st = rr.tree.styles[idx]
+                let wr = rr.tree.window_rects[idx]
+                let inner_h = std.float.max_f32(1.0f32, wr.h - st.pad.top - st.pad.bottom)
+                let lay_h = match rr.tree.text_layouts[idx] {
+                    Some(lay) => lay.height,
+                    None => 0.0f32,
+                }
+                if float.gt(lay_h, inner_h) {
+                    let max_y = lay_h - inner_h
+                    let ny = std.float.clamp_f32(rr.tree.scrolls[idx].offset_y - dy, 0.0f32, max_y)
+                    if float.to_bits32(ny) != float.to_bits32(rr.tree.scrolls[idx].offset_y) {
+                        rr.tree.scrolls[idx].offset_y = ny
+                        rr.tree.scrolls[idx].content_h = lay_h
+                        arena.mark_dirty_paint_only(mut rr.tree, hb.node_id)
+                        sync_text_input_ime(mut rr, hb.node_id)
+                        run_rewrite_passes(mut rr)
+                    }
+                    handled_ta = true
+                    break
+                }
+            }
+            if hb.behavior == HitBlockMouse {
+                break
+            }
+        }
+    }
+    if !handled_ta {
+        let target = hit_test_scroll_target(rr, geom.pt(x, y))
+        if target != arena.NONE_NODE {
+            let st = rr.tree.scrolls[int.widen(target)]
+            set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
+        }
+    }
+}
+
+// Hands a wheel turn the app got as `SigWheel` and has no use for back to the view: it
+// scrolls whatever scroll view is under the pointer, as if no node there took the wheel.
+pub fn pass_wheel[Msg](mut rr: RenderRoot[Msg], turn: WheelTurn) {
+    wheel_scroll(mut rr, turn.x, turn.y, turn.dx, turn.dy)
+}
+
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     if (rr.last_input_was_keyboard || rr.focused_via_keyboard) && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
@@ -1522,51 +1578,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 )))
                 return
             }
-            // First check if pointer is over a scrollable multiline TextInputNode.
-            let mut handled_ta = false
-            let n_hb = list.len(rr.hitboxes)
-            let wheel_floor = modal_floor(rr)
-            let mut hi = n_hb
-            while hi > wheel_floor {
-                hi -= 1
-                let hb = rr.hitboxes[hi]
-                let eff = geom.rect_intersect(hb.bounds, hb.clip)
-                if geom.rect_contains(eff, geom.pt(x, y)) {
-                    let idx: u64 = int.widen(hb.node_id)
-                    if rr.tree.links[idx].kind == KindTextInput && rr.tree.styles[idx].multiline {
-                        let st = rr.tree.styles[idx]
-                        let wr = rr.tree.window_rects[idx]
-                        let inner_h = std.float.max_f32(1.0f32, wr.h - st.pad.top - st.pad.bottom)
-                        let lay_h = match rr.tree.text_layouts[idx] {
-                            Some(lay) => lay.height,
-                            None => 0.0f32,
-                        }
-                        if float.gt(lay_h, inner_h) {
-                            let max_y = lay_h - inner_h
-                            let ny = std.float.clamp_f32(rr.tree.scrolls[idx].offset_y - dy, 0.0f32, max_y)
-                            if float.to_bits32(ny) != float.to_bits32(rr.tree.scrolls[idx].offset_y) {
-                                rr.tree.scrolls[idx].offset_y = ny
-                                rr.tree.scrolls[idx].content_h = lay_h
-                                arena.mark_dirty_paint_only(mut rr.tree, hb.node_id)
-                                sync_text_input_ime(mut rr, hb.node_id)
-                                run_rewrite_passes(mut rr)
-                            }
-                            handled_ta = true
-                            break
-                        }
-                    }
-                    if hb.behavior == HitBlockMouse {
-                        break
-                    }
-                }
-            }
-            if !handled_ta {
-                let target = hit_test_scroll_target(rr, geom.pt(x, y))
-                if target != arena.NONE_NODE {
-                    let st = rr.tree.scrolls[int.widen(target)]
-                    set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
-                }
-            }
+            wheel_scroll(mut rr, x, y, dx, dy)
         },
         PointerLeave => {
             rr.mouse_inside = false

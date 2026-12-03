@@ -8,7 +8,8 @@
 // and again once they come back to the end.
 //
 // Heights are summed in a Fenwick tree, so finding the row at an offset and the offset of a
-// row take O(log n); the tree holds whole 64ths of a pixel, so sums over a hundred thousand
+// row take O(log n), as do adding and removing rows at the end; rows put in or taken out
+// elsewhere (`insert_rows`, `remove_rows`) rebuild the tree, which is O(n); the tree holds whole 64ths of a pixel, so sums over a hundred thousand
 // rows stay exact.
 //
 // The app keeps a `Rows`, builds the rows of `window` and shows them with `rows_view`, and
@@ -52,6 +53,8 @@ pub type Rows {
     stick: bool,
     follow: bool,
     viewport: f32,
+    // Width the rows were last laid out at: a row that wraps is as high as its width makes it.
+    width: f32,
     // Height at the top of the viewport that something covers (a pinned header): a row
     // scrolled to the start lands below it.
     lead: f32,
@@ -110,7 +113,7 @@ pub fn rows_new(count: u64, estimate: f32, overscan: u64) -> Rows {
     }
     Rows(
         count: count, estimate: est, overscan: overscan, units: take units, known: take known, sums: take sums,
-        anchor: 0u64, inset: 0.0f32, stick: false, follow: false, viewport: 0.0f32, lead: 0.0f32, shown: 0.0f32, aim: None,
+        anchor: 0u64, inset: 0.0f32, stick: false, follow: false, viewport: 0.0f32, width: 0.0f32, lead: 0.0f32, shown: 0.0f32, aim: None,
     )
 }
 
@@ -209,6 +212,96 @@ pub fn set_height(mut r: Rows, i: u64, h: f32) -> bool noalloc {
 // Forgets row `i`'s measured height: its content changed and it must be laid out again.
 pub fn invalidate(mut r: Rows, i: u64) noalloc {
     if i < r.count { r.known[i] = false }
+}
+
+// Forgets every measured height, keeping the heights as estimates until the rows are laid
+// out again. `sync` does this itself when the list's width changes.
+pub fn invalidate_all(mut r: Rows) noalloc {
+    for i in 0u64 .. r.count { r.known[i] = false }
+}
+
+// Sums `units` into a fresh tree.
+fn rebuild(mut r: Rows) {
+    let n = list.len(r.units)
+    let mut sums: List[u64] = list.with_capacity(n + 1u64)
+    list.push(mut sums, 0u64)
+    for u in r.units { list.push(mut sums, u) }
+    let mut i: u64 = 1
+    while i <= n {
+        let j = i + lowbit(i)
+        if j <= n { sums[j] = sums[j] + sums[i] }
+        i += 1u64
+    }
+    r.sums = take sums
+    r.count = n
+}
+
+// Puts `n` new rows before row `at` (at the end when `at` is the row count), unmeasured.
+// What is on screen stays where it is: rows put in above the viewport push nothing down.
+// Costs O(rows); at the end, `set_count` is the cheaper way.
+pub fn insert_rows(mut r: Rows, at: u64, n: u64) {
+    if n == 0u64 { return }
+    let pos = if at < r.count { at } else { r.count }
+    let was_empty = r.count == 0u64
+    let u = to_units(r.estimate)
+    let mut units: List[u64] = list.with_capacity(r.count + n)
+    let mut known: List[bool] = list.with_capacity(r.count + n)
+    for i in 0u64 .. pos {
+        list.push(mut units, r.units[i])
+        list.push(mut known, r.known[i])
+    }
+    for _ in 0u64 .. n {
+        list.push(mut units, u)
+        list.push(mut known, false)
+    }
+    for i in pos .. r.count {
+        list.push(mut units, r.units[i])
+        list.push(mut known, r.known[i])
+    }
+    r.units = take units
+    r.known = take known
+    rebuild(mut r)
+    if !was_empty && pos <= r.anchor { r.anchor += n }
+    match r.aim {
+        Some(a) => { if pos <= a.row { r.aim = Some(RowAim(row: a.row + n, align: a.align)) } },
+        None => {},
+    }
+}
+
+// Takes out the `n` rows from row `at` on. Rows above the viewport leave without moving what
+// is on screen; when the row at the top of the viewport goes, the row after it takes its
+// place. Costs O(rows).
+pub fn remove_rows(mut r: Rows, at: u64, n: u64) {
+    if at >= r.count || n == 0u64 { return }
+    let end = if at + n < r.count { at + n } else { r.count }
+    let gone = end - at
+    let mut units: List[u64] = list.with_capacity(r.count - gone)
+    let mut known: List[bool] = list.with_capacity(r.count - gone)
+    for i in 0u64 .. r.count {
+        if i < at || i >= end {
+            list.push(mut units, r.units[i])
+            list.push(mut known, r.known[i])
+        }
+    }
+    r.units = take units
+    r.known = take known
+    rebuild(mut r)
+    if r.anchor >= end {
+        r.anchor -= gone
+    } else if r.anchor >= at {
+        r.anchor = if at < r.count { at } else if r.count > 0u64 { r.count - 1u64 } else { 0u64 }
+        r.inset = 0.0f32
+    }
+    match r.aim {
+        Some(a) => {
+            if a.row >= end {
+                r.aim = Some(RowAim(row: a.row - gone, align: a.align))
+            } else if a.row >= at {
+                r.aim = None
+            }
+        },
+        None => {},
+    }
 }
 
 // The list now has `n` rows. Rows are added and removed at the end; the rows that stay keep
@@ -373,6 +466,13 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     if float.gt(float.abs(off - r.shown), 0.01f32) && float.gt(float.abs(off - scroll_y(r)), 0.01f32) {
         scrolled_to(mut r, off)
         changed = true
+    }
+    // At another width the rows wrap differently: every height is an estimate again, and the
+    // rows built now are read below.
+    let w = rr.tree.local_rects[idx].w
+    if float.gt(float.abs(w - r.width), 0.01f32) {
+        if float.gt(r.width, 0.0f32) { invalidate_all(mut r) }
+        r.width = w
     }
     let h = rr.tree.local_rects[idx].h
     if float.gt(float.abs(h - r.viewport), 0.01f32) {
