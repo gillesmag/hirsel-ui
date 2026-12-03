@@ -190,8 +190,8 @@ fn desktop_widgets_context_menu_tree_data_table_and_toasts() -> Result[(), ()] {
     list.push(mut row0_cells, string.from("Active"))
 
     let mut menu_items: List[ui_core.vnode.View[WidgetMsg]] = list.new()
-    list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_copy"), string.from("Copy"), Some(string.from("Ctrl+C")), false, MenuAction(1u32)))
-    list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_del"), string.from("Delete"), None, true, MenuAction(2u32)))
+    list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_copy"), string.from("Copy"), Some(string.from("Ctrl+C")), false, true, MenuAction(1u32)))
+    list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_del"), string.from("Delete"), None, true, false, MenuAction(2u32)))
 
     let mut toasts: List[desktop.ToastItem] = list.new()
     list.push(mut toasts, desktop.toast_item(string.from("Saved"), string.from("Workspace snapshot written"), ToastSuccess))
@@ -224,5 +224,123 @@ fn desktop_widgets_context_menu_tree_data_table_and_toasts() -> Result[(), ()] {
         }
     }
     assert(got_close && !got_sort)
+    Ok(())
+}
+
+fn outcome_code(o: list_nav.RovingOutcome) -> u64 noalloc {
+    match o {
+        RovingMoved(i) => i,
+        RovingActivate(i) => 1000u64 + i,
+        RovingEscape => 2000u64,
+        RovingIgnored => 3000u64,
+    }
+}
+
+fn action_code(a: Option[list_nav.NavAction]) -> u64 noalloc {
+    match a {
+        None => 0u64,
+        Some(NavSelectAll) => 1u64,
+        Some(NavActivate) => 2u64,
+        Some(NavEscape) => 3u64,
+        Some(NavMove(step, extend)) => {
+            let s = match step {
+                StepUp => 10u64,
+                StepDown => 20u64,
+                StepHome => 30u64,
+                StepEnd => 40u64,
+                StepPageUp(n) => 100u64 + n * 2u64,
+                StepPageDown(n) => 1000u64 + n * 2u64,
+            }
+            s + if extend { 1u64 } else { 0u64 }
+        },
+    }
+}
+
+fn nav_labels() -> List[String] {
+    [string.from("Apple"), string.from("Apricot"), string.from("Banana"), string.from("Blueberry"), string.from("Cherry")]
+}
+
+@test
+fn list_steps_skip_disabled_rows_and_stop_or_wrap_at_the_ends() -> Result[(), ()] {
+    let off: List[bool] = [false, true, false, false, true]
+    // Down from the first row skips the disabled second one.
+    assert(list_nav.step_target(StepDown, Some(0u64), 5u64, false, off) == Some(2u64))
+    // The last row is disabled: Down from the last enabled row stays put, or wraps.
+    assert(list_nav.step_target(StepDown, Some(3u64), 5u64, false, off) == Some(3u64))
+    assert(list_nav.step_target(StepDown, Some(3u64), 5u64, true, off) == Some(0u64))
+    assert(list_nav.step_target(StepUp, Some(0u64), 5u64, true, off) == Some(3u64))
+    // With no row current, Down takes the first enabled row and Up the last.
+    assert(list_nav.step_target(StepDown, None, 5u64, false, off) == Some(0u64))
+    assert(list_nav.step_target(StepUp, None, 5u64, false, off) == Some(3u64))
+    assert(list_nav.step_target(StepEnd, Some(0u64), 5u64, false, off) == Some(3u64))
+    // A page lands on a disabled row and moves on to the next enabled one, then back.
+    assert(list_nav.step_target(StepPageDown(1u64), Some(0u64), 5u64, false, off) == Some(2u64))
+    assert(list_nav.step_target(StepPageDown(4u64), Some(0u64), 5u64, false, off) == Some(3u64))
+    assert(list_nav.step_target(StepPageUp(2u64), Some(3u64), 5u64, false, off) == Some(0u64))
+    let all_off: List[bool] = [true, true]
+    assert(list_nav.step_target(StepDown, None, 2u64, true, all_off) == None)
+    assert(list_nav.step_target(StepDown, None, 0u64, true, off) == None)
+    assert(list_nav.page_size(200.0f32, 20.0f32) == 9u64)
+    assert(list_nav.page_size(10.0f32, 20.0f32) == 1u64)
+    Ok(())
+}
+
+@test
+fn typing_at_a_list_matches_a_prefix_and_a_repeated_letter_cycles() -> Result[(), ()] {
+    let labels = nav_labels()
+    let none: List[bool] = list.new()
+    let mut ta = list_nav.type_ahead_new()
+    let cfg = list_nav.roving_menu()
+
+    // "b" then "l" within the pause spells "bl": Blueberry, not the next B row.
+    let b = list_nav.roving_key(cfg, mut ta, None, 98u32, 66u32, 0u32, 10.0f64, labels, none)
+    assert(outcome_code(b) == outcome_code(RovingMoved(2u64)))
+    let l = list_nav.roving_key(cfg, mut ta, Some(2u64), 108u32, 76u32, 0u32, 10.3f64, labels, none)
+    assert(outcome_code(l) == outcome_code(RovingMoved(3u64)))
+    // After a pause "a" starts over; a second "a" moves on to the next A row, a third wraps.
+    let a1 = list_nav.roving_key(cfg, mut ta, Some(3u64), 97u32, 65u32, 0u32, 12.0f64, labels, none)
+    assert(outcome_code(a1) == outcome_code(RovingMoved(0u64)))
+    let a2 = list_nav.roving_key(cfg, mut ta, Some(0u64), 65u32, 65u32, ui_core.root.MOD_SHIFT, 12.2f64, labels, none)
+    assert(outcome_code(a2) == outcome_code(RovingMoved(1u64)))
+    let a3 = list_nav.roving_key(cfg, mut ta, Some(1u64), 97u32, 65u32, 0u32, 12.4f64, labels, none)
+    assert(outcome_code(a3) == outcome_code(RovingMoved(0u64)))
+    // No row starts with "z".
+    let z = list_nav.roving_key(cfg, mut ta, Some(0u64), 122u32, 90u32, 0u32, 20.0f64, labels, none)
+    assert(outcome_code(z) == outcome_code(RovingIgnored))
+
+    // Arrows wrap in a menu; Enter chooses; a held Ctrl is not the list's.
+    let up = list_nav.roving_key(cfg, mut ta, Some(0u64), 0u32, ui_core.root.KEY_UP, 0u32, 30.0f64, labels, none)
+    assert(outcome_code(up) == outcome_code(RovingMoved(4u64)))
+    let enter = list_nav.roving_key(cfg, mut ta, Some(4u64), 0u32, ui_core.root.KEY_ENTER, 0u32, 30.0f64, labels, none)
+    assert(outcome_code(enter) == outcome_code(RovingActivate(4u64)))
+    let ctrl = list_nav.roving_key(cfg, mut ta, Some(4u64), 0u32, ui_core.root.KEY_DOWN, ui_core.root.MOD_CTRL, 30.0f64, labels, none)
+    assert(outcome_code(ctrl) == outcome_code(RovingIgnored))
+
+    // A tab row moves with Left and Right, not Up and Down.
+    let tabs = list_nav.roving_tabs()
+    let right = list_nav.roving_key(tabs, mut ta, Some(4u64), 0u32, ui_core.root.KEY_RIGHT, 0u32, 30.0f64, labels, none)
+    assert(outcome_code(right) == outcome_code(RovingMoved(0u64)))
+    let down = list_nav.roving_key(tabs, mut ta, Some(0u64), 0u32, ui_core.root.KEY_DOWN, 0u32, 30.0f64, labels, none)
+    assert(outcome_code(down) == outcome_code(RovingIgnored))
+    Ok(())
+}
+
+@test
+fn list_key_policies_decode_arrows_selection_and_search_field_keys() -> Result[(), ()] {
+    let table = list_nav.policy_list(true)
+    assert(action_code(list_nav.decode(table, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT, 5u64)) == action_code(Some(NavMove(step: StepDown, extend: true))))
+    assert(action_code(list_nav.decode(table, ui_core.root.KEY_A, ui_core.root.MOD_CTRL, 5u64)) == action_code(Some(NavSelectAll)))
+    assert(action_code(list_nav.decode(table, ui_core.root.KEY_SPACE, 0u32, 5u64)) == action_code(None))
+    assert(action_code(list_nav.decode(list_nav.with_space_activates(table), ui_core.root.KEY_SPACE, 0u32, 5u64)) == action_code(Some(NavActivate)))
+    assert(action_code(list_nav.decode(table, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT, 5u64)) == action_code(None))
+
+    // Under a search field: Ctrl+N steps, and Home belongs to the text once there is a query.
+    let empty = list_nav.policy_search_list(true)
+    let typed = list_nav.policy_search_list(false)
+    assert(action_code(list_nav.decode(empty, 78u32, ui_core.root.MOD_CTRL, 5u64)) == action_code(Some(NavMove(step: StepDown, extend: false))))
+    assert(action_code(list_nav.decode(empty, ui_core.root.KEY_HOME, 0u32, 5u64)) == action_code(Some(NavMove(step: StepHome, extend: false))))
+    assert(action_code(list_nav.decode(typed, ui_core.root.KEY_HOME, 0u32, 5u64)) == action_code(None))
+    assert(action_code(list_nav.decode(typed, ui_core.root.KEY_PAGE_DOWN, 0u32, 5u64)) == action_code(Some(NavMove(step: StepPageDown(5u64), extend: false))))
+    assert(action_code(list_nav.decode(typed, ui_core.root.KEY_ESCAPE, 0u32, 5u64)) == action_code(Some(NavEscape)))
     Ok(())
 }

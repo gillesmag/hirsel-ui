@@ -120,6 +120,9 @@ pub type WorkbenchState {
     ctx_x: f32,
     ctx_y: f32,
     ctx_row: u64,
+    // Keyboard highlight in the context menu, and what has been typed at it.
+    ctx_at: Option[u64],
+    ctx_typed: ui_widgets.list_nav.TypeAhead,
     metrics_sort_col: Option[u32],
     metrics_sort_asc: bool,
     notifications: List[ui_widgets.desktop.ToastItem],
@@ -1008,6 +1011,33 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, memos: MountedMemo
     ui_core.vnode.col(take ops, take kids)
 }
 
+// The right-click menu's rows, for the view and for keyboard navigation alike.
+const CTX_ITEMS: u64 = 4u64
+
+fn ctx_label(i: u64) -> String {
+    if i == 0u64 {
+        string.from("Outline Node")
+    } else if i == 1u64 {
+        string.from("Notify Node Summary")
+    } else if i == 2u64 {
+        string.from("Toggle Theme")
+    } else {
+        string.from("Close Menu")
+    }
+}
+
+fn ctx_msg(i: u64) -> WorkbenchMsg noalloc {
+    if i == 0u64 {
+        CtxInspectNode
+    } else if i == 1u64 {
+        CtxCopyNodeInfo
+    } else if i == 2u64 {
+        ToggleTheme
+    } else {
+        CloseContextMenu
+    }
+}
+
 fn hash_mix(h: u64, v: u64) -> u64 noalloc {
     int.wrapping_mul(h ^ v, 0x100000001b3u64)
 }
@@ -1587,10 +1617,16 @@ fn render_with_memos(
     }
     if st.ctx_open {
         let mut ctx_items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_inspect"), string.from("Outline Node"), Some(string.from("Tree")), false, CtxInspectNode))
-        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_copy"), string.from("Notify Node Summary"), Some(string.from("Info")), false, CtxCopyNodeInfo))
-        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_theme"), string.from("Toggle Theme"), None, false, ToggleTheme))
-        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_close"), string.from("Close Menu"), Some(string.from("Esc")), false, CloseContextMenu))
+        for i in 0u64 .. CTX_ITEMS {
+            let hot = match st.ctx_at {
+                Some(at) => at == i,
+                None => false,
+            }
+            let shortcut = if i == 0u64 { Some(string.from("Tree")) } else if i == 1u64 { Some(string.from("Info")) } else if i == 3u64 { Some(string.from("Esc")) } else { None }
+            list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(
+                p.th, ui_core.vnode.key_indexed("ctx_item", i), ctx_label(i), shortcut, false, hot, ctx_msg(i),
+            ))
+        }
         list.push(mut root, ui_widgets.desktop.context_menu(
             p.th,
             ui_core.vnode.key_str("wb_ctx_menu"),
@@ -1962,6 +1998,8 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
         }
     }
     st.ctx_open = true
+    st.ctx_at = None
+    ui_widgets.list_nav.type_ahead_reset(mut st.ctx_typed)
     st.ctx_x = std.float.clamp_f32(x, 8.0f32, std.float.max_f32(8.0f32, st.view_w - 220.0f32))
     st.ctx_y = std.float.clamp_f32(y, 8.0f32, std.float.max_f32(8.0f32, st.view_h - 140.0f32))
     st.ctx_row = matched_row
@@ -1981,8 +2019,31 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
     true
 }
 
-// A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
-pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
+// A key press nothing else consumed (`SigKey`). `now_s` is the time in seconds on the host's
+// monotonic clock. Returns true when the view must be rebuilt.
+pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32, now_s: f64) -> bool {
+    // An open context menu takes the arrows, Home, End, Enter, Space and typed letters.
+    if st.ctx_open && key_code != ui_core.root.KEY_ESCAPE {
+        let mut labels: List[String] = list.new()
+        for i in 0u64 .. CTX_ITEMS {
+            list.push(mut labels, ctx_label(i))
+        }
+        let none_disabled: List[bool] = list.new()
+        let outcome = ui_widgets.list_nav.roving_key(
+            ui_widgets.list_nav.roving_menu(), mut st.ctx_typed, st.ctx_at, codepoint, key_code, mods, now_s, labels, none_disabled,
+        )
+        return match outcome {
+            RovingMoved(i) => {
+                st.ctx_at = Some(i)
+                true
+            },
+            RovingActivate(i) => {
+                apply_msg(mut st, ctx_msg(i))
+                true
+            },
+            _ => false,
+        }
+    }
     // The context menu, the dialog and the density menu close themselves on Escape: they are
     // popups, and the root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
@@ -2136,6 +2197,8 @@ pub fn initial_state() -> WorkbenchState {
         ctx_x: 0.0f32,
         ctx_y: 0.0f32,
         ctx_row: 0u64,
+        ctx_at: None,
+        ctx_typed: ui_widgets.list_nav.type_ahead_new(),
         metrics_sort_col: Some(0u32),
         metrics_sort_asc: true,
         notifications: take notifications,
@@ -2235,5 +2298,20 @@ fn title_bar_moves_the_window_and_draws_buttons_when_the_system_draws_none() -> 
     assert(drags == 1u32)
     assert(take_window_request(mut st) == WINDOW_REQ_CLOSE)
     assert(take_window_request(mut st) == WINDOW_REQ_NONE)
+    Ok(())
+}
+
+@test
+fn context_menu_follows_arrows_typed_letters_and_enter() -> Result[(), ()] {
+    let mut st = initial_state()
+    st.ctx_open = true
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_DOWN, 0u32, 1.0f64))
+    assert(st.ctx_at == Some(0u64))
+    // "t" jumps to Toggle Theme; Enter chooses it and the menu closes.
+    assert(handle_key(mut st, 116u32, 84u32, 0u32, 1.5f64))
+    assert(st.ctx_at == Some(2u64))
+    assert(!st.light)
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32, 2.0f64))
+    assert(st.light && !st.ctx_open)
     Ok(())
 }
