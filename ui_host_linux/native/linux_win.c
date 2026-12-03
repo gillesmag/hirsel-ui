@@ -342,6 +342,16 @@ typedef struct {
 
     SublayerSlot sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
+
+    // Retained AccessKit-style A11yWire snapshot (FFI-3 compliant; no raw sockets).
+    uint32_t *a11y_words;
+    uint64_t a11y_word_count;
+    uint8_t *a11y_utf8;
+    uint64_t a11y_utf8_len;
+    uint32_t a11y_root_id;
+    uint32_t a11y_focused_id;
+    uint64_t a11y_seq;
+    int atspi_bus_present;
 } LinuxWinState;
 
 static inline uint32_t f32_bits(float v) {
@@ -784,6 +794,8 @@ void *hlinw_open(
     st->width = width ? width : 800u;
     st->height = height ? height : 600u;
     st->scale_x120 = 120u;
+    const char *atspi_env = getenv("AT_SPI_BUS_ADDRESS");
+    st->atspi_bus_present = (atspi_env && *atspi_env) ? 1 : 0;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (st->wake_fd < 0) {
         free(st);
@@ -905,6 +917,8 @@ void hlinw_close(void *win) {
     if (st->xkb_keymap) xkb_keymap_unref(st->xkb_keymap);
     if (st->xkb_ctx) xkb_context_unref(st->xkb_ctx);
     if (st->wake_fd >= 0) close(st->wake_fd);
+    free(st->a11y_words);
+    free(st->a11y_utf8);
     free(st);
 }
 
@@ -1106,4 +1120,46 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
         }
     }
     return st->sublayer_count;
+}
+
+uint32_t hlinw_sync_a11y(
+    void *win,
+    uint32_t root_id,
+    uint32_t focused_id,
+    const uint32_t *nodes_ptr,
+    uint64_t nodes_len,
+    const uint8_t *utf8_ptr,
+    uint64_t utf8_len)
+{
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st) return 0u;
+    uint32_t node_count = (uint32_t)(nodes_len / 12u);
+
+    if (nodes_len > 0u && nodes_ptr) {
+        size_t wbytes = (size_t)nodes_len * sizeof(uint32_t);
+        uint32_t *next_w = (uint32_t *)realloc(st->a11y_words, wbytes);
+        if (next_w) {
+            memcpy(next_w, nodes_ptr, wbytes);
+            st->a11y_words = next_w;
+            st->a11y_word_count = nodes_len;
+        }
+    } else {
+        st->a11y_word_count = 0u;
+    }
+
+    if (utf8_len > 0u && utf8_ptr) {
+        uint8_t *next_u = (uint8_t *)realloc(st->a11y_utf8, (size_t)utf8_len);
+        if (next_u) {
+            memcpy(next_u, utf8_ptr, (size_t)utf8_len);
+            st->a11y_utf8 = next_u;
+            st->a11y_utf8_len = utf8_len;
+        }
+    } else {
+        st->a11y_utf8_len = 0u;
+    }
+
+    st->a11y_root_id = root_id;
+    st->a11y_focused_id = focused_id;
+    st->a11y_seq += 1u;
+    return node_count;
 }

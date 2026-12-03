@@ -12,6 +12,7 @@ pub type RenderRootSignal[Msg] =
     // for views that keep their own editing state.
     | SigKey(codepoint: u32, key_code: u32, mods: u32)
     | SigEscape
+    | SigRightClick(key: u64, x: f32, y: f32)
     | SigTextChanged(key: u64, value: String)
     | SigPointerDrag(key: u64, x: f32, y: f32, dx: f32, dy: f32, rel_x: f32, rel_y: f32)
     | SigPointerDragEnd(key: u64)
@@ -52,6 +53,8 @@ pub const KEY_A: u32 = 65
 pub const KEY_C: u32 = 67
 pub const KEY_F: u32 = 70
 pub const KEY_V: u32 = 86
+pub const KEY_X: u32 = 88
+pub const KEY_Y: u32 = 89
 pub const KEY_Z: u32 = 90
 pub const KEY_DELETE: u32 = 127
 
@@ -99,6 +102,9 @@ pub type RenderRoot[Msg] {
     captured_node: u32,
     drag_node: u32,
     last_drag_pos: geom.Point,
+    last_click_node: u32,
+    last_click_pos: geom.Point,
+    click_streak: u32,
     last_cursor: u32,
     focused_node: u32,
     hitboxes: List[Hitbox],
@@ -134,6 +140,9 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
         last_drag_pos: geom.pt(0.0, 0.0),
+        last_click_node: arena.NONE_NODE,
+        last_click_pos: geom.pt(-1000.0, -1000.0),
+        click_streak: 0u32,
         last_cursor: 0u32,
         focused_node: arena.NONE_NODE,
         hitboxes: take hitboxes,
@@ -559,6 +568,47 @@ fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noallo
     arena.NONE_NODE
 }
 
+fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
+    let idx: u64 = int.widen(id)
+    if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
+        return
+    }
+    let wr = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    let inner_w = std.float.max_f32(1.0f32, wr.w - st.pad.left - st.pad.right)
+    let inner_h = std.float.max_f32(1.0f32, wr.h - st.pad.top - st.pad.bottom)
+    let mut sc = rr.tree.scrolls[idx]
+    if let Some(lay) = rr.tree.text_layouts[idx] {
+        sc.content_w = lay.width
+        sc.content_h = lay.height
+        if let Some(ed) = rr.tree.edits[idx] {
+            if st.multiline {
+                let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+                if float.lt(cp.y, sc.offset_y) {
+                    sc.offset_y = cp.y
+                } else if float.gt(cp.y + cp.height, sc.offset_y + inner_h) {
+                    sc.offset_y = cp.y + cp.height - inner_h
+                }
+                let max_y = std.float.max_f32(0.0f32, lay.height - inner_h)
+                sc.offset_y = std.float.clamp_f32(sc.offset_y, 0.0f32, max_y)
+                sc.offset_x = 0.0f32
+            } else {
+                let cx = ui_text.text.caret_x_for_byte(lay, ed.focus)
+                let pad_margin = 4.0f32
+                if float.lt(cx, sc.offset_x) {
+                    sc.offset_x = cx
+                } else if float.gt(cx + pad_margin, sc.offset_x + inner_w) {
+                    sc.offset_x = cx + pad_margin - inner_w
+                }
+                let max_x = std.float.max_f32(0.0f32, lay.width + pad_margin - inner_w)
+                sc.offset_x = std.float.clamp_f32(sc.offset_x, 0.0f32, max_x)
+                sc.offset_y = 0.0f32
+            }
+        }
+    }
+    rr.tree.scrolls[idx] = sc
+}
+
 fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let idx: u64 = int.widen(id)
     if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
@@ -567,9 +617,10 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let wr = rr.tree.window_rects[idx]
     let st = rr.tree.styles[idx]
     let vis = rr.tree.visuals[idx]
+    let sc = rr.tree.scrolls[idx]
     let lh = ui_text.text.line_height_px(rr.fonts, vis.font_id, vis.font_size)
     if st.multiline {
-        let oy = wr.y + st.pad.top
+        let oy = wr.y + st.pad.top - sc.offset_y
         let (cx, cy, ch) = match rr.tree.edits[idx] {
             Some(ed) => match rr.tree.text_layouts[idx] {
                 Some(lay) => {
@@ -580,7 +631,7 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
             },
             None => (0.0f32, 0.0f32, lh),
         }
-        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left + cx, oy + cy, 2.0f32, ch))
+        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left - sc.offset_x + cx, oy + cy, 2.0f32, ch))
     } else {
         let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
         let caret_y = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
@@ -591,7 +642,7 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
             },
             None => 0.0f32,
         }
-        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left + caret_x_rel, caret_y, 2.0f32, lh))
+        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left - sc.offset_x + caret_x_rel, caret_y, 2.0f32, lh))
     }
 }
 
@@ -651,6 +702,7 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
     let lay = ui_text.text.layout_text(mut rr.fonts, disp, vis.font_id, vis.font_size, 0u32, wrap_opt)
     rr.tree.text_layouts[idx] = Some(take lay)
+    ensure_text_input_caret_visible(mut rr, id)
     arena.mark_dirty_layout(mut rr.tree, id)
     sync_text_input_ime(mut rr, id)
 }
@@ -741,8 +793,9 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 if cidx < list.len(rr.tree.links) && rr.tree.links[cidx].alive && rr.tree.links[cidx].kind == KindTextInput {
                     let wr = rr.tree.window_rects[cidx]
                     let st = rr.tree.styles[cidx]
-                    let local_x = x - (wr.x + st.pad.left)
-                    let local_y = y - (wr.y + st.pad.top)
+                    let sc = rr.tree.scrolls[cidx]
+                    let local_x = x - (wr.x + st.pad.left) + sc.offset_x
+                    let local_y = y - (wr.y + st.pad.top) + sc.offset_y
                     if let Some(take ed0) = replace(mut rr.tree.edits[cidx], None) {
                         let mut ed = take ed0
                         let byte_pos = match rr.tree.text_layouts[cidx] {
@@ -756,6 +809,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                         if ed.focus != byte_pos {
                             ui_text.text.edit_set_cursor(mut ed, byte_pos, true)
                             rr.tree.edits[cidx] = Some(take ed)
+                            ensure_text_input_caret_visible(mut rr, rr.captured_node)
                             arena.mark_dirty_paint_only(mut rr.tree, rr.captured_node)
                             arena.mark_dirty_a11y(mut rr.tree, rr.captured_node)
                             sync_text_input_ime(mut rr, rr.captured_node)
@@ -767,10 +821,26 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             }
             run_rewrite_passes(mut rr)
         },
-        PointerDown(x, y, button: _) => {
+        PointerDown(x, y, button) => {
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
+            if button == 1u32 {
+                // Secondary/right click: emit SigRightClick with nearest keyed ancestor.
+                let mut target_key: u64 = 0u64
+                let mut cur = rr.hovered_node
+                while cur != arena.NONE_NODE {
+                    let idx: u64 = int.widen(cur)
+                    if rr.tree.links[idx].key != 0u64 {
+                        target_key = rr.tree.links[idx].key
+                        break
+                    }
+                    cur = rr.tree.links[idx].parent
+                }
+                list.push(mut rr.signals, SigRightClick(key: target_key, x: x, y: y))
+                run_rewrite_passes(mut rr)
+                return
+            }
             rr.captured_node = rr.hovered_node
             rr.drag_node = arena.NONE_NODE
             let mut clicked_focus = arena.NONE_NODE
@@ -803,10 +873,23 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 set_focus(mut rr, clicked_focus)
                 let fidx: u64 = int.widen(clicked_focus)
                 if rr.tree.links[fidx].kind == KindTextInput {
+                    let same_spot = rr.last_click_node == clicked_focus
+                        && float.le(float.abs(x - rr.last_click_pos.x), 6.0f32)
+                        && float.le(float.abs(y - rr.last_click_pos.y), 6.0f32)
+                    let streak = if same_spot {
+                        if rr.click_streak >= 3u32 { 1u32 } else { rr.click_streak + 1u32 }
+                    } else {
+                        1u32
+                    }
+                    rr.last_click_node = clicked_focus
+                    rr.last_click_pos = geom.pt(x, y)
+                    rr.click_streak = streak
+
                     let wr = rr.tree.window_rects[fidx]
                     let st = rr.tree.styles[fidx]
-                    let local_x = x - (wr.x + st.pad.left)
-                    let local_y = y - (wr.y + st.pad.top)
+                    let sc = rr.tree.scrolls[fidx]
+                    let local_x = x - (wr.x + st.pad.left) + sc.offset_x
+                    let local_y = y - (wr.y + st.pad.top) + sc.offset_y
                     if let Some(take ed0) = replace(mut rr.tree.edits[fidx], None) {
                         let mut ed = take ed0
                         let byte_pos = match rr.tree.text_layouts[fidx] {
@@ -817,13 +900,25 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                             },
                             None => 0u64,
                         }
-                        ui_text.text.edit_set_cursor(mut ed, byte_pos, false)
+                        if streak == 2u32 {
+                            ui_text.text.edit_select_word_at(mut ed, byte_pos)
+                        } else if streak == 3u32 {
+                            ui_text.text.edit_select_line_at(mut ed, byte_pos)
+                        } else {
+                            ui_text.text.edit_set_cursor(mut ed, byte_pos, false)
+                        }
                         rr.tree.edits[fidx] = Some(take ed)
+                        ensure_text_input_caret_visible(mut rr, clicked_focus)
                         arena.mark_dirty_paint_only(mut rr.tree, clicked_focus)
                         sync_text_input_ime(mut rr, clicked_focus)
                     }
+                } else {
+                    rr.last_click_node = arena.NONE_NODE
+                    rr.click_streak = 0u32
                 }
             } else {
+                rr.last_click_node = arena.NONE_NODE
+                rr.click_streak = 0u32
                 set_focus(mut rr, arena.NONE_NODE)
             }
             run_rewrite_passes(mut rr)
@@ -842,10 +937,49 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerWheel(x, y, dx, dy) => {
-            let target = hit_test_scroll_target(rr, geom.pt(x, y))
-            if target != arena.NONE_NODE {
-                let st = rr.tree.scrolls[int.widen(target)]
-                set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
+            // First check if pointer is over a scrollable multiline TextInputNode.
+            let mut handled_ta = false
+            let n_hb = list.len(rr.hitboxes)
+            let mut hi = n_hb
+            while hi > 0 {
+                hi -= 1
+                let hb = rr.hitboxes[hi]
+                let eff = geom.rect_intersect(hb.bounds, hb.clip)
+                if geom.rect_contains(eff, geom.pt(x, y)) {
+                    let idx: u64 = int.widen(hb.node_id)
+                    if rr.tree.links[idx].kind == KindTextInput && rr.tree.styles[idx].multiline {
+                        let st = rr.tree.styles[idx]
+                        let wr = rr.tree.window_rects[idx]
+                        let inner_h = std.float.max_f32(1.0f32, wr.h - st.pad.top - st.pad.bottom)
+                        let lay_h = match rr.tree.text_layouts[idx] {
+                            Some(lay) => lay.height,
+                            None => 0.0f32,
+                        }
+                        if float.gt(lay_h, inner_h) {
+                            let max_y = lay_h - inner_h
+                            let ny = std.float.clamp_f32(rr.tree.scrolls[idx].offset_y - dy, 0.0f32, max_y)
+                            if float.to_bits32(ny) != float.to_bits32(rr.tree.scrolls[idx].offset_y) {
+                                rr.tree.scrolls[idx].offset_y = ny
+                                rr.tree.scrolls[idx].content_h = lay_h
+                                arena.mark_dirty_paint_only(mut rr.tree, hb.node_id)
+                                sync_text_input_ime(mut rr, hb.node_id)
+                                run_rewrite_passes(mut rr)
+                            }
+                            handled_ta = true
+                            break
+                        }
+                    }
+                    if hb.behavior == HitBlockMouse {
+                        break
+                    }
+                }
+            }
+            if !handled_ta {
+                let target = hit_test_scroll_target(rr, geom.pt(x, y))
+                if target != arena.NONE_NODE {
+                    let st = rr.tree.scrolls[int.widen(target)]
+                    set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
+                }
             }
         },
         PointerLeave => {
@@ -939,8 +1073,25 @@ fn handle_text_input_key[Msg: plain](
                 list.push(mut rr.signals, SigClipboardStore(take sel))
             }
             consumed = true
+        } else if key_code == KEY_X || key_code == 120u32 {
+            let cut = ui_text.text.edit_cut(mut ed)
+            if string.byte_len(cut) > 0 {
+                list.push(mut rr.signals, SigClipboardStore(take cut))
+                text_mutated = true
+            }
+            consumed = true
         } else if key_code == KEY_V || key_code == 118u32 {
             list.push(mut rr.signals, SigClipboardRequest)
+            consumed = true
+        } else if (key_code == KEY_Z || key_code == 122u32) && has_shift {
+            if ui_text.text.edit_redo(mut ed) {
+                text_mutated = true
+            }
+            consumed = true
+        } else if key_code == KEY_Y || key_code == 121u32 {
+            if ui_text.text.edit_redo(mut ed) {
+                text_mutated = true
+            }
             consumed = true
         } else if key_code == KEY_Z || key_code == 122u32 {
             if ui_text.text.edit_undo(mut ed) {
@@ -1019,10 +1170,13 @@ fn handle_text_input_key[Msg: plain](
     rr.tree.edits[fidx] = Some(take ed)
 
     if text_mutated {
+        rr.click_streak = 0u32
         arena.mark_dirty_a11y(mut rr.tree, fid)
         list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[fidx].key, value: take next_val))
         relayout_text_input(mut rr, fid)
     } else if cursor_mutated {
+        rr.click_streak = 0u32
+        ensure_text_input_caret_visible(mut rr, fid)
         arena.mark_dirty_a11y(mut rr.tree, fid)
         arena.mark_dirty_paint_only(mut rr.tree, fid)
         sync_text_input_ime(mut rr, fid)
@@ -1341,11 +1495,12 @@ fn paint_node_into_fragment[Msg](
         }
     } else if kind == KindTextInput {
         let st = t.styles[idx]
+        let sc = t.scrolls[idx]
         let lh = ui_text.text.line_height_px(fonts, vis.font_id, vis.font_size)
         let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
-        let ox = wr.x + st.pad.left
+        let ox = wr.x + st.pad.left - sc.offset_x
         let oy = if st.multiline {
-            wr.y + st.pad.top
+            wr.y + st.pad.top - sc.offset_y
         } else {
             wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5f32)
         }
@@ -1511,9 +1666,20 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.pre_start, fr.pre_count, dx, dy)
 
     let st = rr.tree.styles[idx]
-    let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible
+    let is_ti = rr.tree.links[idx].kind == KindTextInput
+    let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible || is_ti
     if clips {
-        scene.scene_push_clip(mut rr.scene, wr)
+        let clip_r = if is_ti {
+            geom.rect(
+                wr.x + st.pad.left,
+                wr.y + st.pad.top,
+                std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
+                std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
+            )
+        } else {
+            wr
+        }
+        scene.scene_push_clip(mut rr.scene, clip_r)
     }
 
     // Content paint + children (clipped).

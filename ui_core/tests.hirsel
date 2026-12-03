@@ -553,7 +553,9 @@ fn multiline_text_area_newline_vertical_cursor_and_2d_drag_select() -> Result[()
         [Border(width: 1.5, color: geom.hex(0x89B4FA))],
         Some(Clicked(77u32)),
     )
-    root.set_view(mut rr, take area)
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, take area)
+    root.set_view(mut rr, vnode.col([W(260.0), H(140.0)], take kids))
     root.redraw(mut rr)
 
     // Click near end of line 0 ("alpha"), press Enter to insert a newline, type 'X'.
@@ -671,5 +673,87 @@ fn app_session_toggles_fps_and_wraps_overlay() -> Result[(), ()] {
     app.set_view(mut sess, 0u32, take content2)
     root.redraw(mut sess.root)
     assert(scene.scene_instance_count(sess.root.scene) > 0u32)
+    Ok(())
+}
+
+@test
+fn text_input_cut_redo_multiclick_scrolling_and_right_click() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(260.0f32, 140.0f32, 1.0f32)
+    let k_area = vnode.key_str("scroll_area")
+    let area: vnode.View[TestMsg] = vnode.text_area(
+        k_area,
+        string.from("hello world\nline2\nline3\nline4\nline5"),
+        string.from("Hint"),
+        [W(200.0), H(52.0), Pad(8.0), FontSize(14.0)],
+        [],
+        None,
+    )
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, take area)
+    root.set_view(mut rr, vnode.col([W(260.0), H(140.0)], take kids))
+    root.redraw(mut rr)
+
+    // Right-click emits SigRightClick with k_area.
+    let _ = root.drain_signals(mut rr)
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 1u32))
+    let r_sigs = root.drain_signals(mut rr)
+    let mut saw_rc = false
+    for s in r_sigs {
+        match s {
+            SigRightClick(key, x: _, y: _) => { if key == k_area { saw_rc = true } },
+            _ => {},
+        }
+    }
+    assert(saw_rc)
+
+    // Double-click on "hello" selects "hello"; Ctrl+X cuts it & emits SigClipboardStore("hello").
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32))
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_X, mods: root.MOD_CTRL))
+    let cut_sigs = root.drain_signals(mut rr)
+    let mut saw_cut = false
+    for s in cut_sigs {
+        match s {
+            SigClipboardStore(v) => { if v == "hello" { saw_cut = true } },
+            _ => {},
+        }
+    }
+    assert(saw_cut)
+    assert(root.text_input_value(rr, rr.focused_node) == " world\nline2\nline3\nline4\nline5")
+
+    // Ctrl+Z restores "hello", Ctrl+Shift+Z redoes the cut and auto-scrolls caret to end of buffer.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL))
+    assert(root.text_input_value(rr, rr.focused_node) == "hello world\nline2\nline3\nline4\nline5")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL | root.MOD_SHIFT))
+    assert(root.text_input_value(rr, rr.focused_node) == " world\nline2\nline3\nline4\nline5")
+
+    let fidx: u64 = int.widen(rr.focused_node)
+    assert(float.gt(rr.tree.scrolls[fidx].offset_y, 0.0f32))
+
+    // Mouse wheel up scrolls back to top (offset_y == 0).
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0f32, y: 24.0f32, dx: 0.0f32, dy: 160.0f32))
+    assert(float.lt(rr.tree.scrolls[fidx].offset_y, 0.5f32))
+
+    // Triple-click at top of scrolled-back box selects line 0 (" world").
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32))
+    if let Some(ed) = rr.tree.edits[fidx] {
+        assert(ui_text.text.edit_selected_text(ed) == " world")
+    } else {
+        assert(false)
+    }
+
+    // Move Down 4 times -> vertical scroll auto-follows caret below 52px box!
+    for _ in 0u64 .. 4 {
+        root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_DOWN, mods: 0u32))
+    }
+    assert(float.gt(rr.tree.scrolls[fidx].offset_y, 0.0f32))
     Ok(())
 }

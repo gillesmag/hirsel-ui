@@ -114,6 +114,40 @@ pub fn click_role[Msg: plain](mut h: TestHarness[Msg], role: ui_core.a11y.A11yRo
     empty
 }
 
+// Automated Accessibility Audit checking interactive controls for labels, non-empty bounds,
+// and consistent focus tracking in the retained A11yTree.
+pub type A11yAuditIssue =
+    UnlabeledControl(node_id: u32, role: ui_core.a11y.A11yRole)
+    | ZeroBoundsControl(node_id: u32, role: ui_core.a11y.A11yRole)
+    | BrokenFocusState(focused_id: u32)
+
+pub fn audit_a11y[Msg](mut h: TestHarness[Msg]) -> List[A11yAuditIssue] {
+    let _ = ui_core.root.sync_a11y(mut h.root)
+    let mut issues: List[A11yAuditIssue] = list.new()
+    let mut focused_seen: u32 = 0
+    let mut focus_matches = h.root.a11y.focused_id == ui_core.arena.NONE_NODE
+    for n in h.root.a11y.nodes {
+        if n.focused {
+            focused_seen += 1
+            if n.node_id == h.root.a11y.focused_id {
+                focus_matches = true
+            }
+        }
+        if n.role == RoleButton || n.role == RoleTextInput {
+            if float.le(n.bounds.w, 0.0f32) || float.le(n.bounds.h, 0.0f32) {
+                list.push(mut issues, ZeroBoundsControl(node_id: n.node_id, role: n.role))
+            }
+            if string.byte_len(n.label) == 0 && string.byte_len(n.value) == 0 {
+                list.push(mut issues, UnlabeledControl(node_id: n.node_id, role: n.role))
+            }
+        }
+    }
+    if !focus_matches || focused_seen > 1u32 {
+        list.push(mut issues, BrokenFocusState(focused_id: h.root.a11y.focused_id))
+    }
+    issues
+}
+
 pub fn render[Msg](mut h: TestHarness[Msg]) -> raster.FrameBuffer {
     ui_core.root.redraw(mut h.root)
     record_motion_frame(mut h)

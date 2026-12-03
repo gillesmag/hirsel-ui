@@ -183,3 +183,74 @@ pub fn sync_from_tree[Msg](
     a11y.update_count += 1u64
     true
 }
+
+// Flat scalar wire encoding shared by OS accessibility bridges (Linux AT-SPI2, macOS NSAccessibility, Fuchsia).
+// 12 u32 words per node:
+//   0: node_id   1: role_u32   2: flags (bit 0 = focused, bit 1 = disabled)
+//   3: x_bits    4: y_bits     5: w_bits     6: h_bits
+//   7: label_off 8: label_len  9: value_off 10: value_len  11: child_count
+pub const A11Y_NODE_WORDS: u64 = 12
+
+pub type A11yWire {
+    root_id: u32,
+    focused_id: u32,
+    node_count: u32,
+    words: List[u32],
+    utf8: Bytes,
+}
+
+pub fn role_to_u32(r: A11yRole) -> u32 noalloc {
+    match r {
+        RoleWindow => 0u32,
+        RoleGroup => 1u32,
+        RoleButton => 2u32,
+        RoleLabel => 3u32,
+        RoleTextInput => 4u32,
+        RoleScrollView => 5u32,
+        RoleImage => 6u32,
+        RoleDialog => 7u32,
+    }
+}
+
+pub fn pack_wire(tree: A11yTree) -> A11yWire {
+    let n = list.len(tree.nodes)
+    let mut words: List[u32] = list.with_capacity(n * A11Y_NODE_WORDS)
+    let mut utf8: Bytes = list.new()
+    for node in tree.nodes {
+        let lbl_bytes = string.as_bytes(node.label)
+        let lbl_off: u32 = int.narrow(list.len(utf8))
+        let lbl_len: u32 = int.narrow(list.len(lbl_bytes))
+        list.append(mut utf8, lbl_bytes)
+
+        let val_bytes = string.as_bytes(node.value)
+        let val_off: u32 = int.narrow(list.len(utf8))
+        let val_len: u32 = int.narrow(list.len(val_bytes))
+        list.append(mut utf8, val_bytes)
+
+        let mut flags: u32 = 0u32
+        if node.focused { flags = flags | 1u32 }
+        if node.disabled { flags = flags | 2u32 }
+
+        list.push(mut words, node.node_id)
+        list.push(mut words, role_to_u32(node.role))
+        list.push(mut words, flags)
+        list.push(mut words, float.to_bits32(node.bounds.x))
+        list.push(mut words, float.to_bits32(node.bounds.y))
+        list.push(mut words, float.to_bits32(node.bounds.w))
+        list.push(mut words, float.to_bits32(node.bounds.h))
+        list.push(mut words, lbl_off)
+        list.push(mut words, lbl_len)
+        list.push(mut words, val_off)
+        list.push(mut words, val_len)
+        let ch_cnt: u32 = int.narrow(list.len(node.children))
+        list.push(mut words, ch_cnt)
+    }
+    let cnt: u32 = int.narrow(n)
+    A11yWire(
+        root_id: tree.root_id,
+        focused_id: tree.focused_id,
+        node_count: cnt,
+        words: take words,
+        utf8: take utf8,
+    )
+}

@@ -34,6 +34,12 @@ pub type WorkbenchMsg =
     | ToggleDensityMenu
     | SelectDensity(u32)
     | FocusEditor
+    | ToggleEditorMode
+    | SortMetrics(u32)
+    | CloseContextMenu
+    | CtxInspectNode
+    | CtxCopyNodeInfo
+    | DismissToasts
     | Noop
 
 pub const ACTION_RUN_SUITE: u32 = 1u32
@@ -96,6 +102,16 @@ pub type WorkbenchState {
     inspect_rect: ui_core.geom.Rect,
     inspect_row: u64,
     toast_gen: u64,
+    // Native vnode.text_area mode, right-click context menu, sortable metrics table, and toast stack.
+    native_textarea_mode: bool,
+    notes_text: String,
+    ctx_open: bool,
+    ctx_x: f32,
+    ctx_y: f32,
+    ctx_row: u64,
+    metrics_sort_col: Option[u32],
+    metrics_sort_asc: bool,
+    notifications: List[ui_widgets.desktop.ToastItem],
 }
 
 pub type TreeRow {
@@ -653,38 +669,74 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
     let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_CODE, 14.0f32, p.th.accent))
     list.push(mut hdr_left, label(take fname, 12.5f32, fonts.mono, p.th.text))
-    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut hdr, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left))
-    list.push(mut hdr, chip(
-        if st.editor_focused { string.from("editing · Esc to leave") } else { string.from("click to edit") },
-        if st.editor_focused { p.th.success } else { p.th.text_muted },
+    let mode_btn = ui_core.vnode.button(
+        ui_core.vnode.key_str("editor_mode_btn"),
+        if st.native_textarea_mode { string.from("Native TextArea") } else { string.from("Rich Syntax") },
+        [PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(p.th.surface_alt), TextColor(p.th.accent), FontSize(11.0), FontId(fonts.mono)],
+        [Bg(p.th.surface_raised)],
+        ToggleEditorMode,
+    )
+    let mut hdr_right: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr_right, take mode_btn)
+    list.push(mut hdr_right, chip(
+        if st.native_textarea_mode {
+            string.from("2D select · Ctrl+Z/Y")
+        } else if st.editor_focused {
+            string.from("editing · Esc to leave")
+        } else {
+            string.from("click to edit")
+        },
+        if st.editor_focused || st.native_textarea_mode { p.th.success } else { p.th.text_muted },
         p.th.surface_alt,
         fonts.mono,
     ))
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut hdr, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left))
+    list.push(mut hdr, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_right))
 
-    let n = list.len(st.editor.lines)
-    let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
-    for i in 0u64 .. n {
-        list.push(mut lines, editor_line(st, p, fonts, i))
+    let well = if st.native_textarea_mode {
+        ui_core.vnode.text_area(
+            ui_core.vnode.key_str("code_textarea"),
+            string.from(st.notes_text),
+            string.from("Edit Hirsel code with 2D selection, clipboard, and undo/redo..."),
+            [
+                HGrow(1.0),
+                Pad(EDITOR_PAD),
+                Radius(10.0),
+                Bg(p.well),
+                Border(width: 1.0, color: p.th.border),
+                FontSize(12.0),
+                FontId(fonts.mono),
+                TextColor(p.th.text),
+            ],
+            [Border(width: 1.5, color: p.th.border_focus)],
+            Some(RunSuite),
+        )
+    } else {
+        let n = list.len(st.editor.lines)
+        let mut lines: List[ui_core.vnode.View[WorkbenchMsg]] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            list.push(mut lines, editor_line(st, p, fonts, i))
+        }
+        ui_core.vnode.clickable(
+            ui_core.vnode.key_str("editor"),
+            [
+                Col,
+                HGrow(1.0),
+                Clip,
+                Pad(EDITOR_PAD),
+                Gap(1.0),
+                Radius(10.0),
+                Cursor(CursorText),
+                Draggable,
+                Bg(p.well),
+                Border(width: if st.editor_focused { 1.5f32 } else { 1.0f32 }, color: if st.editor_focused { p.th.border_focus } else { p.th.border }),
+            ],
+            [],
+            FocusEditor,
+            take lines,
+        )
     }
-    let well = ui_core.vnode.clickable(
-        ui_core.vnode.key_str("editor"),
-        [
-            Col,
-            HGrow(1.0),
-            Clip,
-            Pad(EDITOR_PAD),
-            Gap(1.0),
-            Radius(10.0),
-            Cursor(CursorText),
-            Draggable,
-            Bg(p.well),
-            Border(width: if st.editor_focused { 1.5f32 } else { 1.0f32 }, color: if st.editor_focused { p.th.border_focus } else { p.th.border }),
-        ],
-        [],
-        FocusEditor,
-        take lines,
-    )
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr))
@@ -1094,11 +1146,95 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
     let mut graph_ops = panel_ops(st, p)
     list.push(mut graph_ops, HGrow(1.0))
 
+    // Sortable Pass Breakdown data_table using ui_widgets.desktop.
+    let mut cols: List[ui_widgets.desktop.TableColumn] = list.new()
+    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Pass Stage"), 220.0f32))
+    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Count"), 140.0f32))
+    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Cache Policy"), 220.0f32))
+
+    let mut stage_names: List[String] = [
+        string.from("1. Layout (Flex/Grid)"),
+        string.from("2. Compose (BVH/Hitbox)"),
+        string.from("3. Paint (3-Fragment)"),
+        string.from("4. Fragment Reuse"),
+        string.from("5. Scene Instances"),
+    ]
+    let stage_vals: List[u64] = [
+        live.stats.layout_nodes,
+        live.stats.compose_nodes,
+        live.stats.painted_nodes,
+        live.stats.reused_fragments,
+        live.instances,
+    ]
+    let stage_notes: List[String] = [
+        string.from("4-slot MeasureCache"),
+        string.from("Compose-only scroll"),
+        string.from("Per-node dirty_paint"),
+        string.from("Translated slab copy"),
+        string.from("128 B uber-quad"),
+    ]
+    let mut order: List[u64] = [0u64, 1u64, 2u64, 3u64, 4u64]
+    let sort_by_count = match st.metrics_sort_col {
+        Some(1u32) => true,
+        _ => false,
+    }
+    if sort_by_count {
+        // Insertion sort 5 rows by numeric count.
+        for a in 1u64 .. 5u64 {
+            let mut b = a
+            while b > 0u64 {
+                let va = stage_vals[order[b]]
+                let vb = stage_vals[order[b - 1u64]]
+                let swap = if st.metrics_sort_asc { va < vb } else { va > vb }
+                if !swap { break }
+                let tmp = order[b]
+                order[b] = order[b - 1u64]
+                order[b - 1u64] = tmp
+                b -= 1u64
+            }
+        }
+    } else if !st.metrics_sort_asc {
+        order = [4u64, 3u64, 2u64, 1u64, 0u64]
+    }
+
+    let mut tbl_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tbl_kids, ui_widgets.desktop.data_table_header(
+        p.th,
+        ui_core.vnode.key_str("metrics_tbl_hdr"),
+        cols,
+        st.metrics_sort_col,
+        st.metrics_sort_asc,
+        make_sort_metrics,
+    ))
+    for r_i in 0u64 .. 5u64 {
+        let idx = order[r_i]
+        let mut val_s = string.new()
+        string.push_u64(mut val_s, stage_vals[idx])
+        let cells: List[String] = [string.from(stage_names[idx]), take val_s, string.from(stage_notes[idx])]
+        list.push(mut tbl_kids, ui_widgets.desktop.data_table_row(
+            p.th,
+            ui_core.vnode.key_indexed("metrics_tbl_row", r_i),
+            cols,
+            cells,
+            (r_i % 2u64) == 1u64,
+            false,
+            Noop,
+        ))
+    }
+    let _ = stage_names
+    let mut tbl_ops = panel_ops(st, p)
+    list.push(mut tbl_ops, Gap(4.0))
+
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_a))
     list.push(mut kids, ui_core.vnode.row([Gap(16.0)], take tiles_b))
     list.push(mut kids, ui_core.vnode.col(take graph_ops, take graph))
+    list.push(mut kids, ui_core.vnode.col(take tbl_ops, take tbl_kids))
     kids
+}
+
+fn make_sort_metrics(col: u32) -> WorkbenchMsg {
+    SortMetrics(col)
 }
 
 // ============================================================================
@@ -1231,9 +1367,29 @@ pub fn render(st: WorkbenchState, fonts: FontSet, live: Live, anim: Anim) -> ui_
     let mut root: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut root, titlebar(st, p, fonts))
     list.push(mut root, ui_core.vnode.row([HGrow(1.0)], take body))
-    list.push(mut root, toast(st, p, fonts, anim))
+    if list.len(st.notifications) > 0 {
+        list.push(mut root, ui_widgets.desktop.toast_stack(p.th, ui_core.vnode.key_str("wb_toasts"), st.notifications))
+    } else {
+        list.push(mut root, toast(st, p, fonts, anim))
+    }
     if st.inspect_on && st.active_tab == TAB_TREE {
         list.push(mut root, inspect_outline(st, p))
+    }
+    if st.ctx_open {
+        let mut ctx_items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_inspect"), string.from("Outline Node"), Some(string.from("Tree")), false, CtxInspectNode))
+        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_copy"), string.from("Notify Node Summary"), Some(string.from("Info")), false, CtxCopyNodeInfo))
+        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_theme"), string.from("Toggle Theme"), None, false, ToggleTheme))
+        list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(p.th, ui_core.vnode.key_str("ctx_close"), string.from("Close Menu"), Some(string.from("Esc")), false, CloseContextMenu))
+        list.push(mut root, ui_widgets.desktop.context_menu(
+            p.th,
+            ui_core.vnode.key_str("wb_ctx_menu"),
+            st.ctx_x,
+            st.ctx_y,
+            210.0f32,
+            true,
+            take ctx_items,
+        ))
     }
     if st.modal != MODAL_NONE {
         list.push(mut root, run_modal(st, p, fonts))
@@ -1529,6 +1685,13 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
     st.modal == MODAL_RUNNING
 }
 
+fn push_toast(mut st: WorkbenchState, take title: String, take detail: String, level: ui_widgets.desktop.ToastLevel) {
+    if list.len(st.notifications) >= 3u64 {
+        let _ = std.list.remove(mut st.notifications, 0u64)
+    }
+    list.push(mut st.notifications, ui_widgets.desktop.toast_item(take title, take detail, level))
+}
+
 // Advances time-based state by `dt_s` seconds. Returns true when the view must be rebuilt.
 pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
     if st.modal != MODAL_RUNNING {
@@ -1539,19 +1702,62 @@ pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
         st.run_progress = 1.0f32
         st.modal = MODAL_DONE
         st.runs_completed += 1u64
+        push_toast(mut st, string.from("Suite Passed"), string.from("10,000 pipeline rows verified"), ToastSuccess)
     }
+    true
+}
+
+// Handles secondary/right clicks (`SigRightClick`) to open a context menu on Scene Tree rows or the canvas.
+pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, y: f32) -> bool {
+    let mut matched_row = st.inspect_row
+    if st.active_tab == TAB_TREE {
+        let total = list.len(live.tree_rows)
+        let vr = ui_widgets.vlist.visible_range(total, tree_row_height(st), st.tree_h, st.tree_scroll, 2u64)
+        for i in vr.start .. vr.end {
+            if ui_core.vnode.key_indexed("tree_row", i) == key {
+                matched_row = i
+                st.inspect_on = true
+                st.inspect_row = i
+                st.inspect_rect = live.tree_rows[i].rect
+                break
+            }
+        }
+    }
+    st.ctx_open = true
+    st.ctx_x = std.float.clamp_f32(x, 8.0f32, std.float.max_f32(8.0f32, st.view_w - 220.0f32))
+    st.ctx_y = std.float.clamp_f32(y, 8.0f32, std.float.max_f32(8.0f32, st.view_h - 140.0f32))
+    st.ctx_row = matched_row
+    true
+}
+
+// Routes `SigTextChanged` from either the sidebar search input or the native `vnode.text_area`.
+pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String) -> bool {
+    if key == ui_core.vnode.key_str("code_textarea") {
+        st.editor = ui_widgets.textarea.textarea_from_string(string.from(value))
+        st.notes_text = take value
+        return true
+    }
+    st.search_query = take value
     true
 }
 
 // A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
 pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
     if key_code == ui_core.root.KEY_ESCAPE {
+        if st.ctx_open {
+            st.ctx_open = false
+            return true
+        }
         if st.modal != MODAL_NONE && st.modal != MODAL_RUNNING {
             st.modal = MODAL_NONE
             return true
         }
         if st.density_open {
             st.density_open = false
+            return true
+        }
+        if list.len(st.notifications) > 0 {
+            list.clear(mut st.notifications)
             return true
         }
         if st.editor_focused {
@@ -1574,10 +1780,15 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         _ => false,
     }
     if !keep_editor { st.editor_focused = false }
+    let keep_ctx = match msg {
+        Noop => true,
+        _ => false,
+    }
+    if !keep_ctx { st.ctx_open = false }
     match msg {
-        SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64 },
+        SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64; list.clear(mut st.notifications) },
         SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false },
-        SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64 },
+        SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64; list.clear(mut st.notifications) },
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
         ToggleMemo => { st.memo_enabled = !st.memo_enabled },
@@ -1590,6 +1801,40 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         ToggleDensityMenu => { st.density_open = !st.density_open },
         SelectDensity(d) => { st.density = d; st.density_open = false; st.scroll_y = 0.0f32; st.tree_scroll = 0.0f32 },
         FocusEditor => { st.editor_focused = true },
+        ToggleEditorMode => {
+            if !st.native_textarea_mode {
+                st.notes_text = ui_widgets.textarea.textarea_to_string(st.editor)
+            } else {
+                st.editor = ui_widgets.textarea.textarea_from_string(string.from(st.notes_text))
+            }
+            st.native_textarea_mode = !st.native_textarea_mode
+        },
+        SortMetrics(col) => {
+            let same = match st.metrics_sort_col {
+                Some(prev) => prev == col,
+                None => false,
+            }
+            if same {
+                st.metrics_sort_asc = !st.metrics_sort_asc
+            } else {
+                st.metrics_sort_col = Some(col)
+                st.metrics_sort_asc = false
+            }
+        },
+        CloseContextMenu => { st.ctx_open = false },
+        CtxInspectNode => {
+            st.active_tab = TAB_TREE
+            st.inspect_on = true
+            st.inspect_row = st.ctx_row
+        },
+        CtxCopyNodeInfo => {
+            let mut detail = string.from("Row #")
+            string.push_u64(mut detail, st.ctx_row)
+            string.push(mut detail, " · ")
+            string.push(mut detail, pkg_name(st.selected_pkg))
+            push_toast(mut st, string.from("Node Inspected"), take detail, ToastInfo)
+        },
+        DismissToasts => { list.clear(mut st.notifications) },
         Noop => {},
     }
 }
@@ -1599,6 +1844,7 @@ pub fn initial_state() -> WorkbenchState {
     let mut editor = ui_widgets.textarea.textarea_from_string(string.from(code))
     editor.cursor_line = 3u64
     editor.cursor_col = string.byte_len(editor.lines[3])
+    let notifications: List[ui_widgets.desktop.ToastItem] = list.new()
     WorkbenchState(
         selected_pkg: 0u32,
         active_tab: TAB_OVERVIEW,
@@ -1628,6 +1874,15 @@ pub fn initial_state() -> WorkbenchState {
         inspect_rect: ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
         inspect_row: 0u64,
         toast_gen: 0u64,
+        native_textarea_mode: false,
+        notes_text: string.from(code),
+        ctx_open: false,
+        ctx_x: 0.0f32,
+        ctx_y: 0.0f32,
+        ctx_row: 0u64,
+        metrics_sort_col: Some(0u32),
+        metrics_sort_asc: true,
+        notifications: take notifications,
     )
 }
 

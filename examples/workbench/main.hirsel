@@ -1,5 +1,7 @@
-// Hirsel Studio on Linux: live Wayland + Vulkan host with automatic headless 2x HiDPI PNG
-// screenshot fallback. The view itself lives in app.hirsel and is shared with other hosts.
+// Hirsel Studio on Linux: live Wayland + Vulkan 1.3 host with full live inspector loop
+// (springs, drag handles, Scene Tree inspection, right-click context menu, sortable Pass Metrics
+// table, native vnode.text_area toggle, and on-demand idle sleep), plus automatic headless 2x HiDPI
+// PNG screenshot fallback when no Wayland compositor is running.
 
 fn load_fonts(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], fonts_root: Dir) -> app.FontSet waits {
     let reg = app.load_font_or_zero(mut rr, fonts_root, string.from("liberation/LiberationSans-Regular.ttf"))
@@ -12,7 +14,12 @@ fn load_fonts(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], fonts_root: Dir
     app.FontSet(regular: reg, bold: bold, mono: mono, logo_img: emblem)
 }
 
-fn drain_and_apply(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], mut st: app.WorkbenchState, fonts: app.FontSet) {
+fn drain_and_apply_headless(
+    mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg],
+    mut st: app.WorkbenchState,
+    mut live: app.Live,
+    fonts: app.FontSet,
+) {
     let sigs = ui_core.root.drain_signals(mut rr)
     let mut changed = false
     for take s in take sigs {
@@ -24,35 +31,61 @@ fn drain_and_apply(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], mut st: ap
                     changed = true
                 }
             },
-            SigTextChanged(key: _, value: take v) => {
-                st.search_query = take v
-                changed = true
+            SigEscape => {
+                if app.handle_key(mut st, 0u32, ui_core.root.KEY_ESCAPE, 0u32) { changed = true }
+            },
+            SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                if kc != ui_core.root.KEY_ESCAPE && app.handle_key(mut st, cp, kc, m) { changed = true }
+            },
+            SigRightClick(key: k, x: rx, y: ry) => {
+                if app.handle_right_click(mut st, live, k, rx, ry) { changed = true }
+            },
+            SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
+                if app.handle_drag(mut rr, mut st, live, k, x, y, rx, ry) { changed = true }
+            },
+            SigTextChanged(key: k, value: take v) => {
+                if app.handle_text_changed(mut st, k, take v) { changed = true }
             },
             _ => {},
         }
     }
+    if app.sync_from_root(mut rr, mut st, live) { changed = true }
     if changed {
-        ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+        ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
     }
     ui_core.root.redraw(mut rr)
+    app.snapshot(rr, st, mut live)
 }
 
-fn click_and_apply(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], mut st: app.WorkbenchState, fonts: app.FontSet, x: f32, y: f32) {
+fn click_and_apply(
+    mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg],
+    mut st: app.WorkbenchState,
+    mut live: app.Live,
+    fonts: app.FontSet,
+    x: f32,
+    y: f32,
+) {
     let _ = ui_core.root.drain_signals(mut rr)
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
     ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0))
     ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0))
-    drain_and_apply(mut rr, mut st, fonts)
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
 }
 
-fn type_ascii(mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg], mut st: app.WorkbenchState, fonts: app.FontSet, s: String) {
+fn type_ascii(
+    mut rr: ui_core.root.RenderRoot[app.WorkbenchMsg],
+    mut st: app.WorkbenchState,
+    mut live: app.Live,
+    fonts: app.FontSet,
+    s: String,
+) {
     let mut at: u64 = 0
     while let Some((ch, next_at)) = string.next_scalar(s, at) {
         let cp: u32 = char.to_u32(ch)
         ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: cp, key_code: cp, mods: 0u32))
         at = next_at
     }
-    drain_and_apply(mut rr, mut st, fonts)
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
 }
 
 fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_host_linux.host.HostError] waits {
@@ -61,28 +94,24 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
     ui_core.root.bind_key(mut rr, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, app.ACTION_RUN_SUITE)
     let fonts = load_fonts(mut rr, fonts_root)
     let mut st = app.initial_state()
-    ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+    let mut live = app.live_new()
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
     ui_core.root.redraw(mut rr)
+    app.snapshot(rr, st, mut live)
 
-    // Exercise real interactive hit-testing, keymap shortcuts, and TextInput editing:
-    // 1. Click `ui_core` in sidebar (x=100, y=174)
-    click_and_apply(mut rr, mut st, fonts, 100.0f32, 174.0f32)
-    // 2. Click `Cached` filter chip in Pipeline panel (x=975, y=236)
-    click_and_apply(mut rr, mut st, fonts, 975.0f32, 236.0f32)
-    // 3. Click the sidebar search TextInput (x=100, y=78), type "ui_core", and trigger Ctrl+R shortcut!
-    click_and_apply(mut rr, mut st, fonts, 100.0f32, 78.0f32)
-    type_ascii(mut rr, mut st, fonts, string.from("ui_core"))
-    // Ctrl+R bubbles out of TextInput -> Workbench focusable scope -> app.ACTION_RUN_SUITE!
+    // Exercise interactive hit-testing, keymap shortcuts, and TextInput editing.
+    click_and_apply(mut rr, mut st, mut live, fonts, 100.0f32, 174.0f32)
+    click_and_apply(mut rr, mut st, mut live, fonts, 100.0f32, 78.0f32)
+    type_ascii(mut rr, mut st, mut live, fonts, string.from("ui_core"))
     ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: 82u32, mods: ui_core.root.MOD_CTRL))
-    drain_and_apply(mut rr, mut st, fonts)
-    // Select "core" (4 chars left with Shift) so selection highlight + caret are both visible!
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
     for _ in 0u64 .. 4 {
         ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_LEFT, mods: ui_core.root.MOD_SHIFT))
     }
     let _ = ui_core.root.sync_a11y(mut rr)
     ui_core.root.redraw(mut rr)
 
-    let bg = ui_core.geom.hex(0x11111B)
+    let bg = ui_core.geom.hex(0x0D0F16)
     let fb = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, 2080u32, 1280u32, scale, bg)
     let png_bytes = ui_test.png.encode_rgba(fb)
     match std.file.write(out_dir, "workbench.png", png_bytes) {
@@ -120,44 +149,99 @@ pub fn main(
     ui_core.root.bind_key(mut sess.root, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, app.ACTION_RUN_SUITE)
     let fonts = load_fonts(mut sess.root, fonts_root)
     let mut st = app.initial_state()
-    ui_core.app.set_view(mut sess, fonts.mono, app.render_workbench(st, fonts))
-    let _ = ui_core.root.sync_a11y(mut sess.root)
-    let bg = ui_core.geom.hex(0x11111B)
+    let mut live = app.live_new()
+    let anim0 = app.animate(mut sess.root, st)
+    ui_core.app.set_view(mut sess, fonts.mono, app.render(st, fonts, live, anim0))
+    let bg = ui_core.geom.hex(0x0D0F16)
     ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
+    app.snapshot(sess.root, st, mut live)
+
+    let mut dirty = true
+    let mut animating = false
+    let mut prev_ns = std.clock.boot_ns(clock)
+    let mut last_frame_ns = prev_ns
 
     while !ui_host_linux.host.should_close(win) {
-        let redraw = ui_host_linux.host.pump_into_root(mut win, mut sess.root, 16u32)
-        let anim_moved = ui_core.root.tick_animations(mut sess.root, 0.016f32)
+        let input = ui_host_linux.host.pump_into_root(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
+        let now_ns = std.clock.boot_ns(clock)
+        let dt_ns = if now_ns > prev_ns { now_ns - prev_ns } else { 0u64 }
+        prev_ns = now_ns
+        let dt_f: f32 = float.from_int(dt_ns)
+        let dt_s = std.float.min_f32(dt_f / 1000000000.0f32, 0.05f32)
+
+        let mut changed = dirty
+        dirty = false
         let sigs = ui_core.root.drain_signals(mut sess.root)
-        let mut changed = ui_core.app.take_meter_dirty(mut sess)
         for take s in take sigs {
             match take s {
                 SigAction(m) => { app.apply_msg(mut st, m); changed = true },
                 SigKeyAction(aid) => {
-                    if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                    if aid == app.ACTION_RUN_SUITE {
+                        app.apply_msg(mut st, RunSuite)
                         changed = true
-                    } else if aid == app.ACTION_RUN_SUITE {
-                        st.runs_completed += 1u64
+                    } else if ui_core.app.handle_builtin_key_action(mut sess, aid) {
                         changed = true
                     }
                 },
-                SigTextChanged(key: _, value: take v) => {
-                    st.search_query = take v
-                    changed = true
+                SigEscape => {
+                    if app.handle_key(mut st, 0u32, ui_core.root.KEY_ESCAPE, 0u32) { changed = true }
+                },
+                SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                    if kc != ui_core.root.KEY_ESCAPE && app.handle_key(mut st, cp, kc, m) { changed = true }
+                },
+                SigRightClick(key: k, x: rx, y: ry) => {
+                    if app.handle_right_click(mut st, live, k, rx, ry) { changed = true }
+                },
+                SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
+                    if app.handle_drag(mut sess.root, mut st, live, k, x, y, rx, ry) { changed = true }
+                },
+                SigTextChanged(key: k, value: take v) => {
+                    if app.handle_text_changed(mut st, k, take v) { changed = true }
                 },
                 other => {
                     ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
                 },
             }
         }
-        if changed {
-            ui_core.app.set_view(mut sess, fonts.mono, app.render_workbench(st, fonts))
-            let _ = ui_core.root.sync_a11y(mut sess.root)
+        if ui_core.app.take_meter_dirty(mut sess) { changed = true }
+        if app.sync_from_root(mut sess.root, mut st, live) { changed = true }
+        if animating && app.tick(mut st, dt_s) { changed = true }
+        let springs_moved = animating && ui_core.root.tick_animations(mut sess.root, dt_s)
+
+        if changed || springs_moved {
+            let anim = app.animate(mut sess.root, st)
+            ui_core.app.set_view(mut sess, fonts.mono, app.render(st, fonts, live, anim))
         }
-        if redraw || changed || anim_moved {
-            ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
-            let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
+        if input || changed || springs_moved {
+            ui_core.root.reset_stats(mut sess.root)
+            let bg_now = if st.light { ui_core.geom.hex(0xEFF1F5) } else { bg }
+            ui_host_linux.host.present_root(mut win, mut sess.root, bg_now)?
+            app.snapshot(sess.root, st, mut live)
+            let frame_ns = std.clock.boot_ns(clock)
+            let since_us = if frame_ns > last_frame_ns { (frame_ns - last_frame_ns) / 1000u64 } else { 0u64 }
+            last_frame_ns = frame_ns
+            let window_closed = ui_core.app.record_presented_frame(mut sess, frame_ns)
+            if since_us < 100000u64 {
+                app.record_frame(mut live, since_us)
+            }
+            if window_closed && animating { dirty = true }
         }
+
+        let mut springs_active = false
+        let pending = ui_core.root.drain_signals(mut sess.root)
+        for take s in take pending {
+            match take s {
+                SigRequestAnimFrame => { springs_active = true },
+                SigAction(m) => { app.apply_msg(mut st, m); dirty = true },
+                other => { ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other) },
+            }
+        }
+        let want = springs_active || sess.meter.visible || app.wants_frames(st) || st.active_tab == app.TAB_METRICS
+        if want != animating {
+            animating = want
+            if animating { prev_ns = std.clock.boot_ns(clock) }
+        }
+        if animating { dirty = dirty || sess.meter.visible || st.active_tab == app.TAB_METRICS }
     }
 
     ui_host_linux.host.close_window(take win)
@@ -170,15 +254,43 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     let emblem = app.register_studio_emblem(mut rr)
     let fonts = app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem)
     let mut st = app.initial_state()
-    ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+    let mut live = app.live_new()
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
     let _ = ui_core.root.sync_a11y(mut rr)
     assert(list.len(rr.a11y.nodes) > 20u64)
     ui_core.root.redraw(mut rr)
+    app.snapshot(rr, st, mut live)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 40u32)
 
     // Re-rendering after package switch skips the memoized Render Tier subtree!
     st.selected_pkg = 1u32
-    ui_core.root.set_view(mut rr, app.render_workbench(st, fonts))
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
     assert(rr.tree.memo_skips >= 1u64)
+
+    // Exercise desktop widgets: toggle native vnode.text_area, sortable Pass Metrics data_table,
+    // right-click context_menu, and toast_stack notifications.
+    app.apply_msg(mut st, ToggleEditorMode)
+    assert(st.native_textarea_mode)
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+
+    app.apply_msg(mut st, SelectTab(app.TAB_METRICS))
+    app.apply_msg(mut st, SortMetrics(1u32))
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+
+    app.apply_msg(mut st, SelectTab(app.TAB_TREE))
+    app.snapshot(rr, st, mut live)
+    assert(app.handle_right_click(mut st, live, ui_core.vnode.key_indexed("tree_row", 0u64), 300.0f32, 180.0f32))
+    assert(st.ctx_open)
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+
+    app.apply_msg(mut st, CtxCopyNodeInfo)
+    assert(!st.ctx_open && list.len(st.notifications) == 1u64)
+    ui_core.root.set_view(mut rr, app.render(st, fonts, live, app.settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+    assert(app.handle_key(mut st, 0u32, ui_core.root.KEY_ESCAPE, 0u32))
+    assert(list.len(st.notifications) == 0u64)
     Ok(())
 }
