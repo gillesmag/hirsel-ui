@@ -1165,6 +1165,15 @@ static void pump_once(void) {
                 dy *= 10.0;
             }
             push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)dy));
+            // The modifiers held ride in the record's sixth word.
+            st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = event_mods(ev);
+        } else if (etype == 30u) { // Magnify: a pinch, sent on as a wheel with Ctrl held, as browsers do
+            CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
+            float fx = (float)loc.x;
+            float fy = (float)((double)st->height - loc.y);
+            CGFloat mag = MSG0(CGFloat, ev, sel_registerName("magnification"));
+            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits(0.0f), f32_bits((float)(mag * 100.0)));
+            st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = MOD_CTRL;
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint32_t mods = event_mods(ev);
             if (etype == 10u && (mods & MOD_META)) {

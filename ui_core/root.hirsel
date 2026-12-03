@@ -19,6 +19,11 @@ pub type RenderRootSignal[Msg] =
     // The drag is over. `cancelled`: Escape or a lost pointer ended it, not a release; put
     // back what it moved.
     | SigPointerDragEnd(key: u64, cancelled: bool)
+    // The wheel turned, or two fingers moved or pinched, over the `TakesWheel` node with `key`.
+    // `x`, `y` are window coordinates; `rel_x`, `rel_y` 0..1 across the node; `dx`, `dy` the
+    // distance content would move (positive `dy` shows what is above); `mods` the MOD_* bits
+    // held (`set_held_mods`). A pinch arrives as a wheel with MOD_CTRL, as browsers report it.
+    | SigWheel(WheelTurn)
     | SigRequestRedraw
     | SigRequestAnimFrame
     | SigSetCursor(u32)
@@ -47,6 +52,17 @@ pub type PointerDrag {
     dy: f32,
     rel_x: f32,
     rel_y: f32,
+    mods: u32,
+}
+
+pub type WheelTurn {
+    key: u64,
+    x: f32,
+    y: f32,
+    rel_x: f32,
+    rel_y: f32,
+    dx: f32,
+    dy: f32,
     mods: u32,
 }
 
@@ -155,6 +171,8 @@ pub type RenderRoot[Msg] {
     last_drag_pos: geom.Point,
     drag_mods: u32,
     press_mods: u32,
+    // Modifiers held as last heard: from a key or button event, or the host's `set_held_mods`.
+    held_mods: u32,
     // False while another window has the keyboard: the focused node then shows no caret or focus visuals.
     window_focused: bool,
     last_cursor: u32,
@@ -198,6 +216,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         last_drag_pos: geom.pt(0.0, 0.0),
         drag_mods: 0u32,
         press_mods: 0u32,
+        held_mods: 0u32,
         window_focused: true,
         last_cursor: 0u32,
         focused_node: arena.NONE_NODE,
@@ -1042,6 +1061,39 @@ pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect]
 
 // The MOD_* bits held at the last pointer press: for a click whose meaning they change
 // (Shift extends a selection, Ctrl or Cmd toggles one row).
+// The host says which modifiers are held, for events that carry none of their own: it calls
+// this before a `PointerWheel`.
+pub fn set_held_mods[Msg](mut rr: RenderRoot[Msg], mods: u32) noalloc {
+    rr.held_mods = mods
+}
+
+pub fn held_mods[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
+    rr.held_mods
+}
+
+// The `TakesWheel` node a wheel at `p` belongs to: the nearest one around the topmost node
+// there, unless a scroll view sits between them.
+fn hit_test_wheel_taker[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
+    let floor = modal_floor(rr)
+    let mut i = list.len(rr.hitboxes)
+    while i > floor {
+        i -= 1
+        let hb = rr.hitboxes[i]
+        let eff = geom.rect_intersect(hb.bounds, hb.clip)
+        if geom.rect_contains(eff, p) {
+            let mut cur = hb.node_id
+            while cur != arena.NONE_NODE {
+                let idx: u64 = int.widen(cur)
+                if rr.tree.styles[idx].takes_wheel { return cur }
+                if rr.tree.links[idx].kind == KindScroll { return arena.NONE_NODE }
+                cur = rr.tree.links[idx].parent
+            }
+            return arena.NONE_NODE
+        }
+    }
+    arena.NONE_NODE
+}
+
 pub fn press_mods[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
     rr.press_mods
 }
@@ -1271,6 +1323,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         },
         PointerDown(x, y, button, mods, clicks) => {
             rr.press_mods = mods
+            rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
@@ -1390,7 +1443,8 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             }
             run_rewrite_passes(mut rr)
         },
-        PointerUp(x, y, button: _, mods: _) => {
+        PointerUp(x, y, button: _, mods) => {
+            rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
             let _ = end_drag(mut rr, false)
             rr.captured_node = arena.NONE_NODE
@@ -1398,6 +1452,22 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerWheel(x, y, dx, dy) => {
+            let taker = hit_test_wheel_taker(rr, geom.pt(x, y))
+            if taker != arena.NONE_NODE {
+                let tidx: u64 = int.widen(taker)
+                let wr = rr.tree.window_rects[tidx]
+                list.push(mut rr.signals, SigWheel(WheelTurn(
+                    key: rr.tree.links[tidx].key,
+                    x: x,
+                    y: y,
+                    rel_x: std.float.clamp_f32((x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32), 0.0f32, 1.0f32),
+                    rel_y: std.float.clamp_f32((y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32), 0.0f32, 1.0f32),
+                    dx: dx,
+                    dy: dy,
+                    mods: rr.held_mods,
+                )))
+                return
+            }
             // First check if pointer is over a scrollable multiline TextInputNode.
             let mut handled_ta = false
             let n_hb = list.len(rr.hitboxes)
@@ -1647,6 +1717,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
     run_hit_test(mut rr)
     match ev {
         KeyDown(codepoint, key_code, mods) => {
+            rr.held_mods = mods
             let mut consumed = false
             if rr.focused_node != arena.NONE_NODE {
                 let fidx: u64 = int.widen(rr.focused_node)
@@ -1731,7 +1802,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 list.push(mut rr.signals, SigKey(codepoint: codepoint, key_code: key_code, mods: mods))
             }
         },
-        KeyUp(..) => {},
+        KeyUp(key_code: _, mods) => { rr.held_mods = mods },
     }
     run_rewrite_passes(mut rr)
 }

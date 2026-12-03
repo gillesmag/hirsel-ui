@@ -1,0 +1,868 @@
+// The differences between two texts, and views that show them.
+//
+// `diff_texts` compares two texts line by line (Myers' algorithm in linear space), lays each
+// run of changes out as its removed lines then its added ones, pairs a removed line with the
+// added line that replaced it, and marks on each pair the stretch that differs, from its first
+// changed word to its last. Unchanged lines further than `context` lines from any change are
+// folded into a gap, which `expand_gap` opens a step at a time from both ends.
+//
+// `rows` gives what to draw, one entry per row: in the unified layout every line has a row;
+// in the split layout a paired removed and added line share one. `diff_view` draws either,
+// only the rows in view, with line numbers, tinted backgrounds and word highlights. In the
+// split layout both halves are in one scroll view, so they move together. Lines longer than
+// the view are clipped.
+//
+// Lines and words are cut on Unicode scalars: a word is a run of letters, digits and `_`.
+//
+// The algorithm, pairing and word marking are ported from anomalyco/rune (MIT, Copyright (c)
+// 2026 Anomaly): crates/rune-kit/src/diff/myers.rs, pairs.rs, words.rs and model.rs. Word
+// changes here come from the same Myers search as lines, not jsdiff's variant.
+
+// One run of an edit script, in order: `OpEqual` advances both sides, `OpDelete` the old side
+// and `OpInsert` the new side.
+pub type DiffOp: key =
+    OpEqual(old: u64, new: u64, len: u64)
+    | OpDelete(old: u64, len: u64)
+    | OpInsert(new: u64, len: u64)
+
+// Past this many edits in one stretch the search stops and splits it where it got furthest,
+// so a text rewritten wholesale costs bounded time.
+const MAX_D: u32 = 1024u32
+const NEVER: i64 = 0x7FFFFFFFFFFFFFFFi64
+
+type Span {
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+}
+
+fn ix(k: i64, off: i64) -> u64 noalloc {
+    int.truncate(k + off)
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 noalloc {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// The edit script turning `a` into `b`, with each run of equal items, deletions and
+// insertions joined. Items are equal when their numbers are.
+pub fn myers(a: List[u64], b: List[u64]) -> List[DiffOp] {
+    let na = list.len(a)
+    let nb = list.len(b)
+    let mut ca: List[bool] = list.new()
+    list.fill(mut ca, na, false)
+    let mut cb: List[bool] = list.new()
+    list.fill(mut cb, nb, false)
+    let size = na + nb + 3u64
+    let mut vf: List[i64] = list.new()
+    list.fill(mut vf, size, 0i64)
+    let mut vb: List[i64] = list.new()
+    list.fill(mut vb, size, 0i64)
+    let nb_i: i64 = int.truncate(nb)
+    let off = nb_i + 1i64
+    let mut work: List[Span] = list.new()
+    list.push(mut work, Span(a_lo: 0u64, a_hi: na, b_lo: 0u64, b_hi: nb))
+    while let Some(sp) = list.pop(mut work) {
+        let mut a_lo = sp.a_lo
+        let mut a_hi = sp.a_hi
+        let mut b_lo = sp.b_lo
+        let mut b_hi = sp.b_hi
+        while a_lo < a_hi && b_lo < b_hi && a[a_lo] == b[b_lo] {
+            a_lo += 1
+            b_lo += 1
+        }
+        while a_lo < a_hi && b_lo < b_hi && a[a_hi - 1] == b[b_hi - 1] {
+            a_hi -= 1
+            b_hi -= 1
+        }
+        if a_lo == a_hi {
+            for j in b_lo .. b_hi { cb[j] = true }
+        } else if b_lo == b_hi {
+            for i in a_lo .. a_hi { ca[i] = true }
+        } else {
+            match middle_snake(a, a_lo, a_hi, b, b_lo, b_hi, mut vf, mut vb, off) {
+                Some((x, y)) => {
+                    list.push(mut work, Span(a_lo: x, a_hi: a_hi, b_lo: y, b_hi: b_hi))
+                    list.push(mut work, Span(a_lo: a_lo, a_hi: x, b_lo: b_lo, b_hi: y))
+                },
+                None => {
+                    for i in a_lo .. a_hi { ca[i] = true }
+                    for j in b_lo .. b_hi { cb[j] = true }
+                },
+            }
+        }
+    }
+    script(ca, cb)
+}
+
+fn split_point(x: i64, y: i64, xoff: i64, xlim: i64, yoff: i64, ylim: i64) -> Option[(u64, u64)] noalloc {
+    let cx = clamp_i64(x, xoff, xlim)
+    let cy = clamp_i64(y, yoff, ylim)
+    if (cx == xlim && cy == ylim) || (cx == xoff && cy == yoff) { return None }
+    Some((int.truncate(cx), int.truncate(cy)))
+}
+
+// A point on a shortest path through `a[a_lo..a_hi]` and `b[b_lo..b_hi]` that splits it in
+// two; past `MAX_D` edits, the furthest point reached from the start. Both ranges are
+// non-empty and differ at both ends. Diagonals are `x - y`; each search widens by one a step
+// until it meets the box's edge.
+fn middle_snake(
+    a: List[u64],
+    a_lo: u64,
+    a_hi: u64,
+    b: List[u64],
+    b_lo: u64,
+    b_hi: u64,
+    mut vf: List[i64],
+    mut vb: List[i64],
+    off: i64,
+) -> Option[(u64, u64)] noalloc {
+    let xoff: i64 = int.truncate(a_lo)
+    let xlim: i64 = int.truncate(a_hi)
+    let yoff: i64 = int.truncate(b_lo)
+    let ylim: i64 = int.truncate(b_hi)
+    let dmin = xoff - ylim
+    let dmax = xlim - yoff
+    let fmid = xoff - yoff
+    let bmid = xlim - ylim
+    let mut fmin = fmid
+    let mut fmax = fmid
+    let mut bmin = bmid
+    let mut bmax = bmid
+    let odd = ((fmid - bmid) & 1i64) != 0i64
+    vf[ix(fmid, off)] = xoff
+    vb[ix(bmid, off)] = xlim
+    for _ in 0u32 .. MAX_D {
+        if fmin > dmin {
+            fmin -= 1
+            vf[ix(fmin - 1i64, off)] = -1i64
+        } else {
+            fmin += 1
+        }
+        if fmax < dmax {
+            fmax += 1
+            vf[ix(fmax + 1i64, off)] = -1i64
+        } else {
+            fmax -= 1
+        }
+        let mut d = fmax
+        while d >= fmin {
+            let lo = vf[ix(d - 1i64, off)]
+            let hi = vf[ix(d + 1i64, off)]
+            let mut x = if lo >= hi { lo + 1i64 } else { hi }
+            let mut y = x - d
+            while x < xlim && y < ylim && a[int.truncate(x)] == b[int.truncate(y)] {
+                x += 1
+                y += 1
+            }
+            vf[ix(d, off)] = x
+            if odd && bmin <= d && d <= bmax && vb[ix(d, off)] <= x {
+                return split_point(x, y, xoff, xlim, yoff, ylim)
+            }
+            d -= 2
+        }
+        if bmin > dmin {
+            bmin -= 1
+            vb[ix(bmin - 1i64, off)] = NEVER
+        } else {
+            bmin += 1
+        }
+        if bmax < dmax {
+            bmax += 1
+            vb[ix(bmax + 1i64, off)] = NEVER
+        } else {
+            bmax -= 1
+        }
+        let mut e = bmax
+        while e >= bmin {
+            let lo = vb[ix(e - 1i64, off)]
+            let hi = vb[ix(e + 1i64, off)]
+            let mut x = if lo < hi { lo } else { hi - 1i64 }
+            let mut y = x - e
+            while xoff < x && yoff < y && a[int.truncate(x - 1i64)] == b[int.truncate(y - 1i64)] {
+                x -= 1
+                y -= 1
+            }
+            vb[ix(e, off)] = x
+            if !odd && fmin <= e && e <= fmax && x <= vf[ix(e, off)] {
+                return split_point(x, y, xoff, xlim, yoff, ylim)
+            }
+            e -= 2
+        }
+    }
+    // Too costly to finish: split where the forward search got furthest.
+    let mut found = false
+    let mut best_x = 0i64
+    let mut best_d = 0i64
+    let mut g = fmin
+    while g <= fmax {
+        let x = vf[ix(g, off)]
+        if !found || 2i64 * x - g >= 2i64 * best_x - best_d {
+            found = true
+            best_x = x
+            best_d = g
+        }
+        g += 2
+    }
+    if !found { return None }
+    split_point(best_x, best_x - best_d, xoff, xlim, yoff, ylim)
+}
+
+// The runs of an edit script from each side's changed flags. Deletions come before the
+// insertions that replace them.
+fn script(ca: List[bool], cb: List[bool]) -> List[DiffOp] {
+    let mut out: List[DiffOp] = list.new()
+    let na = list.len(ca)
+    let nb = list.len(cb)
+    let mut i: u64 = 0
+    let mut j: u64 = 0
+    while i < na || j < nb {
+        let si = i
+        let sj = j
+        while i < na && j < nb && !ca[i] && !cb[j] {
+            i += 1
+            j += 1
+        }
+        if i > si { list.push(mut out, OpEqual(old: si, new: sj, len: i - si)) }
+        let di = i
+        while i < na && ca[i] { i += 1 }
+        if i > di { list.push(mut out, OpDelete(old: di, len: i - di)) }
+        let dj = j
+        while j < nb && cb[j] { j += 1 }
+        if j > dj { list.push(mut out, OpInsert(new: dj, len: j - dj)) }
+        if i == si && j == sj { break }
+    }
+    out
+}
+
+// ============================================================================
+// Words
+// ============================================================================
+
+pub type ByteRange: key {
+    start: u64,
+    end: u64,
+}
+
+// Lines with more scalars than this get no word changes.
+const MAX_LINE_WORDS: u64 = 1000u64
+
+fn is_word(c: char) -> bool noalloc {
+    char.to_u32(c) == 0x5Fu32 || std.char.is_alphanumeric(c)
+}
+
+fn is_blank(c: char) -> bool noalloc {
+    let n = char.to_u32(c)
+    n != 0x0Au32 && n != 0x0Du32 && (std.char.is_whitespace(c) || n == 0xFEFFu32)
+}
+
+// The tokens of a line: a run of word characters, a run of blanks, or any other single
+// character.
+pub fn word_tokens(s: String) -> List[ByteRange] {
+    let mut out: List[ByteRange] = list.new()
+    let mut at: u64 = 0
+    // 0 other, 1 word, 2 blank: what the token being built is made of.
+    let mut prev: u32 = 0u32
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let k = if is_word(c) { 1u32 } else if is_blank(c) { 2u32 } else { 0u32 }
+        let n = list.len(out)
+        if k != 0u32 && k == prev && n > 0u64 {
+            out[n - 1].end = next
+        } else {
+            list.push(mut out, ByteRange(start: at, end: next))
+        }
+        prev = k
+        at = next
+    }
+    out
+}
+
+fn intern(mut ids: Map[String, u64], s: String) -> u64 {
+    let n = map.len(ids)
+    let got = std.map.get_or(ids, s, n)
+    if got == n { map.insert(mut ids, string.from(s), n) }
+    got
+}
+
+// The stretch of `old` and of `new` that differs, each from its first changed word to its
+// last; None on a side nothing was removed from or added to.
+pub fn word_changes(old: String, new: String) -> (Option[ByteRange], Option[ByteRange]) {
+    if string.scalar_count(old) > MAX_LINE_WORDS || string.scalar_count(new) > MAX_LINE_WORDS {
+        return (None, None)
+    }
+    let ta = word_tokens(old)
+    let tb = word_tokens(new)
+    let mut ids: Map[String, u64] = map.new()
+    let mut ia: List[u64] = list.with_capacity(list.len(ta))
+    for t in ta { list.push(mut ia, intern(mut ids, string.slice(old, t.start, t.end))) }
+    let mut ib: List[u64] = list.with_capacity(list.len(tb))
+    for t in tb { list.push(mut ib, intern(mut ids, string.slice(new, t.start, t.end))) }
+    let mut ra: Option[ByteRange] = None
+    let mut rb: Option[ByteRange] = None
+    for op in myers(ia, ib) {
+        match op {
+            OpDelete(old: at, len) => {
+                let start = match ra { Some(r) => r.start, None => ta[at].start }
+                ra = Some(ByteRange(start: start, end: ta[at + len - 1].end))
+            },
+            OpInsert(new: at, len) => {
+                let start = match rb { Some(r) => r.start, None => tb[at].start }
+                rb = Some(ByteRange(start: start, end: tb[at + len - 1].end))
+            },
+            OpEqual(old: _, new: _, len: _) => {},
+        }
+    }
+    (ra, rb)
+}
+
+// ============================================================================
+// Lines
+// ============================================================================
+
+pub type LineKind: key = LineContext | LineAdded | LineRemoved
+
+pub type DiffLine {
+    kind: LineKind,
+    // Its 1-based number on each side; 0 on the side it is not on.
+    old_no: u64,
+    new_no: u64,
+    // The line without its line break.
+    text: String,
+    // The stretch that differs from the line it pairs with.
+    change: Option[ByteRange],
+    // The index of the line this changed line pairs with: the added line that replaced a
+    // removed one, or the removed line an added one replaced.
+    pair: Option[u64],
+}
+
+// A run of unchanged lines folded away: lines `start..end`, less `open_top` shown again at
+// its top and `open_bottom` at its bottom.
+pub type Gap {
+    start: u64,
+    end: u64,
+    open_top: u64,
+    open_bottom: u64,
+}
+
+pub type FileDiff {
+    lines: List[DiffLine],
+    gaps: List[Gap],
+    additions: u64,
+    deletions: u64,
+}
+
+// Lines a gap gives back at each end per `expand_gap`; a gap this small or smaller opens
+// whole.
+pub const EXPAND_STEP: u64 = 20u64
+
+// `text` as lines without their breaks (`\n` or `\r\n`). A text that ends in a break has no
+// empty last line.
+pub fn split_lines(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    while start < n {
+        let stop = match std.list.find_byte(raw, start, n, 0x0Au8) {
+            Some(i) => i,
+            None => n,
+        }
+        let end = if stop > start && raw[stop - 1] == 0x0Du8 { stop - 1 } else { stop }
+        list.push(mut out, string.from(string.slice(text, start, end)))
+        start = stop + 1
+    }
+    out
+}
+
+// A line's scalars without its white space, which is how two lines are compared for likeness.
+fn stripped(s: String) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        if !std.char.is_whitespace(c) && char.to_u32(c) != 0xFEFFu32 { list.push(mut out, char.to_u32(c)) }
+        at = next
+    }
+    out
+}
+
+// How alike two lines are, 0 to 1: the share of the longer one their common start and end
+// cover.
+fn similarity(a: List[u32], b: List[u32]) -> f64 noalloc {
+    let la = list.len(a)
+    let lb = list.len(b)
+    let longer = if la > lb { la } else { lb }
+    let shorter = if la > lb { lb } else { la }
+    if longer == 0u64 { return 1.0f64 }
+    if shorter == 0u64 { return 0.0f64 }
+    let mut prefix: u64 = 0
+    while prefix < shorter && a[prefix] == b[prefix] { prefix += 1 }
+    let mut suffix: u64 = 0
+    while suffix < shorter - prefix && a[la - 1 - suffix] == b[lb - 1 - suffix] { suffix += 1 }
+    let covered: f64 = float.from_int(prefix + suffix)
+    let whole: f64 = float.from_int(longer)
+    covered / whole
+}
+
+// A run needing more line comparisons than this pairs by position.
+const MAX_COMPARISONS: u64 = 4096u64
+// How much more alike, per pair, a shifted pairing must be than pairing by position.
+const MIN_GAIN: f64 = 0.5f64
+
+// How far the shorter side of a run of `removed` and `added` lines is shifted along the
+// longer one before its lines pair: 0 unless the run has more lines on one side and its
+// lines match better shifted.
+fn pair_offset(removed: List[String], added: List[String]) -> u64 {
+    let d = list.len(removed)
+    let a = list.len(added)
+    let pairs = if d < a { d } else { a }
+    let surplus = if d < a { a - d } else { d - a }
+    if pairs == 0u64 || surplus == 0u64 || int.saturating_mul(pairs, surplus + 1) > MAX_COMPARISONS { return 0u64 }
+    let mut sr: List[List[u32]] = list.new()
+    for l in removed { list.push(mut sr, stripped(l)) }
+    let mut sa: List[List[u32]] = list.new()
+    for l in added { list.push(mut sa, stripped(l)) }
+    let longer_added = a > d
+    let mut best_at: u64 = 0
+    let mut best: f64 = -1.0f64
+    for offset in 0u64 .. surplus + 1 {
+        let mut score: f64 = 0.0f64
+        for k in 0u64 .. pairs {
+            score += if longer_added { similarity(sr[k], sa[k + offset]) } else { similarity(sr[k + offset], sa[k]) }
+        }
+        if offset == 0u64 {
+            let n: f64 = float.from_int(pairs)
+            best = score + n * MIN_GAIN
+        } else if float.gt(score, best) {
+            best = score
+            best_at = offset
+        }
+    }
+    best_at
+}
+
+fn push_removed(mut lines: List[DiffLine], old_no: u64, text: String) {
+    list.push(mut lines, DiffLine(kind: LineRemoved, old_no: old_no, new_no: 0u64, text: string.from(text), change: None, pair: None))
+}
+
+fn push_added(mut lines: List[DiffLine], new_no: u64, text: String) {
+    list.push(mut lines, DiffLine(kind: LineAdded, old_no: 0u64, new_no: new_no, text: string.from(text), change: None, pair: None))
+}
+
+// Lays out one run of changes: lines `old_at..old_at + d` of `old` removed, lines
+// `new_at..new_at + a` of `new` added. Removed lines come first, unless the run pairs
+// shifted, which puts the longer side's unpaired lines around the pairs.
+fn push_run(mut lines: List[DiffLine], old: List[String], old_at: u64, d: u64, new: List[String], new_at: u64, a: u64) {
+    let mut removed: List[String] = list.new()
+    for i in 0u64 .. d { list.push(mut removed, string.from(old[old_at + i])) }
+    let mut added: List[String] = list.new()
+    for j in 0u64 .. a { list.push(mut added, string.from(new[new_at + j])) }
+    let offset = pair_offset(removed, added)
+    let pairs = if d < a { d } else { a }
+    let lead_removed = if d > a { offset } else { 0u64 }
+    let lead_added = if a > d { offset } else { 0u64 }
+    for i in 0u64 .. lead_removed { push_removed(mut lines, old_at + i + 1, removed[i]) }
+    for j in 0u64 .. lead_added { push_added(mut lines, new_at + j + 1, added[j]) }
+    let first = list.len(lines)
+    for k in 0u64 .. pairs { push_removed(mut lines, old_at + lead_removed + k + 1, removed[lead_removed + k]) }
+    for k in 0u64 .. pairs { push_added(mut lines, new_at + lead_added + k + 1, added[lead_added + k]) }
+    for k in 0u64 .. pairs {
+        let i = first + k
+        let j = first + pairs + k
+        let (co, cn) = word_changes(lines[i].text, lines[j].text)
+        lines[i].pair = Some(j)
+        lines[i].change = co
+        lines[j].pair = Some(i)
+        lines[j].change = cn
+    }
+    for i in lead_removed + pairs .. d { push_removed(mut lines, old_at + i + 1, removed[i]) }
+    for j in lead_added + pairs .. a { push_added(mut lines, new_at + j + 1, added[j]) }
+}
+
+// The diff of `old` to `new`, with unchanged lines more than `context` away from any change
+// folded into gaps.
+pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
+    let old_lines = split_lines(old)
+    let new_lines = split_lines(new)
+    let mut ids: Map[String, u64] = map.new()
+    let mut ia: List[u64] = list.with_capacity(list.len(old_lines))
+    for l in old_lines { list.push(mut ia, intern(mut ids, l)) }
+    let mut ib: List[u64] = list.with_capacity(list.len(new_lines))
+    for l in new_lines { list.push(mut ib, intern(mut ids, l)) }
+    let ops = myers(ia, ib)
+
+    let mut lines: List[DiffLine] = list.new()
+    let mut additions: u64 = 0
+    let mut deletions: u64 = 0
+    let n_ops = list.len(ops)
+    let mut k: u64 = 0
+    while k < n_ops {
+        match ops[k] {
+            OpEqual(old: o, new: n, len) => {
+                for i in 0u64 .. len {
+                    list.push(mut lines, DiffLine(
+                        kind: LineContext, old_no: o + i + 1, new_no: n + i + 1, text: string.from(old_lines[o + i]), change: None, pair: None,
+                    ))
+                }
+                k += 1
+            },
+            OpDelete(old: o, len) => {
+                deletions += len
+                // The insertions that replace these lines follow at once.
+                let mut new_at: u64 = 0
+                let mut a: u64 = 0
+                if k + 1 < n_ops {
+                    match ops[k + 1] {
+                        OpInsert(new: n, len: alen) => { new_at = n; a = alen },
+                        _ => {},
+                    }
+                }
+                additions += a
+                push_run(mut lines, old_lines, o, len, new_lines, new_at, a)
+                k += if a > 0u64 { 2u64 } else { 1u64 }
+            },
+            OpInsert(new: n, len) => {
+                additions += len
+                push_run(mut lines, old_lines, 0u64, 0u64, new_lines, n, len)
+                k += 1
+            },
+        }
+    }
+
+    let mut gaps: List[Gap] = list.new()
+    let total = list.len(lines)
+    let mut i: u64 = 0
+    while i < total {
+        if lines[i].kind != LineContext {
+            i += 1
+        } else {
+            let start = i
+            while i < total && lines[i].kind == LineContext { i += 1 }
+            // Context stays beside a change: after one that precedes the run, before one that follows.
+            let lead = if start > 0u64 { context } else { 0u64 }
+            let trail = if i < total { context } else { 0u64 }
+            if i - start > lead + trail + 1 {
+                list.push(mut gaps, Gap(start: start + lead, end: i - trail, open_top: 0u64, open_bottom: 0u64))
+            }
+        }
+    }
+    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions)
+}
+
+// Lines of gap `g` still folded away.
+pub fn gap_hidden(g: Gap) -> u64 noalloc {
+    let span = g.end - g.start
+    let open = g.open_top + g.open_bottom
+    if open >= span { 0u64 } else { span - open }
+}
+
+// Opens gap `gap` by `EXPAND_STEP` lines at each end, or wholly when that is all it has.
+// Returns true when lines came into view.
+pub fn expand_gap(mut d: FileDiff, gap: u64) -> bool noalloc {
+    if gap >= list.len(d.gaps) { return false }
+    let hidden = gap_hidden(d.gaps[gap])
+    if hidden == 0u64 { return false }
+    if hidden <= EXPAND_STEP * 2 {
+        d.gaps[gap].open_top = d.gaps[gap].end - d.gaps[gap].start
+        d.gaps[gap].open_bottom = 0u64
+    } else {
+        d.gaps[gap].open_top += EXPAND_STEP
+        d.gaps[gap].open_bottom += EXPAND_STEP
+    }
+    true
+}
+
+pub fn expand_all(mut d: FileDiff) noalloc {
+    for i in 0u64 .. list.len(d.gaps) {
+        d.gaps[i].open_top = d.gaps[i].end - d.gaps[i].start
+        d.gaps[i].open_bottom = 0u64
+    }
+}
+
+pub fn collapse_all(mut d: FileDiff) noalloc {
+    for i in 0u64 .. list.len(d.gaps) {
+        d.gaps[i].open_top = 0u64
+        d.gaps[i].open_bottom = 0u64
+    }
+}
+
+pub type DiffRow: key =
+    // Line `0` alone.
+    RowLine(u64)
+    // Removed line `del` beside the added line `add` that replaced it (split layout).
+    | RowPair(del: u64, add: u64)
+    // Gap `gap` with `hidden` lines folded away.
+    | RowGap(gap: u64, hidden: u64)
+
+// What to draw, top to bottom. `split`: a paired removed and added line share a row.
+pub fn rows(d: FileDiff, split: bool) -> List[DiffRow] {
+    let mut out: List[DiffRow] = list.new()
+    let total = list.len(d.lines)
+    let n_gaps = list.len(d.gaps)
+    let mut g: u64 = 0
+    let mut i: u64 = 0
+    while i < total {
+        while g < n_gaps && d.gaps[g].end <= i { g += 1 }
+        if g < n_gaps {
+            let gap = d.gaps[g]
+            let hidden = gap_hidden(gap)
+            if hidden > 0u64 && i == gap.start + gap.open_top {
+                list.push(mut out, RowGap(gap: g, hidden: hidden))
+                i += hidden
+                continue
+            }
+        }
+        let l = d.lines[i]
+        match (l.kind, l.pair) {
+            (LineAdded, Some(_)) => { if !split { list.push(mut out, RowLine(i)) } },
+            (LineRemoved, Some(add)) => { if split { list.push(mut out, RowPair(del: i, add: add)) } else { list.push(mut out, RowLine(i)) } },
+            _ => { list.push(mut out, RowLine(i)) },
+        }
+        i += 1
+    }
+    out
+}
+
+// A stretch of lines in view with nothing folded inside it, as a patch's `@@` header counts
+// it: where it starts and how many lines it covers on each side.
+pub type Hunk: key {
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+}
+
+pub fn hunks(d: FileDiff) -> List[Hunk] {
+    let mut out: List[Hunk] = list.new()
+    let mut open = false
+    let mut cur = Hunk(old_start: 0u64, old_count: 0u64, new_start: 0u64, new_count: 0u64)
+    let mut changed = false
+    // The last line number passed on each side: where a hunk with no lines on a side starts.
+    let mut old_seen: u64 = 0
+    let mut new_seen: u64 = 0
+    for r in rows(d, false) {
+        match r {
+            RowLine(i) => {
+                let l = d.lines[i]
+                if !open {
+                    open = true
+                    changed = false
+                    cur = Hunk(old_start: old_seen, old_count: 0u64, new_start: new_seen, new_count: 0u64)
+                }
+                if l.old_no != 0u64 {
+                    if cur.old_count == 0u64 { cur.old_start = l.old_no }
+                    cur.old_count += 1
+                    old_seen = l.old_no
+                }
+                if l.new_no != 0u64 {
+                    if cur.new_count == 0u64 { cur.new_start = l.new_no }
+                    cur.new_count += 1
+                    new_seen = l.new_no
+                }
+                if l.kind != LineContext { changed = true }
+            },
+            RowGap(gap, hidden: _) => {
+                if open && changed { list.push(mut out, cur) }
+                open = false
+                let last = d.lines[d.gaps[gap].end - d.gaps[gap].open_bottom - 1]
+                old_seen = last.old_no
+                new_seen = last.new_no
+            },
+            RowPair(del: _, add: _) => {},
+        }
+    }
+    if open && changed { list.push(mut out, cur) }
+    out
+}
+
+fn push_range(mut s: String, start: u64, count: u64) {
+    string.push_u64(mut s, start)
+    if count != 1u64 {
+        string.push(mut s, ",")
+        string.push_u64(mut s, count)
+    }
+}
+
+// A hunk's header as a patch writes it: `@@ -1,4 +1,5 @@`.
+pub fn hunk_header(h: Hunk) -> String {
+    let mut s = string.from("@@ -")
+    push_range(mut s, h.old_start, h.old_count)
+    string.push(mut s, " +")
+    push_range(mut s, h.new_start, h.new_count)
+    string.push(mut s, " @@")
+    s
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+pub const ROW_H: f32 = 20.0f32
+const NUM_W: f32 = 40.0f32
+const SIGN_W: f32 = 16.0f32
+const FONT: f32 = 12.0f32
+
+// Height of all rows, which is what the scroll view holds.
+pub fn content_height(row_count: u64) -> f32 noalloc {
+    let n: f32 = float.from_int(row_count)
+    n * ROW_H
+}
+
+type Look {
+    added_bg: ui_core.geom.Color,
+    added_mark: ui_core.geom.Color,
+    removed_bg: ui_core.geom.Color,
+    removed_mark: ui_core.geom.Color,
+    gutter: ui_core.geom.Color,
+    blank: ui_core.geom.Color,
+}
+
+fn look_of(th: theme.Theme) -> Look noalloc {
+    Look(
+        added_bg: palette.mix_oklab(th.surface, th.success, 0.16f32),
+        added_mark: palette.mix_oklab(th.surface, th.success, 0.40f32),
+        removed_bg: palette.mix_oklab(th.surface, th.danger, 0.16f32),
+        removed_mark: palette.mix_oklab(th.surface, th.danger, 0.40f32),
+        gutter: palette.mix_oklab(th.surface, th.surface_alt, 0.6f32),
+        blank: palette.mix_oklab(th.surface, th.surface_alt, 0.35f32),
+    )
+}
+
+// Width of the strip a line's text is laid out on, so it is never wrapped.
+const LINE_STRIP_W: f32 = 16000.0
+
+fn mono[Msg](th: theme.Theme, take text: String, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take text, [FontSize(FONT), FontId(th.font_mono), TextColor(color)])
+}
+
+fn number_cell[Msg](th: theme.Theme, look: Look, n: u64) -> ui_core.vnode.View[Msg] {
+    let mut s = string.new()
+    if n != 0u64 { string.push_u64(mut s, n) }
+    ui_core.vnode.row(
+        [W(NUM_W), H(ROW_H), JustifyContent(JustifyEnd), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0), Bg(look.gutter)],
+        [mono(th, take s, th.text_muted)],
+    )
+}
+
+// The text of a line with the stretch that changed on a stronger background.
+fn text_cells[Msg](th: theme.Theme, look: Look, l: DiffLine, mut out: List[ui_core.vnode.View[Msg]]) {
+    let n = string.byte_len(l.text)
+    let mark = if l.kind == LineAdded { look.added_mark } else { look.removed_mark }
+    match l.change {
+        Some(r) => {
+            if r.start > 0u64 { list.push(mut out, mono(th, string.from(string.slice(l.text, 0u64, r.start)), th.text)) }
+            list.push(mut out, ui_core.vnode.row(
+                [H(ROW_H - 4.0f32), AlignItems(AlignCenter), Radius(3.0), Bg(mark)],
+                [mono(th, string.from(string.slice(l.text, r.start, r.end)), th.text)],
+            ))
+            if r.end < n { list.push(mut out, mono(th, string.from(string.slice(l.text, r.end, n)), th.text)) }
+        },
+        None => { list.push(mut out, mono(th, string.from(l.text), th.text)) },
+    }
+}
+
+// One side of a row: its number, its sign and its text. `side`: 0 the old side, 1 the new.
+fn half[Msg](th: theme.Theme, look: Look, line: Option[DiffLine], side: u32, mut out: List[ui_core.vnode.View[Msg]]) {
+    match line {
+        Some(l) => {
+            let bg = if l.kind == LineAdded { look.added_bg } else if l.kind == LineRemoved { look.removed_bg } else { ui_core.geom.transparent() }
+            let sign = if l.kind == LineAdded { "+" } else if l.kind == LineRemoved { "-" } else { " " }
+            let sign_col = if l.kind == LineAdded { th.success } else { th.danger }
+            list.push(mut out, number_cell(th, look, if side == 0u32 { l.old_no } else { l.new_no }))
+            let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut cells, ui_core.vnode.row([W(SIGN_W), H(ROW_H), JustifyContent(JustifyCenter), AlignItems(AlignCenter)], [mono(th, string.from(sign), sign_col)]))
+            text_cells(th, look, l, mut cells)
+            // Lines never wrap: the cells sit on a strip wider than any pane, and the row
+            // clips what does not fit.
+            let strip: ui_core.vnode.View[Msg] = ui_core.vnode.row([W(LINE_STRIP_W), H(ROW_H), Shrink(0.0), AlignItems(AlignCenter)], take cells)
+            list.push(mut out, ui_core.vnode.row([WGrow(1.0), H(ROW_H), AlignItems(AlignCenter), Clip, Bg(bg)], [take strip]))
+        },
+        None => {
+            let none: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut out, number_cell(th, look, 0u64))
+            list.push(mut out, ui_core.vnode.row([WGrow(1.0), H(ROW_H), Bg(look.blank)], take none))
+        },
+    }
+}
+
+fn line_copy(l: DiffLine) -> DiffLine {
+    DiffLine(kind: l.kind, old_no: l.old_no, new_no: l.new_no, text: string.from(l.text), change: l.change, pair: l.pair)
+}
+
+// Key of the row that stands for gap `gap` of the diff view with `key`: the node a press on
+// it lands on.
+pub fn gap_key(key: u64, gap: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("diff_gap", key ^ int.wrapping_mul(gap + 1, 0x9E3779B97F4A7C15u64))
+}
+
+fn gap_row[Msg](th: theme.Theme, look: Look, key: u64, gap: u64, hidden: u64, take on_expand: Msg) -> ui_core.vnode.View[Msg] {
+    let mut s = string.new()
+    string.push_u64(mut s, hidden)
+    string.push(mut s, if hidden == 1u64 { " unchanged line" } else { " unchanged lines" })
+    ui_core.vnode.clickable(
+        gap_key(key, gap),
+        [Row, H(ROW_H), AlignItems(AlignCenter), Gap(8.0), PadXY(x: 10.0, y: 0.0), Bg(look.gutter), Cursor(CursorPointer)],
+        [Bg(th.surface_raised)],
+        take on_expand,
+        [
+            ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 10.0f32, th.text_muted),
+            ui_core.vnode.text_v(take s, [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted)]),
+        ],
+    )
+}
+
+// The diff as a scroll view of `w` by `h` points with the node key `key`, drawing only the rows in
+// view at `scroll_y`. `split`: old on the left, new on the right; otherwise one column with
+// both line numbers. A press on a gap's row sends `on_expand(gap)`.
+pub fn diff_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    d: FileDiff,
+    split: bool,
+    w: f32,
+    h: f32,
+    scroll_y: f32,
+    on_expand: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let look = look_of(th)
+    let all = rows(d, split)
+    let vr = vlist.visible_range(list.len(all), ROW_H, h, scroll_y, 4u64)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if float.gt(vr.top_spacer, 0.0f32) {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_top", key), [H(vr.top_spacer)], take none))
+    }
+    for i in vr.start .. vr.end {
+        match all[i] {
+            RowGap(gap, hidden) => { list.push(mut kids, gap_row(th, look, key, gap, hidden, on_expand(gap))) },
+            RowLine(at) => {
+                let l = d.lines[at]
+                let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
+                if split {
+                    let on_old: Option[DiffLine] = if l.kind == LineAdded { None } else { Some(line_copy(l)) }
+                    let on_new: Option[DiffLine] = if l.kind == LineRemoved { None } else { Some(line_copy(l)) }
+                    half(th, look, on_old, 0u32, mut cells)
+                    half(th, look, on_new, 1u32, mut cells)
+                } else {
+                    list.push(mut cells, number_cell(th, look, l.old_no))
+                    let mut rest: List[ui_core.vnode.View[Msg]] = list.new()
+                    half(th, look, Some(line_copy(l)), 1u32, mut rest)
+                    for take c in take rest { list.push(mut cells, take c) }
+                }
+                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, H(ROW_H)], take cells))
+            },
+            RowPair(del, add) => {
+                let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
+                half(th, look, Some(line_copy(d.lines[del])), 0u32, mut cells)
+                half(th, look, Some(line_copy(d.lines[add])), 1u32, mut cells)
+                list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)), [Row, H(ROW_H)], take cells))
+            },
+        }
+    }
+    if float.gt(vr.bottom_spacer, 0.0f32) {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_bot", key), [H(vr.bottom_spacer)], take none))
+    }
+    let content = ui_core.vnode.col([AlignItems(AlignStretch)], take kids)
+    ui_core.vnode.scroll(key, [W(w), H(h), Bg(th.surface), Radius(th.radius_sm)], 0.0f32, scroll_y, take content)
+}

@@ -754,6 +754,8 @@ static void flush_axis(LinuxWinState *st) {
     if (d[0] != 0.0f || d[1] != 0.0f) {
         // wl_pointer.axis: 0 vertical, 1 horizontal.
         push_event(st, EV_POINTER_WHEEL, f32_bits(st->pointer_x), f32_bits(st->pointer_y), f32_bits(d[1]), f32_bits(d[0]));
+        // The modifiers held ride in the record's sixth word.
+        st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = st->mods;
     }
 }
 static void on_ptr_axis(void *data, struct wl_proxy *p, uint32_t t, uint32_t axis, int32_t val) {
