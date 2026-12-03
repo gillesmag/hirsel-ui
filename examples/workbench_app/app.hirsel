@@ -2,11 +2,12 @@
 // Host-independent: the view, its messages and state, and the per-frame glue a host loop calls
 // (`animate`, `sync_from_root`, `snapshot`, `handle_key`, `tick`). Each host package supplies `main`.
 //
-//   - Three tabs: Overview (live KPI cards, an editable code panel, a 10,000-row virtual list),
-//     Scene Tree (the retained node tree of this very window; hover a row to outline its node)
-//     and Pass Metrics (pass counters and a frame-time graph).
-//   - ui_widgets themes and controls: theme switch, select dropdown, modal dialog, progress bar,
-//     plus a draggable slider and frosted tooltips.
+//   - Overview (live KPI cards, an editable code panel, a 10,000-row virtual list), Scene Tree
+//     (the retained node tree of this very window; hover a row to outline its node), Pass
+//     Metrics (pass counters, a frame-time graph, a table with resizable columns), Widgets and
+//     Lists, then one tab per demo page (`demo_*.hirsel`).
+//   - ui_widgets themes and controls: theme switch, a select, a right-click menu with a
+//     submenu, modal dialogs, a progress bar, a draggable slider and delayed tooltips.
 //   - Spring animations (toggle knobs, the sidebar selection, the status toast).
 //   - The layout follows the window; the divider, slider, scrollbars and editor caret follow
 //     pointer drags (`Draggable` nodes, `SigPointerDrag`), each with its own cursor style.
@@ -38,8 +39,8 @@ pub type WorkbenchMsg =
     | ToggleEditorMode
     | SortMetrics(u32)
     | CloseContextMenu
-    | CtxInspectNode
-    | CtxCopyNodeInfo
+    // A press on a row of the right-click menu.
+    | CtxItem(u64)
     | DismissToasts
     | DismissToast(u64)
     | WindowMinimize
@@ -49,7 +50,8 @@ pub type WorkbenchMsg =
     | GalToast(u32)
     | GalOpenPopup(u32)
     | GalClosePopup
-    | GalMenuPick(u32)
+    // A press on a row of the open demo menu.
+    | GalMenuItem(u64)
     | GalOpenModal
     | GalCloseModal
     | GalToggleChoice
@@ -102,9 +104,21 @@ pub const MODAL_CONFIRM: u32 = 1u32
 pub const MODAL_RUNNING: u32 = 2u32
 pub const MODAL_DONE: u32 = 3u32
 
-pub const TIP_NONE: u32 = 0u32
-pub const TIP_THEME: u32 = 1u32
-pub const TIP_RUN: u32 = 2u32
+// What the rows of the right-click menu do; a row of its Go To submenu carries CTX_GO plus
+// the tab.
+pub const CTX_OUTLINE: u32 = 1u32
+pub const CTX_NOTIFY: u32 = 2u32
+pub const CTX_THEME: u32 = 3u32
+pub const CTX_CLOSE: u32 = 4u32
+pub const CTX_GO: u32 = 100u32
+
+// The rows of the Widgets tab's demo menus.
+pub const GAL_RENAME: u32 = 1u32
+pub const GAL_DUPLICATE: u32 = 2u32
+pub const GAL_DELETE: u32 = 3u32
+pub const GAL_MOVE_INBOX: u32 = 4u32
+pub const GAL_MOVE_ARCHIVE: u32 = 5u32
+pub const GAL_MOVE_SHARED: u32 = 6u32
 
 const SIDEBAR_W: f32 = 228.0f32
 const TITLEBAR_PAD_X: f32 = 18.0f32
@@ -136,7 +150,7 @@ pub type WorkbenchState {
     light: bool,
     corner: f32,
     density: u32,
-    density_open: bool,
+    density_sel: ui_widgets.select.SelectState,
     modal: u32,
     run_progress: f32,
     // The editor panel beside the pipeline panel; the divider between them drags and takes keys.
@@ -153,7 +167,8 @@ pub type WorkbenchState {
     // Key of the focused node and the modifiers held at the last press, as the root has them.
     focus_key: u64,
     press_mods: u32,
-    tip: u32,
+    // The title bar's tooltips.
+    tips: ui_widgets.tooltip.Tips,
     tree_scroll: f32,
     // Viewport heights of the two virtual lists, read back from layout.
     list_h: f32,
@@ -168,15 +183,15 @@ pub type WorkbenchState {
     // Native vnode.text_area mode, right-click context menu, sortable metrics table, and toast stack.
     native_textarea_mode: bool,
     notes_text: String,
-    ctx_open: bool,
+    // The right-click menu: its rows, what is open in it, where it hangs and the row of the
+    // Scene Tree it was opened on.
+    ctx_model: ui_widgets.menu.MenuModel,
+    ctx: ui_widgets.menu.MenuState,
     ctx_x: f32,
     ctx_y: f32,
     ctx_row: u64,
-    // Keyboard highlight in the context menu, and what has been typed at it.
-    ctx_at: Option[u64],
-    ctx_typed: ui_widgets.list_nav.TypeAhead,
-    metrics_sort_col: Option[u32],
-    metrics_sort_asc: bool,
+    // The Pass Metrics table: column widths and which column sorts.
+    metrics_tbl: ui_widgets.table.Table,
     toasts: ui_widgets.toast.ToastStack,
     // The host's monotonic clock in seconds, as of its last `set_clock`.
     now_s: f64,
@@ -188,9 +203,11 @@ pub type WorkbenchState {
     // The Widgets tab: which demo popup is open (0 for none), its dialog and the dropdown
     // inside it, and the keyboard list with its highlight, type-ahead and scrollbar.
     gal_popup: u32,
+    gal_menu_model: ui_widgets.menu.MenuModel,
+    gal_menu_st: ui_widgets.menu.MenuState,
     gal_modal: bool,
     gal_choice: u32,
-    gal_choice_open: bool,
+    gal_choice_sel: ui_widgets.select.SelectState,
     gal_at: Option[u64],
     gal_typed: ui_widgets.list_nav.TypeAhead,
     gal_scroll: f32,
@@ -437,34 +454,6 @@ fn tab_pill(idx: u32, active: u32, take text: String, p: Pal, fonts: FontSet) ->
     )
 }
 
-// A frosted tooltip below its anchor. ui_widgets.controls.tooltip opens upward, which the
-// title bar has no room for.
-fn tip_below(p: Pal, fonts: FontSet, key_name: String, take text: String, width: f32, visible: bool, take anchor: ui_core.vnode.View[WorkbenchMsg]) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, take anchor)
-    if visible {
-        let bubble = ui_core.vnode.box_v(
-            [
-                W(width),
-                PadXY(x: 9.0, y: 6.0),
-                Radius(p.th.radius_sm),
-                BackdropBlur(8.0),
-                Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.72f32)),
-                Border(width: 1.0, color: p.th.border),
-                Shadow(blur: 10.0, dy: 4.0, color: p.shadow),
-            ],
-            one_kid(label(take text, 11.5f32, fonts.regular, p.th.text)),
-        )
-        list.push(mut kids, ui_core.vnode.overlay(
-            ui_core.vnode.key_str(key_name),
-            ui_core.vnode.spec_popup(AnchorBottomRight, AnchorTopRight, 0.0f32, 8.0f32, 50, DismissNone),
-            [W(width)],
-            take bubble,
-        ))
-    }
-    ui_core.vnode.box_v([], take kids)
-}
-
 // One of the window buttons the app draws when nothing else in the window offers them.
 fn window_button(
     p: Pal,
@@ -499,6 +488,10 @@ fn window_buttons(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg
 
 // The bar is the window's title bar where the host lets the app draw one: pressing it moves
 // the window, and it leaves room for the system's window buttons or draws its own.
+// The tooltip targets of the title bar.
+fn tip_theme_key() -> u64 noalloc { ui_core.vnode.key_str("tip_theme") }
+fn tip_run_key() -> u64 noalloc { ui_core.vnode.key_str("tip_run") }
+
 fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     // The bar's own padding already covers part of the room the system buttons need.
@@ -527,13 +520,13 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
         take tabs,
     )
 
-    let theme_btn = tip_below(
-        p,
-        fonts,
-        string.from("tip_theme"),
+    // The title bar has no room above it, so its tips open below.
+    let theme_btn = ui_widgets.tooltip.tooltip_view(
+        p.th,
+        tip_theme_key(),
         if st.light { string.from("Switch to dark theme") } else { string.from("Switch to light theme") },
-        146.0f32,
-        st.tip == TIP_THEME,
+        ui_widgets.tooltip.is_open(st.tips, tip_theme_key()),
+        TipBelow,
         ui_widgets.controls.icon_button(p.th, ui_core.vnode.key_str("btn_theme"), ui_text.outline.ICON_SPARKLE, 14.0f32, p.violet, ToggleTheme),
     )
 
@@ -546,13 +539,12 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     let mut run_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut run_kids, ui_core.vnode.icon(ui_text.outline.ICON_PLAY, 12.0f32, p.th.text_inverse))
     list.push(mut run_kids, label(take run_label, 12.5f32, fonts.bold, p.th.text_inverse))
-    let run_btn = tip_below(
-        p,
-        fonts,
-        string.from("tip_run"),
+    let run_btn = ui_widgets.tooltip.tooltip_view(
+        p.th,
+        tip_run_key(),
         string.from("Run the test suite (Ctrl+R)"),
-        176.0f32,
-        st.tip == TIP_RUN,
+        ui_widgets.tooltip.is_open(st.tips, tip_run_key()),
+        TipBelow,
         ui_core.vnode.clickable(
             ui_core.vnode.key_str("run_suite"),
             [Row, Gap(6.0), AlignItems(AlignCenter), PadXY(x: 13.0, y: 6.0), Radius(7.0), Bg(p.th.accent)],
@@ -1146,31 +1138,30 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, memos: MountedMemo
     ui_core.vnode.col(take ops, take kids)
 }
 
-// The right-click menu's rows, for the view and for keyboard navigation alike.
-const CTX_ITEMS: u64 = 4u64
-
-fn ctx_label(i: u64) -> String {
-    if i == 0u64 {
-        string.from("Outline Node")
-    } else if i == 1u64 {
-        string.from("Notify Node Summary")
-    } else if i == 2u64 {
-        string.from("Toggle Theme")
-    } else {
-        string.from("Close Menu")
-    }
+// The right-click menu: three actions, a submenu that goes to a tab, and a way out.
+fn ctx_menu_model() -> ui_widgets.menu.MenuModel {
+    let mut m = ui_widgets.menu.model_new()
+    let outline = ui_widgets.menu.add_action(mut m, None, CTX_OUTLINE, string.from("Outline Node"))
+    ui_widgets.menu.set_shortcut(mut m, outline, string.from("Tree"))
+    let notify = ui_widgets.menu.add_action(mut m, None, CTX_NOTIFY, string.from("Notify Node Summary"))
+    ui_widgets.menu.set_shortcut(mut m, notify, string.from("Info"))
+    let _ = ui_widgets.menu.add_action(mut m, None, CTX_THEME, string.from("Toggle Theme"))
+    let go = ui_widgets.menu.add_submenu(mut m, None, string.from("Go To"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_OVERVIEW, string.from("Overview"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_TREE, string.from("Scene Tree"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_METRICS, string.from("Pass Metrics"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_WIDGETS, string.from("Widgets"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_LISTS, string.from("Lists"))
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let shut = ui_widgets.menu.add_action(mut m, None, CTX_CLOSE, string.from("Close Menu"))
+    ui_widgets.menu.set_shortcut(mut m, shut, string.from("Esc"))
+    m
 }
 
-fn ctx_msg(i: u64) -> WorkbenchMsg noalloc {
-    if i == 0u64 {
-        CtxInspectNode
-    } else if i == 1u64 {
-        CtxCopyNodeInfo
-    } else if i == 2u64 {
-        ToggleTheme
-    } else {
-        CloseContextMenu
-    }
+fn ctx_key() -> u64 noalloc { ui_core.vnode.key_str("wb_ctx_menu") }
+
+fn ctx_item_msg(item: u64) -> WorkbenchMsg noalloc {
+    CtxItem(item)
 }
 
 fn hash_mix(h: u64, v: u64) -> u64 noalloc {
@@ -1180,7 +1171,7 @@ fn hash_mix(h: u64, v: u64) -> u64 noalloc {
 fn titlebar_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 noalloc {
     let mut h: u64 = 0xcbf29ce484222325u64
     let tab_u: u64 = int.widen(st.active_tab)
-    let tip_u: u64 = int.widen(st.tip)
+    let tip_u: u64 = st.tips.open
     let f0: u64 = int.widen(fonts.regular)
     let f1: u64 = int.widen(fonts.bold)
     let f2: u64 = int.widen(fonts.mono)
@@ -1402,20 +1393,32 @@ fn tree_row(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, i: u64) -> u
     )
 }
 
-fn density_select(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let opt_ops: List[ui_core.style.StyleOp] = [PadXY(x: 8.0, y: 6.0), Radius(6.0), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)]
-    let mut options: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_str("dens_0"), string.from("Comfortable"), opt_ops, [Bg(p.th.surface_raised)], SelectDensity(0u32)))
-    list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_str("dens_1"), string.from("Compact"), opt_ops, [Bg(p.th.surface_raised)], SelectDensity(1u32)))
-    ui_widgets.controls.select_dropdown(
+fn density_key() -> u64 noalloc { ui_core.vnode.key_str("density") }
+
+fn density_labels() -> List[String] {
+    [string.from("Comfortable"), string.from("Compact")]
+}
+
+fn density_pick(i: u64) -> WorkbenchMsg {
+    let d: u32 = int.narrow(i)
+    SelectDensity(d)
+}
+
+fn density_select(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
+    let none_off: List[bool] = list.new()
+    ui_widgets.select.select_view(
         p.th,
-        ui_core.vnode.key_str("density"),
+        density_key(),
         150.0f32,
-        if st.density == 1u32 { string.from("Compact") } else { string.from("Comfortable") },
-        st.density_open,
+        density_labels(),
+        none_off,
+        Some(int.widen(st.density)),
+        string.new(),
+        st.density_sel,
+        st.focus_key == density_key(),
         ToggleDensityMenu,
         CloseDensityMenu,
-        take options,
+        density_pick,
     )
 }
 
@@ -1430,7 +1433,7 @@ fn tree_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_c
     list.push(mut hdr_left, label(string.from("hover a row to outline its node"), 11.5f32, fonts.regular, p.th.text_muted))
     let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut hdr, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left))
-    list.push(mut hdr, density_select(st, p, fonts))
+    list.push(mut hdr, density_select(st, p))
 
     let rh = tree_row_height(st)
     let vr = ui_widgets.vlist.visible_range(total, rh, st.tree_h, st.tree_scroll, 2u64)
@@ -1497,8 +1500,55 @@ fn gal_pos(st: WorkbenchState) -> ui_widgets.scrollbar.ScrollPos {
     ui_widgets.scrollbar.scroll_pos(st.gal_h, total_f * GAL_ROW_H, st.gal_scroll)
 }
 
-fn gal_menu_label(i: u32) -> String {
-    if i == 0u32 { string.from("Rename") } else if i == 1u32 { string.from("Duplicate") } else if i == 2u32 { string.from("Move to…") } else { string.from("Delete") }
+fn gal_menu_label(id: u32) -> String {
+    if id == GAL_RENAME {
+        string.from("Rename")
+    } else if id == GAL_DUPLICATE {
+        string.from("Duplicate")
+    } else if id == GAL_DELETE {
+        string.from("Delete")
+    } else if id == GAL_MOVE_INBOX {
+        string.from("Move to Inbox")
+    } else if id == GAL_MOVE_ARCHIVE {
+        string.from("Move to Archive")
+    } else {
+        string.from("Move to Shared")
+    }
+}
+
+// The rows of the three demo menus: two actions, a submenu and a dangerous one.
+fn gal_menu_rows() -> ui_widgets.menu.MenuModel {
+    let mut m = ui_widgets.menu.model_new()
+    let _ = ui_widgets.menu.add_action(mut m, None, GAL_RENAME, string.from("Rename"))
+    let _ = ui_widgets.menu.add_action(mut m, None, GAL_DUPLICATE, string.from("Duplicate"))
+    let to = ui_widgets.menu.add_submenu(mut m, None, string.from("Move To"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), GAL_MOVE_INBOX, string.from("Inbox"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), GAL_MOVE_ARCHIVE, string.from("Archive"))
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), GAL_MOVE_SHARED, string.from("Shared"))
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let del = ui_widgets.menu.add_action(mut m, None, GAL_DELETE, string.from("Delete"))
+    ui_widgets.menu.set_danger(mut m, del, true)
+    m
+}
+
+// Key of the menu hung from demo button `id`.
+fn gal_menu_key(id: u32) -> u64 noalloc {
+    ui_core.vnode.key_indexed("gal_menu", int.widen(id))
+}
+
+fn gal_menu_item_msg(item: u64) -> WorkbenchMsg noalloc {
+    GalMenuItem(item)
+}
+
+fn gal_choice_labels() -> List[String] {
+    [gal_choice_label(0u32), gal_choice_label(1u32), gal_choice_label(2u32)]
+}
+
+fn gal_choice_key() -> u64 noalloc { ui_core.vnode.key_str("gal_choice") }
+
+fn gal_choice_pick(i: u64) -> WorkbenchMsg {
+    let c: u32 = int.narrow(i)
+    GalChoose(c)
 }
 
 fn gal_choice_label(i: u32) -> String {
@@ -1518,35 +1568,25 @@ fn gal_button(key_name: String, take text: String, take msg: WorkbenchMsg, p: Pa
 // A button with a menu hung below its left edge. Where the window leaves no room there, the
 // menu opens upward or slides back inside.
 fn gal_menu(st: WorkbenchState, p: Pal, fonts: FontSet, id: u32, key_name: String, take text: String, width: f32) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     let mut trig: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut trig, label(take text, 12.5f32, fonts.regular, p.th.text))
     let chevron: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, p.th.text_muted)
     list.push(mut trig, take chevron)
-    let open = st.gal_popup == id
-    list.push(mut kids, ui_core.vnode.clickable(
+    let open = st.gal_menu_st.open && st.gal_popup == id
+    let trigger = ui_core.vnode.clickable(
         ui_core.vnode.key_str(key_name),
         [Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(p.th.surface_alt), Border(width: 1.0, color: if open { p.th.border_focus } else { p.th.border })],
         [Bg(p.th.surface_raised)],
         GalOpenPopup(id),
         take trig,
-    ))
+    )
+    // One menu state serves the three buttons; the two it is not open under get a shut one.
     if open {
-        let mut items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        for i in 0u32 .. 4u32 {
-            let iw: u64 = int.widen(i)
-            list.push(mut items, ui_widgets.desktop.context_menu_item(
-                p.th, ui_core.vnode.key_indexed("gal_menu_item", iw), gal_menu_label(i), None, i == 3u32, false, GalMenuPick(i),
-            ))
-        }
-        let panel = ui_core.vnode.col(
-            [W(width), Pad(4.0), Gap(2.0), Radius(p.th.radius_md), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)), BlockMouse],
-            take items,
-        )
-        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 60, DismissLight)
-        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("gal_menu", int.widen(id)), spec, [], GalClosePopup, take panel))
+        ui_widgets.menu.dropdown_view(p.th, gal_menu_key(id), st.gal_menu_model, st.gal_menu_st, width, take trigger, gal_menu_item_msg, GalClosePopup)
+    } else {
+        let shut = ui_widgets.menu.menu_new()
+        ui_widgets.menu.dropdown_view(p.th, gal_menu_key(id), st.gal_menu_model, shut, width, take trigger, gal_menu_item_msg, GalClosePopup)
     }
-    ui_core.vnode.box_v([], take kids)
 }
 
 fn gal_card(st: WorkbenchState, p: Pal, fonts: FontSet, take title: String, take hint: String, take body: List[ui_core.vnode.View[WorkbenchMsg]], grow: bool) -> ui_core.vnode.View[WorkbenchMsg] {
@@ -1589,17 +1629,14 @@ fn gal_list_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64, take name: S
 }
 
 fn gal_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let opt_ops: List[ui_core.style.StyleOp] = [PadXY(x: 8.0, y: 6.0), Radius(6.0), TextColor(p.th.text), FontSize(12.5), FontId(fonts.regular)]
-    let mut options: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    for i in 0u32 .. 3u32 {
-        list.push(mut options, ui_core.vnode.button(ui_core.vnode.key_indexed("gal_choice_opt", int.widen(i)), gal_choice_label(i), opt_ops, [Bg(p.th.surface_raised)], GalChoose(i)))
-    }
     let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut body, label(string.from("The view behind is inert and Tab stays in here. With the menu open, Escape closes the menu first, then the dialog; focus returns to the button that opened it."), 12.5f32, fonts.regular, p.th.text))
     let mut field: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut field, label(string.from("Run the suite"), 12.5f32, fonts.regular, p.th.text_muted))
-    list.push(mut field, ui_widgets.controls.select_dropdown(
-        p.th, ui_core.vnode.key_str("gal_choice"), 170.0f32, gal_choice_label(st.gal_choice), st.gal_choice_open, GalToggleChoice, GalCloseChoice, take options,
+    let none_off: List[bool] = list.new()
+    list.push(mut field, ui_widgets.select.select_view(
+        p.th, gal_choice_key(), 170.0f32, gal_choice_labels(), none_off, Some(int.widen(st.gal_choice)), string.new(),
+        st.gal_choice_sel, st.focus_key == gal_choice_key(), GalToggleChoice, GalCloseChoice, gal_choice_pick,
     ))
     list.push(mut body, ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take field))
     let mut buttons: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
@@ -1943,7 +1980,7 @@ fn lists_tab(st: WorkbenchState, p: Pal, fonts: FontSet) -> List[ui_core.vnode.V
     let shown = ui_widgets.tree.visible_len(st.files)
     for r in 0u64 .. shown {
         let state = ui_widgets.tree.row(st.files, r)
-        list.push(mut file_rows, ui_widgets.desktop.tree_row(
+        list.push(mut file_rows, ui_widgets.tree.tree_row_view(
             p.th, ui_core.vnode.key_indexed("file_row", state.node), state, string.from(st.file_names[state.node]), st.files.filtering, FilePick(state.node),
         ))
     }
@@ -2038,12 +2075,6 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
     let mut graph_ops = panel_ops(st, p)
     list.push(mut graph_ops, HGrow(1.0))
 
-    // Sortable Pass Breakdown data_table using ui_widgets.desktop.
-    let mut cols: List[ui_widgets.desktop.TableColumn] = list.new()
-    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Pass Stage"), 220.0f32))
-    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Count"), 140.0f32))
-    list.push(mut cols, ui_widgets.desktop.table_col(string.from("Cache Policy"), 220.0f32))
-
     let mut stage_names: List[String] = [
         string.from("1. Layout (Flex/Grid)"),
         string.from("2. Compose (BVH/Hitbox)"),
@@ -2066,18 +2097,17 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
         string.from("128 B uber-quad"),
     ]
     let mut order: List[u64] = [0u64, 1u64, 2u64, 3u64, 4u64]
-    let sort_by_count = match st.metrics_sort_col {
-        Some(1u32) => true,
-        _ => false,
-    }
-    if sort_by_count {
-        // Insertion sort 5 rows by numeric count.
+    // The table records which column sorts and which way; the rows are ordered here.
+    let by_count = st.metrics_tbl.sort_col == Some(1u64)
+    let desc = st.metrics_tbl.sort_desc
+    if by_count {
+        // Insertion sort of the five rows by count.
         for a in 1u64 .. 5u64 {
             let mut b = a
             while b > 0u64 {
                 let va = stage_vals[order[b]]
                 let vb = stage_vals[order[b - 1u64]]
-                let swap = if st.metrics_sort_asc { va < vb } else { va > vb }
+                let swap = if desc { va > vb } else { va < vb }
                 if !swap { break }
                 let tmp = order[b]
                 order[b] = order[b - 1u64]
@@ -2085,34 +2115,43 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
                 b -= 1u64
             }
         }
-    } else if !st.metrics_sort_asc {
+    } else if desc {
         order = [4u64, 3u64, 2u64, 1u64, 0u64]
     }
 
-    let mut tbl_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut tbl_kids, ui_widgets.desktop.data_table_header(
-        p.th,
-        ui_core.vnode.key_str("metrics_tbl_hdr"),
-        cols,
-        st.metrics_sort_col,
-        st.metrics_sort_asc,
-        make_sort_metrics,
-    ))
-    for r_i in 0u64 .. 5u64 {
+    let range = ui_widgets.table.visible_rows(st.metrics_tbl, METRICS_ROWS)
+    let mut tbl_rows: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    for r_i in range.start .. range.end {
         let idx = order[r_i]
         let mut val_s = string.new()
         string.push_u64(mut val_s, stage_vals[idx])
-        let cells: List[String] = [string.from(stage_names[idx]), take val_s, string.from(stage_notes[idx])]
-        list.push(mut tbl_kids, ui_widgets.desktop.data_table_row(
+        let mut cells: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+        list.push(mut cells, ui_widgets.table.text_cell(p.th, string.from(stage_names[idx]), true))
+        list.push(mut cells, ui_widgets.table.text_cell(p.th, take val_s, true))
+        list.push(mut cells, ui_widgets.table.text_cell(p.th, string.from(stage_notes[idx]), false))
+        list.push(mut tbl_rows, ui_widgets.table.table_row(
             p.th,
             ui_core.vnode.key_indexed("metrics_tbl_row", r_i),
-            cols,
-            cells,
+            st.metrics_tbl,
             (r_i % 2u64) == 1u64,
             false,
             Noop,
+            take cells,
         ))
     }
+    let rows_f: f32 = float.from_int(METRICS_ROWS)
+    let mut tbl_kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut tbl_kids, ui_widgets.table.table_view(
+        p.th,
+        metrics_tbl_key(),
+        // The header, its rule, the rows and room for the bar that shows when columns overflow.
+        [W(main_inner_w(st) - 34.0f32), H(ui_widgets.table.HEADER_H + 1.0f32 + rows_f * METRICS_ROW_H + 12.0f32)],
+        st.metrics_tbl,
+        range,
+        st.focus_key,
+        make_sort_metrics,
+        take tbl_rows,
+    ))
     let _ = stage_names
     let mut tbl_ops = panel_ops(st, p)
     list.push(mut tbl_ops, Gap(4.0))
@@ -2127,6 +2166,22 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
 
 fn make_sort_metrics(col: u32) -> WorkbenchMsg {
     SortMetrics(col)
+}
+
+const METRICS_ROWS: u64 = 5u64
+const METRICS_ROW_H: f32 = 28.0f32
+
+fn metrics_tbl_key() -> u64 noalloc { ui_core.vnode.key_str("metrics_tbl") }
+
+// The Pass Metrics table: stage and count sort, every column resizes.
+fn metrics_table() -> ui_widgets.table.Table {
+    let mut cols: List[ui_widgets.table.Column] = list.new()
+    list.push(mut cols, ui_widgets.table.bounded(ui_widgets.table.column(string.from("Pass Stage"), 220.0f32), 120.0f32, 420.0f32))
+    list.push(mut cols, ui_widgets.table.bounded(ui_widgets.table.column(string.from("Count"), 140.0f32), 70.0f32, 260.0f32))
+    list.push(mut cols, ui_widgets.table.unsortable(ui_widgets.table.bounded(ui_widgets.table.column(string.from("Cache Policy"), 220.0f32), 120.0f32, 420.0f32)))
+    let mut t = ui_widgets.table.table_new(take cols, METRICS_ROW_H)
+    t.sort_col = Some(0u64)
+    t
 }
 
 // ============================================================================
@@ -2283,27 +2338,9 @@ fn render_with_memos(
     if st.inspect_on && st.active_tab == TAB_TREE {
         list.push(mut root, inspect_outline(st, p))
     }
-    if st.ctx_open {
-        let mut ctx_items: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-        for i in 0u64 .. CTX_ITEMS {
-            let hot = match st.ctx_at {
-                Some(at) => at == i,
-                None => false,
-            }
-            let shortcut = if i == 0u64 { Some(string.from("Tree")) } else if i == 1u64 { Some(string.from("Info")) } else if i == 3u64 { Some(string.from("Esc")) } else { None }
-            list.push(mut ctx_items, ui_widgets.desktop.context_menu_item(
-                p.th, ui_core.vnode.key_indexed("ctx_item", i), ctx_label(i), shortcut, false, hot, ctx_msg(i),
-            ))
-        }
-        list.push(mut root, ui_widgets.desktop.context_menu(
-            p.th,
-            ui_core.vnode.key_str("wb_ctx_menu"),
-            st.ctx_x,
-            st.ctx_y,
-            210.0f32,
-            true,
-            CloseContextMenu,
-            take ctx_items,
+    if st.ctx.open {
+        list.push(mut root, ui_widgets.menu.context_view(
+            p.th, ctx_key(), st.ctx_model, st.ctx, st.ctx_x, st.ctx_y, 210.0f32, ctx_item_msg, CloseContextMenu,
         ))
     }
     if st.modal != MODAL_NONE {
@@ -2748,6 +2785,8 @@ pub fn handle_drag(
     if is_page_tab(st.active_tab) { return page_drag(mut st, d) }
     let key = d.key
     let now = st.now_s
+    // A column handle of the metrics table, or the bar under it.
+    if st.active_tab == TAB_METRICS && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d, now) { return true }
     if key == ui_core.vnode.key_str("split_divider") {
         let shared = split_shared(st)
         return ui_widgets.split.dragged(mut st.split, shared, d.dx)
@@ -2833,6 +2872,7 @@ pub fn handle_drag(
 // what it moved. Returns true when the view must be rebuilt.
 pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
     if is_page_tab(st.active_tab) { return page_drag_end(mut st, key, cancelled) }
+    if ui_widgets.table.on_drag_end(mut st.metrics_tbl, metrics_tbl_key(), key, cancelled) { return true }
     if key == ui_core.vnode.key_str("split_divider") {
         // Rebuilt either way: the divider drops its dragging colour.
         let _ = ui_widgets.split.drag_ended(mut st.split, cancelled)
@@ -3031,18 +3071,12 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         None => {},
     }
 
-    // Hover: tooltips and the Scene Tree outline.
-    let mut tip = TIP_NONE
+    // Hover: the Scene Tree outline.
     let mut inspect_on = false
     let mut inspect_row = st.inspect_row
     let mut inspect_rect = st.inspect_rect
     let hov = rr.hovered_node
     if hov != ui_core.arena.NONE_NODE {
-        if ancestor_with_key(rr, hov, ui_core.vnode.key_str("btn_theme")) != ui_core.arena.NONE_NODE {
-            tip = TIP_THEME
-        } else if ancestor_with_key(rr, hov, ui_core.vnode.key_str("run_suite")) != ui_core.arena.NONE_NODE {
-            tip = TIP_RUN
-        }
         if st.active_tab == TAB_TREE {
             let total = list.len(live.tree_rows)
             let vr = ui_widgets.vlist.visible_range(total, tree_row_height(st), st.tree_h, st.tree_scroll, 2u64)
@@ -3056,7 +3090,18 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         }
     }
     if ui_widgets.toast.sync_pointer(mut st.toasts, rr, ui_core.vnode.key_str("wb_toasts"), st.now_s) { changed = true }
-    if tip != st.tip { st.tip = tip; changed = true }
+    // Tooltips, the open menus' hover, the selects' lists and the table's layout.
+    let now_s = st.now_s
+    let tip_keys: List[u64] = [tip_theme_key(), tip_run_key()]
+    if ui_widgets.tooltip.tips_sync(mut st.tips, rr, tip_keys, now_s) { changed = true }
+    if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, rr, ctx_key(), now_s) { changed = true }
+    if st.gal_menu_st.open {
+        let gal_menu_at = gal_menu_key(st.gal_popup)
+        if ui_widgets.menu.sync(st.gal_menu_model, mut st.gal_menu_st, rr, gal_menu_at, now_s) { changed = true }
+    }
+    if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key()) { changed = true }
+    if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key()) { changed = true }
+    if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key()) { changed = true }
     if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
         st.inspect_on = inspect_on
         st.inspect_row = inspect_row
@@ -3145,7 +3190,20 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         None => false,
     }
     let lists = ui_widgets.sortable.wants_ticks(st.board_sort) || reveal_due
-    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st)
+    // And a tooltip waiting out its delay, and a submenu about to open or close.
+    let tip_due = match ui_widgets.tooltip.tips_wake(st.tips) {
+        Some(_) => true,
+        None => false,
+    }
+    let ctx_due = match ui_widgets.menu.next_due(st.ctx) {
+        Some(_) => true,
+        None => false,
+    }
+    let gal_due = match ui_widgets.menu.next_due(st.gal_menu_st) {
+        Some(_) => true,
+        None => false,
+    }
+    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || tip_due || ctx_due || gal_due
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
@@ -3186,8 +3244,12 @@ pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
         scrolled = board_effects(mut st, take fx)
     }
     let paged = page_tick(mut st, dt_s)
+    let now_s = st.now_s
+    let tipped = ui_widgets.tooltip.tips_poll(mut st.tips, now_s)
+    let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
+    let gal_moved = ui_widgets.menu.tick(st.gal_menu_model, mut st.gal_menu_st, now_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed || scrolled || paged
+        return closed.changed || scrolled || paged || tipped || ctx_moved || gal_moved
     }
     st.run_progress = st.run_progress + dt_s / 2.5f32
     if float.ge(st.run_progress, 1.0f32) {
@@ -3216,11 +3278,12 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
             }
         }
     }
-    st.ctx_open = true
-    st.ctx_at = None
-    ui_widgets.list_nav.type_ahead_reset(mut st.ctx_typed)
-    st.ctx_x = std.float.clamp_f32(x, 8.0f32, std.float.max_f32(8.0f32, st.view_w - 220.0f32))
-    st.ctx_y = std.float.clamp_f32(y, 8.0f32, std.float.max_f32(8.0f32, st.view_h - 140.0f32))
+    // The menu hangs at the pointer and flips at the window's edges by itself.
+    ui_widgets.menu.close_menu(mut st.gal_menu_st)
+    st.gal_popup = 0u32
+    ui_widgets.menu.open_menu(mut st.ctx)
+    st.ctx_x = x
+    st.ctx_y = y
     st.ctx_row = matched_row
     true
 }
@@ -3355,31 +3418,119 @@ fn gal_move_to(mut st: WorkbenchState, i: u64) {
     }
 }
 
+fn set_density(mut st: WorkbenchState, d: u32) {
+    st.density = d
+    st.scroll_y = 0.0f32
+    st.tree_scroll = 0.0f32
+}
+
+// Opens tab `i` and shuts what belonged to the one before.
+fn select_tab(mut st: WorkbenchState, i: u32) {
+    st.active_tab = i
+    ui_widgets.select.close_select(mut st.density_sel)
+    st.inspect_on = false
+    ui_widgets.menu.close_menu(mut st.gal_menu_st)
+    st.gal_popup = 0u32
+    st.lists_focus = LISTS_NONE
+}
+
+// Carries out row `id` of the right-click menu.
+fn ctx_chosen(mut st: WorkbenchState, id: u32) {
+    if id == CTX_OUTLINE {
+        st.active_tab = TAB_TREE
+        st.inspect_on = true
+        st.inspect_row = st.ctx_row
+    } else if id == CTX_NOTIFY {
+        let mut detail = string.from("Row #")
+        string.push_u64(mut detail, st.ctx_row)
+        string.push(mut detail, " · ")
+        string.push(mut detail, pkg_name(st.selected_pkg))
+        push_toast(mut st, string.from("Node Inspected"), take detail, ToastInfo)
+    } else if id == CTX_THEME {
+        st.light = !st.light
+    } else if id >= CTX_GO {
+        select_tab(mut st, id - CTX_GO)
+    }
+}
+
+// What a key or a press did to the right-click menu. True when the view must be rebuilt.
+fn ctx_outcome(mut st: WorkbenchState, o: ui_widgets.menu.MenuOutcome) -> bool {
+    match o {
+        MenuActivated(id) => {
+            ctx_chosen(mut st, id)
+            true
+        },
+        MenuChanged => true,
+        MenuClosed => true,
+        MenuIgnored => false,
+    }
+}
+
+// The same for the Widgets tab's demo menus.
+fn gal_menu_outcome(mut st: WorkbenchState, o: ui_widgets.menu.MenuOutcome) -> bool {
+    match o {
+        MenuActivated(id) => {
+            st.gal_popup = 0u32
+            push_toast(mut st, string.from("Menu"), gal_menu_label(id), if id == GAL_DELETE { ToastDanger } else { ToastInfo })
+            true
+        },
+        MenuChanged => true,
+        MenuClosed => {
+            st.gal_popup = 0u32
+            true
+        },
+        MenuIgnored => false,
+    }
+}
+
 pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
-    // An open context menu takes the arrows, Home, End, Enter, Space and typed letters.
-    if st.ctx_open && key_code != ui_core.root.KEY_ESCAPE {
-        let mut labels: List[String] = list.new()
-        for i in 0u64 .. CTX_ITEMS {
-            list.push(mut labels, ctx_label(i))
+    let now = st.now_s
+    // An open menu takes the keys: arrows, Home, End, Right and Left for its submenus, Enter,
+    // Space, typed letters, and Escape, which closes one level.
+    if st.ctx.open {
+        let o = ui_widgets.menu.key_pressed(st.ctx_model, mut st.ctx, codepoint, key_code, mods, now)
+        return ctx_outcome(mut st, o)
+    }
+    if st.gal_menu_st.open {
+        let o = ui_widgets.menu.key_pressed(st.gal_menu_model, mut st.gal_menu_st, codepoint, key_code, mods, now)
+        return gal_menu_outcome(mut st, o)
+    }
+    // A select takes them while its list is open or its trigger has the keyboard. Escape
+    // closes an open list through the popup's own dismissal.
+    if key_code != ui_core.root.KEY_ESCAPE {
+        let none_off: List[bool] = list.new()
+        if st.gal_modal && (st.gal_choice_sel.open || st.focus_key == gal_choice_key()) {
+            let cur: u64 = int.widen(st.gal_choice)
+            match ui_widgets.select.key_pressed(mut st.gal_choice_sel, Some(cur), gal_choice_labels(), none_off, codepoint, key_code, mods, now) {
+                SelectPicked(i) => {
+                    let c: u32 = int.narrow(i)
+                    st.gal_choice = c
+                    return true
+                },
+                SelectChanged => { return true },
+                SelectIgnored => {},
+            }
         }
-        let none_disabled: List[bool] = list.new()
-        let outcome = ui_widgets.list_nav.roving_key(
-            ui_widgets.list_nav.roving_menu(), mut st.ctx_typed, st.ctx_at, codepoint, key_code, mods, st.now_s, labels, none_disabled,
-        )
-        return match outcome {
-            RovingMoved(i) => {
-                st.ctx_at = Some(i)
-                true
-            },
-            RovingActivate(i) => {
-                apply_msg(mut st, ctx_msg(i))
-                true
-            },
-            _ => false,
+        if st.active_tab == TAB_TREE && st.modal == MODAL_NONE && (st.density_sel.open || st.focus_key == density_key()) {
+            let cur: u64 = int.widen(st.density)
+            match ui_widgets.select.key_pressed(mut st.density_sel, Some(cur), density_labels(), none_off, codepoint, key_code, mods, now) {
+                SelectPicked(i) => {
+                    let d: u32 = int.narrow(i)
+                    set_density(mut st, d)
+                    return true
+                },
+                SelectChanged => { return true },
+                SelectIgnored => {},
+            }
+        }
+        // A focused column handle of the metrics table takes the arrows, Home, End and Enter.
+        if st.active_tab == TAB_METRICS && st.modal == MODAL_NONE {
+            let focus = st.focus_key
+            if ui_widgets.table.on_key(mut st.metrics_tbl, metrics_tbl_key(), focus, key_code, mods) { return true }
         }
     }
     // An open demo page has first refusal on the keys.
-    if is_page_tab(st.active_tab) && st.modal == MODAL_NONE && !st.ctx_open {
+    if is_page_tab(st.active_tab) && st.modal == MODAL_NONE {
         if page_key(mut st, codepoint, key_code, mods) { return true }
     }
     // The focused divider takes the arrows, Home, End and Enter.
@@ -3410,7 +3561,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         }
     }
     // On the Widgets tab the list takes the keys, unless a popup or a dialog is up.
-    let gal_keys = st.active_tab == TAB_WIDGETS && st.modal == MODAL_NONE && !st.gal_modal && st.gal_popup == 0u32
+    let gal_keys = st.active_tab == TAB_WIDGETS && st.modal == MODAL_NONE && !st.gal_modal
     if gal_keys && key_code != ui_core.root.KEY_ESCAPE {
         let mut cfg = ui_widgets.list_nav.roving_menu()
         cfg.wrap = false
@@ -3431,8 +3582,8 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
             _ => false,
         }
     }
-    // The context menu, the dialog and the density menu close themselves on Escape: they are
-    // popups, and the root sends their dismiss message before this is reached.
+    // The dialogs and the selects' lists close themselves on Escape: they are popups, and the
+    // root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
         if ui_widgets.toast.live_count(st.toasts) > 0 {
             clear_toasts(mut st)
@@ -3472,27 +3623,46 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         Noop => {},
         _ => { ui_widgets.reorder.put_back(mut st.fav_drag) },
     }
+    // Any click but one on its own rows closes the right-click menu.
     let keep_ctx = match msg {
         Noop => true,
+        CtxItem(_) => true,
         _ => false,
     }
-    if !keep_ctx { st.ctx_open = false }
+    if !keep_ctx { ui_widgets.menu.close_menu(mut st.ctx) }
     match msg {
         SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64; clear_toasts(mut st) },
-        SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false; st.gal_popup = 0u32; st.lists_focus = LISTS_NONE },
+        SelectTab(i) => { select_tab(mut st, i) },
         SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64; clear_toasts(mut st) },
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
         ToggleMemo => { st.memo_enabled = !st.memo_enabled },
-        RunSuite => { if st.modal == MODAL_NONE { st.modal = MODAL_CONFIRM } },
+        RunSuite => {
+            let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
+            if st.modal == MODAL_NONE { st.modal = MODAL_CONFIRM }
+        },
         ConfirmRun => { st.modal = MODAL_RUNNING; st.run_progress = 0.0f32 },
         CloseModal => { if st.modal != MODAL_RUNNING { st.modal = MODAL_NONE } },
-        ToggleTheme => { st.light = !st.light },
+        ToggleTheme => {
+            let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
+            st.light = !st.light
+        },
         RadiusDec => { st.corner = std.float.max_f32(st.corner - 2.0f32, 2.0f32) },
         RadiusInc => { st.corner = std.float.min_f32(st.corner + 2.0f32, 24.0f32) },
-        ToggleDensityMenu => { st.density_open = !st.density_open },
-        CloseDensityMenu => { st.density_open = false },
-        SelectDensity(d) => { st.density = d; st.density_open = false; st.scroll_y = 0.0f32; st.tree_scroll = 0.0f32 },
+        ToggleDensityMenu => {
+            let none_off: List[bool] = list.new()
+            let cur: u64 = int.widen(st.density)
+            // Enter on the focused trigger with the list open picks the highlighted option.
+            if let Some(i) = ui_widgets.select.trigger_pressed(mut st.density_sel, Some(cur), 2u64, none_off) {
+                let d: u32 = int.narrow(i)
+                set_density(mut st, d)
+            }
+        },
+        CloseDensityMenu => { ui_widgets.select.close_select(mut st.density_sel) },
+        SelectDensity(d) => {
+            ui_widgets.select.close_select(mut st.density_sel)
+            set_density(mut st, d)
+        },
         FocusEditor => { st.editor_focused = true },
         ToggleEditorMode => {
             if !st.native_textarea_mode {
@@ -3502,30 +3672,11 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             }
             st.native_textarea_mode = !st.native_textarea_mode
         },
-        SortMetrics(col) => {
-            let same = match st.metrics_sort_col {
-                Some(prev) => prev == col,
-                None => false,
-            }
-            if same {
-                st.metrics_sort_asc = !st.metrics_sort_asc
-            } else {
-                st.metrics_sort_col = Some(col)
-                st.metrics_sort_asc = false
-            }
-        },
-        CloseContextMenu => { st.ctx_open = false },
-        CtxInspectNode => {
-            st.active_tab = TAB_TREE
-            st.inspect_on = true
-            st.inspect_row = st.ctx_row
-        },
-        CtxCopyNodeInfo => {
-            let mut detail = string.from("Row #")
-            string.push_u64(mut detail, st.ctx_row)
-            string.push(mut detail, " · ")
-            string.push(mut detail, pkg_name(st.selected_pkg))
-            push_toast(mut st, string.from("Node Inspected"), take detail, ToastInfo)
+        SortMetrics(col) => { let _ = ui_widgets.table.sort_clicked(mut st.metrics_tbl, int.widen(col)) },
+        CloseContextMenu => { ui_widgets.menu.close_menu(mut st.ctx) },
+        CtxItem(item) => {
+            let o = ui_widgets.menu.clicked(st.ctx_model, mut st.ctx, item)
+            let _ = ctx_outcome(mut st, o)
         },
         DismissToasts => { clear_toasts(mut st) },
         DismissToast(id) => {
@@ -3553,17 +3704,35 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
                 let _ = ui_widgets.toast.step(mut st.toasts, ToastShown(key: take key, item: take item, secs: None), st.now_s)
             }
         },
-        GalOpenPopup(id) => { st.gal_popup = id },
-        GalClosePopup => { st.gal_popup = 0u32 },
-        GalMenuPick(i) => {
-            st.gal_popup = 0u32
-            push_toast(mut st, string.from("Menu"), gal_menu_label(i), if i == 3u32 { ToastDanger } else { ToastInfo })
+        GalOpenPopup(id) => {
+            if st.gal_menu_st.open && st.gal_popup == id {
+                ui_widgets.menu.close_menu(mut st.gal_menu_st)
+                st.gal_popup = 0u32
+            } else {
+                st.gal_popup = id
+                ui_widgets.menu.open_menu(mut st.gal_menu_st)
+            }
         },
-        GalOpenModal => { st.gal_modal = true; st.gal_choice_open = false },
-        GalCloseModal => { st.gal_modal = false; st.gal_choice_open = false },
-        GalToggleChoice => { st.gal_choice_open = !st.gal_choice_open },
-        GalCloseChoice => { st.gal_choice_open = false },
-        GalChoose(i) => { st.gal_choice = i; st.gal_choice_open = false },
+        GalClosePopup => {
+            ui_widgets.menu.close_menu(mut st.gal_menu_st)
+            st.gal_popup = 0u32
+        },
+        GalMenuItem(item) => {
+            let o = ui_widgets.menu.clicked(st.gal_menu_model, mut st.gal_menu_st, item)
+            let _ = gal_menu_outcome(mut st, o)
+        },
+        GalOpenModal => { st.gal_modal = true; ui_widgets.select.close_select(mut st.gal_choice_sel) },
+        GalCloseModal => { st.gal_modal = false; ui_widgets.select.close_select(mut st.gal_choice_sel) },
+        GalToggleChoice => {
+            let none_off: List[bool] = list.new()
+            let cur: u64 = int.widen(st.gal_choice)
+            if let Some(i) = ui_widgets.select.trigger_pressed(mut st.gal_choice_sel, Some(cur), 3u64, none_off) {
+                let c: u32 = int.narrow(i)
+                st.gal_choice = c
+            }
+        },
+        GalCloseChoice => { ui_widgets.select.close_select(mut st.gal_choice_sel) },
+        GalChoose(i) => { st.gal_choice = i; ui_widgets.select.close_select(mut st.gal_choice_sel) },
         GalListPick(i) => { gal_move_to(mut st, i) },
         FavPick(i) => {
             st.lists_focus = LISTS_FAV
@@ -3671,7 +3840,7 @@ pub fn initial_state() -> WorkbenchState {
         light: false,
         corner: 14.0f32,
         density: 0u32,
-        density_open: false,
+        density_sel: ui_widgets.select.select_new(),
         modal: MODAL_NONE,
         run_progress: 0.0f32,
         split: ui_widgets.split.split_new(0.54f32, 260.0f32, 300.0f32, true),
@@ -3683,7 +3852,7 @@ pub fn initial_state() -> WorkbenchState {
         paste_pending: false,
         focus_key: 0u64,
         press_mods: 0u32,
-        tip: TIP_NONE,
+        tips: ui_widgets.tooltip.tips_new(),
         tree_scroll: 0.0f32,
         list_h: 230.0f32,
         tree_h: 420.0f32,
@@ -3695,14 +3864,12 @@ pub fn initial_state() -> WorkbenchState {
         toast_gen: 0u64,
         native_textarea_mode: false,
         notes_text: string.from(code),
-        ctx_open: false,
+        ctx_model: ctx_menu_model(),
+        ctx: ui_widgets.menu.menu_new(),
         ctx_x: 0.0f32,
         ctx_y: 0.0f32,
         ctx_row: 0u64,
-        ctx_at: None,
-        ctx_typed: ui_widgets.list_nav.type_ahead_new(),
-        metrics_sort_col: Some(0u32),
-        metrics_sort_asc: true,
+        metrics_tbl: metrics_table(),
         toasts: ui_widgets.toast.stack_new(),
         now_s: 0.0f64,
         editor_gen: 0u64,
@@ -3710,9 +3877,11 @@ pub fn initial_state() -> WorkbenchState {
         chrome: ui_core.window.chrome_default(),
         window_request: WINDOW_REQ_NONE,
         gal_popup: 0u32,
+        gal_menu_model: gal_menu_rows(),
+        gal_menu_st: ui_widgets.menu.menu_new(),
         gal_modal: false,
         gal_choice: 0u32,
-        gal_choice_open: false,
+        gal_choice_sel: ui_widgets.select.select_new(),
         gal_at: None,
         gal_typed: ui_widgets.list_nav.type_ahead_new(),
         gal_scroll: 0.0f32,
@@ -3846,21 +4015,29 @@ fn title_bar_moves_the_window_and_draws_buttons_when_the_system_draws_none() -> 
     Ok(())
 }
 
+fn ctx_row_of(st: WorkbenchState, id: u32) -> u64 {
+    match ui_widgets.menu.item_of_id(st.ctx_model, id) {
+        Some(i) => i,
+        None => ui_widgets.menu.NO_ITEM,
+    }
+}
+
 @test
 fn context_menu_follows_arrows_typed_letters_and_enter() -> Result[(), ()] {
     let mut st = initial_state()
-    st.ctx_open = true
+    assert(handle_right_click(mut st, live_new(), 0u64, 300.0f32, 200.0f32))
+    assert(st.ctx.open)
     set_clock(mut st, 1.0f64)
     assert(handle_key(mut st, 0u32, ui_core.root.KEY_DOWN, 0u32))
-    assert(st.ctx_at == Some(0u64))
+    assert(ui_widgets.menu.highlighted(st.ctx) == ctx_row_of(st, CTX_OUTLINE))
     // "t" jumps to Toggle Theme; Enter chooses it and the menu closes.
     set_clock(mut st, 1.5f64)
     assert(handle_key(mut st, 116u32, 84u32, 0u32))
-    assert(st.ctx_at == Some(2u64))
+    assert(ui_widgets.menu.highlighted(st.ctx) == ctx_row_of(st, CTX_THEME))
     assert(!st.light)
     set_clock(mut st, 2.0f64)
     assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32))
-    assert(st.light && !st.ctx_open)
+    assert(st.light && !st.ctx.open)
     Ok(())
 }
 
@@ -3929,9 +4106,11 @@ fn widgets_tab_menus_flip_and_shift_at_the_window_edges() -> Result[(), ()] {
     assert(float.le(menu3.x + menu3.w, 1040.0f32))
 
     // Escape closes it and nothing else.
-    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
-    assert(pump(mut rr, mut st) == 1u64)
-    assert(st.gal_popup == 0u32 && st.active_tab == TAB_WIDGETS)
+    assert(st.gal_menu_st.open)
+    let mut clip = string.new()
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.gal_popup == 0u32 && !st.gal_menu_st.open && st.active_tab == TAB_WIDGETS)
     Ok(())
 }
 
@@ -3946,7 +4125,7 @@ fn widgets_tab_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
     apply_msg(mut st, GalToggleChoice)
     settle(mut rr, mut st, fonts, live)
     // The dropdown's menu is above the dialog it lives in: a click on an option lands.
-    let opt = rect_of(rr, ui_core.vnode.key_indexed("gal_choice_opt", 2u64))
+    let opt = rect_of(rr, ui_widgets.select.option_key(gal_choice_key(), 2u64))
     assert(float.gt(opt.w, 0.0f32))
     let ox = opt.x + opt.w / 2.0f32
     let oy = opt.y + opt.h / 2.0f32
@@ -3954,14 +4133,14 @@ fn widgets_tab_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
     ui_core.root.handle_pointer_event(mut rr, PointerDown(x: ox, y: oy, button: 0u32, mods: 0u32, clicks: 1u32))
     ui_core.root.handle_pointer_event(mut rr, PointerUp(x: ox, y: oy, button: 0u32, mods: 0u32))
     let _ = pump(mut rr, mut st)
-    assert(st.gal_choice == 2u32 && !st.gal_choice_open && st.gal_modal)
+    assert(st.gal_choice == 2u32 && !st.gal_choice_sel.open && st.gal_modal)
 
     // Escape takes the menu first, then the dialog.
     apply_msg(mut st, GalToggleChoice)
     settle(mut rr, mut st, fonts, live)
     ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
     let _ = pump(mut rr, mut st)
-    assert(!st.gal_choice_open && st.gal_modal)
+    assert(!st.gal_choice_sel.open && st.gal_modal)
     settle(mut rr, mut st, fonts, live)
     ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
     let _ = pump(mut rr, mut st)
@@ -4444,5 +4623,207 @@ fn overview_divider_goes_back_to_its_default_place_on_a_double_click() -> Result
     release(mut rr, x + 2.0f32, y)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(float.lt(float.abs(split_first_px(st) - start - 2.0f32), 0.6f32) && !ui_widgets.split.is_dragging(st.split))
+    Ok(())
+}
+
+fn move_to(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn mounted(rr: ui_core.root.RenderRoot[WorkbenchMsg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+@test
+fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    set_clock(mut st, 1.0f64)
+    settle(mut rr, mut st, fonts, live)
+
+    // A secondary press opens the menu at the pointer.
+    move_to(mut rr, 420.0f32, 260.0f32)
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 420.0f32, y: 260.0f32, button: ui_core.root.BUTTON_SECONDARY, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 420.0f32, y: 260.0f32, button: ui_core.root.BUTTON_SECONDARY, mods: 0u32))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.ctx.open)
+    let panel = rect_of(rr, ctx_key())
+    assert(float.lt(float.abs(panel.x - 420.0f32), 1.0f32) && float.lt(float.abs(panel.y - 260.0f32), 1.0f32))
+
+    // Resting on Go To opens its submenu after the delay, beside the row.
+    let overview_row = ctx_row_of(st, CTX_GO + TAB_OVERVIEW)
+    let go = st.ctx_model.items[overview_row].parent
+    let go_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), go))
+    move_to(mut rr, mid_x(go_rect), mid_y(go_rect))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ui_widgets.menu.highlighted(st.ctx) == go)
+    assert(!ui_widgets.menu.submenu_open(st.ctx, go))
+    assert(wants_frames(st))
+    set_clock(mut st, 1.0f64 + ui_widgets.menu.OPEN_DELAY + 0.05f64)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ui_widgets.menu.submenu_open(st.ctx, go))
+    let sub = rect_of(rr, ui_widgets.menu.panel_key(ctx_key(), go))
+    assert(float.ge(sub.x, go_rect.x + go_rect.w))
+
+    // A press on one of its rows goes to that tab and closes the whole menu.
+    let metrics_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), ctx_row_of(st, CTX_GO + TAB_METRICS)))
+    assert(float.gt(metrics_rect.w, 0.0f32))
+    press(mut rr, mid_x(metrics_rect), mid_y(metrics_rect), 0u32)
+    release(mut rr, mid_x(metrics_rect), mid_y(metrics_rect))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.active_tab == TAB_METRICS && !st.ctx.open)
+    assert(!mounted(rr, ctx_key()))
+
+    // By keyboard: Down to Go To, Right opens it on its first row, Left closes that level,
+    // Escape the menu.
+    assert(handle_right_click(mut st, live, 0u64, 300.0f32, 200.0f32))
+    for _ in 0u64 .. 4 {
+        key_down(mut rr, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    }
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ui_widgets.menu.highlighted(st.ctx) == go)
+    key_down(mut rr, 0u32, ui_core.root.KEY_RIGHT, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ui_widgets.menu.submenu_open(st.ctx, go) && ui_widgets.menu.highlighted(st.ctx) == overview_row)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.ctx.open && !ui_widgets.menu.submenu_open(st.ctx, go))
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!st.ctx.open)
+    Ok(())
+}
+
+@test
+fn title_bar_tooltips_wait_for_a_rest_then_follow_the_pointer_without_delay() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    set_clock(mut st, 1.0f64)
+    settle(mut rr, mut st, fonts, live)
+    let theme = rect_of(rr, ui_core.vnode.key_str("btn_theme"))
+    let run = rect_of(rr, ui_core.vnode.key_str("run_suite"))
+    assert(float.gt(theme.w, 0.0f32) && float.gt(run.w, 0.0f32))
+    let theme_tip = ui_core.vnode.key_indexed("tooltip_bubble", tip_theme_key())
+    let run_tip = ui_core.vnode.key_indexed("tooltip_bubble", tip_run_key())
+
+    // Nothing shows until the pointer has rested for the delay.
+    move_to(mut rr, mid_x(theme), mid_y(theme))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!mounted(rr, theme_tip) && wants_frames(st))
+    set_clock(mut st, 1.0f64 + ui_widgets.tooltip.OPEN_DELAY - 0.1f64)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!mounted(rr, theme_tip))
+    set_clock(mut st, 1.0f64 + ui_widgets.tooltip.OPEN_DELAY + 0.05f64)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(mounted(rr, theme_tip))
+    // The title bar has no room above: the bubble is below its button, inside the window.
+    let bubble = rect_of(rr, theme_tip)
+    assert(float.ge(bubble.y, theme.y + theme.h) && float.le(bubble.x + bubble.w, 1040.0f32))
+
+    // The next button's tip replaces it at once.
+    move_to(mut rr, mid_x(run), mid_y(run))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(mounted(rr, run_tip) && !mounted(rr, theme_tip))
+
+    // Off both, it closes; back within the warm window, a tip opens with no wait.
+    move_to(mut rr, 500.0f32, 300.0f32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!mounted(rr, run_tip))
+    set_clock(mut st, 1.0f64 + ui_widgets.tooltip.OPEN_DELAY + 0.25f64)
+    move_to(mut rr, mid_x(theme), mid_y(theme))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(mounted(rr, theme_tip))
+
+    // Once the window has passed, the delay applies again.
+    move_to(mut rr, 500.0f32, 300.0f32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    set_clock(mut st, 5.0f64)
+    move_to(mut rr, mid_x(run), mid_y(run))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!mounted(rr, run_tip))
+
+    // A press on the button is a use of it: no tip while the pointer stays.
+    set_clock(mut st, 6.0f64)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(mounted(rr, run_tip))
+    press(mut rr, mid_x(run), mid_y(run), 0u32)
+    release(mut rr, mid_x(run), mid_y(run))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.modal == MODAL_CONFIRM && !ui_widgets.tooltip.is_open(st.tips, tip_run_key()))
+    Ok(())
+}
+
+@test
+fn metrics_table_columns_resize_by_drag_reset_on_a_double_press_and_sort() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    set_clock(mut st, 1.0f64)
+    apply_msg(mut st, SelectTab(TAB_METRICS))
+    settle(mut rr, mut st, fonts, live)
+    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 220.0f32), 0.01f32))
+
+    // Dragging the first column's handle 40 points right widens it by as much, and the
+    // second column's header moves along.
+    let handle = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0u64))
+    let grip2 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 1u64))
+    assert(float.gt(handle.w, 0.0f32))
+    let gx = mid_x(handle)
+    let gy = mid_y(handle)
+    press(mut rr, gx, gy, 0u32)
+    move_to(mut rr, gx + 40.0f32, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ui_widgets.table.is_resizing(st.metrics_tbl))
+    release(mut rr, gx + 40.0f32, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!ui_widgets.table.is_resizing(st.metrics_tbl))
+    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 260.0f32), 0.5f32))
+    let grip2_after = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 1u64))
+    assert(float.lt(float.abs(grip2_after.x - grip2.x - 40.0f32), 0.5f32))
+
+    // Escape during a drag puts the width back.
+    set_clock(mut st, 3.0f64)
+    let at = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0u64))
+    press(mut rr, mid_x(at), gy, 0u32)
+    move_to(mut rr, mid_x(at) - 60.0f32, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(float.lt(st.metrics_tbl.widths[0], 210.0f32))
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    release(mut rr, mid_x(at) - 60.0f32, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 260.0f32), 0.5f32))
+
+    // Two presses in quick succession return the column to its default width.
+    set_clock(mut st, 6.0f64)
+    let at2 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0u64))
+    press(mut rr, mid_x(at2), gy, 0u32)
+    release(mut rr, mid_x(at2), gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    set_clock(mut st, 6.2f64)
+    press(mut rr, mid_x(at2), gy, 0u32)
+    release(mut rr, mid_x(at2), gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 220.0f32), 0.01f32))
+
+    // A press on the Count header sorts by it, and again reverses it.
+    let at3 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0u64))
+    let hx = at3.x + at3.w + 30.0f32
+    press(mut rr, hx, gy, 0u32)
+    release(mut rr, hx, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.metrics_tbl.sort_col == Some(1u64) && !st.metrics_tbl.sort_desc)
+    press(mut rr, hx, gy, 0u32)
+    release(mut rr, hx, gy)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.metrics_tbl.sort_col == Some(1u64) && st.metrics_tbl.sort_desc)
     Ok(())
 }
