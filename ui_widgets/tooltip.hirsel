@@ -9,7 +9,9 @@
 //
 // The app keeps a `Tips`, calls `tips_sync` after each layout with the keys of its targets
 // (or `tips_point` with what it worked out itself), polls `tips_poll` on its clock and wraps
-// each target with `tooltip_view`. `tips_wake` is when the next poll will do something.
+// each target with `tooltip_view`. `tips_wake` is when the next poll will do something. The
+// bubble fades in and out; `tips_sync` steps that (`tips_step` for an app that does its own
+// pointing), and `tips_moving` says when frames are wanted for it.
 //
 // Rune (anomalyco/rune, MIT) leaves these timers to its app; the bubble's place follows its
 // crates/rune-kit/src/overlays/overlay.rs (on the chosen side of the target, flipped to the
@@ -31,10 +33,32 @@ pub type Tips {
     closed_at: Option[f64],
     // A target pressed or dismissed while wanted: it gets no tip until it stops being wanted.
     muted: u64,
+    // The target whose tip showed last: the one drawn while it fades out.
+    last: u64,
+    fade: fade.Fade,
 }
 
 pub fn tips_new() -> Tips noalloc {
-    Tips(target: 0u64, since: 0.0f64, open: 0u64, closed_at: None, muted: 0u64)
+    Tips(target: 0u64, since: 0.0f64, open: 0u64, closed_at: None, muted: 0u64, last: 0u64, fade: fade.fade_new())
+}
+
+// Steps the bubble's fade. True when what is drawn changed.
+pub fn tips_step(mut t: Tips, now: f64) -> bool noalloc {
+    if t.open != 0u64 { t.last = t.open }
+    fade.fade_step(mut t.fade, t.open != 0u64, now)
+}
+
+// The bubble is fading in or out: keep frames coming.
+pub fn tips_moving(t: Tips) -> bool noalloc {
+    fade.fade_moving(t.fade, t.open != 0u64)
+}
+
+// The target with `key` has its bubble drawn: its tip is open, or was the last one and is
+// still fading out.
+pub fn is_drawn(t: Tips, key: u64) -> bool noalloc {
+    if key == 0u64 { return false }
+    if t.open != 0u64 { return t.open == key }
+    t.last == key && fade.fade_visible(t.fade, false)
 }
 
 pub fn is_open(t: Tips, key: u64) -> bool noalloc {
@@ -55,6 +79,7 @@ pub fn tips_point(mut t: Tips, hovered: u64, focused: u64, pressed: bool, now: f
     let want = if hovered != 0u64 { hovered } else { focused }
     let by_focus = hovered == 0u64 && focused != 0u64
     let before = t.open
+    if t.open != 0u64 { t.last = t.open }
     if t.muted != 0u64 && want != t.muted {
         t.muted = 0u64
     }
@@ -109,6 +134,7 @@ pub fn tips_wake(t: Tips) -> Option[f64] noalloc {
 // closed.
 pub fn tips_dismiss(mut t: Tips) -> bool noalloc {
     let was = t.open != 0u64
+    if was { t.last = t.open }
     t.muted = t.target
     t.open = 0u64
     t.closed_at = None
@@ -129,48 +155,49 @@ pub fn tips_sync[Msg](mut t: Tips, rr: ui_core.root.RenderRoot[Msg], keys: List[
     }
     let a = tips_point(mut t, hovered, focused, pressed, now)
     let b = tips_poll(mut t, now)
-    a || b
+    let c = tips_step(mut t, now)
+    a || b || c
 }
 
 // Which side of its target a tip opens on. It goes to the other side when the window leaves
 // no room there.
 pub type TipSide: key = TipAbove | TipBelow
 
-// `target` with its tip on `side` of it when `open`. The node with `key` is the target as
-// `tips_sync` knows it.
+// `target` with its tip on `side` of it while `t` has it drawn. The node with `key` is the
+// target as `tips_sync` knows it.
 pub fn tooltip_view[Msg](
     th: theme.Theme,
     key: u64,
     take tip_text: String,
-    open: bool,
+    t: Tips,
     side: TipSide,
     take target: ui_core.vnode.View[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take target)
-    if open {
+    if is_drawn(t, key) {
         let mut tip_kids: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut tip_kids, ui_core.vnode.text_v(
             take tip_text,
             [FontSize(11.0), FontId(th.font_ui), TextColor(th.text)],
         ))
-        let bubble = ui_core.vnode.box_v(
-            [
-                PadXY(x: 8.0, y: 5.0),
-                Radius(th.radius_sm),
-                Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.90f32)),
-                BackdropBlur(6.0),
-                Border(width: 1.0, color: th.border),
-                Shadow(blur: 8.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.40)),
-            ],
-            take tip_kids,
-        )
+        let mut ops: List[ui_core.style.StyleOp] = [
+            PadXY(x: 8.0, y: 5.0),
+            Radius(th.radius_sm),
+            Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.90f32)),
+            BackdropBlur(6.0),
+            Border(width: 1.0, color: th.border),
+            Shadow(blur: 8.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.40)),
+        ]
+        for op in fade.fade_ops(t.fade) { list.push(mut ops, op) }
+        let bubble = ui_core.vnode.box_v(take ops, take tip_kids)
         let spec = if side == TipBelow {
             ui_core.vnode.spec_popup(AnchorBottomCenter, AnchorTopCenter, 0.0f32, 6.0f32, 50, DismissNone)
         } else {
             ui_core.vnode.spec_popup(AnchorTopCenter, AnchorBottomCenter, 0.0f32, -6.0f32, 50, DismissNone)
         }
-        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("tooltip_bubble", key), spec, [], take bubble))
+        // A bubble never takes the pointer: it must not come between it and the target.
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("tooltip_bubble", key), spec, [NoPointer], take bubble))
     }
     ui_core.vnode.keyed_box(key, [], take kids)
 }

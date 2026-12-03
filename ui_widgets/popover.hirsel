@@ -8,9 +8,13 @@
 //
 // A hover card opens once the pointer has rested on its trigger for CARD_OPEN_DELAY and
 // stays open while the pointer is on the trigger or on the card. Leaving both starts
-// CARD_CLOSE_DELAY, which is also what lets the pointer cross the gap between them. The app
-// keeps a `HoverCard`, calls `hover_card_sync` after each layout, polls `hover_card_poll` on
-// its clock and shows it with `hover_card_view`.
+// CARD_CLOSE_DELAY, which is also what lets the pointer cross the gap between them. Keyboard
+// focus on the trigger opens the card at once and focus leaving closes it. The app keeps a
+// `HoverCard`, calls `hover_card_sync` after each layout, polls `hover_card_poll` on its
+// clock and shows it with `hover_card_view`.
+//
+// Both fade in and out (`fade`); `popover_moving` and `hover_card_moving` say when frames
+// are wanted for that.
 //
 // Placement names and the surface follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/overlays/overlay.rs, overlays/popover.rs and overlays/hover_card.rs.
@@ -58,23 +62,21 @@ pub fn place_spec(placement: Placement, gap: f32, z_index: i32, dismiss: ui_core
 }
 
 // The raised card every panel here is drawn on.
-fn surface[Msg](th: theme.Theme, key: u64, width: f32, take body: List[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
-    ui_core.vnode.keyed_box(
-        key,
-        [
-            Col,
-            W(width),
-            Pad(12.0),
-            Gap(8.0),
-            Radius(th.radius_md),
-            Bg(ui_core.geom.color_scale_alpha(th.surface, 0.96f32)),
-            BackdropBlur(10.0),
-            Border(width: 1.0, color: th.border),
-            Shadow(blur: 16.0, dy: 8.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
-            BlockMouse,
-        ],
-        take body,
-    )
+fn surface[Msg](th: theme.Theme, key: u64, width: f32, f: fade.Fade, take body: List[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Col,
+        W(width),
+        Pad(12.0),
+        Gap(8.0),
+        Radius(th.radius_md),
+        Bg(ui_core.geom.color_scale_alpha(th.surface, 0.96f32)),
+        BackdropBlur(10.0),
+        Border(width: 1.0, color: th.border),
+        Shadow(blur: 16.0, dy: 8.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+        BlockMouse,
+    ]
+    for op in fade.fade_ops(f) { list.push(mut ops, op) }
+    ui_core.vnode.keyed_box(key, take ops, take body)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -85,10 +87,16 @@ pub type Popover {
     open: bool,
     // It opened and focus has not been moved into it yet.
     focus_pending: bool,
+    fade: fade.Fade,
 }
 
 pub fn popover_new() -> Popover noalloc {
-    Popover(open: false, focus_pending: false)
+    Popover(open: false, focus_pending: false, fade: fade.fade_new())
+}
+
+// The panel is fading in or out: keep frames coming.
+pub fn popover_moving(p: Popover) -> bool noalloc {
+    fade.fade_moving(p.fade, p.open)
 }
 
 pub fn popover_open(mut p: Popover) noalloc {
@@ -117,16 +125,19 @@ pub fn panel_key(key: u64) -> u64 noalloc {
 
 // Call after each layout. Moves keyboard focus to the node with `first_focus` once the panel
 // that just opened is in the view. Focus goes back to where it was by itself when the panel
-// leaves the view. True when focus moved.
-pub fn popover_sync[Msg](mut p: Popover, mut rr: ui_core.root.RenderRoot[Msg], key: u64, first_focus: u64) -> bool {
+// leaves the view. Also steps the panel's fade. True when focus moved or the view must be
+// rebuilt.
+pub fn popover_sync[Msg](mut p: Popover, mut rr: ui_core.root.RenderRoot[Msg], key: u64, first_focus: u64, now: f64) -> bool {
+    let faded = fade.fade_step(mut p.fade, p.open, now)
     if !p.open || !p.focus_pending {
-        return false
+        return faded
     }
     if ui_core.root.node_of_key(rr, panel_key(key)) == ui_core.arena.NONE_NODE {
-        return false
+        return faded
     }
     p.focus_pending = false
-    ui_core.root.focus_key(mut rr, first_focus)
+    let moved = ui_core.root.focus_key(mut rr, first_focus)
+    moved || faded
 }
 
 // `trigger` (the app's own clickable, sending the message that toggles the popover) with the
@@ -145,9 +156,16 @@ pub fn popover_view[Msg](
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take trigger)
     if p.open {
-        let card = surface(th, panel_key(key), width, take body)
+        let card = surface(th, panel_key(key), width, p.fade, take body)
         let spec = place_spec(placement, 6.0f32, 70, DismissLight)
         list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("popover_layer", key), spec, [], take on_dismiss, take card))
+    } else if fade.fade_visible(p.fade, false) {
+        // Fading out: drawn, but out of the pointer's way, and as a copy beside the popup's
+        // place so that the popup's nodes go and the keyboard returns to where it was.
+        list.push(mut kids, fade.fade_gap(key))
+        let card = surface(th, ui_core.vnode.key_indexed("popover_leaving_panel", key), width, p.fade, take body)
+        let spec = place_spec(placement, 6.0f32, 70, DismissNone)
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("popover_leaving", key), spec, fade.fade_layer_ops(false), take card))
     }
     ui_core.vnode.keyed_box(key, [], take kids)
 }
@@ -162,12 +180,21 @@ pub type HoverCard {
     over: bool,
     // When `over` last changed.
     since: f64,
-    // Closed by Escape with the pointer still there: stays shut until the pointer leaves.
+    // Closed by Escape with the pointer or the keyboard still there: stays shut until both
+    // have left.
     muted: bool,
+    // The trigger has keyboard focus.
+    focused: bool,
+    fade: fade.Fade,
 }
 
 pub fn hover_card_new() -> HoverCard noalloc {
-    HoverCard(open: false, over: false, since: 0.0f64, muted: false)
+    HoverCard(open: false, over: false, since: 0.0f64, muted: false, focused: false, fade: fade.fade_new())
+}
+
+// The card is fading in or out: keep frames coming.
+pub fn hover_card_moving(c: HoverCard) -> bool noalloc {
+    fade.fade_moving(c.fade, c.open)
 }
 
 // Whether the pointer is on the trigger or the card. True when that restarted a timer.
@@ -177,8 +204,25 @@ pub fn hover_card_point(mut c: HoverCard, over: bool, now: f64) -> bool noalloc 
     }
     c.over = over
     c.since = now
-    if !over { c.muted = false }
+    if !over && !c.focused { c.muted = false }
     true
+}
+
+// Whether the trigger has keyboard focus. Gaining it opens the card at once; losing it
+// closes the card at once unless the pointer is on it. True when the card opened or closed.
+pub fn hover_card_focus(mut c: HoverCard, focused: bool) -> bool noalloc {
+    if focused == c.focused {
+        return false
+    }
+    c.focused = focused
+    let before = c.open
+    if focused {
+        if !c.muted { c.open = true }
+    } else if !c.over {
+        c.open = false
+        c.muted = false
+    }
+    c.open != before
 }
 
 // Opens or closes the card when its delay has run out. True when it did.
@@ -187,7 +231,7 @@ pub fn hover_card_poll(mut c: HoverCard, now: f64) -> bool noalloc {
         c.open = true
         return true
     }
-    if !c.over && c.open && float.ge(now + 0.0005f64, c.since + CARD_CLOSE_DELAY) {
+    if !c.over && !c.focused && c.open && float.ge(now + 0.0005f64, c.since + CARD_CLOSE_DELAY) {
         c.open = false
         return true
     }
@@ -199,7 +243,7 @@ pub fn hover_card_wake(c: HoverCard) -> Option[f64] noalloc {
     if c.over && !c.open && !c.muted {
         return Some(c.since + CARD_OPEN_DELAY)
     }
-    if !c.over && c.open {
+    if !c.over && !c.focused && c.open {
         return Some(c.since + CARD_CLOSE_DELAY)
     }
     None
@@ -209,15 +253,19 @@ pub fn hover_card_wake(c: HoverCard) -> Option[f64] noalloc {
 pub fn hover_card_close(mut c: HoverCard) -> bool noalloc {
     let was = c.open
     c.open = false
-    c.muted = c.over
+    c.muted = c.over || c.focused
     was
 }
 
-// Reads the pointer from the root for the hover card with `key` and steps it. Call after
-// each layout. True when the card opened or closed.
+// Reads the pointer and the keyboard focus from the root for the hover card with `key` and
+// steps it and its fade. Call after each layout. True when the view must be rebuilt.
 pub fn hover_card_sync[Msg](mut c: HoverCard, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
     let _ = hover_card_point(mut c, ui_core.root.hover_within(rr, key), now)
-    hover_card_poll(mut c, now)
+    let by_keys = ui_core.root.focused_by_keyboard(rr) && ui_core.root.focus_within(rr, key)
+    let a = hover_card_focus(mut c, by_keys)
+    let b = hover_card_poll(mut c, now)
+    let f = fade.fade_step(mut c.fade, c.open, now)
+    a || b || f
 }
 
 // `trigger` with the card beside it while open. The node with `key` holds both, so the
@@ -233,10 +281,10 @@ pub fn hover_card_view[Msg](
 ) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take trigger)
-    if c.open {
-        let card = surface(th, ui_core.vnode.key_indexed("hover_card_panel", key), width, take body)
+    if fade.fade_visible(c.fade, c.open) {
+        let card = surface(th, ui_core.vnode.key_indexed("hover_card_panel", key), width, c.fade, take body)
         let spec = place_spec(placement, 6.0f32, 55, DismissNone)
-        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("hover_card_layer", key), spec, [], take card))
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("hover_card_layer", key), spec, fade.fade_layer_ops(c.open), take card))
     }
     ui_core.vnode.keyed_box(key, [], take kids)
 }

@@ -230,34 +230,42 @@ pub fn type_ahead_reset(mut ta: TypeAhead) {
     ta.typing = false
 }
 
-fn ascii_lower(b: u8) -> u8 noalloc {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+// `s` with case folded away (Unicode simple and full folding, as `std.string`), so that two
+// strings differing only in case compare equal byte for byte.
+pub fn folded(s: String) -> String {
+    let mut out = string.new()
+    string.push_case_fold(mut out, s)
+    out
 }
 
 // Adds the character typed at `now` to the prefix; one typed more than TYPE_PAUSE after the
-// last starts a new prefix. ASCII letters are folded to lower case.
+// last starts a new prefix. The prefix is kept case-folded.
 pub fn type_ahead_step(mut ta: TypeAhead, codepoint: u32, now: f64) {
     let paused = !ta.typing || float.gt(now - ta.at, TYPE_PAUSE)
     if paused {
         ta.prefix = string.new()
     }
-    let folded = if codepoint >= 65u32 && codepoint <= 90u32 { codepoint + 32u32 } else { codepoint }
-    match char.from_u32(folded) {
-        Some(ch) => { string.push_char(mut ta.prefix, ch) },
+    match char.from_u32(codepoint) {
+        Some(ch) => {
+            let mut one = string.new()
+            string.push_char(mut one, ch)
+            string.push_case_fold(mut ta.prefix, one)
+        },
         None => {},
     }
     ta.at = now
     ta.typing = true
 }
 
-// `label` starts with `needle`, ignoring ASCII case. `needle` is already lower case.
-fn starts_with_folded(label: String, needle: View[Bytes], needle_len: u64) -> bool noalloc {
-    let lb = string.as_bytes(label)
+// `label` starts with `needle`, ignoring case. `needle` is already folded.
+fn starts_with_folded(label: String, needle: View[Bytes], needle_len: u64) -> bool {
+    let low = folded(label)
+    let lb = string.as_bytes(low)
     if list.len(lb) < needle_len {
         return false
     }
     for i in 0u64 .. needle_len {
-        if ascii_lower(lb[i]) != needle[i] { return false }
+        if lb[i] != needle[i] { return false }
     }
     true
 }
@@ -270,7 +278,7 @@ fn scalar_len(b: u8) -> u64 noalloc {
 // The row typing `prefix` jumps to: the next enabled row whose label starts with everything
 // typed since the last pause. The same character repeated cycles through the rows starting
 // with it; a longer prefix keeps matching the row it is on.
-pub fn type_select(prefix: String, at: Option[u64], labels: List[String], disabled: List[bool]) -> Option[u64] noalloc {
+pub fn type_select(prefix: String, at: Option[u64], labels: List[String], disabled: List[bool]) -> Option[u64] {
     let len = list.len(labels)
     let pb = string.as_bytes(prefix)
     let plen = list.len(pb)

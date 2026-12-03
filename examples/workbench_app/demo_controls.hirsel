@@ -78,6 +78,7 @@ pub fn pop_trigger_key() -> u64 { ui_core.vnode.key_str("controls_pop_trigger") 
 pub fn pop_field_key() -> u64 { ui_core.vnode.key_str("controls_pop_field") }
 pub fn pop_apply_key() -> u64 { ui_core.vnode.key_str("controls_pop_apply") }
 pub fn card_key() -> u64 { ui_core.vnode.key_str("controls_card") }
+pub fn card_name_key() -> u64 { ui_core.vnode.key_str("controls_card_name") }
 pub fn top_key() -> u64 { ui_core.vnode.key_str("controls_top_tabs") }
 pub fn side_key() -> u64 { ui_core.vnode.key_str("controls_side_tabs") }
 pub fn density_key() -> u64 { ui_core.vnode.key_str("controls_density") }
@@ -319,7 +320,7 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     let tools: List[u64] = [tool_key(0u32), tool_key(1u32), tool_key(2u32)]
     if ui_widgets.tooltip.tips_sync(mut d.tips, rr, tools, now) { changed = true }
     if ui_widgets.popover.hover_card_sync(mut d.card, rr, card_key(), now) { changed = true }
-    if ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key()) { changed = true }
+    if ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key(), now) { changed = true }
     if ui_widgets.tabs.tabs_sync(mut d.top, mut rr, top_key(), now) { changed = true }
     if ui_widgets.tabs.tabs_sync(mut d.side, mut rr, side_key(), now) { changed = true }
     if ui_widgets.choice.choice_sync(mut d.density, mut rr, density_key()) { changed = true }
@@ -347,6 +348,9 @@ fn pending(wake: Option[f64]) -> bool noalloc {
 pub fn wants_frames(d: Demo, now: f64) -> bool {
     pending(ui_widgets.tooltip.tips_wake(d.tips))
         || pending(ui_widgets.popover.hover_card_wake(d.card))
+        || ui_widgets.tooltip.tips_moving(d.tips)
+        || ui_widgets.popover.popover_moving(d.pop)
+        || ui_widgets.popover.hover_card_moving(d.card)
         || ui_widgets.tabs.tabs_moving(d.top, now)
         || ui_widgets.tabs.tabs_moving(d.side, now)
         || ui_widgets.choice.choice_moving(d.layout, now)
@@ -397,7 +401,7 @@ fn tooltips_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vno
     for i in 0u32 .. 3u32 {
         let key = tool_key(i)
         let button = push_button(th, tool_button_key(i), tool_name(i), i == 0u32, ToolPressed(i))
-        list.push(mut tools, ui_widgets.tooltip.tooltip_view(th, key, tool_tip(i), ui_widgets.tooltip.is_open(d.tips, key), TipAbove, take button))
+        list.push(mut tools, ui_widgets.tooltip.tooltip_view(th, key, tool_tip(i), d.tips, TipAbove, take button))
     }
     let last = if d.tool == 0u32 { string.from("Nothing pressed yet.") } else { "Pressed: \(tool_name(d.tool - 1u32))." }
     demo_card(
@@ -450,10 +454,11 @@ fn popover_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnod
 
 fn hover_card_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnode.View[DemoMsg] {
     let handle: ui_core.vnode.View[DemoMsg] = ui_core.vnode.text_v("@ada", [FontSize(12.5), FontId(th.font_ui), TextColor(th.accent)])
-    let name = ui_core.vnode.box_v(
-        [PadXY(x: 6.0, y: 2.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border)],
+    // Tab reaches the name, and the card opens for it as it does for the pointer.
+    let name = ui_core.vnode.focusable(card_name_key(), 0, 0u64, ui_core.vnode.box_v(
+        [PadXY(x: 6.0, y: 2.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: if d.card.focused { th.border_focus } else { th.border })],
         [take handle],
-    )
+    ))
     let card = ui_widgets.popover.hover_card_view(
         th,
         card_key(),
@@ -678,17 +683,23 @@ fn controls_page_tooltip_opens_after_a_rest_and_the_next_one_at_once() -> Result
     assert(wants_frames(d, 1.1f64))
     frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.7f64)
     assert(shown(rr, bubble_key(0u32)))
-    assert(!wants_frames(d, 1.7f64))
+    // It fades in, and frames are wanted until it has.
+    assert(wants_frames(d, 1.7f64))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.9f64)
+    assert(float.gt(d.tips.fade.alpha, 0.99f32) && !wants_frames(d, 1.9f64))
 
     // On to the second button: its tip is there on the next frame.
     let second = rect_of(rr, tool_button_key(1u32))
     hover(mut rr, mid_x(second), mid_y(second))
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.75f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.95f64)
     assert(shown(rr, bubble_key(1u32)) && !shown(rr, bubble_key(0u32)))
 
-    // Pressing it closes the tip and counts the press.
+    // Pressing it closes the tip and counts the press; the bubble fades out and is gone.
     click(mut rr, second)
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.8f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.0f64)
+    assert(!ui_widgets.tooltip.is_open(d.tips, tool_key(1u32)) && wants_frames(d, 2.0f64))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.3f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.3f64)
     assert(!shown(rr, bubble_key(1u32)))
     assert(d.tool == 2u32)
     Ok(())
@@ -711,29 +722,34 @@ fn controls_page_popover_edits_the_branch_name_and_escape_discards() -> Result[(
     assert(d.branch_draft == "main2")
     key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
     frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.3f64)
-    assert(!shown(rr, panel))
-    assert(d.branch == "main2")
+    assert(!d.pop.open && d.branch == "main2")
     assert(ui_core.root.focused_key(rr) == pop_trigger_key())
+    // The panel fades out, out of the keyboard's way, and is then gone.
+    let leaving = ui_core.vnode.key_indexed("popover_leaving", pop_key())
+    assert(!shown(rr, panel) && shown(rr, leaving) && wants_frames(d, 1.3f64))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.6f64)
+    assert(!shown(rr, leaving))
 
     // Open, type, Escape: the name stays.
     click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.4f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.4f64)
     key_down(mut rr, 51u32, 51u32)
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.5f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.5f64)
     assert(d.branch_draft == "main23")
     key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.6f64)
-    assert(!shown(rr, panel))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.6f64)
+    assert(!d.pop.open)
     assert(d.branch == "main2")
+    assert(!shown(rr, panel))
 
     // The Apply button works too.
     click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.7f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.7f64)
     assert(d.branch_draft == "main2")
     key_down(mut rr, 52u32, 52u32)
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.8f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.8f64)
     click_key(mut rr, pop_apply_key())
-    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.9f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.9f64)
     assert(d.branch == "main24" && !d.pop.open)
     Ok(())
 }
@@ -760,7 +776,31 @@ fn controls_page_hover_card_opens_on_the_name_and_stays_under_the_pointer() -> R
     frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.1f64)
     assert(shown(rr, panel))
     frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.5f64)
+    assert(!d.card.open)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.8f64)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.8f64)
     assert(!shown(rr, panel))
+
+    // Tab to the name: the card opens at once, Escape closes it, and it stays shut until
+    // focus has left and come back.
+    key_down(mut rr, 0u32, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focus_key(mut rr, card_name_key()))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 4.0f64)
+    assert(d.card.open && shown(rr, panel))
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 4.1f64)
+    assert(!d.card.open)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 6.0f64)
+    assert(!d.card.open && !shown(rr, panel))
+    // Focus moves on and comes back: it opens again; moving on closes it at once.
+    assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 6.1f64)
+    assert(ui_core.root.focus_key(mut rr, card_name_key()))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 6.2f64)
+    assert(d.card.open)
+    assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 6.3f64)
+    assert(!d.card.open)
     Ok(())
 }
 

@@ -205,6 +205,8 @@ pub type WorkbenchState {
     gal_popup: u32,
     gal_menu_model: ui_widgets.menu.MenuModel,
     gal_menu_st: ui_widgets.menu.MenuState,
+    // The button the menu was last open under: where it is drawn while it fades out.
+    gal_menu_shown: u32,
     gal_modal: bool,
     gal_choice: u32,
     gal_choice_sel: ui_widgets.select.SelectState,
@@ -525,7 +527,7 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
         p.th,
         tip_theme_key(),
         if st.light { string.from("Switch to dark theme") } else { string.from("Switch to light theme") },
-        ui_widgets.tooltip.is_open(st.tips, tip_theme_key()),
+        st.tips,
         TipBelow,
         ui_widgets.controls.icon_button(p.th, ui_core.vnode.key_str("btn_theme"), ui_text.outline.ICON_SPARKLE, 14.0f32, p.violet, ToggleTheme),
     )
@@ -543,7 +545,7 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
         p.th,
         tip_run_key(),
         string.from("Run the test suite (Ctrl+R)"),
-        ui_widgets.tooltip.is_open(st.tips, tip_run_key()),
+        st.tips,
         TipBelow,
         ui_core.vnode.clickable(
             ui_core.vnode.key_str("run_suite"),
@@ -1581,7 +1583,8 @@ fn gal_menu(st: WorkbenchState, p: Pal, fonts: FontSet, id: u32, key_name: Strin
         take trig,
     )
     // One menu state serves the three buttons; the two it is not open under get a shut one.
-    if open {
+    // The one it has just closed under keeps it while it fades out.
+    if open || (!st.gal_menu_st.open && st.gal_menu_shown == id) {
         ui_widgets.menu.dropdown_view(p.th, gal_menu_key(id), st.gal_menu_model, st.gal_menu_st, width, take trigger, gal_menu_item_msg, GalClosePopup)
     } else {
         let shut = ui_widgets.menu.menu_new()
@@ -2338,11 +2341,10 @@ fn render_with_memos(
     if st.inspect_on && st.active_tab == TAB_TREE {
         list.push(mut root, inspect_outline(st, p))
     }
-    if st.ctx.open {
-        list.push(mut root, ui_widgets.menu.context_view(
-            p.th, ctx_key(), st.ctx_model, st.ctx, st.ctx_x, st.ctx_y, 210.0f32, ctx_item_msg, CloseContextMenu,
-        ))
-    }
+    // Empty unless the menu is open or fading out.
+    list.push(mut root, ui_widgets.menu.context_view(
+        p.th, ctx_key(), st.ctx_model, st.ctx, st.ctx_x, st.ctx_y, 210.0f32, ctx_item_msg, CloseContextMenu,
+    ))
     if st.modal != MODAL_NONE {
         list.push(mut root, run_modal(st, p, fonts))
     }
@@ -3094,13 +3096,14 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     let now_s = st.now_s
     let tip_keys: List[u64] = [tip_theme_key(), tip_run_key()]
     if ui_widgets.tooltip.tips_sync(mut st.tips, rr, tip_keys, now_s) { changed = true }
-    if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, rr, ctx_key(), now_s) { changed = true }
-    if st.gal_menu_st.open {
-        let gal_menu_at = gal_menu_key(st.gal_popup)
-        if ui_widgets.menu.sync(st.gal_menu_model, mut st.gal_menu_st, rr, gal_menu_at, now_s) { changed = true }
+    if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, mut rr, ctx_key(), now_s) { changed = true }
+    if st.gal_menu_st.open { st.gal_menu_shown = st.gal_popup }
+    if st.gal_menu_shown != 0u32 {
+        let gal_menu_at = gal_menu_key(st.gal_menu_shown)
+        if ui_widgets.menu.sync(st.gal_menu_model, mut st.gal_menu_st, mut rr, gal_menu_at, now_s) { changed = true }
     }
-    if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key()) { changed = true }
-    if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key()) { changed = true }
+    if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key(), now_s) { changed = true }
+    if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key(), now_s) { changed = true }
     if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key()) { changed = true }
     if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
         st.inspect_on = inspect_on
@@ -3203,7 +3206,10 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         Some(_) => true,
         None => false,
     }
-    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || tip_due || ctx_due || gal_due
+    // And any of those popups fading in or out.
+    let fading = ui_widgets.tooltip.tips_moving(st.tips) || ui_widgets.menu.moving(st.ctx) || ui_widgets.menu.moving(st.gal_menu_st)
+        || ui_widgets.select.moving(st.density_sel) || ui_widgets.select.moving(st.gal_choice_sel)
+    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || tip_due || ctx_due || gal_due || fading
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
@@ -3879,6 +3885,7 @@ pub fn initial_state() -> WorkbenchState {
         gal_popup: 0u32,
         gal_menu_model: gal_menu_rows(),
         gal_menu_st: ui_widgets.menu.menu_new(),
+        gal_menu_shown: 0u32,
         gal_modal: false,
         gal_choice: 0u32,
         gal_choice_sel: ui_widgets.select.select_new(),
@@ -4675,7 +4682,12 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     release(mut rr, mid_x(metrics_rect), mid_y(metrics_rect))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(st.active_tab == TAB_METRICS && !st.ctx.open)
-    assert(!mounted(rr, ctx_key()))
+    // It fades out, asking for frames meanwhile, and is then gone.
+    let leaving = ui_widgets.menu.leaving_key(ctx_key())
+    assert(!mounted(rr, ctx_key()) && mounted(rr, leaving) && wants_frames(st))
+    set_clock(mut st, 2.0f64)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(!mounted(rr, leaving) && !wants_frames(st))
 
     // By keyboard: Down to Go To, Right opens it on its first row, Left closes that level,
     // Escape the menu.
