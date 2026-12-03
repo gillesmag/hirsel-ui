@@ -1413,3 +1413,71 @@ fn popup_that_dismisses_on_outside_presses_only_passes_escape_on() -> Result[(),
     assert(list.len(outside) == 1u64 && outside[0] == 99u32)
     Ok(())
 }
+
+fn count_keys(sigs: List[root.RenderRootSignal[TestMsg]], want: u32) -> u64 {
+    let mut n: u64 = 0
+    for s in sigs {
+        match s {
+            SigKey(codepoint: _, key_code: kc, mods: _) => { if kc == want { n += 1u64 } },
+            _ => {},
+        }
+    }
+    n
+}
+
+@test
+fn empty_single_line_input_passes_home_and_end_on() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 80.0f32, 1.0f32)
+    let inp: vnode.View[TestMsg] = vnode.text_input(vnode.key_str("find"), string.new(), string.from("Find"), [W(240.0), H(36.0)], [], None)
+    root.set_view(mut rr, take inp)
+    root.redraw(mut rr)
+    assert(root.focus_key(mut rr, vnode.key_str("find")))
+    let _ = root.drain_signals(mut rr)
+
+    // Empty: the caret cannot move, so Home and End reach the app.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_HOME, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_END, mods: 0u32))
+    let empty_sigs = root.drain_signals(mut rr)
+    assert(count_keys(empty_sigs, root.KEY_HOME) == 1u64 && count_keys(empty_sigs, root.KEY_END) == 1u64)
+
+    // With text they move the caret and go no further.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 97u32, key_code: 97u32, mods: 0u32))
+    let _ = root.drain_signals(mut rr)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_HOME, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_END, mods: 0u32))
+    let text_sigs = root.drain_signals(mut rr)
+    assert(count_keys(text_sigs, root.KEY_HOME) == 0u64 && count_keys(text_sigs, root.KEY_END) == 0u64)
+    Ok(())
+}
+
+fn wide_scroller(both: bool) -> vnode.View[TestMsg] {
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let wide: vnode.View[TestMsg] = vnode.box_v([W(500.0), H(900.0)], take none)
+    let ops: List[style.StyleOp] = if both { [W(200.0), H(100.0), ScrollXY] } else { [W(200.0), H(100.0), ScrollY] }
+    ScrollNode(key: vnode.key_str("pan"), style: style.resolve_ops(ops), scroll_x: 0.0f32, scroll_y: 0.0f32, child: box.new(take wide))
+}
+
+@test
+fn a_view_that_scrolls_both_ways_extends_as_wide_as_its_content() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
+    root.set_view(mut rr, wide_scroller(true))
+    root.redraw(mut rr)
+    let id = root.node_of_key(rr, vnode.key_str("pan"))
+    let idx: u64 = int.widen(id)
+    assert(float.eq(rr.tree.scrolls[idx].content_w, 500.0f32) && float.eq(rr.tree.scrolls[idx].content_h, 900.0f32))
+    // The wheel moves it sideways as far as the content goes and no further.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 50.0, dx: -120.0, dy: -40.0))
+    assert(float.eq(rr.tree.scrolls[idx].offset_x, 120.0f32) && float.eq(rr.tree.scrolls[idx].offset_y, 40.0f32))
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 50.0, dx: -1000.0, dy: 0.0))
+    assert(float.eq(rr.tree.scrolls[idx].offset_x, 300.0f32))
+
+    // One that scrolls down only stays as wide as itself.
+    let mut down: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
+    root.set_view(mut down, wide_scroller(false))
+    root.redraw(mut down)
+    let did: u64 = int.widen(root.node_of_key(down, vnode.key_str("pan")))
+    assert(float.eq(down.tree.scrolls[did].content_w, 200.0f32))
+    root.handle_pointer_event(mut down, PointerWheel(x: 50.0, y: 50.0, dx: -120.0, dy: 0.0))
+    assert(float.eq(down.tree.scrolls[did].offset_x, 0.0f32))
+    Ok(())
+}

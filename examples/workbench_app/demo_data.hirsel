@@ -1,0 +1,883 @@
+// The data widgets, each in a card to try: a 100,000-row log of mixed row heights with pinned
+// section headers (`vrows`, `sticky`), a 3,000-row table with resizable, sortable columns
+// (`table`), and a command palette over both (`palette_cmd`, Ctrl+K or Cmd+K).
+
+pub type DemoMsg =
+    LogJump
+    | LogFollow
+    | TableSort(u32)
+    | TableRow(u64)
+    | PaletteOpen
+    | PaletteClose
+    | PalettePick(u32)
+
+const LOG_ROWS: u64 = 100000u64
+const SECTION: u64 = 500u64
+const TABLE_ROWS: u64 = 3000u64
+// Seconds between the rows a followed log gains.
+const TAIL_EVERY: f64 = 0.4f64
+const TOOLBAR_H: f32 = 32.0f32
+const CARD_PAD: f32 = 12.0f32
+const CARD_HEAD: f32 = 30.0f32
+const GAP: f32 = 12.0f32
+// Height of a section header of the log.
+const HEADER_H: f32 = 28.0f32
+
+// Commands of the palette.
+const CMD_JUMP: u32 = 1u32
+const CMD_FOLLOW: u32 = 2u32
+const CMD_LOG_TOP: u32 = 3u32
+const CMD_LOG_END: u32 = 4u32
+const CMD_SORT_NAME: u32 = 10u32
+const CMD_SORT_KIND: u32 = 11u32
+const CMD_SORT_SIZE: u32 = 12u32
+const CMD_SORT_AGE: u32 = 13u32
+const CMD_RESET_COLS: u32 = 14u32
+const CMD_TABLE_TOP: u32 = 15u32
+const CMD_EXPORT: u32 = 16u32
+const CMD_FILLER: u32 = 100u32
+
+pub type Demo {
+    log: ui_widgets.vrows.Rows,
+    // The rows of the log that are section headers.
+    log_headers: List[u64],
+    // The row last jumped to.
+    log_target: Option[u64],
+    log_jumps: u64,
+    tail_at: f64,
+    grid: ui_widgets.table.Table,
+    // The table's rows in sorted order.
+    order: List[u64],
+    picked_row: Option[u64],
+    cmds: List[ui_widgets.palette_cmd.Command],
+    pal: ui_widgets.palette_cmd.Palette,
+    // Id of the command last run from the palette, 0 for none.
+    last_cmd: u32,
+    focus_key: u64,
+}
+
+fn log_key() -> u64 { ui_core.vnode.key_str("data_log") }
+fn grid_key() -> u64 { ui_core.vnode.key_str("data_grid") }
+fn pal_key() -> u64 { ui_core.vnode.key_str("data_palette") }
+
+pub fn demo_new() -> Demo {
+    let mut headers: List[u64] = list.new()
+    let mut s: u64 = 0
+    while s < LOG_ROWS {
+        list.push(mut headers, s)
+        s += SECTION
+    }
+    let mut cols: List[ui_widgets.table.Column] = list.new()
+    list.push(mut cols, ui_widgets.table.bounded(ui_widgets.table.column(string.from("Name"), 150.0f32), 80.0f32, 320.0f32))
+    list.push(mut cols, ui_widgets.table.bounded(ui_widgets.table.column(string.from("Kind"), 110.0f32), 60.0f32, 240.0f32))
+    list.push(mut cols, ui_widgets.table.end_aligned(ui_widgets.table.bounded(ui_widgets.table.column(string.from("Size"), 100.0f32), 60.0f32, 200.0f32)))
+    list.push(mut cols, ui_widgets.table.column(string.from("Modified"), 130.0f32))
+    list.push(mut cols, ui_widgets.table.fixed(ui_widgets.table.unsortable(ui_widgets.table.column(string.from("Mode"), 90.0f32))))
+    let mut order: List[u64] = list.with_capacity(TABLE_ROWS)
+    for i in 0u64 .. TABLE_ROWS { list.push(mut order, i) }
+
+    let mut cmds: List[ui_widgets.palette_cmd.Command] = list.new()
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_JUMP, string.from("Jump to Another Row"), string.from("Log"), string.from("J")))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_FOLLOW, string.from("Follow or Leave the Tail"), string.from("Log"), string.from("F")))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_LOG_TOP, string.from("Scroll Log to Top"), string.from("Log"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_LOG_END, string.from("Scroll Log to End"), string.from("Log"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_SORT_NAME, string.from("Sort Table by Name"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_SORT_KIND, string.from("Sort Table by Kind"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_SORT_SIZE, string.from("Sort Table by Size"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_SORT_AGE, string.from("Sort Table by Modified"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_RESET_COLS, string.from("Reset Column Widths"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.command(CMD_TABLE_TOP, string.from("Scroll Table to Top"), string.from("Table"), string.new()))
+    list.push(mut cmds, ui_widgets.palette_cmd.disabled(ui_widgets.palette_cmd.command(CMD_EXPORT, string.from("Export Table as CSV"), string.from("Table"), string.from("Ctrl+E"))))
+    // Enough more that the list scrolls.
+    for i in 0u64 .. 18 {
+        let mut title = string.from("Open Recent Workspace ")
+        string.push_u64(mut title, i + 1u64)
+        let step: u32 = int.narrow(i)
+        let id = CMD_FILLER + step
+        list.push(mut cmds, ui_widgets.palette_cmd.command(id, take title, string.from("Workspaces"), string.new()))
+    }
+    let mut log = ui_widgets.vrows.rows_new(LOG_ROWS, 30.0f32, 3u64)
+    // Rows scrolled to land under the pinned section header, not behind it.
+    ui_widgets.vrows.set_lead(mut log, HEADER_H)
+    Demo(
+        log: take log,
+        log_headers: take headers,
+        log_target: None,
+        log_jumps: 0u64,
+        tail_at: 0.0f64,
+        grid: ui_widgets.table.table_new(take cols, 26.0f32),
+        order: take order,
+        picked_row: None,
+        cmds: take cmds,
+        pal: ui_widgets.palette_cmd.palette_new(),
+        last_cmd: 0u32,
+        focus_key: 0u64,
+    )
+}
+
+// ============================================================================
+// The log's rows
+// ============================================================================
+
+fn scramble(i: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(int.wrapping_add(i, 0x9E3779B97F4A7C15u64), 0xBF58476D1CE4E5B9u64)
+    a ^ (a / 0x80000000u64)
+}
+
+// How many lines row `i` of the log has: most have one, some two or three.
+fn log_lines(i: u64) -> u64 noalloc {
+    let k = scramble(i) % 7u64
+    if k == 5u64 { 2u64 } else if k == 6u64 { 3u64 } else { 1u64 }
+}
+
+fn log_level(i: u64) -> u32 noalloc {
+    let k = scramble(i + 77u64) % 11u64
+    if k == 0u64 { 2u32 } else if k < 3u64 { 1u32 } else { 0u32 }
+}
+
+fn stage_of(i: u64) -> String {
+    let k = scramble(i + 5u64) % 6u64
+    if k == 0u64 { string.from("layout") }
+    else if k == 1u64 { string.from("compose") }
+    else if k == 2u64 { string.from("paint") }
+    else if k == 3u64 { string.from("reconcile") }
+    else if k == 4u64 { string.from("text shaping") }
+    else { string.from("hit test") }
+}
+
+// A further line of a log row, indented under its text.
+fn detail_line[Msg](th: ui_widgets.theme.Theme, take s: String) -> ui_core.vnode.View[Msg] {
+    let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut one, ui_core.vnode.text_v(take s, [FontSize(11.5), FontId(th.font_mono), TextColor(th.text_muted)]))
+    ui_core.vnode.box_v([PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 28.0f32))], take one)
+}
+
+fn log_row[Msg](th: ui_widgets.theme.Theme, d: Demo, i: u64) -> ui_core.vnode.View[Msg] {
+    if i % SECTION == 0u64 {
+        return log_header(th, i)
+    }
+    let level = log_level(i)
+    let tint = if level == 2u32 { th.danger } else if level == 1u32 { th.warning } else { th.text_muted }
+    let mut head = string.new()
+    string.push_u64(mut head, i)
+    string.push(mut head, if level == 2u32 { "  error  " } else if level == 1u32 { "  warn   " } else { "  info   " })
+    let mut text = stage_of(i)
+    string.push(mut text, " pass took ")
+    string.push_u64(mut text, scramble(i + 3u64) % 900u64 + 40u64)
+    string.push(mut text, " us")
+    let mut top: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut top, ui_core.vnode.text_v(take head, [FontSize(11.5), FontId(th.font_mono), TextColor(tint)]))
+    list.push(mut top, ui_core.vnode.text_v(take text, [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)]))
+    let mut lines: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut lines, ui_core.vnode.row([AlignItems(AlignCenter)], take top))
+    let n = log_lines(i)
+    if n >= 2u64 {
+        let mut more = string.new()
+        string.push_u64(mut more, scramble(i + 9u64) % 400u64 + 12u64)
+        string.push(mut more, " nodes, ")
+        string.push_u64(mut more, scramble(i + 11u64) % 60u64)
+        string.push(mut more, " reused")
+        list.push(mut lines, detail_line(th, take more))
+    }
+    if n >= 3u64 {
+        let mut more = string.from("at node ")
+        string.push_u64(mut more, scramble(i + 13u64) % 5000u64)
+        string.push(mut more, ", depth ")
+        string.push_u64(mut more, scramble(i + 15u64) % 14u64 + 1u64)
+        list.push(mut lines, detail_line(th, take more))
+    }
+    let aimed = d.log_target == Some(i)
+    ui_core.vnode.col(
+        [
+            PadXY(x: 10.0, y: 4.0),
+            Gap(3.0),
+            Clip,
+            Bg(if aimed { ui_core.geom.color_scale_alpha(th.accent, 0.22f32) } else { ui_core.geom.transparent() }),
+        ],
+        take lines,
+    )
+}
+
+fn log_header[Msg](th: ui_widgets.theme.Theme, i: u64) -> ui_core.vnode.View[Msg] {
+    let mut text = string.from("Section ")
+    string.push_u64(mut text, i / SECTION + 1u64)
+    let mut span = string.from("rows ")
+    string.push_u64(mut span, i)
+    string.push(mut span, " to ")
+    string.push_u64(mut span, i + SECTION - 1u64)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(take text, [FontSize(12.0), FontId(th.font_ui), TextColor(th.text)]))
+    list.push(mut kids, ui_core.vnode.text_v(take span, [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)]))
+    ui_core.vnode.row(
+        [H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyBetween), PadXY(x: 10.0, y: 0.0), Bg(th.surface_raised), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+// ============================================================================
+// The table's rows
+// ============================================================================
+
+fn name_no(i: u64) -> u64 noalloc { (i * 7919u64) % 10000u64 }
+fn kind_no(i: u64) -> u64 noalloc { (i * 31u64 + 7u64) % 6u64 }
+fn size_of(i: u64) -> u64 noalloc { scramble(i) % 900000u64 + 1000u64 }
+fn age_of(i: u64) -> u64 noalloc { (i * 17u64 + 3u64) % 365u64 }
+
+fn kind_name(k: u64) -> String {
+    if k == 0u64 { string.from("Archive") }
+    else if k == 1u64 { string.from("Binary") }
+    else if k == 2u64 { string.from("Font") }
+    else if k == 3u64 { string.from("Image") }
+    else if k == 4u64 { string.from("Shader") }
+    else { string.from("Source") }
+}
+
+fn push_padded(mut s: String, v: u64, digits: u64) {
+    let mut lead: u64 = 1
+    for _ in 1u64 .. digits { lead = lead * 10u64 }
+    while lead > 1u64 && v < lead {
+        string.push(mut s, "0")
+        lead = lead / 10u64
+    }
+    string.push_u64(mut s, v)
+}
+
+fn cell_text(col: u64, i: u64) -> String {
+    let mut s = string.new()
+    if col == 0u64 {
+        string.push(mut s, "pkg-")
+        push_padded(mut s, name_no(i), 4u64)
+    } else if col == 1u64 {
+        string.push(mut s, kind_name(kind_no(i)))
+    } else if col == 2u64 {
+        let size_b = size_of(i)
+        string.push_u64(mut s, size_b / 1000u64)
+        string.push(mut s, ".")
+        string.push_u64(mut s, (size_b % 1000u64) / 100u64)
+        string.push(mut s, " kB")
+    } else if col == 3u64 {
+        string.push_u64(mut s, age_of(i))
+        string.push(mut s, " days ago")
+    } else {
+        string.push(mut s, if i % 4u64 == 0u64 { "rwx" } else if i % 3u64 == 0u64 { "r--" } else { "rw-" })
+    }
+    s
+}
+
+// What rows are ordered by in column `col`; ties keep the rows' own order.
+fn sort_value(col: u64, i: u64) -> u64 noalloc {
+    if col == 0u64 { name_no(i) } else if col == 1u64 { kind_no(i) } else if col == 2u64 { size_of(i) } else { age_of(i) }
+}
+
+// Orders the table's rows by its sort column: a stable merge sort over the row numbers.
+fn resort(mut d: Demo) {
+    let n = TABLE_ROWS
+    let mut cur: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n { list.push(mut cur, i) }
+    match d.grid.sort_col {
+        Some(col) => {
+            let desc = d.grid.sort_desc
+            let mut width: u64 = 1
+            while width < n {
+                let mut next: List[u64] = list.with_capacity(n)
+                let mut lo: u64 = 0
+                while lo < n {
+                    let mid = if lo + width < n { lo + width } else { n }
+                    let hi = if lo + width * 2u64 < n { lo + width * 2u64 } else { n }
+                    let mut a = lo
+                    let mut b = mid
+                    while a < mid || b < hi {
+                        let take_b = if a >= mid {
+                            true
+                        } else if b >= hi {
+                            false
+                        } else {
+                            let va = sort_value(col, cur[a])
+                            let vb = sort_value(col, cur[b])
+                            if desc { vb > va } else { vb < va }
+                        }
+                        if take_b {
+                            list.push(mut next, cur[b])
+                            b += 1u64
+                        } else {
+                            list.push(mut next, cur[a])
+                            a += 1u64
+                        }
+                    }
+                    lo = hi
+                }
+                cur = take next
+                width = width * 2u64
+            }
+        },
+        None => {},
+    }
+    d.order = take cur
+}
+
+fn sort_msg(col: u32) -> DemoMsg {
+    TableSort(col)
+}
+
+fn pick_msg(id: u32) -> DemoMsg {
+    PalettePick(id)
+}
+
+// ============================================================================
+// Messages, keys and drags
+// ============================================================================
+
+fn jump(mut d: Demo) {
+    d.log_jumps += 1u64
+    let n = ui_widgets.vrows.row_count(d.log)
+    let mut to = scramble(d.log_jumps * 131u64) % n
+    // Land on a row, not on a section header.
+    if to % SECTION == 0u64 { to += 1u64 }
+    d.log_target = Some(to)
+    ui_widgets.vrows.scroll_to_row(mut d.log, to, AlignRowStart)
+}
+
+fn sort_by(mut d: Demo, col: u64) {
+    if ui_widgets.table.sort_clicked(mut d.grid, col) {
+        resort(mut d)
+        d.grid.scroll_y = 0.0f32
+    }
+}
+
+fn run_command(mut d: Demo, id: u32, now: f64) {
+    d.last_cmd = id
+    if id == CMD_JUMP {
+        jump(mut d)
+    } else if id == CMD_FOLLOW {
+        let on = !ui_widgets.vrows.following(d.log)
+        ui_widgets.vrows.set_stick(mut d.log, on)
+        d.tail_at = now
+    } else if id == CMD_LOG_TOP {
+        ui_widgets.vrows.set_stick(mut d.log, false)
+        ui_widgets.vrows.scroll_to_row(mut d.log, 0u64, AlignRowStart)
+    } else if id == CMD_LOG_END {
+        let last = ui_widgets.vrows.row_count(d.log) - 1u64
+        ui_widgets.vrows.scroll_to_row(mut d.log, last, AlignRowEnd)
+    } else if id == CMD_SORT_NAME {
+        sort_by(mut d, 0u64)
+    } else if id == CMD_SORT_KIND {
+        sort_by(mut d, 1u64)
+    } else if id == CMD_SORT_SIZE {
+        sort_by(mut d, 2u64)
+    } else if id == CMD_SORT_AGE {
+        sort_by(mut d, 3u64)
+    } else if id == CMD_RESET_COLS {
+        for c in 0u64 .. list.len(d.grid.cols) {
+            let _ = ui_widgets.table.reset_width(mut d.grid, c)
+        }
+    } else if id == CMD_TABLE_TOP {
+        d.grid.scroll_y = 0.0f32
+    }
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        LogJump => { jump(mut d) },
+        LogFollow => {
+            let on = !ui_widgets.vrows.following(d.log)
+            ui_widgets.vrows.set_stick(mut d.log, on)
+            d.tail_at = now
+        },
+        TableSort(c) => { sort_by(mut d, int.widen(c)) },
+        TableRow(i) => { d.picked_row = Some(i) },
+        PaletteOpen => { ui_widgets.palette_cmd.open(mut d.pal, d.cmds) },
+        PaletteClose => { ui_widgets.palette_cmd.close(mut d.pal) },
+        PalettePick(id) => {
+            if ui_widgets.palette_cmd.picked(mut d.pal, d.cmds, id) { run_command(mut d, id, now) }
+        },
+    }
+}
+
+const KEY_K: u32 = 75u32
+
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    let _ = codepoint
+    let command = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32
+    let palette_key = command && (key_code == KEY_K || key_code == KEY_K + 32u32)
+    if d.pal.open {
+        // The key that opened it closes it again.
+        if palette_key {
+            ui_widgets.palette_cmd.close(mut d.pal)
+            return true
+        }
+        return match ui_widgets.palette_cmd.key_pressed(mut d.pal, d.cmds, key_code, mods) {
+            KeyRun(id) => {
+                run_command(mut d, id, now)
+                true
+            },
+            KeyIgnored => false,
+            _ => true,
+        }
+    }
+    if palette_key {
+        ui_widgets.palette_cmd.open(mut d.pal, d.cmds)
+        return true
+    }
+    ui_widgets.table.on_key(mut d.grid, grid_key(), focus_key, key_code, mods)
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    ui_widgets.table.on_drag(mut d.grid, grid_key(), drag, now)
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    ui_widgets.table.on_drag_end(mut d.grid, grid_key(), key, cancelled)
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    ui_widgets.palette_cmd.text_changed(mut d.pal, d.cmds, pal_key(), key, value)
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    let _ = d.focus_key
+    let _ = key
+    let _ = x
+    let _ = y
+    false
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let _ = now
+    let mut changed = false
+    if ui_widgets.vrows.sync(mut d.log, rr, log_key()) { changed = true }
+    if ui_widgets.table.sync(mut d.grid, rr, grid_key()) { changed = true }
+    if ui_widgets.palette_cmd.sync(mut d.pal, mut rr, pal_key()) { changed = true }
+    let focus = ui_core.root.focused_key(rr)
+    if focus != d.focus_key {
+        d.focus_key = focus
+        changed = true
+    }
+    changed
+}
+
+// A followed log gains a row every `TAIL_EVERY` seconds.
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let _ = dt_s
+    if !ui_widgets.vrows.following(d.log) { return false }
+    if float.lt(now - d.tail_at, TAIL_EVERY) { return false }
+    d.tail_at = now
+    let n = ui_widgets.vrows.row_count(d.log)
+    if n % SECTION == 0u64 { list.push(mut d.log_headers, n) }
+    ui_widgets.vrows.set_count(mut d.log, n + 1u64)
+    true
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    let _ = now
+    ui_widgets.vrows.following(d.log)
+}
+
+// ============================================================================
+// The view
+// ============================================================================
+
+fn plain[Msg](th: ui_widgets.theme.Theme, take s: String, size: f32, strong: bool) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
+}
+
+fn tool_button(th: ui_widgets.theme.Theme, key_name: String, take label: String, lit: bool, take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(key_name),
+        take label,
+        [
+            PadXY(x: 10.0, y: 5.0),
+            Radius(th.radius_sm),
+            Bg(if lit { th.accent } else { th.surface_alt }),
+            Border(width: 1.0, color: if lit { th.accent } else { th.border }),
+            FontSize(12.0),
+            FontId(th.font_ui),
+            TextColor(if lit { th.text_inverse } else { th.text }),
+            Cursor(CursorPointer),
+        ],
+        [Bg(if lit { th.accent_hover } else { th.surface_raised })],
+        take msg,
+    )
+}
+
+fn card(th: ui_widgets.theme.Theme, w: f32, h: f32, take title: String, take tools: List[ui_core.vnode.View[DemoMsg]], take body: ui_core.vnode.View[DemoMsg]) -> ui_core.vnode.View[DemoMsg] {
+    let mut head: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut head, plain(th, take title, 13.0f32, true))
+    list.push(mut head, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take tools))
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([H(CARD_HEAD), AlignItems(AlignCenter), JustifyContent(JustifyBetween), Clip], take head))
+    list.push(mut kids, take body)
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(CARD_PAD), Gap(8.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border), Clip],
+        take kids,
+    )
+}
+
+fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner_w = w - CARD_PAD * 2.0f32
+    let inner_h = std.float.max_f32(h - CARD_PAD * 2.0f32 - CARD_HEAD - 8.0f32, 40.0f32)
+    let win = ui_widgets.vrows.window(d.log)
+    let mut rows: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    for i in win.start .. win.end {
+        list.push(mut rows, log_row(th, d, i))
+    }
+    let scroller = ui_widgets.vrows.rows_view(log_key(), [W(inner_w), H(inner_h)], win, take rows)
+    let pin = ui_widgets.vrows.pinned_header(d.log, d.log_headers)
+    let header: ui_core.vnode.View[DemoMsg] = match pin {
+        Some(p) => log_header(th, d.log_headers[p.section]),
+        None => ui_core.vnode.empty(),
+    }
+    let body = ui_widgets.sticky.sticky_view(
+        ui_core.vnode.key_str("data_log_box"),
+        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.bg)],
+        inner_w,
+        pin,
+        take scroller,
+        take header,
+    )
+    let mut count = string.new()
+    string.push_u64(mut count, ui_widgets.vrows.row_count(d.log))
+    string.push(mut count, " rows")
+    let following = ui_widgets.vrows.following(d.log)
+    let mut tools: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    if float.gt(inner_w, 330.0f32) {
+        list.push(mut tools, plain(th, take count, 11.5f32, false))
+    }
+    list.push(mut tools, tool_button(th, "data_jump", string.from("Jump to row"), false, LogJump))
+    list.push(mut tools, tool_button(th, "data_follow", string.from("Follow tail"), following, LogFollow))
+    card(th, w, h, string.from("Log"), take tools, take body)
+}
+
+fn table_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner_w = w - CARD_PAD * 2.0f32
+    let inner_h = std.float.max_f32(h - CARD_PAD * 2.0f32 - CARD_HEAD - 8.0f32, 40.0f32)
+    let range = ui_widgets.table.visible_rows(d.grid, TABLE_ROWS)
+    let mut rows: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    for at in range.start .. range.end {
+        let i = d.order[at]
+        let mut cells: List[ui_core.vnode.View[DemoMsg]] = list.new()
+        for c in 0u64 .. 5 {
+            list.push(mut cells, ui_widgets.table.text_cell(th, cell_text(c, i), c == 0u64))
+        }
+        list.push(mut rows, ui_widgets.table.table_row(
+            th,
+            ui_core.vnode.key_indexed("data_grid_row", i),
+            d.grid,
+            at % 2u64 == 1u64,
+            d.picked_row == Some(i),
+            TableRow(i),
+            take cells,
+        ))
+    }
+    let body = ui_widgets.table.table_view(
+        th,
+        grid_key(),
+        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.bg), Border(width: 1.0, color: th.border)],
+        d.grid,
+        range,
+        d.focus_key,
+        sort_msg,
+        take rows,
+    )
+    let mut tools: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let mut note = string.new()
+    match d.picked_row {
+        Some(i) => {
+            string.push(mut note, "pkg-")
+            push_padded(mut note, name_no(i), 4u64)
+        },
+        None => { string.push(mut note, "3000 rows") },
+    }
+    list.push(mut tools, plain(th, take note, 11.5f32, false))
+    card(th, w, h, string.from("Table"), take tools, take body)
+}
+
+fn command_title(d: Demo, id: u32) -> String {
+    for c in d.cmds {
+        if c.id == id { return string.from(c.title) }
+    }
+    string.from("none yet")
+}
+
+// Named `demo_view` because `view` is a reserved word.
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut bar: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut bar, tool_button(th, "data_palette_open", string.from("Command palette  Ctrl+K"), false, PaletteOpen))
+    let mut last = string.from("Last command: ")
+    string.push(mut last, command_title(d, d.last_cmd))
+    list.push(mut bar, plain(th, take last, 12.0f32, false))
+
+    let body_h = std.float.max_f32(h - TOOLBAR_H - GAP, 80.0f32)
+    // The log takes a little under half the width; the table the rest.
+    let log_w = std.float.max_f32((w - GAP) * 0.46f32, 120.0f32)
+    let table_w = std.float.max_f32(w - GAP - log_w, 120.0f32)
+    let mut cards: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut cards, log_card(th, d, log_w, body_h))
+    list.push(mut cards, table_card(th, d, table_w, body_h))
+
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([H(TOOLBAR_H), Gap(12.0), AlignItems(AlignCenter), Clip], take bar))
+    list.push(mut kids, ui_core.vnode.row([H(body_h), Gap(GAP)], take cards))
+    list.push(mut kids, ui_widgets.palette_cmd.palette_view(th, pal_key(), d.pal, d.cmds, std.float.min_f32(460.0f32, w - 32.0f32), PaletteClose, pick_msg))
+    ui_core.vnode.keyed_box(ui_core.vnode.key_str("data_demo"), [Col, W(w), H(h), Gap(GAP)], take kids)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 4 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(m) => { update(mut d, m, now) },
+                SigEscape => { let _ = on_key(mut d, d.focus_key, 0u32, ui_core.root.KEY_ESCAPE, 0u32, now) },
+                SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                    if kc != ui_core.root.KEY_ESCAPE { let _ = on_key(mut d, d.focus_key, cp, kc, m, now) }
+                },
+                SigPointerDrag(dr) => { let _ = on_drag(mut d, dr, now) },
+                SigPointerDragEnd(key: k, cancelled: c) => { let _ = on_drag_end(mut d, k, c) },
+                SigTextChanged(key: k, value: take v) => { let _ = on_text(mut d, k, v) },
+                _ => {},
+            }
+        }
+        let _ = sync(mut d, mut rr, now)
+        ui_core.root.set_view(mut rr, demo_view(th, d, w, h))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, now)
+    }
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn shown(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+fn close_to(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.6f32)
+}
+
+fn click(mut rr: ui_core.root.RenderRoot[DemoMsg], node_key: u64) {
+    let r = rect_of(rr, node_key)
+    let x = r.x + r.w / 2.0f32
+    let y = r.y + r.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn press_key(mut rr: ui_core.root.RenderRoot[DemoMsg], codepoint: u32, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+}
+
+fn type_text(mut rr: ui_core.root.RenderRoot[DemoMsg], s: String) {
+    let raw = string.as_bytes(s)
+    for i in 0u64 .. string.byte_len(s) {
+        let c: u32 = int.widen(raw[i])
+        press_key(mut rr, c, c, 0u32)
+    }
+}
+
+fn live_nodes(rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1u64 }
+    }
+    n
+}
+
+@test
+fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+    // A hundred thousand log rows and three thousand table rows, a few hundred nodes.
+    assert(ui_widgets.vrows.row_count(d.log) == 100000u64)
+    assert(live_nodes(rr) < 700u64)
+    let port = rect_of(rr, log_key())
+    // At the top the first section's header is pinned over itself.
+    let pin0 = rect_of(rr, ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")))
+    assert(close_to(pin0.y, port.y) && close_to(pin0.w, port.w))
+
+    // Jump: the row lands just under the pinned header of its own section.
+    click(mut rr, ui_core.vnode.key_str("data_jump"))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.0f64)
+    let to = match d.log_target {
+        Some(t) => t,
+        None => 0u64,
+    }
+    assert(to > 1000u64)
+    let row = rect_of(rr, ui_widgets.vrows.row_key(log_key(), to))
+    assert(close_to(row.y, port.y + HEADER_H))
+    match ui_widgets.vrows.pinned_header(d.log, d.log_headers) {
+        Some(p) => { assert(p.section == to / SECTION) },
+        None => { assert(false) },
+    }
+    let pin = rect_of(rr, ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")))
+    assert(close_to(pin.y, port.y) && close_to(pin.h, HEADER_H))
+    assert(live_nodes(rr) < 700u64)
+
+    // Follow tail: the view goes to the end and each new row arrives at the bottom edge.
+    click(mut rr, ui_core.vnode.key_str("data_follow"))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.0f64)
+    assert(ui_widgets.vrows.following(d.log) && wants_frames(d, 2.0f64))
+    assert(!tick(mut d, 2.1f64, 0.1f32))
+    assert(tick(mut d, 2.5f64, 0.4f32))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.5f64)
+    assert(ui_widgets.vrows.row_count(d.log) == 100001u64 && list.len(d.log_headers) == 201u64)
+    let newest = rect_of(rr, ui_widgets.vrows.row_key(log_key(), 100000u64))
+    assert(close_to(newest.y + newest.h, port.y + port.h))
+
+    // Scrolling up lets go of the tail, and the log stops growing.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: port.x + 50.0f32, y: port.y + 80.0f32, dx: 0.0, dy: 200.0))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.0f64)
+    assert(!ui_widgets.vrows.following(d.log))
+    assert(!tick(mut d, 9.0f64, 0.4f32))
+    Ok(())
+}
+
+fn sorted_by(d: Demo, col: u64, desc: bool) -> bool {
+    for at in 1u64 .. TABLE_ROWS {
+        let a = sort_value(col, d.order[at - 1u64])
+        let b = sort_value(col, d.order[at])
+        if desc && a < b { return false }
+        if !desc && a > b { return false }
+    }
+    true
+}
+
+fn head_key(col: u64) -> u64 {
+    ui_core.vnode.key_indexed("table_head", int.wrapping_add(int.wrapping_mul(grid_key(), 0x100000001b3u64), col))
+}
+
+@test
+fn data_table_resizes_a_column_sorts_by_a_header_and_picks_a_row() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+
+    // Drag the Name column's edge 60 to the right; the Kind header moves with it.
+    let kind_before = rect_of(rr, head_key(1u64))
+    let grip = rect_of(rr, ui_widgets.table.handle_key(grid_key(), 0u64))
+    let gx = grip.x + grip.w / 2.0f32
+    let gy = grip.y + grip.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: gx, y: gy))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: gx, y: gy, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: gx + 60.0f32, y: gy))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: gx + 60.0f32, y: gy, button: 0u32, mods: 0u32))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.0f64)
+    assert(close_to(d.grid.widths[0u64], 210.0f32))
+    assert(close_to(rect_of(rr, head_key(1u64)).x, kind_before.x + 60.0f32))
+
+    // Tab to the handle (it takes focus) and step it back with the keyboard.
+    assert(ui_core.root.focus_key(mut rr, ui_widgets.table.handle_focus_key(grid_key(), 0u64)))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.0f64)
+    press_key(mut rr, 0u32, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.1f64)
+    assert(close_to(d.grid.widths[0u64], 178.0f32))
+    press_key(mut rr, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.2f64)
+    assert(close_to(d.grid.widths[0u64], 150.0f32))
+
+    // A press on Size sorts ascending, a second one descending.
+    click(mut rr, head_key(2u64))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.0f64)
+    assert(d.grid.sort_col == Some(2u64) && sorted_by(d, 2u64, false))
+    click(mut rr, head_key(2u64))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 4.0f64)
+    assert(sorted_by(d, 2u64, true))
+
+    // A press on the first row shown picks the row sorted to the top.
+    let first = d.order[0u64]
+    click(mut rr, ui_core.vnode.key_indexed("data_grid_row", first))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 5.0f64)
+    assert(d.picked_row == Some(first))
+    Ok(())
+}
+
+@test
+fn data_palette_opens_on_its_key_filters_as_you_type_and_runs_on_enter() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+    assert(!shown(rr, pal_key()))
+
+    // Ctrl+K opens it with the keyboard in its search field.
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 1.0f64)
+    assert(d.pal.open && shown(rr, pal_key()))
+    assert(ui_core.root.focused_key(rr) == ui_widgets.palette_cmd.input_key(pal_key(), d.pal))
+    // 29 commands under 3 headings, of which ten rows are built (and the overscan).
+    assert(list.len(d.pal.rows) == 32u64)
+    assert(close_to(rect_of(rr, ui_widgets.palette_cmd.list_key(pal_key())).h, 300.0f32))
+
+    // Typing narrows the list to what matches, best first.
+    type_text(mut rr, "sosi")
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 2.0f64)
+    assert(d.pal.query == "sosi")
+    assert(list.len(d.pal.rows) >= 1u64 && d.cmds[d.pal.rows[0u64].cmd].id == CMD_SORT_SIZE)
+    // Enter runs it: the table sorts by size and the palette is gone.
+    press_key(mut rr, 0u32, ui_core.root.KEY_ENTER, 0u32)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 3.0f64)
+    assert(!d.pal.open && !shown(rr, pal_key()))
+    assert(d.last_cmd == CMD_SORT_SIZE && d.grid.sort_col == Some(2u64) && sorted_by(d, 2u64, false))
+
+    // Opened from its button, it lists what ran under "Recent"; Down then Enter runs the
+    // next command, and a press on a row runs that one.
+    click(mut rr, ui_core.vnode.key_str("data_palette_open"))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 4.0f64)
+    assert(d.pal.open && d.pal.rows[0u64].recent && d.cmds[d.pal.rows[1u64].cmd].id == CMD_SORT_SIZE)
+    assert(string.byte_len(d.pal.query) == 0u64)
+    click(mut rr, ui_widgets.palette_cmd.row_key(pal_key(), 1u64, false))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 5.0f64)
+    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW && ui_widgets.vrows.following(d.log))
+
+    // Escape closes it without running anything, and so does a press outside.
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_META)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 6.0f64)
+    assert(d.pal.open)
+    press_key(mut rr, 0u32, ui_core.root.KEY_DOWN, 0u32)
+    press_key(mut rr, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 7.0f64)
+    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW)
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 8.0f64)
+    // The opening key closes it too, and opens it again.
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 8.2f64)
+    assert(!d.pal.open)
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 8.4f64)
+    assert(d.pal.open)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 20.0, y: 580.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 20.0, y: 580.0, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 20.0, y: 580.0, button: 0u32, mods: 0u32))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 9.0f64)
+    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW)
+    Ok(())
+}
+
+@test
+fn data_demo_fits_a_small_pane() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 700.0f32, 420.0f32, 0.0f64)
+    let log = rect_of(rr, ui_core.vnode.key_str("data_log_box"))
+    let grid = rect_of(rr, grid_key())
+    assert(float.ge(log.x, 0.0f32) && float.le(log.y + log.h, 420.0f32) && float.gt(log.h, 200.0f32))
+    assert(float.gt(grid.x, log.x + log.w) && float.le(grid.x + grid.w, 700.0f32) && float.le(grid.y + grid.h, 420.0f32))
+    // The table's columns are wider than its card here, so its bar shows.
+    assert(ui_widgets.table.overflows_x(d.grid) && shown(rr, ui_widgets.table.hbar_key(grid_key())))
+    press_key(mut rr, 107u32, 75u32, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 700.0f32, 420.0f32, 1.0f64)
+    let pal = rect_of(rr, pal_key())
+    assert(float.ge(pal.x, 0.0f32) && float.le(pal.x + pal.w, 700.0f32) && float.le(pal.y + pal.h, 420.0f32))
+    Ok(())
+}
