@@ -13,10 +13,10 @@ elif command -v glslangValidator >/dev/null 2>&1; then
     glslangValidator -V --target-env vulkan1.3 post.vert -o post.vert.spv
     glslangValidator -V --target-env vulkan1.3 post.frag -o post.frag.spv
 elif command -v naga >/dev/null 2>&1; then
-    naga --input-kind glsl --shader-stage vert uber.vert uber.vert.spv
-    naga --input-kind glsl --shader-stage frag uber.frag uber.frag.spv
-    naga --input-kind glsl --shader-stage vert post.vert post.vert.spv
-    naga --input-kind glsl --shader-stage frag post.frag post.frag.spv
+    naga --keep-coordinate-space --input-kind glsl --shader-stage vert uber.vert uber.vert.spv
+    naga --keep-coordinate-space --input-kind glsl --shader-stage frag uber.frag uber.frag.spv
+    naga --keep-coordinate-space --input-kind glsl --shader-stage vert post.vert post.vert.spv
+    naga --keep-coordinate-space --input-kind glsl --shader-stage frag post.frag post.frag.spv
 else
     echo "error: install glslc, glslangValidator, or naga-cli to compile SPIR-V" >&2
     exit 1
