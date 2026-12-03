@@ -1,0 +1,1009 @@
+// Unit tests for the input widgets: number field, date picker, time field, colour picker.
+
+fn near(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.000000001f64)
+}
+
+fn near32(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.0001f32)
+}
+
+fn is(v: Option[f64], want: f64) -> bool {
+    match v {
+        Some(x) => near(x, want),
+        None => false,
+    }
+}
+
+fn empty(v: Option[f64]) -> bool {
+    match v {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// 0 empty, 1 partial, 2 a number, 3 not a number.
+fn draft_kind(text: String, decimals: Option[u32]) -> u64 {
+    match number_field.parse_draft(text, decimals) {
+        DraftEmpty => 0u64,
+        DraftPartial => 1u64,
+        DraftNumber(_) => 2u64,
+        DraftNotNumber => 3u64,
+    }
+}
+
+fn draft_number(text: String, decimals: Option[u32]) -> f64 {
+    match number_field.parse_draft(text, decimals) {
+        DraftNumber(v) => v,
+        _ => -999.0f64,
+    }
+}
+
+fn free_spec(step: f64, decimals: Option[u32]) -> number_field.NumberSpec {
+    number_field.spec_new(None, None, step, None, decimals, false, true)
+}
+
+@test
+fn number_draft_tells_empty_partial_whole_and_malformed_text_apart() -> Result[(), ()] {
+    let any: Option[u32] = None
+    assert(draft_kind("", any) == 0u64)
+    assert(draft_kind("   ", any) == 0u64)
+    assert(draft_kind("-", any) == 1u64)
+    assert(draft_kind("+", any) == 1u64)
+    assert(draft_kind(".", any) == 1u64)
+    assert(draft_kind("-.", any) == 1u64)
+    assert(draft_kind("1.", any) == 1u64)
+    assert(draft_kind("-12.", Some(2u32)) == 1u64)
+
+    assert(near(draft_number("0", any), 0.0f64))
+    assert(near(draft_number("-0", any), 0.0f64))
+    assert(near(draft_number(".5", any), 0.5f64))
+    assert(near(draft_number("-.5", any), -0.5f64))
+    assert(near(draft_number("42.75", Some(2u32)), 42.75f64))
+    assert(near(draft_number(" 7 ", any), 7.0f64))
+
+    // A field of whole numbers refuses a point while typing.
+    assert(draft_kind(".", Some(0u32)) == 3u64)
+    assert(draft_kind("1.", Some(0u32)) == 3u64)
+    assert(draft_kind("-", Some(0u32)) == 1u64)
+
+    for bad in ["abc", "1.2.3", "--1", "NaN", "inf", "-inf", "1e5", "1 2"] {
+        assert(draft_kind(bad, any) == 3u64)
+        assert(empty(number_field.parse_number(bad)))
+    }
+    // More digits than a double holds exactly are refused.
+    assert(empty(number_field.parse_number("12345678901234567")))
+    assert(is(number_field.parse_number("123456789012345"), 123456789012345.0f64))
+    Ok(())
+}
+
+@test
+fn number_is_written_without_negative_zero_or_float_noise() -> Result[(), ()] {
+    let any: Option[u32] = None
+    assert(number_field.format_number(-0.0f64, any, false) == "0")
+    assert(number_field.format_number(-0.0001f64, Some(2u32), true) == "0.00")
+    assert(number_field.format_number(1.5f64, Some(2u32), false) == "1.5")
+    assert(number_field.format_number(1.5f64, Some(2u32), true) == "1.50")
+    assert(number_field.format_number(2.0f64, Some(2u32), false) == "2")
+    assert(number_field.format_number(2.0f64, Some(0u32), false) == "2")
+    assert(number_field.format_number(-12.25f64, any, false) == "-12.25")
+    assert(number_field.format_number(0.05f64, any, false) == "0.05")
+    assert(number_field.format_number(1234567.0f64, any, false) == "1234567")
+    assert(number_field.format_number(0.999f64, Some(2u32), false) == "1")
+    assert(near(number_field.round_to_decimals(0.1f64 + 0.2f64, 1u32), 0.3f64))
+    assert(number_field.format_number(0.1f64 + 0.2f64, Some(1u32), false) == "0.3")
+    assert(number_field.decimal_places(0.25f64) == 2u32)
+    assert(number_field.decimal_places(3.0f64) == 0u32)
+    Ok(())
+}
+
+@test
+fn number_steps_without_drift_and_an_empty_field_steps_from_its_bounds() -> Result[(), ()] {
+    let tenths = free_spec(0.1f64, None)
+    let mut s = number_field.field_new(tenths, Some(0.1f64))
+    assert(number_field.step_by(mut s, tenths, 1i32))
+    assert(is(s.value, 0.2f64) && s.text == "0.2")
+    let _ = number_field.step_by(mut s, tenths, 1i32)
+    assert(is(s.value, 0.3f64) && s.text == "0.3")
+    let _ = number_field.step_by(mut s, tenths, -1i32)
+    assert(is(s.value, 0.2f64) && s.text == "0.2")
+
+    let quarters = free_spec(0.25f64, Some(2u32))
+    let mut up = number_field.field_new(quarters, None)
+    let _ = number_field.step_by(mut up, quarters, 1i32)
+    assert(is(up.value, 0.25f64) && up.text == "0.25")
+    let mut down = number_field.field_new(quarters, None)
+    let _ = number_field.step_by(mut down, quarters, -1i32)
+    assert(is(down.value, -0.25f64) && down.text == "-0.25")
+
+    // Bounded 10..60 with a page of 5: an empty field steps up onto the lower bound.
+    let bounded = number_field.spec_new(Some(10.0f64), Some(60.0f64), 1.0f64, Some(5.0f64), Some(0u32), false, true)
+    let mut b = number_field.field_new(bounded, None)
+    let _ = number_field.step_by(mut b, bounded, 1i32)
+    assert(is(b.value, 10.0f64) && b.text == "10")
+    assert(number_field.at_min(b, bounded) && !number_field.at_max(b, bounded))
+    let _ = number_field.page_by(mut b, bounded, true)
+    assert(is(b.value, 15.0f64) && b.text == "15")
+    // Stepping stops at the bounds.
+    for _ in 0u64 .. 80u64 { let _ = number_field.step_by(mut b, bounded, 1i32) }
+    assert(is(b.value, 60.0f64) && number_field.at_max(b, bounded))
+    assert(!number_field.step_by(mut b, bounded, 1i32))
+    Ok(())
+}
+
+@test
+fn number_empty_is_not_zero_and_a_required_field_goes_back_to_its_value() -> Result[(), ()] {
+    let optional = free_spec(1.0f64, None)
+    let mut s = number_field.field_new(optional, Some(0.0f64))
+    assert(is(s.value, 0.0f64) && s.text == "0")
+    assert(number_field.text_changed(mut s, optional, string.new()))
+    assert(empty(s.value) && !number_field.is_invalid(s))
+    assert(number_field.text_changed(mut s, optional, string.from("0")))
+    assert(is(s.value, 0.0f64))
+
+    let required = number_field.spec_new(Some(1.0f64), Some(10.0f64), 1.0f64, None, Some(0u32), false, false)
+    let mut r = number_field.field_new(required, Some(5.0f64))
+    assert(!number_field.text_changed(mut r, required, string.new()))
+    assert(number_field.is_invalid(r) && is(r.value, 5.0f64))
+    let done = number_field.commit(mut r, required, true)
+    assert(done.ran && !done.changed)
+    assert(is(r.value, 5.0f64) && r.text == "5" && !number_field.is_invalid(r))
+
+    // Out of bounds and too many decimals mark the field and keep the value; a commit clamps
+    // and rounds.
+    assert(!number_field.text_changed(mut r, required, string.from("99")))
+    assert(number_field.is_invalid(r) && is(r.value, 5.0f64))
+    assert(number_field.commit(mut r, required, false).changed)
+    assert(is(r.value, 10.0f64) && r.text == "10")
+    assert(!number_field.text_changed(mut r, required, string.from("2.5")))
+    assert(number_field.is_invalid(r))
+    let _ = number_field.commit(mut r, required, true)
+    assert(is(r.value, 3.0f64) && r.text == "3")
+    // Text that is no number goes back to the accepted value; so does Escape.
+    let _ = number_field.text_changed(mut r, required, string.from("abc"))
+    let _ = number_field.commit(mut r, required, false)
+    assert(is(r.value, 3.0f64) && r.text == "3" && !number_field.is_invalid(r))
+    let _ = number_field.text_changed(mut r, required, string.from("-"))
+    assert(!number_field.is_invalid(r) && r.text == "-")
+    number_field.revert(mut r, required)
+    assert(r.text == "3")
+    Ok(())
+}
+
+@test
+fn number_blur_commits_only_a_draft_edited_since_it_settled() -> Result[(), ()] {
+    let spec = number_field.spec_new(Some(1.0f64), Some(10.0f64), 1.0f64, None, Some(0u32), false, false)
+    let mut s = number_field.field_new(spec, Some(4.0f64))
+    // Untouched: a blur has nothing to do, Enter always commits.
+    assert(!number_field.commit(mut s, spec, false).ran)
+    assert(number_field.commit(mut s, spec, true).ran)
+    // An edit makes the next blur commit, once.
+    let _ = number_field.text_changed(mut s, spec, string.from("7"))
+    assert(number_field.commit(mut s, spec, false).ran)
+    assert(!number_field.commit(mut s, spec, false).ran)
+    // A step and a value set by the app both settle the draft.
+    let _ = number_field.text_changed(mut s, spec, string.from("abc"))
+    assert(number_field.is_invalid(s))
+    let _ = number_field.step_by(mut s, spec, 1i32)
+    assert(!number_field.is_invalid(s) && is(s.value, 8.0f64))
+    assert(!number_field.commit(mut s, spec, false).ran)
+    let _ = number_field.text_changed(mut s, spec, string.from("99"))
+    number_field.set_value(mut s, spec, Some(2.0f64))
+    assert(!number_field.is_invalid(s) && s.text == "2")
+    assert(!number_field.commit(mut s, spec, false).ran)
+    Ok(())
+}
+
+@test
+fn number_keys_step_page_and_jump_to_the_bounds() -> Result[(), ()] {
+    let spec = number_field.spec_new(Some(0.0f64), Some(100.0f64), 1.0f64, None, None, false, true)
+    let mut s = number_field.field_new(spec, Some(20.0f64))
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_UP, 0u32))
+    assert(is(s.value, 21.0f64))
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT))
+    assert(is(s.value, 31.0f64))
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT))
+    assert(is(s.value, 30.9f64) && s.text == "30.9")
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_PAGE_DOWN, 0u32))
+    assert(is(s.value, 20.9f64))
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_END, 0u32))
+    assert(is(s.value, 100.0f64))
+    assert(number_field.key_pressed(mut s, spec, ui_core.root.KEY_HOME, 0u32))
+    assert(is(s.value, 0.0f64))
+    assert(!number_field.key_pressed(mut s, spec, ui_core.root.KEY_LEFT, 0u32))
+    // The keys step from what is typed, not from the last accepted value.
+    let _ = number_field.text_changed(mut s, spec, string.from("41"))
+    let _ = number_field.key_pressed(mut s, spec, ui_core.root.KEY_UP, 0u32)
+    assert(is(s.value, 42.0f64) && s.text == "42")
+    Ok(())
+}
+
+@test
+fn number_scrub_waits_for_the_dead_zone_and_a_short_press_is_a_click() -> Result[(), ()] {
+    let spec = free_spec(1.0f64, Some(0u32))
+    let mut s = number_field.field_new(spec, Some(10.0f64))
+    // A press released inside 3 pixels is a click.
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 50.0f32, 20.0f32, 0.0f32, 0u32) == ScrubQuiet)
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 52.5f32, 20.5f32, 2.5f32, 0u32) == ScrubQuiet)
+    assert(number_field.scrub_ended(mut s, false) == ScrubClicked)
+    assert(is(s.value, 10.0f64))
+    // A cancelled press neither scrubs nor clicks.
+    let _ = number_field.scrub_dragged(mut s, spec, 4.0f32, 50.0f32, 20.0f32, 0.0f32, 0u32)
+    assert(number_field.scrub_ended(mut s, true) == ScrubQuiet)
+    // A drag straight down does neither.
+    let _ = number_field.scrub_dragged(mut s, spec, 4.0f32, 50.0f32, 20.0f32, 0.0f32, 0u32)
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 50.0f32, 35.0f32, 0.0f32, 0u32) == ScrubQuiet)
+    assert(number_field.scrub_ended(mut s, false) == ScrubQuiet)
+    assert(is(s.value, 10.0f64) && !number_field.is_scrubbing(s))
+    Ok(())
+}
+
+@test
+fn number_scrub_adds_steps_by_travel_scaled_by_shift_and_alt_without_jumping() -> Result[(), ()] {
+    let spec = number_field.spec_new(Some(-100.0f64), Some(100.0f64), 1.0f64, None, None, false, true)
+    let mut s = number_field.field_new(spec, Some(10.0f64))
+    let _ = number_field.scrub_dragged(mut s, spec, 4.0f32, 100.0f32, 10.0f32, 0.0f32, 0u32)
+    // 8 pixels at 4 a step: two steps.
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 108.0f32, 10.0f32, 8.0f32, 0u32) == ScrubBegan)
+    assert(is(s.value, 12.0f64) && number_field.is_scrubbing(s))
+    // With Shift 4 more pixels are ten steps, counted from here, not from the press.
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 112.0f32, 10.0f32, 4.0f32, ui_core.root.MOD_SHIFT) == ScrubChanged)
+    assert(is(s.value, 22.0f64))
+    // With Alt 8 pixels are two tenths.
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 120.0f32, 10.0f32, 8.0f32, ui_core.root.MOD_ALT) == ScrubChanged)
+    assert(is(s.value, 22.2f64) && s.text == "22.2")
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 124.0f32, 10.0f32, 4.0f32, 0u32) == ScrubChanged)
+    assert(is(s.value, 23.2f64))
+    // Travel past a bound is not owed back.
+    let _ = number_field.scrub_dragged(mut s, spec, 4.0f32, 1124.0f32, 10.0f32, 1000.0f32, 0u32)
+    assert(is(s.value, 100.0f64))
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 1120.0f32, 10.0f32, -4.0f32, 0u32) == ScrubChanged)
+    assert(is(s.value, 99.0f64))
+    assert(number_field.scrub_ended(mut s, false) == ScrubEnded)
+    assert(is(s.value, 99.0f64) && !number_field.is_scrubbing(s))
+    Ok(())
+}
+
+@test
+fn number_scrub_cancelled_puts_back_the_value_and_text_it_started_from() -> Result[(), ()] {
+    let spec = number_field.spec_new(Some(0.0f64), Some(50.0f64), 1.0f64, None, Some(0u32), false, true)
+    let mut s = number_field.field_new(spec, None)
+    let _ = number_field.scrub_dragged(mut s, spec, 4.0f32, 40.0f32, 10.0f32, 0.0f32, 0u32)
+    assert(number_field.scrub_dragged(mut s, spec, 4.0f32, 56.0f32, 10.0f32, 16.0f32, 0u32) == ScrubBegan)
+    assert(is(s.value, 4.0f64) && s.text == "4")
+    assert(number_field.scrub_ended(mut s, true) == ScrubCancelled)
+    assert(empty(s.value) && s.text == "")
+
+    // A typed draft comes back as typed.
+    let mut t = number_field.field_new(spec, Some(8.0f64))
+    let _ = number_field.text_changed(mut t, spec, string.from("12."))
+    let _ = number_field.scrub_dragged(mut t, spec, 4.0f32, 40.0f32, 10.0f32, 0.0f32, 0u32)
+    let _ = number_field.scrub_dragged(mut t, spec, 4.0f32, 48.0f32, 10.0f32, 8.0f32, 0u32)
+    assert(is(t.value, 14.0f64))
+    assert(number_field.scrub_ended(mut t, true) == ScrubCancelled)
+    assert(is(t.value, 8.0f64) && t.text == "12.")
+    Ok(())
+}
+
+fn day(y: i32, m: u32, d: u32) -> date_picker.Date {
+    match date_picker.date_new(y, m, d) {
+        Some(x) => x,
+        None => date_picker.Date(year: 0, month: 0u32, day: 0u32),
+    }
+}
+
+fn real(y: i32, m: u32, d: u32) -> bool {
+    match date_picker.date_new(y, m, d) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn day_is(got: Option[date_picker.Date], y: i32, m: u32, d: u32) -> bool {
+    match got {
+        Some(x) => x == day(y, m, d),
+        None => false,
+    }
+}
+
+fn no_day(got: Option[date_picker.Date]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn dates_follow_the_gregorian_leap_rules_and_know_their_weekday() -> Result[(), ()] {
+    assert(date_picker.is_leap_year(2000) && !date_picker.is_leap_year(1900) && !date_picker.is_leap_year(2100))
+    assert(date_picker.is_leap_year(2024) && !date_picker.is_leap_year(2025) && !date_picker.is_leap_year(2026))
+    assert(real(2000, 2u32, 29u32) && real(2024, 2u32, 29u32))
+    assert(!real(2100, 2u32, 29u32) && !real(1900, 2u32, 29u32))
+    assert(!real(2026, 13u32, 1u32) && !real(2026, 4u32, 31u32) && !real(0, 1u32, 1u32) && !real(10000, 1u32, 1u32))
+    assert(date_picker.days_in_month(2000, 2u32) == 29u32 && date_picker.days_in_month(2100, 2u32) == 28u32)
+
+    // 0 is Sunday.
+    assert(date_picker.weekday(day(1, 1u32, 1u32)) == 1u32)
+    assert(date_picker.weekday(day(1970, 1u32, 1u32)) == 4u32)
+    assert(date_picker.weekday(day(2000, 1u32, 1u32)) == 6u32)
+    assert(date_picker.weekday(day(2000, 2u32, 29u32)) == 2u32)
+    assert(date_picker.weekday(day(2024, 2u32, 29u32)) == 4u32)
+    assert(date_picker.weekday(day(2026, 4u32, 3u32)) == 5u32)
+    assert(date_picker.weekday(day(2026, 12u32, 2u32)) == 3u32)
+    assert(date_picker.weekday(day(2100, 2u32, 28u32)) == 0u32)
+    assert(date_picker.weekday(day(2100, 3u32, 1u32)) == 1u32)
+
+    // Days round-trip through their day number across the whole range.
+    assert(date_picker.days_from_civil(day(1970, 1u32, 1u32)) == 0i64)
+    for d in [day(1, 1u32, 1u32), day(1600, 2u32, 29u32), day(1969, 12u32, 31u32), day(2026, 12u32, 3u32), day(9999, 12u32, 31u32)] {
+        assert(date_picker.civil_from_days(date_picker.days_from_civil(d)) == d)
+    }
+    Ok(())
+}
+
+@test
+fn date_arithmetic_rolls_over_years_and_stops_at_short_month_ends() -> Result[(), ()] {
+    assert(day_is(date_picker.add_months(day(2024, 1u32, 31u32), 1i32), 2024, 2u32, 29u32))
+    assert(day_is(date_picker.add_months(day(2025, 1u32, 31u32), 1i32), 2025, 2u32, 28u32))
+    assert(day_is(date_picker.add_months(day(2100, 1u32, 31u32), 1i32), 2100, 2u32, 28u32))
+    assert(day_is(date_picker.add_months(day(2026, 12u32, 31u32), 1i32), 2027, 1u32, 31u32))
+    assert(day_is(date_picker.add_months(day(2026, 1u32, 15u32), -1i32), 2025, 12u32, 15u32))
+    assert(day_is(date_picker.add_months(day(2026, 3u32, 31u32), -13i32), 2025, 2u32, 28u32))
+
+    let feb29 = day(2024, 2u32, 29u32)
+    assert(day_is(date_picker.add_years(feb29, 1i32), 2025, 2u32, 28u32))
+    assert(day_is(date_picker.add_years(feb29, 4i32), 2028, 2u32, 29u32))
+    assert(day_is(date_picker.add_years(feb29, -4i32), 2020, 2u32, 29u32))
+    assert(day_is(date_picker.add_years(day(2000, 2u32, 29u32), 100i32), 2100, 2u32, 28u32))
+
+    assert(day_is(date_picker.add_days(day(2026, 12u32, 31u32), 1i32), 2027, 1u32, 1u32))
+    assert(day_is(date_picker.add_days(day(2024, 3u32, 1u32), -1i32), 2024, 2u32, 29u32))
+
+    // Past year 1 or 9999 there is no date.
+    assert(no_day(date_picker.add_months(day(1, 1u32, 15u32), -1i32)))
+    assert(no_day(date_picker.add_months(day(9999, 12u32, 15u32), 1i32)))
+    assert(no_day(date_picker.add_years(day(1, 5u32, 1u32), -1i32)))
+    assert(no_day(date_picker.add_years(day(9999, 5u32, 1u32), 1i32)))
+    assert(no_day(date_picker.add_days(day(1, 1u32, 1u32), -1i32)))
+    assert(no_day(date_picker.add_days(day(9999, 12u32, 31u32), 1i32)))
+    Ok(())
+}
+
+fn cell_day(cells: List[Option[date_picker.DayCell]], i: u64) -> date_picker.Date {
+    match cells[i] {
+        Some(c) => c.date,
+        None => date_picker.Date(year: 0, month: 0u32, day: 0u32),
+    }
+}
+
+fn cell_missing(cells: List[Option[date_picker.DayCell]], i: u64) -> bool {
+    match cells[i] {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn grid_has(cells: List[Option[date_picker.DayCell]], d: date_picker.Date) -> bool {
+    for c in cells {
+        if let Some(x) = c {
+            if x.date == d { return true }
+        }
+    }
+    false
+}
+
+@test
+fn month_grid_lines_its_columns_up_with_the_first_weekday() -> Result[(), ()] {
+    // April 2026 starts on a Wednesday.
+    let april = date_picker.Month(year: 2026, month: 4u32)
+    let sun = date_picker.month_grid(april, date_picker.SUNDAY)
+    assert(list.len(sun) == 42u64)
+    assert(cell_day(sun, 0u64) == day(2026, 3u32, 29u32))
+    assert(cell_day(sun, 3u64) == day(2026, 4u32, 1u32))
+    match sun[0u64] {
+        Some(c) => assert(!c.in_month),
+        None => assert(false),
+    }
+    match sun[3u64] {
+        Some(c) => assert(c.in_month),
+        None => assert(false),
+    }
+    // Every cell is the day after the one before, under its weekday's column.
+    for i in 0u64 .. 42u64 {
+        let col: u32 = int.narrow(i % 7u64)
+        assert(date_picker.weekday(cell_day(sun, i)) == col)
+        if i > 0u64 {
+            assert(day_is(date_picker.add_days(cell_day(sun, i - 1u64), 1i32), cell_day(sun, i).year, cell_day(sun, i).month, cell_day(sun, i).day))
+        }
+    }
+
+    let mon = date_picker.month_grid(april, date_picker.MONDAY)
+    assert(cell_day(mon, 0u64) == day(2026, 3u32, 30u32))
+    assert(cell_day(mon, 2u64) == day(2026, 4u32, 1u32))
+
+    let feb24 = date_picker.month_grid(date_picker.Month(year: 2024, month: 2u32), date_picker.SUNDAY)
+    assert(grid_has(feb24, day(2024, 2u32, 29u32)))
+    let feb2100 = date_picker.month_grid(date_picker.Month(year: 2100, month: 2u32), date_picker.MONDAY)
+    assert(cell_day(feb2100, 0u64) == day(2100, 2u32, 1u32))
+    assert(cell_day(feb2100, 28u64) == day(2100, 3u32, 1u32))
+
+    // The first and last months leave the cells outside the calendar empty.
+    let first = date_picker.month_grid(date_picker.Month(year: 1, month: 1u32), date_picker.SUNDAY)
+    assert(cell_missing(first, 0u64))
+    assert(cell_day(first, 1u64) == day(1, 1u32, 1u32))
+    let last = date_picker.month_grid(date_picker.Month(year: 9999, month: 12u32), date_picker.SUNDAY)
+    assert(grid_has(last, day(9999, 12u32, 31u32)))
+    assert(cell_missing(last, 41u64))
+
+    // 2026-04-15 is a Wednesday.
+    let wed = day(2026, 4u32, 15u32)
+    assert(date_picker.start_of_week(wed, date_picker.SUNDAY) == day(2026, 4u32, 12u32))
+    assert(date_picker.end_of_week(wed, date_picker.SUNDAY) == day(2026, 4u32, 18u32))
+    assert(date_picker.start_of_week(wed, date_picker.MONDAY) == day(2026, 4u32, 13u32))
+    assert(date_picker.end_of_week(wed, date_picker.MONDAY) == day(2026, 4u32, 19u32))
+    assert(date_picker.month_title(april) == "April 2026")
+    Ok(())
+}
+
+@test
+fn dates_are_read_and_written_as_iso_text() -> Result[(), ()] {
+    assert(date_picker.format_iso(day(2026, 4u32, 3u32)) == "2026-04-03")
+    assert(date_picker.format_iso(day(33, 12u32, 25u32)) == "0033-12-25")
+    assert(day_is(date_picker.parse_iso("2026-04-03"), 2026, 4u32, 3u32))
+    assert(day_is(date_picker.parse_iso("  2026-4-3 "), 2026, 4u32, 3u32))
+    for bad in ["", "2026", "2026-04", "2026-02-30", "26-04-03", "2026/04/03", "2026-04-03x", "2026--04", "2026-13-01"] {
+        assert(no_day(date_picker.parse_iso(bad)))
+    }
+    match date_picker.parse_range("2026-04-20 to 2026-04-10") {
+        Some(r) => {
+            assert(r.from == day(2026, 4u32, 10u32) && r.to == day(2026, 4u32, 20u32))
+            assert(date_picker.format_range(r) == "2026-04-10 to 2026-04-20")
+        },
+        None => assert(false),
+    }
+    assert(date_picker.parse_range("2026-04-20") == None)
+    assert(date_picker.parse_range("2026-04-20 to tomorrow") == None)
+    // A date packed for a message comes back whole.
+    assert(day_is(date_picker.unpack(date_picker.pack(day(2026, 12u32, 31u32))), 2026, 12u32, 31u32))
+    assert(no_day(date_picker.unpack(20260231u32)))
+    Ok(())
+}
+
+fn fx_is(got: Option[date_picker.CalEffect], want: date_picker.CalEffect) -> bool {
+    match got {
+        Some(x) => x == want,
+        None => false,
+    }
+}
+
+@test
+fn calendar_keys_move_by_day_week_month_and_year_and_pick() -> Result[(), ()] {
+    let free = date_picker.no_limits()
+    let mut c = date_picker.calendar_new(Some(day(2026, 4u32, 15u32)), None, date_picker.SUNDAY)
+    assert(fx_is(date_picker.key_pressed(mut c, free, ui_core.root.KEY_RIGHT, 0u32), CalMoved))
+    assert(c.focused == day(2026, 4u32, 16u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0u32)
+    assert(c.focused == day(2026, 4u32, 23u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_UP, 0u32)
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_LEFT, 0u32)
+    assert(c.focused == day(2026, 4u32, 15u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_HOME, 0u32)
+    assert(c.focused == day(2026, 4u32, 12u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_END, 0u32)
+    assert(c.focused == day(2026, 4u32, 18u32))
+    // The month shown follows the focused day across its edge.
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0u32)
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0u32)
+    assert(c.focused == day(2026, 5u32, 2u32) && c.shown == date_picker.Month(year: 2026, month: 5u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_PAGE_DOWN, 0u32)
+    assert(c.focused == day(2026, 6u32, 2u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_PAGE_UP, ui_core.root.MOD_SHIFT)
+    assert(c.focused == day(2025, 6u32, 2u32))
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_PAGE_DOWN, ui_core.root.MOD_SHIFT)
+    let _ = date_picker.key_pressed(mut c, free, ui_core.root.KEY_PAGE_UP, 0u32)
+    assert(c.focused == day(2026, 5u32, 2u32))
+    // Enter picks the focused day; the selection was April 15 until then.
+    assert(day_is(c.selected, 2026, 4u32, 15u32))
+    assert(fx_is(date_picker.key_pressed(mut c, free, ui_core.root.KEY_ENTER, 0u32), CalPicked(day(2026, 5u32, 2u32))))
+    assert(day_is(c.selected, 2026, 5u32, 2u32))
+    assert(fx_is(date_picker.key_pressed(mut c, free, ui_core.root.KEY_ESCAPE, 0u32), CalDismiss))
+    assert(date_picker.key_pressed(mut c, free, ui_core.root.KEY_TAB, 0u32) == None)
+    assert(date_picker.key_pressed(mut c, free, ui_core.root.KEY_LEFT, ui_core.root.MOD_CTRL) == None)
+
+    // Paging with the buttons carries the day along, and a short month shortens it only
+    // while it is shown.
+    let mut jan = date_picker.calendar_new(Some(day(2026, 1u32, 31u32)), None, date_picker.SUNDAY)
+    date_picker.move_months(mut jan, free, 1i32)
+    assert(jan.focused == day(2026, 2u32, 28u32))
+    Ok(())
+}
+
+@test
+fn calendar_moves_stop_at_the_limits_and_closed_days_are_refused() -> Result[(), ()] {
+    let lim = date_picker.limits_between(Some(day(2026, 4u32, 10u32)), Some(day(2026, 4u32, 20u32)))
+    let mut c = date_picker.calendar_new(Some(day(2026, 4u32, 15u32)), None, date_picker.SUNDAY)
+    date_picker.move_days(mut c, lim, -7i32)
+    assert(c.focused == day(2026, 4u32, 10u32))
+    date_picker.move_months(mut c, lim, 1i32)
+    assert(c.focused == day(2026, 4u32, 20u32))
+    assert(date_picker.select(mut c, lim, day(2026, 4u32, 25u32)) == CalRefused)
+    assert(day_is(c.selected, 2026, 4u32, 15u32))
+    assert(!date_picker.can_go_prev_month(lim, c.shown) && !date_picker.can_go_next_month(lim, c.shown))
+    assert(!date_picker.can_go_prev_year(lim, c.shown) && !date_picker.can_go_next_year(lim, c.shown))
+    assert(date_picker.can_go_next_month(date_picker.no_limits(), c.shown))
+    assert(!date_picker.can_go_next_month(date_picker.no_limits(), date_picker.Month(year: 9999, month: 12u32)))
+
+    // Weekends and one listed day are closed; a day's look says so.
+    let mut closed = date_picker.no_limits()
+    closed.off_weekdays = date_picker.OFF_WEEKENDS
+    list.push(mut closed.off_dates, day(2026, 4u32, 14u32))
+    assert(date_picker.is_disabled(closed, day(2026, 4u32, 18u32)))
+    assert(date_picker.is_disabled(closed, day(2026, 4u32, 19u32)))
+    assert(date_picker.is_disabled(closed, day(2026, 4u32, 14u32)))
+    assert(!date_picker.is_disabled(closed, day(2026, 4u32, 13u32)))
+    let mut w = date_picker.calendar_new(None, Some(day(2026, 4u32, 13u32)), date_picker.MONDAY)
+    assert(w.focused == day(2026, 4u32, 13u32))
+    assert(date_picker.select(mut w, closed, day(2026, 4u32, 18u32)) == CalRefused)
+    let look = date_picker.day_look(w, closed, day(2026, 4u32, 13u32))
+    assert(look.today && look.focused && !look.selected && !look.disabled)
+    assert(date_picker.day_look(w, closed, day(2026, 4u32, 14u32)).disabled)
+    // Bounds given the wrong way round collapse to the lower one.
+    let crossed = date_picker.limits_between(Some(day(2026, 4u32, 20u32)), Some(day(2026, 4u32, 10u32)))
+    assert(date_picker.clamp(crossed, day(2026, 5u32, 1u32)) == day(2026, 4u32, 20u32))
+    Ok(())
+}
+
+@test
+fn calendar_range_takes_two_picks_in_either_order_and_then_starts_over() -> Result[(), ()] {
+    let free = date_picker.no_limits()
+    let mut c = date_picker.calendar_new_range(None, Some(day(2026, 4u32, 1u32)), date_picker.SUNDAY)
+    assert(date_picker.picked_range(c) == None && !date_picker.range_pending(c))
+    assert(date_picker.select(mut c, free, day(2026, 4u32, 20u32)) == CalRangeStarted(day(2026, 4u32, 20u32)))
+    assert(date_picker.range_pending(c))
+    // While it waits, the days up to the focused one show as the range to be.
+    date_picker.move_days(mut c, free, -3i32)
+    assert(date_picker.day_look(c, free, day(2026, 4u32, 18u32)).in_range)
+    assert(!date_picker.day_look(c, free, day(2026, 4u32, 16u32)).in_range)
+    // The second pick is earlier: the range is put in order.
+    let want = date_picker.DateRange(from: day(2026, 4u32, 10u32), to: day(2026, 4u32, 20u32))
+    assert(date_picker.select(mut c, free, day(2026, 4u32, 10u32)) == CalRangePicked(want))
+    assert(date_picker.picked_range(c) == Some(want) && !date_picker.range_pending(c))
+    let edge = date_picker.day_look(c, free, day(2026, 4u32, 10u32))
+    assert(edge.selected && edge.in_range)
+    assert(date_picker.day_look(c, free, day(2026, 4u32, 20u32)).selected)
+    let inside = date_picker.day_look(c, free, day(2026, 4u32, 15u32))
+    assert(inside.in_range && !inside.selected)
+    assert(!date_picker.day_look(c, free, day(2026, 4u32, 21u32)).in_range)
+    // A third pick starts a new range.
+    assert(date_picker.select(mut c, free, day(2026, 5u32, 5u32)) == CalRangeStarted(day(2026, 5u32, 5u32)))
+    assert(date_picker.picked_range(c) == None)
+    // Picking the same day twice is a range of one day.
+    let one = date_picker.DateRange(from: day(2026, 5u32, 5u32), to: day(2026, 5u32, 5u32))
+    assert(date_picker.select(mut c, free, day(2026, 5u32, 5u32)) == CalRangePicked(one))
+    Ok(())
+}
+
+@test
+fn date_field_takes_typed_dates_and_picks_from_its_calendar() -> Result[(), ()] {
+    let lim = date_picker.limits_between(Some(day(2026, 1u32, 1u32)), Some(day(2026, 12u32, 31u32)))
+    let mut f = date_picker.field_new(Some(day(2026, 4u32, 15u32)), Some(day(2026, 4u32, 1u32)), date_picker.MONDAY)
+    assert(f.text == "2026-04-15" && !f.open)
+    // Half a date is invalid and keeps the value; the whole one is taken at once.
+    assert(!date_picker.field_text_changed(mut f, lim, string.from("2026-05-")))
+    assert(f.invalid && day_is(f.value, 2026, 4u32, 15u32))
+    assert(date_picker.field_text_changed(mut f, lim, string.from("2026-5-9")))
+    assert(!f.invalid && day_is(f.value, 2026, 5u32, 9u32))
+    date_picker.field_commit(mut f)
+    assert(f.text == "2026-05-09")
+    // A date outside the limits is refused, and a commit writes the value back.
+    assert(!date_picker.field_text_changed(mut f, lim, string.from("2027-01-01")))
+    assert(f.invalid)
+    date_picker.field_commit(mut f)
+    assert(f.text == "2026-05-09" && !f.invalid)
+
+    // Down opens the calendar on the value; the keys are then the calendar's.
+    assert(date_picker.field_key(mut f, lim, ui_core.root.KEY_DOWN, 0u32))
+    assert(f.open && f.cal.focused == day(2026, 5u32, 9u32))
+    assert(date_picker.field_key(mut f, lim, ui_core.root.KEY_RIGHT, 0u32))
+    assert(date_picker.field_key(mut f, lim, ui_core.root.KEY_ENTER, 0u32))
+    assert(!f.open && day_is(f.value, 2026, 5u32, 10u32) && f.text == "2026-05-10")
+    // A clicked day does the same; a closed calendar takes no pick.
+    date_picker.field_open(mut f, lim)
+    date_picker.field_page(mut f, lim, 1i32)
+    assert(f.cal.shown == date_picker.Month(year: 2026, month: 6u32))
+    assert(date_picker.field_pick(mut f, lim, day(2026, 6u32, 21u32)))
+    assert(!f.open && f.text == "2026-06-21")
+    assert(!date_picker.field_pick(mut f, lim, day(2026, 6u32, 22u32)))
+    // Escape closes without changing anything. Clearing the text clears the value.
+    date_picker.field_toggle(mut f, lim)
+    assert(date_picker.field_key(mut f, lim, ui_core.root.KEY_ESCAPE, 0u32))
+    assert(!f.open && day_is(f.value, 2026, 6u32, 21u32))
+    assert(date_picker.field_text_changed(mut f, lim, string.new()))
+    assert(no_day(f.value) && !f.invalid)
+    // With no value the calendar opens on today.
+    date_picker.field_open(mut f, lim)
+    assert(f.cal.focused == day(2026, 4u32, 1u32))
+
+    // A range field stays open after the first pick and closes on the second.
+    let mut r = date_picker.field_new_range(None, Some(day(2026, 4u32, 1u32)), date_picker.MONDAY)
+    date_picker.field_open(mut r, lim)
+    assert(!date_picker.field_pick(mut r, lim, day(2026, 4u32, 20u32)))
+    assert(r.open && r.text == "")
+    assert(date_picker.field_pick(mut r, lim, day(2026, 4u32, 8u32)))
+    assert(!r.open && r.text == "2026-04-08 to 2026-04-20")
+    assert(date_picker.field_text_changed(mut r, lim, string.from("2026-07-01 to 2026-07-04")))
+    match date_picker.field_range(r) {
+        Some(x) => assert(x.from == day(2026, 7u32, 1u32) && x.to == day(2026, 7u32, 4u32)),
+        None => assert(false),
+    }
+    Ok(())
+}
+
+fn at(h: u32, m: u32, s: u32) -> time_field.Time {
+    time_field.Time(hour: h, minute: m, second: s)
+}
+
+fn time_is(got: Option[time_field.Time], h: u32, m: u32, s: u32) -> bool {
+    match got {
+        Some(t) => t == at(h, m, s),
+        None => false,
+    }
+}
+
+fn no_time(got: Option[time_field.Time]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// Sends one key and moves focus where the field asks, as the app does.
+fn tkey(mut f: time_field.TimeField, spec: time_field.TimeSpec, codepoint: u32, key_code: u32) -> bool {
+    let r = time_field.key_pressed(mut f, spec, codepoint, key_code, 0u32)
+    if let Some(seg) = r.focus { time_field.focus_segment(mut f, seg) }
+    r.used
+}
+
+fn type_text(mut f: time_field.TimeField, spec: time_field.TimeSpec, text: String) {
+    for b in string.as_bytes(text) {
+        let cp: u32 = int.widen(b)
+        let _ = tkey(mut f, spec, cp, 0u32)
+    }
+}
+
+fn on_segment(f: time_field.TimeField, seg: time_field.Segment) -> bool {
+    match f.active {
+        Some(a) => a == seg,
+        None => false,
+    }
+}
+
+@test
+fn time_digits_fill_a_segment_move_on_and_stop_at_its_highest_number() -> Result[(), ()] {
+    let spec = time_field.spec_24h()
+    let mut f = time_field.field_new(None)
+    time_field.focus_segment(mut f, SegHour)
+    // 1 then 4 makes 14 and moves to the minutes; the field has no value until they are in.
+    type_text(mut f, spec, "1")
+    assert(time_field.segment_text(f, spec, SegHour) == "01" && on_segment(f, SegHour))
+    type_text(mut f, spec, "4")
+    assert(no_time(f.value) && on_segment(f, SegMinute))
+    assert(time_field.segment_text(f, spec, SegMinute) == "--")
+    type_text(mut f, spec, "35")
+    assert(time_is(f.value, 14u32, 35u32, 0u32))
+    // A first digit that no second digit could follow is taken at once.
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_LEFT))
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_LEFT))
+    assert(on_segment(f, SegHour))
+    type_text(mut f, spec, "7")
+    assert(time_is(f.value, 7u32, 35u32, 0u32) && on_segment(f, SegMinute))
+    // 29 is past the last hour: it becomes 23.
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_LEFT)
+    type_text(mut f, spec, "29")
+    assert(time_is(f.value, 23u32, 35u32, 0u32) && on_segment(f, SegMinute))
+    assert(time_field.format_time(at(23u32, 35u32, 0u32), false, false) == "23:35")
+    // Letters are not the field's.
+    assert(!tkey(mut f, spec, 120u32, 0u32))
+    Ok(())
+}
+
+@test
+fn time_twelve_hour_form_edits_am_and_pm_and_keeps_the_time_across_forms() -> Result[(), ()] {
+    let h12 = time_field.spec_new(true, false, 1u32, 1u32, None, None, true)
+    let h24 = time_field.spec_24h()
+    let mut f = time_field.field_new(Some(at(14u32, 30u32, 0u32)))
+    assert(time_field.segment_text(f, h12, SegHour) == "02")
+    assert(time_field.segment_text(f, h12, SegMinute) == "30")
+    assert(time_field.segment_text(f, h12, SegPeriod) == "PM")
+    assert(list.len(time_field.segments(h12)) == 3u64 && list.len(time_field.segments(h24)) == 2u64)
+    // `a` makes it AM, Up flips it back.
+    time_field.focus_segment(mut f, SegPeriod)
+    type_text(mut f, h12, "a")
+    assert(time_is(f.value, 2u32, 30u32, 0u32) && time_field.segment_text(f, h12, SegPeriod) == "AM")
+    assert(tkey(mut f, h12, 0u32, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 14u32, 30u32, 0u32))
+    // The same field read in 24-hour form shows 14.
+    assert(time_field.segment_text(f, h24, SegHour) == "14")
+    // 12 typed in the morning is midnight.
+    type_text(mut f, h12, "a")
+    time_field.focus_segment(mut f, SegHour)
+    type_text(mut f, h12, "12")
+    assert(time_is(f.value, 0u32, 30u32, 0u32))
+    // 15 is past the last hour of a 12-hour clock: it becomes 12.
+    time_field.focus_segment(mut f, SegHour)
+    type_text(mut f, h12, "15")
+    assert(time_is(f.value, 0u32, 30u32, 0u32))
+    assert(time_field.format_time(at(0u32, 30u32, 0u32), true, false) == "12:30 AM")
+    assert(time_field.format_time(at(12u32, 5u32, 9u32), true, true) == "12:05:09 PM")
+    // The hour steps round the clock face without touching AM.
+    time_field.focus_segment(mut f, SegHour)
+    assert(tkey(mut f, h12, 0u32, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 1u32, 30u32, 0u32))
+    let _ = tkey(mut f, h12, 0u32, ui_core.root.KEY_DOWN)
+    let _ = tkey(mut f, h12, 0u32, ui_core.root.KEY_DOWN)
+    assert(time_is(f.value, 11u32, 30u32, 0u32))
+    Ok(())
+}
+
+@test
+fn time_steps_wrap_follow_the_step_sizes_and_jump_to_the_ends() -> Result[(), ()] {
+    let spec = time_field.spec_new(false, true, 15u32, 10u32, None, None, true)
+    let mut f = time_field.field_new(Some(at(23u32, 45u32, 50u32)))
+    time_field.focus_segment(mut f, SegHour)
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 0u32, 45u32, 50u32))
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_DOWN))
+    assert(time_is(f.value, 23u32, 45u32, 50u32))
+    // Right goes to the minutes, which step by 15 and wrap.
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_RIGHT))
+    assert(on_segment(f, SegMinute))
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23u32, 0u32, 50u32))
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23u32, 15u32, 50u32))
+    // A colon moves on to the seconds, which step by 10.
+    type_text(mut f, spec, ":")
+    assert(on_segment(f, SegSecond))
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23u32, 15u32, 0u32))
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_END)
+    assert(time_is(f.value, 23u32, 15u32, 59u32))
+    let _ = tkey(mut f, spec, 0u32, ui_core.root.KEY_HOME)
+    assert(time_is(f.value, 23u32, 15u32, 0u32))
+    // Right at the last segment stays; Left at the first does too.
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_RIGHT) && on_segment(f, SegSecond))
+
+    // A step off the grid lands on it; a step of one just counts.
+    assert(time_field.step_segment(7i32, 1i32, 0i32, 59i32, 15i32, true) == 15i32)
+    assert(time_field.step_segment(7i32, -1i32, 0i32, 59i32, 15i32, true) == 0i32)
+    assert(time_field.step_segment(0i32, -1i32, 0i32, 59i32, 15i32, true) == 45i32)
+    assert(time_field.step_segment(45i32, 1i32, 0i32, 59i32, 15i32, false) == 59i32)
+    assert(time_field.step_segment(23i32, 1i32, 0i32, 23i32, 1i32, true) == 0i32)
+    assert(time_field.step_segment(23i32, 1i32, 0i32, 23i32, 1i32, false) == 23i32)
+    assert(time_field.step_segment(0i32, -3i32, 0i32, 23i32, 1i32, true) == 21i32)
+    Ok(())
+}
+
+@test
+fn time_bounds_stop_the_steps_and_hold_a_typed_time_back_until_commit() -> Result[(), ()] {
+    let spec = time_field.spec_new(false, false, 1u32, 1u32, Some(at(9u32, 0u32, 0u32)), Some(at(17u32, 0u32, 0u32)), true)
+    let mut f = time_field.field_new(Some(at(9u32, 30u32, 0u32)))
+    time_field.focus_segment(mut f, SegHour)
+    // Stepping below the lower bound stops on it.
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_DOWN))
+    assert(time_is(f.value, 9u32, 0u32, 0u32) && !time_field.is_invalid(f))
+    // 20 typed is out of range: marked, and the value kept until a commit clamps it.
+    type_text(mut f, spec, "20")
+    assert(time_field.is_invalid(f) && time_is(f.value, 9u32, 0u32, 0u32))
+    assert(tkey(mut f, spec, 0u32, ui_core.root.KEY_ENTER))
+    assert(!time_field.is_invalid(f) && time_is(f.value, 17u32, 0u32, 0u32))
+    assert(time_field.segment_text(f, spec, SegHour) == "17")
+
+    // Backspace empties a segment and the field has no value; a blur leaves it empty.
+    let free = time_field.spec_24h()
+    let mut e = time_field.field_new(Some(at(8u32, 5u32, 0u32)))
+    time_field.focus_segment(mut e, SegMinute)
+    assert(tkey(mut e, free, 0u32, ui_core.root.KEY_BACKSPACE))
+    assert(no_time(e.value) && time_field.segment_text(e, free, SegMinute) == "--")
+    assert(!time_field.blur(mut e, free))
+    assert(no_time(e.value) && !time_field.is_focused(e))
+    // A field that may not be empty zeroes the segment instead, and a blur with a half-typed
+    // number keeps what was applied.
+    let required = time_field.spec_new(false, false, 1u32, 1u32, None, None, false)
+    let mut r = time_field.field_new(Some(at(8u32, 5u32, 0u32)))
+    time_field.focus_segment(mut r, SegMinute)
+    let _ = tkey(mut r, required, 0u32, ui_core.root.KEY_BACKSPACE)
+    assert(time_is(r.value, 8u32, 0u32, 0u32))
+    type_text(mut r, required, "4")
+    assert(time_field.segment_text(r, required, SegMinute) == "04")
+    let _ = time_field.blur(mut r, required)
+    assert(time_is(r.value, 8u32, 4u32, 0u32) && time_field.segment_text(r, required, SegMinute) == "04")
+    // An empty segment's first step starts from the bound on that side.
+    let mut s = time_field.field_new(None)
+    time_field.focus_segment(mut s, SegHour)
+    let _ = tkey(mut s, spec, 0u32, ui_core.root.KEY_UP)
+    assert(time_field.segment_text(s, spec, SegHour) == "09")
+    assert(time_field.time_new(24u32, 0u32, 0u32) == None && time_field.time_new(0u32, 60u32, 0u32) == None)
+    Ok(())
+}
+
+fn rgb8(r: u32, g: u32, b: u32) -> color_picker.Rgb8 {
+    color_picker.Rgb8(r: r, g: g, b: b)
+}
+
+fn hex_of(text: String) -> String {
+    match color_picker.from_hex(text) {
+        Some(c) => color_picker.hex(c),
+        None => string.from("none"),
+    }
+}
+
+@test
+fn colour_hex_codes_round_trip_exactly() -> Result[(), ()] {
+    let mut r = 0u32
+    while r <= 255u32 {
+        let mut g = 0u32
+        while g <= 255u32 {
+            let mut b = 0u32
+            while b <= 255u32 {
+                let want = rgb8(r, g, b)
+                let hsv = color_picker.from_rgb8(want)
+                assert(color_picker.to_rgb8(hsv) == want)
+                assert(hex_of(color_picker.hex(hsv)) == color_picker.hex(hsv))
+                b += 15u32
+            }
+            g += 15u32
+        }
+        r += 15u32
+    }
+    // Every level of each channel on its own, and of the grays.
+    for v in 0u32 .. 256u32 {
+        assert(color_picker.to_rgb8(color_picker.from_rgb8(rgb8(v, 0u32, 0u32))) == rgb8(v, 0u32, 0u32))
+        assert(color_picker.to_rgb8(color_picker.from_rgb8(rgb8(0u32, v, 0u32))) == rgb8(0u32, v, 0u32))
+        assert(color_picker.to_rgb8(color_picker.from_rgb8(rgb8(0u32, 0u32, v))) == rgb8(0u32, 0u32, v))
+        assert(color_picker.to_rgb8(color_picker.from_rgb8(rgb8(v, v, v))) == rgb8(v, v, v))
+        assert(color_picker.to_rgb8(color_picker.from_rgb8(rgb8(255u32, v, 255u32 - v))) == rgb8(255u32, v, 255u32 - v))
+    }
+    Ok(())
+}
+
+@test
+fn colour_hex_reads_three_four_six_and_eight_digits_only() -> Result[(), ()] {
+    assert(hex_of(" #F80 ") == "#ff8800")
+    assert(hex_of("3366FF") == "#3366ff")
+    assert(hex_of("#3366ff80") == "#3366ff")
+    match color_picker.parse_hex("#3366ff80") {
+        Some(c) => assert(c.has_alpha && c.alpha == 128u32 && c.rgb == rgb8(51u32, 102u32, 255u32)),
+        None => assert(false),
+    }
+    match color_picker.parse_hex("#f80c") {
+        Some(c) => assert(c.has_alpha && c.alpha == 204u32 && c.rgb == rgb8(255u32, 136u32, 0u32)),
+        None => assert(false),
+    }
+    match color_picker.parse_hex("fff") {
+        Some(c) => assert(!c.has_alpha && c.alpha == 255u32),
+        None => assert(false),
+    }
+    for bad in ["", "#", "#12", "#12345", "#1234567", "#33 6ff", "#gg0000", "#3366ff800"] {
+        assert(color_picker.parse_hex(bad) == None)
+    }
+    let red = color_picker.from_rgb8(rgb8(255u32, 0u32, 0u32))
+    assert(near32(red.h, 0.0f32) && near32(red.s, 1.0f32) && near32(red.v, 1.0f32))
+    let blue = color_picker.from_rgb8(rgb8(0u32, 0u32, 255u32))
+    assert(near32(blue.h, 240.0f32))
+    assert(color_picker.hex_alpha(blue, 0.5f32) == "#0000ff80")
+    // Hue wraps and the other two are kept in range.
+    let wrapped = color_picker.hsv_new(-90.0f32, 2.0f32, -1.0f32)
+    assert(near32(wrapped.h, 270.0f32) && near32(wrapped.s, 1.0f32) && near32(wrapped.v, 0.0f32))
+    Ok(())
+}
+
+@test
+fn colour_grays_and_black_keep_the_hue_they_had() -> Result[(), ()] {
+    let teal = color_picker.hsv_new(180.0f32, 0.6f32, 0.7f32)
+    let gray = color_picker.keep_hue(color_picker.from_rgb8(rgb8(128u32, 128u32, 128u32)), teal)
+    assert(near32(gray.h, 180.0f32) && near32(gray.s, 0.0f32))
+    let black = color_picker.keep_hue(color_picker.from_rgb8(rgb8(0u32, 0u32, 0u32)), teal)
+    assert(near32(black.h, 180.0f32) && near32(black.s, 0.6f32) && near32(black.v, 0.0f32))
+    assert(color_picker.hex(black) == "#000000")
+    let red = color_picker.keep_hue(color_picker.from_rgb8(rgb8(255u32, 0u32, 0u32)), teal)
+    assert(near32(red.h, 0.0f32))
+    Ok(())
+}
+
+@test
+fn colour_picker_follows_drags_keys_the_hex_field_and_swatches() -> Result[(), ()] {
+    let mut p = color_picker.picker_from_hex("#ff0000", false)
+    assert(p.hex_text == "#ff0000")
+    // The square: saturation across, value upwards. The hue stays.
+    assert(color_picker.dragged(mut p, PartSquare, 0.5f32, 0.25f32))
+    assert(near32(p.hsv.s, 0.5f32) && near32(p.hsv.v, 0.75f32) && near32(p.hsv.h, 0.0f32))
+    assert(p.hex_text == color_picker.hex(p.hsv))
+    assert(!color_picker.drag_ended(mut p, false))
+    // Right adds saturation, Down takes value away, each a hundredth.
+    assert(color_picker.key_pressed(mut p, PartSquare, ui_core.root.KEY_RIGHT, 0u32))
+    assert(color_picker.key_pressed(mut p, PartSquare, ui_core.root.KEY_DOWN, 0u32))
+    assert(near32(p.hsv.s, 0.51f32) && near32(p.hsv.v, 0.74f32))
+    assert(color_picker.key_pressed(mut p, PartSquare, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT))
+    assert(near32(p.hsv.s, 0.41f32))
+    assert(!color_picker.key_pressed(mut p, PartSquare, ui_core.root.KEY_HOME, 0u32))
+    assert(!color_picker.key_pressed(mut p, PartSquare, ui_core.root.KEY_RIGHT, ui_core.root.MOD_CTRL))
+
+    // Down to black and back: the hue is kept through it.
+    let mut q = color_picker.picker_from_hex("#3366ff", false)
+    let hue = q.hsv.h
+    for _ in 0u64 .. 11u64 { let _ = color_picker.key_pressed(mut q, PartSquare, ui_core.root.KEY_PAGE_DOWN, 0u32) }
+    assert(near32(q.hsv.v, 0.0f32) && q.hex_text == "#000000" && near32(q.hsv.h, hue))
+    let _ = color_picker.key_pressed(mut q, PartSquare, ui_core.root.KEY_PAGE_UP, 0u32)
+    assert(near32(q.hsv.v, 0.1f32) && near32(q.hsv.h, hue))
+
+    // The hue strip runs from the top; its keys turn the hue a degree.
+    let mut h = color_picker.picker_from_hex("#ff0000", false)
+    assert(color_picker.dragged(mut h, PartHue, 0.5f32, 0.5f32))
+    assert(near32(h.hsv.h, 180.0f32) && near32(h.hsv.s, 1.0f32))
+    assert(h.hex_text == "#00ffff")
+    let _ = color_picker.drag_ended(mut h, false)
+    assert(color_picker.key_pressed(mut h, PartHue, ui_core.root.KEY_DOWN, 0u32))
+    assert(near32(h.hsv.h, 181.0f32))
+    assert(color_picker.key_pressed(mut h, PartHue, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT))
+    assert(near32(h.hsv.h, 171.0f32))
+    assert(color_picker.key_pressed(mut h, PartHue, ui_core.root.KEY_END, 0u32))
+    assert(near32(h.hsv.h, 360.0f32) && h.hex_text == "#ff0000")
+    assert(color_picker.key_pressed(mut h, PartHue, ui_core.root.KEY_HOME, 0u32))
+    assert(near32(h.hsv.h, 0.0f32))
+
+    // Escape during a drag puts back the colour it began with, exactly.
+    let mut e = color_picker.picker_from_hex("#3366ff", false)
+    let start = e.hsv
+    let _ = color_picker.dragged(mut e, PartSquare, 0.2f32, 0.6f32)
+    let _ = color_picker.dragged(mut e, PartSquare, 0.3f32, 0.7f32)
+    assert(e.hex_text != "#3366ff")
+    assert(color_picker.drag_ended(mut e, true))
+    assert(e.hex_text == "#3366ff" && near32(e.hsv.h, start.h) && near32(e.hsv.s, start.s) && near32(e.hsv.v, start.v))
+
+    // A whole code typed changes the colour and the text stays as typed; Enter writes it out.
+    let mut t = color_picker.picker_from_hex("#ff0000", false)
+    assert(!color_picker.hex_changed(mut t, string.from("#00")))
+    assert(t.hex_invalid && color_picker.hex(t.hsv) == "#ff0000")
+    assert(color_picker.hex_changed(mut t, string.from("#00f")))
+    assert(!t.hex_invalid && color_picker.hex(t.hsv) == "#0000ff" && t.hex_text == "#00f")
+    color_picker.hex_commit(mut t)
+    assert(t.hex_text == "#0000ff")
+    // The same colour typed another way is no change.
+    assert(!color_picker.hex_changed(mut t, string.from("0000FF")))
+
+    // A swatch sets the colour and the field follows.
+    assert(color_picker.pick_swatch(mut t, color_picker.from_rgb8(rgb8(0u32, 255u32, 0u32))))
+    assert(t.hex_text == "#00ff00")
+    assert(!color_picker.pick_swatch(mut t, color_picker.from_rgb8(rgb8(0u32, 255u32, 0u32))))
+    Ok(())
+}
+
+@test
+fn colour_alpha_strip_is_dragged_stepped_and_written_in_the_code() -> Result[(), ()] {
+    let mut p = color_picker.picker_from_hex("#3366ff", true)
+    assert(p.hex_text == "#3366ffff" && near32(p.alpha, 1.0f32))
+    // Opaque at the top.
+    assert(color_picker.dragged(mut p, PartAlpha, 0.5f32, 0.75f32))
+    assert(near32(p.alpha, 0.25f32) && p.hex_text == "#3366ff40")
+    let _ = color_picker.drag_ended(mut p, false)
+    assert(color_picker.key_pressed(mut p, PartAlpha, ui_core.root.KEY_UP, 0u32))
+    assert(near32(p.alpha, 0.26f32))
+    assert(color_picker.key_pressed(mut p, PartAlpha, ui_core.root.KEY_HOME, 0u32))
+    assert(near32(p.alpha, 0.0f32) && p.hex_text == "#3366ff00")
+    assert(color_picker.key_pressed(mut p, PartAlpha, ui_core.root.KEY_END, 0u32))
+    assert(near32(p.alpha, 1.0f32))
+    // A code with alpha sets both; one without leaves the alpha alone.
+    assert(color_picker.hex_changed(mut p, string.from("#ff000080")))
+    assert(color_picker.hex(p.hsv) == "#ff0000" && near32(p.alpha, 128.0f32 / 255.0f32))
+    assert(color_picker.hex_changed(mut p, string.from("#00ff00")))
+    assert(near32(p.alpha, 128.0f32 / 255.0f32))
+    color_picker.hex_commit(mut p)
+    assert(p.hex_text == "#00ff0080")
+    // A picker without the strip ignores a typed alpha.
+    let mut q = color_picker.picker_from_hex("#000000", false)
+    let _ = color_picker.hex_changed(mut q, string.from("#ff000080"))
+    assert(near32(q.alpha, 1.0f32))
+    assert(near32(color_picker.square_width(203.0f32), 192.0f32))
+    Ok(())
+}

@@ -1,0 +1,756 @@
+// A number typed as text, stepped with keys and buttons, or scrubbed by dragging its label.
+//
+// The field keeps the text being typed (the draft) apart from the last number it accepted.
+// While typing, text such as `-` or `1.` is left alone; a complete number inside the bounds
+// and the allowed decimals is accepted at once, anything else marks the field invalid and
+// keeps the old value. Enter or losing focus commits: the number is rounded, clamped and
+// written back in the field's form, and text that is no number goes back to the accepted
+// value. Escape does the same without reading the text.
+//
+// Up and Down step by `step` (Shift ten steps, Alt a tenth), Page Up and Page Down by
+// `page_step`, Home and End go to the bounds. Dragging the label scrubs: every `rate` pixels
+// of sideways travel is one step, scaled by the modifiers held at the press; a press released
+// inside the dead zone is a click, and Escape during a scrub puts the value back.
+//
+// The app keeps a `NumberField` and a `NumberSpec`, hands text changes to `text_changed`,
+// Enter and blur to `commit`, keys to `key_pressed`, the label's drag to `scrub_dragged` and
+// `scrub_ended`, and shows it with `number_field_view`. Numbers are exact to 15 significant
+// digits; longer ones are refused.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/controls/number_field/{spec,draft,scrub}.rs.
+
+// Most decimals kept when rounding or writing a number.
+pub const MAX_DECIMALS: u32 = 12
+// Sideways pixels per step while scrubbing.
+pub const SCRUB_RATE: f32 = 4.0f32
+// Travel under which a press on the label is a click, not a scrub.
+pub const SCRUB_DEAD_ZONE: f32 = 3.0f32
+// Numbers at or beyond this are refused: past it a double no longer holds every integer.
+const LIMIT: f64 = 1000000000000000.0f64
+
+fn fmax(a: f64, b: f64) -> f64 noalloc { if float.gt(a, b) { a } else { b } }
+fn fmin(a: f64, b: f64) -> f64 noalloc { if float.lt(a, b) { a } else { b } }
+
+fn usable(v: f64) -> bool noalloc {
+    float.eq(v, v) && float.lt(float.abs(v), LIMIT)
+}
+
+fn pow10(d: u32) -> f64 noalloc {
+    let mut out = 1.0f64
+    for _ in 0u32 .. d { out = out * 10.0f64 }
+    out
+}
+
+// Negative zero as zero.
+fn tidy(v: f64) -> f64 noalloc {
+    if float.eq(v, 0.0f64) { 0.0f64 } else { v }
+}
+
+fn same(a: Option[f64], b: Option[f64]) -> bool noalloc {
+    match a {
+        Some(x) => match b {
+            Some(y) => float.eq(x, y),
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+pub fn round_to_decimals(v: f64, decimals: u32) -> f64 noalloc {
+    let d = if decimals > MAX_DECIMALS { MAX_DECIMALS } else { decimals }
+    let factor = pow10(d)
+    let scaled = v * factor
+    if !usable(v) || !float.lt(float.abs(scaled), 9000000000000000000.0f64) { return tidy(v) }
+    tidy(float.round(scaled) / factor)
+}
+
+// Decimals `x` needs to be written exactly, up to MAX_DECIMALS.
+pub fn decimal_places(x: f64) -> u32 noalloc {
+    if !usable(x) { return 0u32 }
+    let a = float.abs(x)
+    for d in 0u32 .. MAX_DECIMALS {
+        let f = pow10(d)
+        if float.eq(float.round(a * f) / f, a) { return d }
+    }
+    MAX_DECIMALS
+}
+
+fn step_precision(step: f64, base: f64) -> u32 noalloc {
+    let a = decimal_places(step)
+    let b = decimal_places(base)
+    if a > b { a } else { b }
+}
+
+fn push_padded(mut s: String, n: u64, width: u32) {
+    let mut digits = 1u32
+    let mut rest = n / 10u64
+    while rest > 0u64 { digits += 1u32; rest = rest / 10u64 }
+    for _ in digits .. width { string.push(mut s, "0") }
+    string.push_u64(mut s, n)
+}
+
+// `v` in decimal. With `decimals`, rounded to that many; `fixed` keeps trailing zeros.
+// Without, as many decimals as the number needs.
+pub fn format_number(v: f64, decimals: Option[u32], fixed: bool) -> String {
+    let mut out = string.new()
+    if !usable(v) {
+        string.push(mut out, "0")
+        return out
+    }
+    let d = match decimals {
+        Some(n) => if n > MAX_DECIMALS { MAX_DECIMALS } else { n },
+        None => decimal_places(v),
+    }
+    let keep_zeros = match decimals {
+        Some(_) => fixed,
+        None => false,
+    }
+    let rounded = round_to_decimals(v, d)
+    let a = float.abs(rounded)
+    let whole_f = float.floor(a)
+    let scale = pow10(d)
+    let whole_res: Result[u64, FloatError] = float.to_int(whole_f)
+    let mut whole: u64 = match whole_res {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+    let frac_res: Result[u64, FloatError] = float.to_int(float.round((a - whole_f) * scale))
+    let mut frac: u64 = match frac_res {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+    let scale_res: Result[u64, FloatError] = float.to_int(scale)
+    let scale_n: u64 = match scale_res {
+        Ok(n) => n,
+        Error(_) => 1u64,
+    }
+    if frac >= scale_n {
+        frac = frac - scale_n
+        whole += 1u64
+    }
+    if float.lt(rounded, 0.0f64) && (whole > 0u64 || frac > 0u64) {
+        string.push(mut out, "-")
+    }
+    string.push_u64(mut out, whole)
+    let mut width = d
+    if !keep_zeros {
+        while width > 0u32 && frac % 10u64 == 0u64 {
+            frac = frac / 10u64
+            width -= 1u32
+        }
+    }
+    if width > 0u32 {
+        string.push(mut out, ".")
+        push_padded(mut out, frac, width)
+    }
+    out
+}
+
+fn is_space(b: u8) -> bool noalloc {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+// The byte range of `raw` without surrounding white space.
+fn trimmed(raw: Bytes) -> (u64, u64) noalloc {
+    let mut lo = 0u64
+    let mut hi = list.len(raw)
+    while lo < hi && is_space(raw[lo]) { lo += 1u64 }
+    while hi > lo && is_space(raw[hi - 1u64]) { hi -= 1u64 }
+    (lo, hi)
+}
+
+// A plain decimal number: an optional sign, digits, at most one point, at least one digit.
+// No exponent, no names.
+pub fn parse_number(text: String) -> Option[f64] noalloc {
+    let raw = string.as_bytes(text)
+    let (lo, hi) = trimmed(raw)
+    if lo >= hi { return None }
+    let mut at = lo
+    let mut negative = false
+    if raw[at] == 45u8 || raw[at] == 43u8 {
+        negative = raw[at] == 45u8
+        at += 1u64
+    }
+    let mut mantissa = 0u64
+    let mut digits = 0u64
+    let mut whole_digits = 0u64
+    let mut frac_digits = 0u32
+    let mut dots = 0u64
+    while at < hi {
+        let b = raw[at]
+        if b == 46u8 {
+            dots += 1u64
+        } else if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+            let significant = mantissa > 0u64 || b != 48u8
+            if dots == 0u64 {
+                if significant { whole_digits += 1u64 }
+                if whole_digits > 15u64 { return None }
+                mantissa = mantissa * 10u64 + int.widen(b - 48u8)
+            } else if mantissa < 100000000000000000u64 {
+                // Further decimals are beyond what a double holds.
+                mantissa = mantissa * 10u64 + int.widen(b - 48u8)
+                frac_digits += 1u32
+            }
+        } else {
+            return None
+        }
+        at += 1u64
+    }
+    if digits == 0u64 || dots > 1u64 { return None }
+    let m: f64 = float.from_int(mantissa)
+    let v = m / pow10(frac_digits)
+    if !usable(v) { return None }
+    Some(tidy(if negative { 0.0f64 - v } else { v }))
+}
+
+// What the text being typed is, before any bounds.
+pub type Draft =
+    // Nothing but white space.
+    DraftEmpty
+    // On the way to a number: `-`, `+`, `.`, `-.` or digits ending in a point.
+    | DraftPartial
+    | DraftNumber(f64)
+    | DraftNotNumber
+
+fn ends_with_point(raw: Bytes, lo: u64, hi: u64) -> bool noalloc {
+    hi > lo && raw[hi - 1u64] == 46u8
+}
+
+fn whole_only(decimals: Option[u32]) -> bool noalloc {
+    match decimals {
+        Some(d) => d == 0u32,
+        None => false,
+    }
+}
+
+pub fn parse_draft(text: String, decimals: Option[u32]) -> Draft noalloc {
+    let raw = string.as_bytes(text)
+    let (lo, hi) = trimmed(raw)
+    let n = hi - lo
+    if n == 0u64 { return DraftEmpty }
+    let signed = raw[lo] == 45u8 || raw[lo] == 43u8
+    if n == 1u64 && signed { return DraftPartial }
+    let lone_point = (n == 1u64 && raw[lo] == 46u8) || (n == 2u64 && signed && raw[lo + 1u64] == 46u8)
+    if lone_point {
+        return if whole_only(decimals) { DraftNotNumber } else { DraftPartial }
+    }
+    match parse_number(text) {
+        None => DraftNotNumber,
+        Some(v) => if ends_with_point(raw, lo, hi) {
+            if whole_only(decimals) { DraftNotNumber } else { DraftPartial }
+        } else {
+            DraftNumber(v)
+        },
+    }
+}
+
+// The text has no more decimals than the field allows.
+fn fits_decimals(text: String, decimals: Option[u32]) -> bool noalloc {
+    let Some(d) = decimals else { return true }
+    let raw = string.as_bytes(text)
+    let (lo, hi) = trimmed(raw)
+    let mut at = lo
+    while at < hi && raw[at] != 46u8 { at += 1u64 }
+    if at >= hi { return true }
+    if d == 0u32 { return false }
+    hi - at - 1u64 <= int.widen(d)
+}
+
+// What a field accepts and how it steps.
+pub type NumberSpec {
+    min: Option[f64],
+    max: Option[f64],
+    step: f64,
+    page_step: f64,
+    // Decimals kept; None for as many as typed.
+    decimals: Option[u32],
+    // Trailing zeros are written out to `decimals`.
+    fixed_decimals: bool,
+    // An empty field is a value of its own (None), not an error.
+    allow_empty: bool,
+}
+
+fn sane(v: Option[f64]) -> Option[f64] noalloc {
+    match v {
+        Some(x) => if usable(x) { Some(tidy(x)) } else { None },
+        None => None,
+    }
+}
+
+// A spec with its parts made sane: bounds that cross collapse to `min`, a step that is not
+// positive becomes 1, and the page step defaults to ten steps.
+pub fn spec_new(
+    min: Option[f64],
+    max: Option[f64],
+    step: f64,
+    page_step: Option[f64],
+    decimals: Option[u32],
+    fixed_decimals: bool,
+    allow_empty: bool,
+) -> NumberSpec noalloc {
+    let lo = sane(min)
+    let mut hi = sane(max)
+    if let Some(a) = lo {
+        if let Some(b) = hi {
+            if float.gt(a, b) { hi = Some(a) }
+        }
+    }
+    let st = if usable(step) && float.gt(step, 0.0f64) { step } else { 1.0f64 }
+    let page = match page_step {
+        Some(p) => if usable(p) && float.gt(p, 0.0f64) { p } else { st * 10.0f64 },
+        None => st * 10.0f64,
+    }
+    let dec = match decimals {
+        Some(d) => Some(if d > MAX_DECIMALS { MAX_DECIMALS } else { d }),
+        None => None,
+    }
+    NumberSpec(min: lo, max: hi, step: st, page_step: page, decimals: dec, fixed_decimals: fixed_decimals, allow_empty: allow_empty)
+}
+
+// Whole numbers from `min` to `max`, stepping by one.
+pub fn spec_integer(min: f64, max: f64) -> NumberSpec noalloc {
+    spec_new(Some(min), Some(max), 1.0f64, None, Some(0u32), false, false)
+}
+
+pub fn clamp(spec: NumberSpec, v: f64) -> f64 noalloc {
+    let mut out = v
+    if let Some(lo) = spec.min { out = fmax(out, lo) }
+    if let Some(hi) = spec.max { out = fmin(out, hi) }
+    tidy(out)
+}
+
+pub fn in_bounds(spec: NumberSpec, v: f64) -> bool noalloc {
+    let above = match spec.min {
+        Some(lo) => float.ge(v, lo),
+        None => true,
+    }
+    let below = match spec.max {
+        Some(hi) => float.le(v, hi),
+        None => true,
+    }
+    above && below
+}
+
+pub fn format(spec: NumberSpec, v: f64) -> String {
+    format_number(v, spec.decimals, spec.fixed_decimals)
+}
+
+// Rounded to the field's decimals, then clamped.
+fn finalize(spec: NumberSpec, v: f64) -> f64 noalloc {
+    let rounded = match spec.decimals {
+        Some(d) => round_to_decimals(v, d),
+        None => v,
+    }
+    clamp(spec, tidy(rounded))
+}
+
+// Where the draft stands against the accepted value.
+pub type DraftState: key =
+    // The text shows the accepted value: a blur has nothing to commit.
+    DraftSynced
+    // Edited since the value settled, and acceptable so far.
+    | DraftEditing
+    // Edited into text that is no number, has too many decimals, or is out of bounds.
+    | DraftBad
+
+pub type Scrub =
+    ScrubIdle
+    // Pressed at this point and not yet out of the dead zone sideways; `strayed` once the
+    // pointer left it in any direction, after which a release is no click.
+    | ScrubPending(press_x: f32, press_y: f32, strayed: bool)
+    // `raw` is the unrounded value the travel has reached, `current` what the field shows.
+    | ScrubActive(start: f64, raw: f64, current: f64, precision: u32)
+
+// What a step of the label's drag did.
+pub type ScrubPhase: key =
+    ScrubQuiet
+    // The travel left the dead zone; the value may already have moved.
+    | ScrubBegan
+    | ScrubChanged
+    | ScrubEnded
+    // Escape: the value from before the scrub is back.
+    | ScrubCancelled
+    // Released inside the dead zone: a click, for the app to focus the input.
+    | ScrubClicked
+
+pub type NumberField {
+    // The text in the input.
+    text: String,
+    // The last accepted number; None for an empty field.
+    value: Option[f64],
+    draft: DraftState,
+    scrub: Scrub,
+    // What a cancelled scrub puts back.
+    restore_text: String,
+    restore_value: Option[f64],
+}
+
+pub fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
+    let v = sane(value)
+    let text = match v {
+        Some(x) => format(spec, x),
+        None => string.new(),
+    }
+    NumberField(text: take text, value: v, draft: DraftSynced, scrub: ScrubIdle, restore_text: string.new(), restore_value: None)
+}
+
+// Sets the value from the app and writes it in the field's form.
+pub fn set_value(mut nf: NumberField, spec: NumberSpec, value: Option[f64]) {
+    nf.value = sane(value)
+    nf.text = match nf.value {
+        Some(x) => format(spec, x),
+        None => string.new(),
+    }
+    nf.draft = DraftSynced
+}
+
+pub fn is_invalid(nf: NumberField) -> bool noalloc {
+    nf.draft == DraftBad
+}
+
+pub fn is_scrubbing(nf: NumberField) -> bool noalloc {
+    match nf.scrub {
+        ScrubActive(..) => true,
+        _ => false,
+    }
+}
+
+// The number the text reads as, or the accepted value when it reads as none.
+pub fn effective(nf: NumberField) -> Option[f64] noalloc {
+    match parse_number(nf.text) {
+        Some(v) => Some(v),
+        None => nf.value,
+    }
+}
+
+pub fn at_min(nf: NumberField, spec: NumberSpec) -> bool noalloc {
+    let Some(lo) = spec.min else { return false }
+    match effective(nf) {
+        Some(v) => float.le(v, lo + 0.000000000001f64),
+        None => false,
+    }
+}
+
+pub fn at_max(nf: NumberField, spec: NumberSpec) -> bool noalloc {
+    let Some(hi) = spec.max else { return false }
+    match effective(nf) {
+        Some(v) => float.ge(v, hi - 0.000000000001f64),
+        None => false,
+    }
+}
+
+// The user edited the text to `text`. Returns true when the accepted value changed.
+pub fn text_changed(mut nf: NumberField, spec: NumberSpec, take text: String) -> bool {
+    nf.text = take text
+    let mut invalid = false
+    let mut changed = false
+    match parse_draft(nf.text, spec.decimals) {
+        DraftEmpty => {
+            if spec.allow_empty {
+                changed = !same(nf.value, None)
+                nf.value = None
+            } else {
+                invalid = true
+            }
+        },
+        DraftPartial => {},
+        DraftNumber(v) => {
+            if in_bounds(spec, v) && fits_decimals(nf.text, spec.decimals) {
+                changed = !same(nf.value, Some(v))
+                nf.value = Some(v)
+            } else {
+                invalid = true
+            }
+        },
+        DraftNotNumber => { invalid = true },
+    }
+    nf.draft = if invalid { DraftBad } else { DraftEditing }
+    changed
+}
+
+// What a commit did.
+pub type Commit: key {
+    // The commit ran: a blur with nothing edited does not.
+    ran: bool,
+    changed: bool,
+}
+
+// Enter (`force`) or a blur: rounds, clamps and rewrites the draft, or puts back the accepted
+// value when the text is no number.
+pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
+    if !force && nf.draft == DraftSynced {
+        return Commit(ran: false, changed: false)
+    }
+    let kept: Option[f64] = match nf.value {
+        Some(v) => Some(finalize(spec, v)),
+        None => None,
+    }
+    let next: Option[f64] = match parse_draft(nf.text, spec.decimals) {
+        DraftEmpty => if spec.allow_empty { None } else { kept },
+        _ => match parse_number(nf.text) {
+            Some(v) => Some(finalize(spec, v)),
+            None => kept,
+        },
+    }
+    let changed = !same(nf.value, next)
+    nf.value = next
+    nf.text = match next {
+        Some(v) => format(spec, v),
+        None => string.new(),
+    }
+    nf.draft = DraftSynced
+    Commit(ran: true, changed: changed)
+}
+
+// Escape: the text goes back to the accepted value.
+pub fn revert(mut nf: NumberField, spec: NumberSpec) {
+    nf.text = match nf.value {
+        Some(v) => format(spec, v),
+        None => string.new(),
+    }
+    nf.draft = DraftSynced
+}
+
+fn settle_at(mut nf: NumberField, spec: NumberSpec, next: f64) -> bool {
+    let changed = !same(nf.value, Some(next))
+    nf.value = Some(next)
+    nf.text = format(spec, next)
+    nf.draft = DraftSynced
+    changed
+}
+
+// Moves the number by `offset` from what the text reads as (0 when empty). Returns true when
+// the accepted value changed.
+pub fn step_offset(mut nf: NumberField, spec: NumberSpec, offset: f64) -> bool {
+    let base = match effective(nf) {
+        Some(v) => v,
+        None => 0.0f64,
+    }
+    let raw = base + offset
+    let next = if usable(raw) {
+        let prec = match spec.decimals {
+            Some(d) => d,
+            None => step_precision(float.abs(offset), base),
+        }
+        clamp(spec, round_to_decimals(raw, prec))
+    } else {
+        clamp(spec, base)
+    }
+    settle_at(mut nf, spec, next)
+}
+
+// `steps` single steps, negative for down.
+pub fn step_by(mut nf: NumberField, spec: NumberSpec, steps: i32) -> bool {
+    let n: f64 = float.from_int(steps)
+    step_offset(mut nf, spec, n * spec.step)
+}
+
+// One page step up or down.
+pub fn page_by(mut nf: NumberField, spec: NumberSpec, up: bool) -> bool {
+    step_offset(mut nf, spec, if up { spec.page_step } else { 0.0f64 - spec.page_step })
+}
+
+// To the lower or upper bound; nothing happens where there is none.
+pub fn to_bound(mut nf: NumberField, spec: NumberSpec, to_max: bool) -> bool {
+    let target = if to_max { spec.max } else { spec.min }
+    match target {
+        Some(v) => settle_at(mut nf, spec, finalize(spec, v)),
+        None => false,
+    }
+}
+
+// How much Shift and Alt scale a step.
+fn modifier_scale(mods: u32) -> f64 noalloc {
+    let shift = (mods & ui_core.root.MOD_SHIFT) != 0u32
+    let alt = (mods & ui_core.root.MOD_ALT) != 0u32
+    if shift && !alt { 10.0f64 } else if alt && !shift { 0.1f64 } else { 1.0f64 }
+}
+
+// A key press with the field focused. Returns true when the key was the field's: the arrows,
+// the Page keys, Home and End. Enter and Escape are the app's to hand to `commit` and
+// `revert`.
+pub fn key_pressed(mut nf: NumberField, spec: NumberSpec, key_code: u32, mods: u32) -> bool {
+    let scale = modifier_scale(mods)
+    if key_code == ui_core.root.KEY_UP {
+        let _ = step_offset(mut nf, spec, spec.step * scale)
+        return true
+    }
+    if key_code == ui_core.root.KEY_DOWN {
+        let _ = step_offset(mut nf, spec, 0.0f64 - spec.step * scale)
+        return true
+    }
+    if key_code == ui_core.root.KEY_PAGE_UP {
+        let _ = page_by(mut nf, spec, true)
+        return true
+    }
+    if key_code == ui_core.root.KEY_PAGE_DOWN {
+        let _ = page_by(mut nf, spec, false)
+        return true
+    }
+    if key_code == ui_core.root.KEY_HOME {
+        let _ = to_bound(mut nf, spec, false)
+        return true
+    }
+    if key_code == ui_core.root.KEY_END {
+        let _ = to_bound(mut nf, spec, true)
+        return true
+    }
+    false
+}
+
+fn scrub_apply(mut nf: NumberField, spec: NumberSpec, value: f64) {
+    nf.value = Some(tidy(value))
+    nf.text = format(spec, value)
+    nf.draft = DraftSynced
+}
+
+// One step of the label's drag: the press or a move. `x`, `y` is the pointer in the window,
+// `dx` its sideways travel since the last step, `mods` the modifiers that scale this step
+// (Shift for ten steps a notch, Alt for a tenth). `rate` is the pixels per step.
+pub fn scrub_dragged(mut nf: NumberField, spec: NumberSpec, rate: f32, x: f32, y: f32, dx: f32, mods: u32) -> ScrubPhase {
+    let per_step: f64 = float.widen(if float.gt(rate, 0.0f32) { rate } else { SCRUB_RATE })
+    let eff_step = spec.step * modifier_scale(mods)
+    match nf.scrub {
+        ScrubIdle => {
+            nf.scrub = ScrubPending(press_x: x, press_y: y, strayed: false)
+            ScrubQuiet
+        },
+        ScrubPending(press_x, press_y, strayed) => {
+            let travel = x - press_x
+            if !float.gt(float.abs(travel), SCRUB_DEAD_ZONE) {
+                let up = y - press_y
+                let far = float.gt(travel * travel + up * up, SCRUB_DEAD_ZONE * SCRUB_DEAD_ZONE)
+                nf.scrub = ScrubPending(press_x: press_x, press_y: press_y, strayed: strayed || far)
+                return ScrubQuiet
+            }
+            let start = match effective(nf) {
+                Some(v) => v,
+                None => clamp(spec, 0.0f64),
+            }
+            nf.restore_value = nf.value
+            nf.restore_text = string.from(nf.text)
+            let precision = match spec.decimals {
+                Some(d) => d,
+                None => {
+                    let a = step_precision(spec.step, start)
+                    let b = decimal_places(eff_step)
+                    if a > b { a } else { b }
+                },
+            }
+            let candidate = start + float.widen(travel) / per_step * eff_step
+            let raw = if usable(candidate) { clamp(spec, candidate) } else { clamp(spec, start) }
+            let next = clamp(spec, round_to_decimals(raw, precision))
+            nf.scrub = ScrubActive(start: start, raw: raw, current: next, precision: precision)
+            if !float.eq(next, start) { scrub_apply(mut nf, spec, next) }
+            ScrubBegan
+        },
+        ScrubActive(start, raw, current, precision) => {
+            if float.eq(dx, 0.0f32) { return ScrubQuiet }
+            let candidate = raw + float.widen(dx) / per_step * eff_step
+            let next_raw = if usable(candidate) { clamp(spec, candidate) } else { raw }
+            // A finer step taken mid-drag keeps its decimals from then on.
+            let prec = match spec.decimals {
+                Some(d) => d,
+                None => {
+                    let fine = decimal_places(eff_step)
+                    if fine > precision { fine } else { precision }
+                },
+            }
+            let next = clamp(spec, round_to_decimals(next_raw, prec))
+            nf.scrub = ScrubActive(start: start, raw: next_raw, current: next, precision: prec)
+            if float.eq(next, current) { return ScrubQuiet }
+            scrub_apply(mut nf, spec, next)
+            ScrubChanged
+        },
+    }
+}
+
+// The label's drag ended; `cancelled` for Escape or a lost pointer.
+pub fn scrub_ended(mut nf: NumberField, cancelled: bool) -> ScrubPhase {
+    let was = nf.scrub
+    nf.scrub = ScrubIdle
+    match was {
+        ScrubIdle => ScrubQuiet,
+        ScrubPending(press_x: _, press_y: _, strayed) => if cancelled || strayed { ScrubQuiet } else { ScrubClicked },
+        ScrubActive(..) => {
+            if !cancelled { return ScrubEnded }
+            nf.value = nf.restore_value
+            nf.text = replace(mut nf.restore_text, string.new())
+            nf.draft = DraftSynced
+            ScrubCancelled
+        },
+    }
+}
+
+// Keys of the field's parts; the text input itself has the field's `key`.
+pub fn scrub_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_scrub", key) }
+pub fn dec_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_dec", key) }
+pub fn inc_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_inc", key) }
+
+fn step_button[Msg](th: theme.Theme, key: u64, sign: String, dimmed: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.text_v(
+        string.from(sign),
+        [FontSize(14.0), FontId(th.font_mono), TextColor(if dimmed { th.text_muted } else { th.text })],
+    ))
+    ui_core.vnode.clickable(
+        key,
+        [
+            W(26.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border),
+            AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
+            Opacity(if dimmed { 0.55 } else { 1.0 }),
+        ],
+        [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
+        take msg,
+        take kids,
+    )
+}
+
+// The field: a label that scrubs, a minus button, the text input and a plus button. The input
+// has `key` and sends `on_submit` on Enter; the label is `Draggable` with `scrub_key(key)`.
+// `width` is the input's width.
+pub fn number_field_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    nf: NumberField,
+    spec: NumberSpec,
+    take label: String,
+    width: f32,
+    take on_dec: Msg,
+    take on_inc: Msg,
+    take on_submit: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let bad = is_invalid(nf)
+    let scrubbing = is_scrubbing(nf)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut label_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut label_kids, ui_core.vnode.text_v(
+        take label,
+        [FontSize(12.5), FontId(th.font_ui), TextColor(if scrubbing { th.accent } else { th.text_muted })],
+    ))
+    list.push(mut kids, ui_core.vnode.keyed_box(
+        scrub_key(key),
+        [H(28.0), PadXY(x: 4.0, y: 0.0), Row, AlignItems(AlignCenter), Cursor(CursorColResize), Draggable],
+        take label_kids,
+    ))
+    list.push(mut kids, step_button(th, dec_key(key), "-", at_min(nf, spec), take on_dec))
+    let edge = if bad { th.danger } else { th.border }
+    list.push(mut kids, ui_core.vnode.text_input(
+        key,
+        string.from(nf.text),
+        string.new(),
+        [
+            W(width), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
+            Border(width: 1.0, color: edge), FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
+        ],
+        [Border(width: 1.5, color: if bad { th.danger } else { th.border_focus })],
+        Some(take on_submit),
+    ))
+    list.push(mut kids, step_button(th, inc_key(key), "+", at_max(nf, spec), take on_inc))
+    ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take kids)
+}
