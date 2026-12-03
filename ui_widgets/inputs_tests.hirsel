@@ -1026,3 +1026,102 @@ fn colour_alpha_strip_is_dragged_stepped_and_written_in_the_code() -> Result[(),
     assert(near32(color_picker.square_width(203.0f32), 192.0f32))
     Ok(())
 }
+
+@test
+fn calendar_moves_pass_over_closed_days_the_way_they_were_heading() -> Result[(), ()] {
+    let mut l = date_picker.limits_between(Some(day(2026, 4u32, 1u32)), Some(day(2026, 4u32, 30u32)))
+    l.off_weekdays = date_picker.OFF_WEEKENDS
+    l.off_dates = [day(2026, 4u32, 20u32)]
+    // Friday the 17th: Right passes the weekend and the closed Monday.
+    let mut c = date_picker.calendar_new(Some(day(2026, 4u32, 17u32)), None, date_picker.MONDAY)
+    date_picker.move_days(mut c, l, 1i32)
+    assert(c.focused == day(2026, 4u32, 21u32))
+    date_picker.move_days(mut c, l, -1i32)
+    assert(c.focused == day(2026, 4u32, 17u32))
+    // A week on from Monday the 13th is the closed 20th: on to the 21st.
+    c = date_picker.calendar_new(Some(day(2026, 4u32, 13u32)), None, date_picker.MONDAY)
+    date_picker.move_days(mut c, l, 7i32)
+    assert(c.focused == day(2026, 4u32, 21u32))
+    // Home and End go to the first and last open day of the week.
+    c = date_picker.calendar_new(Some(day(2026, 4u32, 22u32)), None, date_picker.MONDAY)
+    date_picker.to_week_start(mut c, l)
+    assert(c.focused == day(2026, 4u32, 21u32))
+    date_picker.to_week_end(mut c, l)
+    assert(c.focused == day(2026, 4u32, 24u32))
+    // The move stops at the limit: past the 30th there is nothing, so a week on from the
+    // 28th lands on the 30th, and Right from there stays.
+    c = date_picker.calendar_new(Some(day(2026, 4u32, 28u32)), None, date_picker.MONDAY)
+    date_picker.move_days(mut c, l, 7i32)
+    assert(c.focused == day(2026, 4u32, 30u32))
+    date_picker.move_days(mut c, l, 1i32)
+    assert(c.focused == day(2026, 4u32, 30u32))
+    // A limit that falls on a closed day: the last open day short of it.
+    let mut m = date_picker.limits_between(Some(day(2026, 4u32, 1u32)), Some(day(2026, 4u32, 26u32)))
+    m.off_weekdays = date_picker.OFF_WEEKENDS
+    c = date_picker.calendar_new(Some(day(2026, 4u32, 23u32)), None, date_picker.MONDAY)
+    date_picker.move_days(mut c, m, 7i32)
+    assert(c.focused == day(2026, 4u32, 24u32))
+    date_picker.move_days(mut c, m, 1i32)
+    assert(c.focused == day(2026, 4u32, 24u32))
+    // A month back from Sunday-bound dates heads backwards.
+    let mut w = date_picker.no_limits()
+    w.off_weekdays = date_picker.OFF_WEEKENDS
+    c = date_picker.calendar_new(Some(day(2026, 5u32, 18u32)), None, date_picker.MONDAY)
+    date_picker.move_months(mut c, w, -1i32)
+    assert(c.focused == day(2026, 4u32, 17u32))
+    date_picker.move_months(mut c, w, 1i32)
+    assert(c.focused == day(2026, 5u32, 18u32))
+    Ok(())
+}
+
+@test
+fn typed_dates_are_read_in_several_forms_by_the_field_order() -> Result[(), ()] {
+    let dmy: date_picker.DateOrder = DayFirst
+    let mdy: date_picker.DateOrder = MonthFirst
+    assert(day_is(date_picker.parse_date("2026-12-03", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3/12/2026", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3/12/2026", mdy), 2026, 3u32, 12u32))
+    assert(day_is(date_picker.parse_date(" 03.12.2026 ", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3-12-2026", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3 Dec 2026", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3 december 2026", mdy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("December 3, 2026", dmy), 2026, 12u32, 3u32))
+    assert(day_is(date_picker.parse_date("3. Sept 2026", dmy), 2026, 9u32, 3u32))
+    assert(day_is(date_picker.parse_date("29 FEB 2024", dmy), 2024, 2u32, 29u32))
+    for bad in ["13/13/2026", "31/4/2026", "29 Feb 2026", "3 De 2026", "3 Decx 2026", "3 Dec 26", "3/12", "3/12/2026/1", "Dec Dec 2026", "3 Dec 2026 x", "3_12_2026", ""] {
+        assert(no_day(date_picker.parse_date(bad, dmy)))
+    }
+    // 13 cannot be a month, so the month-first reading has no date.
+    assert(day_is(date_picker.parse_date("13/2/2026", dmy), 2026, 2u32, 13u32))
+    assert(no_day(date_picker.parse_date("13/2/2026", mdy)))
+    match date_picker.parse_date_range("20 Apr 2026 to 10/4/2026", dmy) {
+        Some(r) => assert(date_picker.format_range(r) == "2026-04-10 to 2026-04-20"),
+        None => assert(false),
+    }
+    assert(date_picker.parse_date_range("20 Apr 2026", dmy) == None)
+
+    // The field reads them and still writes ISO.
+    let lim = date_picker.no_limits()
+    let mut f = date_picker.field_new(None, None, date_picker.MONDAY)
+    assert(date_picker.field_text_changed(mut f, lim, string.from("7/8/2026")))
+    assert(f.value == Some(day(2026, 8u32, 7u32)))
+    date_picker.field_commit(mut f)
+    assert(f.text == "2026-08-07")
+    f.order = MonthFirst
+    assert(date_picker.field_text_changed(mut f, lim, string.from("7/8/2026")))
+    assert(f.value == Some(day(2026, 7u32, 8u32)))
+    Ok(())
+}
+
+@test
+fn a_range_being_chosen_is_shown_up_to_the_focused_day_until_a_pointer_leads() -> Result[(), ()] {
+    let free = date_picker.no_limits()
+    let mut c = date_picker.calendar_new_range(None, Some(day(2026, 4u32, 1u32)), date_picker.SUNDAY)
+    assert(date_picker.range_preview(c, free) == None)
+    let _ = date_picker.select(mut c, free, day(2026, 4u32, 10u32))
+    date_picker.move_days(mut c, free, 2i32)
+    assert(date_picker.range_preview(c, free) == Some(date_picker.DateRange(from: day(2026, 4u32, 10u32), to: day(2026, 4u32, 12u32))))
+    let _ = date_picker.select(mut c, free, day(2026, 4u32, 12u32))
+    assert(date_picker.range_preview(c, free) == None)
+    Ok(())
+}
