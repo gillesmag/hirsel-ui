@@ -1393,7 +1393,7 @@ static int create_graphics_pipelines(LinuxGpuState *st) {
     ds_opaque.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds_opaque.depthTestEnable = VK_TRUE;
     ds_opaque.depthWriteEnable = VK_TRUE;
-    ds_opaque.depthCompareOp = VK_COMPARE_OP_LESS;
+    ds_opaque.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
     VkPipelineColorBlendAttachmentState cba_opaque = {0};
     cba_opaque.blendEnable = VK_FALSE;
@@ -1758,7 +1758,7 @@ static void flush_uber_batch(
 {
     if (batch_count == 0u) return;
     st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_layout, 0u, 1u, &st->desc_set, 0u, NULL);
-    PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f, 1u };
+    PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f, 1u };
     st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
     st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
     st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);

@@ -39,9 +39,9 @@ void main() {
     }
     vec2 corner = vec2(float(gl_VertexIndex & 1), float((gl_VertexIndex >> 1) & 1));
     vec2 pos = inst.rect.xy + corner * inst.rect.zw;
-    // Vulkan NDC: y increases downward, z in [0, 1].
+    // Vulkan NDC: y increases downward, z in [0, 1]. Strict painter's-order depth via iid.
     vec2 ndc = (pos / g.viewport_size) * 2.0 - 1.0;
-    float z = 1.0 - float(inst.params.w + 1u) * g.depth_scale;
+    float z = 1.0 - float(iid + 1u) * g.depth_scale;
     gl_Position = vec4(ndc, z, 1.0);
     v_local_pos = pos;
     v_inst_id = iid;
