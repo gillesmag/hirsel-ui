@@ -4,6 +4,8 @@
 // - Explicit objc_autoreleasePoolPush / Pop on every call.
 // - Draws the 128-byte uber-quad Instance stream + RGBA32Uint OutlineStore texels with shaders/uber.metal:
 //   an early-Z opaque pre-pass, then a premultiplied alpha pass over a Depth32Float buffer.
+// - KIND_BACKDROP_BLUR and KIND_LAYER / KIND_LAYER_END split the stream into batches, with the
+//   post passes (vs_post / fs_post) between them, the way ui_host_linux does it in Vulkan.
 // - The shader is compiled at start-up from the copy build.sh embeds (uber_metal_src.h), unless the
 //   caller supplies a precompiled metallib.
 
@@ -43,7 +45,11 @@ extern void dispatch_release(void *object);
 #define MSG4(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4) ((ret (*)(id, SEL, t1, t2, t3, t4))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4))
 #define MSG5(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4, t5, a5) ((ret (*)(id, SEL, t1, t2, t3, t4, t5))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4), (a5))
 #define SEL_(name) sel_registerName(name)
-#define KIND_BACKDROP_BLUR 11u // ui_core.scene.KIND_BACKDROP_BLUR
+// ui_core.scene kinds that are not drawn as uber quads.
+#define KIND_LAYER 8u
+#define KIND_LAYER_END 9u
+#define KIND_BACKDROP_BLUR 11u
+#define MAX_LAYER_DEPTH 4u
 
 enum {
     PIXEL_BGRA8_UNORM = 80,
@@ -58,9 +64,22 @@ enum {
     BLEND_ONE_MINUS_SRC_ALPHA = 5,
     PRIMITIVE_TRIANGLE_STRIP = 4,
     TEXTURE_USAGE_SHADER_READ = 1,
+    SAMPLER_FILTER_LINEAR = 1,
     TEXTURE_USAGE_RENDER_TARGET = 4,
     STORAGE_PRIVATE = 2,
 };
+
+// Matches `struct PostParams` in shaders/uber.metal.
+typedef struct {
+    float rect[4];
+    float radii[4];
+    float viewport_w;
+    float viewport_h;
+    float scale_factor;
+    float sigma;
+    uint32_t mode; // 0 horizontal blur, 1 vertical blur masked by the panel, 2 layer composite
+    uint32_t pad[3];
+} PostParams;
 
 // Matches `struct Globals` in shaders/uber.metal.
 typedef struct {
@@ -82,10 +101,15 @@ typedef struct {
     id depth_tex;
     uint64_t depth_w;
     uint64_t depth_h;
-    id backdrop_tex;
-    uint64_t backdrop_w;
-    uint64_t backdrop_h;
-    id dummy_tex;
+    id pipe_post_copy;
+    id pipe_post_blend;
+    id post_sampler;
+    // Offscreen colour targets the size of the drawable: two for the blur, one per layer depth.
+    id blur_a;
+    id blur_b;
+    id layer_tex[MAX_LAYER_DEPTH];
+    uint64_t post_w;
+    uint64_t post_h;
     id outline_buf;
     uint64_t outline_gen;
     id image_buf;
@@ -123,7 +147,7 @@ static void release(id *obj) {
     *obj = NULL;
 }
 
-static id make_pipeline(DarwinGpuState *st, const char *vs, const char *fs, BOOL blend) {
+static id make_pipeline(DarwinGpuState *st, const char *vs, const char *fs, BOOL blend, BOOL depth) {
     id vfn = MSG1(id, st->library, SEL_("newFunctionWithName:"), id, ns_string(vs));
     id ffn = MSG1(id, st->library, SEL_("newFunctionWithName:"), id, ns_string(fs));
     id pipe = NULL;
@@ -131,11 +155,13 @@ static id make_pipeline(DarwinGpuState *st, const char *vs, const char *fs, BOOL
         id desc = MSG0(id, MSG0(id, (id)objc_getClass("MTLRenderPipelineDescriptor"), SEL_("alloc")), SEL_("init"));
         MSG1(void, desc, SEL_("setVertexFunction:"), id, vfn);
         MSG1(void, desc, SEL_("setFragmentFunction:"), id, ffn);
-        MSG1(void, desc, SEL_("setDepthAttachmentPixelFormat:"), uint64_t, (uint64_t)PIXEL_DEPTH32_FLOAT);
+        if (depth) {
+            MSG1(void, desc, SEL_("setDepthAttachmentPixelFormat:"), uint64_t, (uint64_t)PIXEL_DEPTH32_FLOAT);
+        }
         id att = MSG1(id, MSG0(id, desc, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
         MSG1(void, att, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
         if (blend) {
-            // Instance colours are premultiplied.
+            // Instance colours and layer contents are premultiplied.
             MSG1(void, att, SEL_("setBlendingEnabled:"), BOOL, 1);
             MSG1(void, att, SEL_("setSourceRGBBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE);
             MSG1(void, att, SEL_("setSourceAlphaBlendFactor:"), uint64_t, (uint64_t)BLEND_ONE);
@@ -180,8 +206,16 @@ static void build_pipelines(DarwinGpuState *st, const uint8_t *metallib_ptr, uin
         if (!st->library) report("shaders/uber.metal", err);
     }
     if (!st->library) return;
-    st->pipe_opaque = make_pipeline(st, "vs_opaque", "fs_opaque", 0);
-    st->pipe_alpha = make_pipeline(st, "vs_main", "fs_main", 1);
+    st->pipe_opaque = make_pipeline(st, "vs_opaque", "fs_opaque", 0, 1);
+    st->pipe_alpha = make_pipeline(st, "vs_main", "fs_main", 1, 1);
+    // The post passes are optional: without them blur and layer markers are skipped.
+    st->pipe_post_copy = make_pipeline(st, "vs_post", "fs_post", 0, 0);
+    st->pipe_post_blend = make_pipeline(st, "vs_post", "fs_post", 1, 0);
+    id samp = MSG0(id, MSG0(id, (id)objc_getClass("MTLSamplerDescriptor"), SEL_("alloc")), SEL_("init"));
+    MSG1(void, samp, SEL_("setMinFilter:"), uint64_t, (uint64_t)SAMPLER_FILTER_LINEAR);
+    MSG1(void, samp, SEL_("setMagFilter:"), uint64_t, (uint64_t)SAMPLER_FILTER_LINEAR);
+    st->post_sampler = MSG1(id, st->device, SEL_("newSamplerStateWithDescriptor:"), id, samp);
+    MSG0(void, samp, SEL_("release"));
     st->depth_opaque = make_depth_state(st, COMPARE_LESS, 1);
     st->depth_alpha = make_depth_state(st, COMPARE_LESS_EQUAL, 0);
     if (!st->pipe_alpha || !st->depth_opaque || !st->depth_alpha) release(&st->pipe_opaque);
@@ -197,27 +231,36 @@ static id make_color_texture(DarwinGpuState *st, uint64_t w, uint64_t h) {
     id desc = MSG4(id, (id)objc_getClass("MTLTextureDescriptor"),
                    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
                    uint64_t, (uint64_t)PIXEL_BGRA8_UNORM, uint64_t, w, uint64_t, h, BOOL, 0);
-    MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)TEXTURE_USAGE_SHADER_READ);
+    MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)(TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_RENDER_TARGET));
     MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_PRIVATE);
     return MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
 }
 
-// Copy of the frame beneath the frosted panels, the size of the drawable.
-static id backdrop_texture_for(DarwinGpuState *st, id color_tex) {
-    uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
-    uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
-    if (st->backdrop_tex && st->backdrop_w == w && st->backdrop_h == h) return st->backdrop_tex;
-    release(&st->backdrop_tex);
-    st->backdrop_tex = make_color_texture(st, w, h);
-    st->backdrop_w = w;
-    st->backdrop_h = h;
-    return st->backdrop_tex;
+static void release_post_targets(DarwinGpuState *st) {
+    release(&st->blur_a);
+    release(&st->blur_b);
+    for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) release(&st->layer_tex[i]);
+    st->post_w = 0u;
+    st->post_h = 0u;
 }
 
-// fs_main always has texture 0 bound; this stands in when a pass has no backdrop to sample.
-static id dummy_texture(DarwinGpuState *st) {
-    if (!st->dummy_tex) st->dummy_tex = make_color_texture(st, 1u, 1u);
-    return st->dummy_tex;
+// Makes the blur and layer targets match the drawable. Returns 0 when any is missing.
+static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex) {
+    uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
+    uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
+    if (st->post_w != w || st->post_h != h) {
+        release_post_targets(st);
+        st->blur_a = make_color_texture(st, w, h);
+        st->blur_b = make_color_texture(st, w, h);
+        for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) st->layer_tex[i] = make_color_texture(st, w, h);
+        st->post_w = w;
+        st->post_h = h;
+    }
+    if (!st->blur_a || !st->blur_b) return 0;
+    for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) {
+        if (!st->layer_tex[i]) return 0;
+    }
+    return 1;
 }
 
 typedef struct {
@@ -226,25 +269,25 @@ typedef struct {
     id images;
 } FrameBuffers;
 
-// One render pass over instances [base, base + count): the early-Z opaque pre-pass, then the
-// premultiplied alpha pass in instance order. The first pass of a frame clears; a later one
-// loads what the first stored.
-static void encode_pass(
-    DarwinGpuState *st, id cmd, id color_tex, id depth_tex,
-    BOOL first, BOOL more_follow, MTLClearColor clear,
+// One render pass over instances [base, base + count) into `target`: the early-Z opaque
+// pre-pass, then the premultiplied alpha pass in instance order. Depth starts fresh in every
+// pass; the passes themselves run in stream order.
+static void encode_batch(
+    DarwinGpuState *st, id cmd, id target, id depth_tex,
+    BOOL clear_first, MTLClearColor clear,
     const Globals *g, const FrameBuffers *bufs,
-    uint64_t base, uint64_t count, id backdrop)
+    uint64_t base, uint64_t count)
 {
     id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
     id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
-    MSG1(void, color, SEL_("setTexture:"), id, color_tex);
-    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)(first ? LOAD_CLEAR : LOAD_LOAD));
+    MSG1(void, color, SEL_("setTexture:"), id, target);
+    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)(clear_first ? LOAD_CLEAR : LOAD_LOAD));
     MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
     MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, clear);
     id depth = MSG0(id, pass, SEL_("depthAttachment"));
     MSG1(void, depth, SEL_("setTexture:"), id, depth_tex);
-    MSG1(void, depth, SEL_("setLoadAction:"), uint64_t, (uint64_t)(first ? LOAD_CLEAR : LOAD_LOAD));
-    MSG1(void, depth, SEL_("setStoreAction:"), uint64_t, (uint64_t)(more_follow ? STORE_STORE : STORE_DONT_CARE));
+    MSG1(void, depth, SEL_("setLoadAction:"), uint64_t, (uint64_t)LOAD_CLEAR);
+    MSG1(void, depth, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_DONT_CARE);
     MSG1(void, depth, SEL_("setClearDepth:"), double, 1.0);
 
     id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
@@ -256,7 +299,6 @@ static void encode_pass(
         MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->instances, uint64_t, 0ull, uint64_t, 1ull);
         MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->outlines, uint64_t, 0ull, uint64_t, 2ull);
         MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->images, uint64_t, 0ull, uint64_t, 3ull);
-        MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, backdrop, uint64_t, 0ull);
 
         MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_opaque);
         MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_opaque);
@@ -269,6 +311,33 @@ static void encode_pass(
              uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
     }
     MSG0(void, enc, SEL_("endEncoding"));
+}
+
+// A full-screen post pass (vs_post / fs_post) sampling `src` into `target`. `blend` composites
+// over what `target` holds; otherwise the pass overwrites it.
+static void encode_post(DarwinGpuState *st, id cmd, id target, id src, BOOL blend, const PostParams *pp) {
+    id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
+    id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
+    MTLClearColor none = { 0.0, 0.0, 0.0, 0.0 };
+    MSG1(void, color, SEL_("setTexture:"), id, target);
+    MSG1(void, color, SEL_("setLoadAction:"), uint64_t, (uint64_t)(blend ? LOAD_LOAD : LOAD_CLEAR));
+    MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
+    MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, none);
+    id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
+    if (!enc) return;
+    MSG1(void, enc, SEL_("setRenderPipelineState:"), id, blend ? st->pipe_post_blend : st->pipe_post_copy);
+    MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, pp, size_t, sizeof(*pp), uint64_t, 0ull);
+    MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, src, uint64_t, 0ull);
+    MSG2(void, enc, SEL_("setFragmentSamplerState:atIndex:"), id, st->post_sampler, uint64_t, 0ull);
+    MSG3(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:"),
+         uint64_t, 3ull /* MTLPrimitiveTypeTriangle */, uint64_t, 0ull, uint64_t, 3ull);
+    MSG0(void, enc, SEL_("endEncoding"));
+}
+
+static float word_f32(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
 }
 
 // The depth buffer always matches the drawable it is paired with.
@@ -292,8 +361,10 @@ static void destroy_state(DarwinGpuState *st) {
     release(&st->image_buf);
     release(&st->outline_buf);
     release(&st->depth_tex);
-    release(&st->backdrop_tex);
-    release(&st->dummy_tex);
+    release_post_targets(st);
+    release(&st->post_sampler);
+    release(&st->pipe_post_blend);
+    release(&st->pipe_post_copy);
     release(&st->depth_alpha);
     release(&st->depth_opaque);
     release(&st->pipe_alpha);
@@ -331,7 +402,7 @@ void *hdarg_create(
     if (st->layer) {
         MSG1(void, st->layer, SEL_("setDevice:"), id, st->device);
         MSG1(void, st->layer, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
-        // The frosted-glass pass copies the drawable into a sampled texture.
+        // The blur pass copies the drawable into a sampled texture.
         MSG1(void, st->layer, SEL_("setFramebufferOnly:"), BOOL, 0);
         set_drawable_size(st);
     }
@@ -445,23 +516,6 @@ int32_t hdarg_submit_frame(
     };
     uint64_t inst_count = instances_len / 32u;
 
-    // A KIND_BACKDROP_BLUR instance samples what was drawn beneath it. Everything before the
-    // first one is drawn, copied to `backdrop_tex`, and the rest is drawn on top with that copy
-    // bound. A later frosted panel does not see an earlier one's own content.
-    uint64_t split = inst_count;
-    for (uint64_t i = 0; i < inst_count; i++) {
-        if (instances_ptr[i * 32u + 17u] == KIND_BACKDROP_BLUR) {
-            split = i;
-            break;
-        }
-    }
-    BOOL frosted = split < inst_count;
-    id backdrop = frosted ? backdrop_texture_for(st, color_tex) : NULL;
-    if (!backdrop) {
-        frosted = 0;
-        split = inst_count;
-    }
-
     FrameBuffers bufs = { NULL, st->outline_buf, st->image_buf };
     id placeholder = NULL;
     if (inst_count > 0u) {
@@ -479,12 +533,100 @@ int32_t hdarg_submit_frame(
     }
     Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
 
-    encode_pass(st, cmd, color_tex, depth_tex, 1, frosted, clear, &g, &bufs, 0u, split, dummy_texture(st));
-    if (frosted) {
-        id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
-        MSG2(void, blit, SEL_("copyFromTexture:toTexture:"), id, color_tex, id, backdrop);
-        MSG0(void, blit, SEL_("endEncoding"));
-        encode_pass(st, cmd, color_tex, depth_tex, 0, 0, clear, &g, &bufs, split, inst_count - split, backdrop);
+    // Blur and layer markers cut the stream into batches. Without the post pipelines or their
+    // targets the markers are skipped and everything draws straight into the drawable.
+    BOOL post_ok = st->pipe_post_copy && st->pipe_post_blend && st->post_sampler;
+    BOOL has_marker = 0;
+    for (uint64_t i = 0; i < inst_count && !has_marker; i++) {
+        uint32_t kind = instances_ptr[i * 32u + 17u];
+        has_marker = kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END;
+    }
+    if (has_marker && post_ok) post_ok = ensure_post_targets(st, color_tex);
+
+    // The render-target stack: the drawable, then one offscreen target per open layer.
+    id stack_tex[MAX_LAYER_DEPTH + 1u];
+    float stack_opacity[MAX_LAYER_DEPTH + 1u];
+    BOOL stack_fresh[MAX_LAYER_DEPTH + 1u]; // not drawn into yet: its first pass clears it
+    uint32_t top = 0u;
+    stack_tex[0] = color_tex;
+    stack_opacity[0] = 1.0f;
+    stack_fresh[0] = 1;
+    MTLClearColor transparent = { 0.0, 0.0, 0.0, 0.0 };
+
+    uint64_t batch_start = 0u;
+    for (uint64_t i = 0; i <= inst_count; i++) {
+        uint32_t kind = 0u;
+        const uint32_t *w = NULL;
+        if (i < inst_count) {
+            w = instances_ptr + i * 32u;
+            kind = w[17];
+            BOOL marker = has_marker && post_ok
+                && (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END);
+            if (!marker) continue;
+        }
+        // Flush what came before this marker (or the tail of the stream). A target that has not
+        // been drawn into yet gets its clear even when the batch is empty.
+        if (i > batch_start || stack_fresh[top]) {
+            encode_batch(st, cmd, stack_tex[top], depth_tex, stack_fresh[top],
+                         top == 0u ? clear : transparent, &g, &bufs, batch_start, i - batch_start);
+            stack_fresh[top] = 0;
+        }
+        batch_start = i + 1u;
+        if (i == inst_count) break;
+
+        if (kind == KIND_BACKDROP_BLUR) {
+            // Copy the target, blur the copy horizontally, then blur that vertically back onto
+            // the target inside the panel's rounded rectangle.
+            id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
+            MSG2(void, blit, SEL_("copyFromTexture:toTexture:"), id, stack_tex[top], id, st->blur_a);
+            MSG0(void, blit, SEL_("endEncoding"));
+            PostParams pp;
+            memset(&pp, 0, sizeof(pp));
+            for (int k = 0; k < 4; k++) {
+                pp.rect[k] = word_f32(w[k]);
+                pp.radii[k] = word_f32(w[4 + k]);
+            }
+            pp.viewport_w = viewport_w;
+            pp.viewport_h = viewport_h;
+            pp.scale_factor = scale_factor;
+            pp.sigma = word_f32(w[18]);
+            pp.mode = 0u;
+            encode_post(st, cmd, st->blur_b, st->blur_a, 0, &pp);
+            pp.mode = 1u;
+            encode_post(st, cmd, stack_tex[top], st->blur_b, 1, &pp);
+        } else if (kind == KIND_LAYER) {
+            if (top < MAX_LAYER_DEPTH) {
+                stack_tex[top + 1u] = st->layer_tex[top];
+                stack_opacity[top + 1u] = word_f32(w[18]);
+                stack_fresh[top + 1u] = 1;
+                top += 1u;
+            }
+        } else if (top > 0u) { // KIND_LAYER_END
+            if (stack_fresh[top]) {
+                // An empty layer still has to be cleared before it is composited.
+                encode_batch(st, cmd, stack_tex[top], depth_tex, 1, transparent, &g, &bufs, 0u, 0u);
+            }
+            PostParams pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.viewport_w = viewport_w;
+            pp.viewport_h = viewport_h;
+            pp.scale_factor = scale_factor;
+            pp.sigma = stack_opacity[top];
+            pp.mode = 2u;
+            id layer = stack_tex[top];
+            top -= 1u;
+            encode_post(st, cmd, stack_tex[top], layer, 1, &pp);
+        }
+    }
+    // Layers the stream left open are composited at full strength, so nothing is lost.
+    while (top > 0u) {
+        PostParams pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.sigma = stack_opacity[top];
+        pp.mode = 2u;
+        id layer = stack_tex[top];
+        top -= 1u;
+        if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, 1, &pp);
     }
     if (bufs.instances) MSG0(void, bufs.instances, SEL_("release"));
     if (placeholder) MSG0(void, placeholder, SEL_("release"));

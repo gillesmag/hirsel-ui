@@ -96,11 +96,14 @@ pub fn main(
                 SigKey(codepoint: cp, key_code: kc, mods: m) => {
                     if workbench.app.handle_key(mut st, cp, kc, m) { changed = true }
                 },
+                SigPointerDrag(key: k, x: x, y: y, dx: _, dy: _, rel_x: rx, rel_y: ry) => {
+                    if workbench.app.handle_drag(mut rr, mut st, live, k, x, y, rx, ry) { changed = true }
+                },
                 SigTextChanged(key: _, value: take v) => {
                     st.search_query = take v
                     changed = true
                 },
-                _ => {},
+                other => { ui_host_darwin.host.handle_host_signal(mut win, other) },
             }
         }
         if workbench.app.sync_from_root(mut rr, mut st, live) { changed = true }
@@ -136,7 +139,7 @@ pub fn main(
             match take s {
                 SigRequestAnimFrame => { springs_active = true },
                 SigAction(m) => { workbench.app.apply_msg(mut st, m); dirty = true },
-                _ => {},
+                other => { ui_host_darwin.host.handle_host_signal(mut win, other) },
             }
         }
         let want = springs_active || meter.visible || workbench.app.wants_frames(st) || st.active_tab == workbench.app.TAB_METRICS
@@ -169,6 +172,18 @@ fn workbench_view_renders_headlessly() -> Result[(), ()] {
     assert(list.len(live.tree_rows) > 40u64)
     ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
     ui_core.root.redraw(mut rr)
+
+    // Dragging the list's scrollbar scrolls the retained node and the state together, so the
+    // read-back that follows does not undo it.
+    workbench.app.apply_msg(mut st, SelectTab(workbench.app.TAB_OVERVIEW))
+    ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+    let _ = workbench.app.sync_from_root(mut rr, mut st, live)
+    assert(workbench.app.handle_drag(mut rr, mut st, live, ui_core.vnode.key_str("list_track"), 0.0f32, 0.0f32, 0.5f32, 0.5f32))
+    let dragged_to = st.scroll_y
+    assert(float.gt(dragged_to, 1000.0f32))
+    let _ = workbench.app.sync_from_root(mut rr, mut st, live)
+    assert(float.gt(st.scroll_y, dragged_to - 1.0f32))
 
     // The editor takes unconsumed keys once it is focused.
     workbench.app.apply_msg(mut st, FocusEditor)

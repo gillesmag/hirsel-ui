@@ -381,11 +381,13 @@ static uint32_t virtual_key(uint16_t kc, uint32_t base) {
         case 48: return 9u;   // Tab
         case 36: case 76: return 13u; // Return, keypad Enter
         case 53: return 27u;  // Escape
+        case 119: return 35u; // End
+        case 115: return 36u; // Home
         case 123: return 37u; // Left
         case 126: return 38u; // Up
         case 124: return 39u; // Right
         case 125: return 40u; // Down
-        case 117: return 46u; // Forward delete
+        case 117: return 127u; // Forward delete (ui_core.root.KEY_DELETE)
         default: break;
     }
     if (base >= 'a' && base <= 'z') return base - 'a' + 'A';
@@ -442,6 +444,9 @@ void *hdarw_open(
     MSG1(void, st->view, sel_registerName("setLayer:"), id, st->metal_layer);
     MSG1(void, st->window, sel_registerName("setContentView:"), id, st->view);
     MSG1(void, st->window, sel_registerName("setAcceptsMouseMovedEvents:"), BOOL, 1);
+    // The app sets the cursor itself (hdarw_set_cursor); AppKit's cursor rects would reset it
+    // to the arrow on every mouse move.
+    MSG0(void, st->window, sel_registerName("disableCursorRects"));
 
     // Subscribe to window close notification.
     Class nc_cls = objc_getClass("NSNotificationCenter");
@@ -621,6 +626,22 @@ void hdarw_set_frame_ticks(void *win, uint32_t on) {
         st->ticks_paused = paused;
         MSG1(void, st->display_link, sel_registerName("setPaused:"), BOOL, paused);
     }
+}
+
+// ui_core.style cursor kinds: 0 default, 1 pointer, 2 text, 3 col-resize, 4 row-resize, 5 grab.
+void hdarw_set_cursor(void *win, uint32_t cursor_kind) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (st) {
+        static const char *const names[6] = {
+            "arrowCursor", "pointingHandCursor", "IBeamCursor",
+            "resizeLeftRightCursor", "resizeUpDownCursor", "openHandCursor",
+        };
+        const char *name = names[cursor_kind < 6u ? cursor_kind : 0u];
+        id cursor = MSG0(id, (id)objc_getClass("NSCursor"), sel_registerName(name));
+        if (cursor) MSG0(void, cursor, sel_registerName("set"));
+    }
+    objc_autoreleasePoolPop(pool);
 }
 
 void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {

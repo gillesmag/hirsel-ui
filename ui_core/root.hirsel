@@ -12,6 +12,8 @@ pub type RenderRootSignal[Msg] =
     // for views that keep their own editing state.
     | SigKey(codepoint: u32, key_code: u32, mods: u32)
     | SigTextChanged(key: u64, value: String)
+    | SigPointerDrag(key: u64, x: f32, y: f32, dx: f32, dy: f32, rel_x: f32, rel_y: f32)
+    | SigPointerDragEnd(key: u64)
     | SigRequestRedraw
     | SigRequestAnimFrame
     | SigSetCursor(u32)
@@ -38,12 +40,12 @@ pub const KEY_BACKSPACE: u32 = 8
 pub const KEY_TAB: u32 = 9
 pub const KEY_ENTER: u32 = 13
 pub const KEY_ESCAPE: u32 = 27
-pub const KEY_UP: u32 = 38
-pub const KEY_DOWN: u32 = 40
 pub const KEY_END: u32 = 35
 pub const KEY_HOME: u32 = 36
 pub const KEY_LEFT: u32 = 37
+pub const KEY_UP: u32 = 38
 pub const KEY_RIGHT: u32 = 39
+pub const KEY_DOWN: u32 = 40
 pub const KEY_A: u32 = 65
 pub const KEY_C: u32 = 67
 pub const KEY_F: u32 = 70
@@ -92,6 +94,9 @@ pub type RenderRoot[Msg] {
     // Nearest ancestor of `hovered_node` (inclusive) that declares hover visuals; it carries `flags.hovered`.
     hover_styled_node: u32,
     captured_node: u32,
+    drag_node: u32,
+    last_drag_pos: geom.Point,
+    last_cursor: u32,
     focused_node: u32,
     hitboxes: List[Hitbox],
     hover_hitbox_count: u64,
@@ -123,6 +128,9 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         hovered_node: arena.NONE_NODE,
         hover_styled_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
+        drag_node: arena.NONE_NODE,
+        last_drag_pos: geom.pt(0.0, 0.0),
+        last_cursor: 0u32,
         focused_node: arena.NONE_NODE,
         hitboxes: take hitboxes,
         hover_hitbox_count: 0,
@@ -428,6 +436,34 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
             arena.mark_dirty_paint_only(mut rr.tree, styled)
         }
     }
+
+    // Resolve effective cursor from active drag target or hovered ancestor chain.
+    let mut want_cursor: u32 = 0u32
+    let mut cur_node = if rr.drag_node != arena.NONE_NODE { rr.drag_node } else { new_hover }
+    while cur_node != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur_node)
+        if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
+            break
+        }
+        let st_c = rr.tree.styles[idx].cursor
+        if st_c != CursorDefault {
+            want_cursor = style.cursor_to_u32(st_c)
+            break
+        }
+        if rr.tree.links[idx].kind == KindTextInput {
+            want_cursor = 2u32
+            break
+        }
+        if let Some(_) = rr.tree.clicks[idx] {
+            want_cursor = 1u32
+            break
+        }
+        cur_node = rr.tree.links[idx].parent
+    }
+    if want_cursor != rr.last_cursor {
+        rr.last_cursor = want_cursor
+        list.push(mut rr.signals, SigSetCursor(want_cursor))
+    }
 }
 
 pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
@@ -632,6 +668,25 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
     }
 }
 
+fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, dx: f32, dy: f32) {
+    let idx: u64 = int.widen(node_id)
+    if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
+        return
+    }
+    let wr = rr.tree.window_rects[idx]
+    let rel_x = std.float.clamp_f32((x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32), 0.0f32, 1.0f32)
+    let rel_y = std.float.clamp_f32((y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32), 0.0f32, 1.0f32)
+    list.push(mut rr.signals, SigPointerDrag(
+        key: rr.tree.links[idx].key,
+        x: x,
+        y: y,
+        dx: dx,
+        dy: dy,
+        rel_x: rel_x,
+        rel_y: rel_y,
+    ))
+}
+
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     rr.last_input_was_keyboard = false
     match ev {
@@ -639,6 +694,13 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
+            // Drag update on a captured Draggable node.
+            if rr.drag_node != arena.NONE_NODE {
+                let dx = x - rr.last_drag_pos.x
+                let dy = y - rr.last_drag_pos.y
+                rr.last_drag_pos = geom.pt(x, y)
+                emit_drag_signal(mut rr, rr.drag_node, x, y, dx, dy)
+            }
             // Drag-to-select inside a captured TextInputNode.
             if rr.captured_node != arena.NONE_NODE {
                 let cidx: u64 = int.widen(rr.captured_node)
@@ -671,15 +733,19 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_inside = true
             run_hit_test(mut rr)
             rr.captured_node = rr.hovered_node
+            rr.drag_node = arena.NONE_NODE
             let mut clicked_focus = arena.NONE_NODE
             if rr.hovered_node != arena.NONE_NODE {
-                // Walk up from hovered node to find nearest clickable and focusable ancestor.
+                // Walk up from hovered node to find nearest clickable, draggable, and focusable ancestor.
                 let mut cur = rr.hovered_node
                 let mut fired_click = false
                 while cur != arena.NONE_NODE {
                     let idx: u64 = int.widen(cur)
                     if clicked_focus == arena.NONE_NODE && rr.tree.focus_meta[idx].focusable {
                         clicked_focus = cur
+                    }
+                    if rr.drag_node == arena.NONE_NODE && rr.tree.styles[idx].draggable {
+                        rr.drag_node = cur
                     }
                     if !fired_click {
                         if let Some(msg) = rr.tree.clicks[idx] {
@@ -689,6 +755,10 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     }
                     cur = rr.tree.links[idx].parent
                 }
+            }
+            if rr.drag_node != arena.NONE_NODE {
+                rr.last_drag_pos = geom.pt(x, y)
+                emit_drag_signal(mut rr, rr.drag_node, x, y, 0.0f32, 0.0f32)
             }
             if clicked_focus != arena.NONE_NODE {
                 set_focus(mut rr, clicked_focus)
@@ -716,6 +786,13 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         },
         PointerUp(x, y, button: _) => {
             rr.mouse_pos = geom.pt(x, y)
+            if rr.drag_node != arena.NONE_NODE {
+                let didx: u64 = int.widen(rr.drag_node)
+                if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
+                    list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key))
+                }
+                rr.drag_node = arena.NONE_NODE
+            }
             rr.captured_node = arena.NONE_NODE
             run_hit_test(mut rr)
             run_rewrite_passes(mut rr)
@@ -729,6 +806,13 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         },
         PointerLeave => {
             rr.mouse_inside = false
+            if rr.drag_node != arena.NONE_NODE {
+                let didx: u64 = int.widen(rr.drag_node)
+                if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
+                    list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key))
+                }
+                rr.drag_node = arena.NONE_NODE
+            }
             rr.captured_node = arena.NONE_NODE
             run_hit_test(mut rr)
             run_rewrite_passes(mut rr)

@@ -8,7 +8,8 @@
 //   - ui_widgets themes and controls: theme switch, select dropdown, modal dialog, progress bar,
 //     plus a draggable slider and frosted tooltips.
 //   - Spring animations (toggle knobs, the sidebar selection, the status toast).
-//   - The layout follows the window; the editor/pipeline divider and the scrollbar drag.
+//   - The layout follows the window; the divider, slider, scrollbars and editor caret follow
+//     pointer drags (`Draggable` nodes, `SigPointerDrag`), each with its own cursor style.
 
 pub type FontSet {
     regular: u32,
@@ -56,6 +57,11 @@ const NAV_ROW_H: f32 = 32.0f32
 const NAV_GAP: f32 = 3.0f32
 const LIST_TOTAL: u64 = 10000u64
 const HISTORY_MAX: u64 = 90u64
+// Editor geometry, shared by the view and the caret placement in `handle_drag`.
+const EDITOR_PAD: f32 = 10.0f32
+const EDITOR_LINE_H: f32 = 20.0f32
+const EDITOR_GUTTER: f32 = 32.0f32
+const EDITOR_CHAR_W: f32 = 7.2f32
 
 pub type WorkbenchState {
     selected_pkg: u32,
@@ -615,7 +621,7 @@ fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.
     let ln = idx + 1
     list.push(mut kids, ui_core.vnode.text_v(
         "\(ln)",
-        [W(26.0), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })],
+        [W(EDITOR_GUTTER - 6.0f32), FontSize(12.0), FontId(fonts.mono), TextColor(if is_cur { p.th.accent } else { p.cmt })],
     ))
     if is_cur {
         let raw = string.as_bytes(line)
@@ -633,7 +639,7 @@ fn editor_line(st: WorkbenchState, p: Pal, fonts: FontSet, idx: u64) -> ui_core.
     }
     let row_bg = if is_cur { ui_core.geom.color_scale_alpha(p.th.accent, 0.10f32) } else { ui_core.geom.transparent() }
     // Wider than any line, so the text never wraps; the well clips what does not fit.
-    ui_core.vnode.row([W(2400.0), H(20.0), PadXY(x: 6.0, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter)], take kids)
+    ui_core.vnode.row([W(2400.0), H(EDITOR_LINE_H), PadXY(x: 6.0, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter)], take kids)
 }
 
 fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
@@ -667,9 +673,11 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
             Col,
             HGrow(1.0),
             Clip,
-            Pad(10.0),
+            Pad(EDITOR_PAD),
             Gap(1.0),
             Radius(10.0),
+            Cursor(CursorText),
+            Draggable,
             Bg(p.well),
             Border(width: if st.editor_focused { 1.5f32 } else { 1.0f32 }, color: if st.editor_focused { p.th.border_focus } else { p.th.border }),
         ],
@@ -686,13 +694,12 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
     ui_core.vnode.col(take ops, take kids)
 }
 
-// The draggable divider between the two lower panels: `sync_from_root` moves `split_px` while
-// the pointer is captured on it.
+// The draggable divider between the two lower panels: `handle_drag` moves `split_px`.
 fn divider(p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
     let grip = ui_core.vnode.box_v([W(3.0), H(36.0), Radius(2.0), Bg(p.th.border)], no_kids())
     ui_core.vnode.clickable(
         ui_core.vnode.key_str("split_divider"),
-        [W(16.0), Col, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0)],
+        [W(16.0), Col, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0), Cursor(CursorColResize), Draggable],
         [Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.18f32))],
         Noop,
         one_kid(take grip),
@@ -738,7 +745,7 @@ fn filter_chip(idx: u32, cur: u32, take text: String, p: Pal, fonts: FontSet) ->
     )
 }
 
-// Corner-radius slider. The +/- buttons step it; the track also drags (see `sync_from_root`).
+// Corner-radius slider. The +/- buttons step it; the track also drags (see `handle_drag`).
 fn radius_slider(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let ratio = std.float.clamp_f32((st.corner - 2.0f32) / 22.0f32, 0.0f32, 1.0f32)
     let mut track: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
@@ -751,7 +758,7 @@ fn radius_slider(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Vi
     }
     let track_view = ui_core.vnode.clickable(
         ui_core.vnode.key_str("radius_track"),
-        [Row, WGrow(1.0), H(16.0), Radius(8.0), PadXY(x: 2.0, y: 0.0), Bg(p.th.surface_raised), AlignItems(AlignCenter)],
+        [Row, WGrow(1.0), H(16.0), Radius(8.0), PadXY(x: 2.0, y: 0.0), Bg(p.th.surface_raised), AlignItems(AlignCenter), Cursor(CursorPointer), Draggable],
         [],
         Noop,
         take track,
@@ -809,25 +816,11 @@ fn pipeline_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.v
     ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("pl_row", i), [Col, H(rh), PadEdges(ui_core.geom.Edges(top: 0.0, right: 16.0, bottom: 6.0, left: 0.0))], one_kid(take inner))
 }
 
-// A scrollbar for a virtual list: the thumb's size and position follow the scroll offset, and
-// dragging anywhere on the track scrolls (see `sync_from_root`).
+// A ui_widgets scrollbar for a virtual list, pinned to the right edge of the list's wrapper as
+// an overlay, so the scroll node stays a main-axis child of a column and layout bounds its
+// height (in a row its cross size would be its whole content). `handle_drag` scrolls from it.
 fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f32) -> ui_core.vnode.View[WorkbenchMsg] {
     let vh = std.float.max_f32(viewport_h, 1.0f32)
-    let max_scroll = std.float.max_f32(total_h - vh, 1.0f32)
-    let thumb_h = std.float.clamp_f32(vh * vh / std.float.max_f32(total_h, vh), 28.0f32, vh)
-    let top = (vh - thumb_h) * std.float.clamp_f32(scroll / max_scroll, 0.0f32, 1.0f32)
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut kids, spacer(1.0, top))
-    list.push(mut kids, ui_core.vnode.box_v([W(6.0), H(thumb_h), Radius(3.0), Bg(p.th.text_muted)], no_kids()))
-    let track = ui_core.vnode.clickable(
-        ui_core.vnode.key_str(key_name),
-        [Col, W(10.0), H(vh), AlignItems(AlignCenter), Radius(5.0), Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.5f32))],
-        [Bg(p.th.surface_raised)],
-        Noop,
-        take kids,
-    )
-    // An overlay on the list's wrapper, so the scroll node stays a main-axis child of a column
-    // and layout bounds its height (in a row its cross size would be its whole content).
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
         ui_core.vnode.OverlaySpec(
@@ -839,7 +832,7 @@ fn scrollbar(key_name: String, p: Pal, viewport_h: f32, total_h: f32, scroll: f3
             capture_pointer: false,
         ),
         [],
-        take track,
+        ui_widgets.controls.scrollbar_v(p.th, ui_core.vnode.key_str(key_name), vh, total_h, scroll),
     )
 }
 
@@ -856,7 +849,10 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_
     let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut hdr_left, ui_core.vnode.icon(ui_text.outline.ICON_SPARKLE, 14.0f32, p.violet))
     list.push(mut hdr_left, label(string.from("Pipeline"), 13.5f32, fonts.bold, p.th.text))
-    list.push(mut hdr_left, chip(take count, p.th.text_muted, p.th.surface_alt, fonts.mono))
+    // The count only fits beside the filters when the panel is wide enough.
+    if float.gt(main_inner_w(st) - clamp_split(st, st.split_px), 400.0f32) {
+        list.push(mut hdr_left, chip(take count, p.th.text_muted, p.th.surface_alt, fonts.mono))
+    }
     let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut hdr, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_left))
     list.push(mut hdr, ui_core.vnode.row([Gap(6.0)], take filters))
@@ -1138,6 +1134,8 @@ fn toast(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnod
         [
             PadXY(x: 14.0, y: 9.0),
             Squircle(10.0),
+            // Fades in as it rises: 0 at the spring's start (44), 1 at rest (-20).
+            Opacity(std.float.clamp_f32((44.0f32 - anim.toast_dy) / 64.0f32, 0.0f32, 1.0f32)),
             BackdropBlur(10.0),
             Bg(ui_core.geom.color_scale_alpha(p.th.surface, 0.62f32)),
             Border(width: 1.0, color: ui_core.geom.color_scale_alpha(p.th.accent, 0.5f32)),
@@ -1335,18 +1333,70 @@ fn differs(a: f32, b: f32) -> bool {
     float.gt(float.abs(a - b), 0.01f32)
 }
 
-// Scroll offset for a pointer at `y` on a scrollbar track of a list `total_h` tall.
-fn scroll_from_track(track: ui_core.geom.Rect, y: f32, total_h: f32) -> f32 {
-    let vh = std.float.max_f32(track.h, 1.0f32)
-    let max_scroll = std.float.max_f32(total_h - vh, 0.0f32)
-    let thumb_h = std.float.clamp_f32(vh * vh / std.float.max_f32(total_h, vh), 28.0f32, vh)
-    let span = std.float.max_f32(vh - thumb_h, 1.0f32)
-    std.float.clamp_f32((y - track.y - thumb_h * 0.5f32) / span, 0.0f32, 1.0f32) * max_scroll
+// A pointer drag on a `Draggable` node (`SigPointerDrag`): the divider, the slider track, a
+// scrollbar or the editor. `x`, `y` are window coordinates; `rel_x`, `rel_y` are 0..1 across the
+// node. Returns true when the state changed and the view must be rebuilt.
+pub fn handle_drag(
+    mut rr: ui_core.root.RenderRoot[WorkbenchMsg],
+    mut st: WorkbenchState,
+    live: Live,
+    key: u64,
+    x: f32,
+    y: f32,
+    rel_x: f32,
+    rel_y: f32,
+) -> bool {
+    if key == ui_core.vnode.key_str("split_divider") {
+        let px = clamp_split(st, x - SIDEBAR_W - MAIN_PAD - 8.0f32)
+        if !differs(px, st.split_px) { return false }
+        st.split_px = px
+        return true
+    }
+    if key == ui_core.vnode.key_str("radius_track") {
+        let corner = float.round(ui_widgets.controls.slider_value_from_rel(rel_x, 2.0f32, 24.0f32))
+        if !differs(corner, st.corner) { return false }
+        st.corner = corner
+        return true
+    }
+    if key == ui_core.vnode.key_str("list_track") {
+        let total_f: f32 = float.from_int(list_total(st))
+        let next = ui_widgets.controls.scroll_y_from_rel(rel_y, st.list_h, total_f * row_height(st))
+        if !differs(next, st.scroll_y) { return false }
+        // The retained scroll node moves too, or `sync_from_root` would read the old offset back.
+        ui_core.root.set_scroll(mut rr, find_key(rr, ui_core.vnode.key_str("timeline_scroll")), 0.0f32, next)
+        st.scroll_y = next
+        return true
+    }
+    if key == ui_core.vnode.key_str("tree_track") {
+        let total_f: f32 = float.from_int(list.len(live.tree_rows))
+        let next = ui_widgets.controls.scroll_y_from_rel(rel_y, st.tree_h, total_f * tree_row_height(st))
+        if !differs(next, st.tree_scroll) { return false }
+        ui_core.root.set_scroll(mut rr, find_key(rr, ui_core.vnode.key_str("tree_scroll")), 0.0f32, next)
+        st.tree_scroll = next
+        return true
+    }
+    if key == ui_core.vnode.key_str("editor") {
+        let node = find_key(rr, key)
+        if node == ui_core.arena.NONE_NODE { return false }
+        let r = rr.tree.window_rects[int.widen(node)]
+        let line = st.editor.cursor_line
+        let col = st.editor.cursor_col
+        ui_widgets.textarea.textarea_click(
+            mut st.editor,
+            x - r.x - EDITOR_PAD - EDITOR_GUTTER,
+            y - r.y - EDITOR_PAD,
+            EDITOR_CHAR_W,
+            EDITOR_LINE_H + 1.0f32,
+        )
+        st.editor_focused = true
+        return st.editor.cursor_line != line || st.editor.cursor_col != col
+    }
+    false
 }
 
-// Reads back what only the retained tree knows: wheel scroll offsets, list viewport heights,
-// the hovered tooltip target or tree row, and pointer drags on the divider, the slider and the
-// scrollbars. Returns true when the state changed and the view must be rebuilt.
+// Reads back what only the retained tree knows: wheel scroll offsets, list viewport heights and
+// the hovered tooltip target or tree row. Returns true when the state changed and the view must
+// be rebuilt.
 pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, live: Live) -> bool {
     let mut changed = false
 
@@ -1375,35 +1425,6 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         if differs(off, st.tree_scroll) { st.tree_scroll = off; changed = true }
         let bounded = std.float.clamp_f32(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
         if differs(bounded, st.tree_h) { st.tree_h = bounded; changed = true }
-    }
-
-    // Drags: the pointer is captured on the node it went down on.
-    let cap = rr.captured_node
-    if cap != ui_core.arena.NONE_NODE {
-        let mouse = rr.mouse_pos
-        if ancestor_with_key(rr, cap, ui_core.vnode.key_str("split_divider")) != ui_core.arena.NONE_NODE {
-            let px = clamp_split(st, mouse.x - SIDEBAR_W - MAIN_PAD - 8.0f32)
-            if differs(px, st.split_px) { st.split_px = px; changed = true }
-        }
-        let slider = ancestor_with_key(rr, cap, ui_core.vnode.key_str("radius_track"))
-        if slider != ui_core.arena.NONE_NODE {
-            let r = rr.tree.window_rects[int.widen(slider)]
-            let t = std.float.clamp_f32((mouse.x - r.x - 8.0f32) / std.float.max_f32(r.w - 16.0f32, 1.0f32), 0.0f32, 1.0f32)
-            let corner = float.round(2.0f32 + t * 22.0f32)
-            if differs(corner, st.corner) { st.corner = corner; changed = true }
-        }
-        let list_track = ancestor_with_key(rr, cap, ui_core.vnode.key_str("list_track"))
-        if list_track != ui_core.arena.NONE_NODE {
-            let total_f: f32 = float.from_int(list_total(st))
-            let next = scroll_from_track(rr.tree.window_rects[int.widen(list_track)], mouse.y, total_f * row_height(st))
-            if differs(next, st.scroll_y) { st.scroll_y = next; changed = true }
-        }
-        let tree_track = ancestor_with_key(rr, cap, ui_core.vnode.key_str("tree_track"))
-        if tree_track != ui_core.arena.NONE_NODE {
-            let total_f: f32 = float.from_int(list.len(live.tree_rows))
-            let next = scroll_from_track(rr.tree.window_rects[int.widen(tree_track)], mouse.y, total_f * tree_row_height(st))
-            if differs(next, st.tree_scroll) { st.tree_scroll = next; changed = true }
-        }
     }
 
     // Hover: tooltips and the Scene Tree outline.
@@ -1542,26 +1563,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     if !st.editor_focused || (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0u32 {
         return false
     }
-    if key_code == ui_core.root.KEY_ENTER {
-        ui_widgets.textarea.textarea_newline(mut st.editor)
-    } else if key_code == ui_core.root.KEY_BACKSPACE {
-        ui_widgets.textarea.textarea_backspace(mut st.editor)
-    } else if key_code == ui_core.root.KEY_UP {
-        ui_widgets.textarea.textarea_move_up(mut st.editor)
-    } else if key_code == ui_core.root.KEY_DOWN {
-        ui_widgets.textarea.textarea_move_down(mut st.editor)
-    } else if key_code == ui_core.root.KEY_LEFT {
-        if st.editor.cursor_col > 0 { st.editor.cursor_col -= 1 }
-    } else if key_code == ui_core.root.KEY_RIGHT {
-        let len = string.byte_len(st.editor.lines[st.editor.cursor_line])
-        if st.editor.cursor_col < len { st.editor.cursor_col += 1 }
-    } else if codepoint >= 32u32 && codepoint < 127u32 {
-        let ch: u8 = int.narrow(codepoint)
-        ui_widgets.textarea.textarea_insert_ascii(mut st.editor, ch)
-    } else {
-        return false
-    }
-    true
+    ui_widgets.textarea.textarea_handle_key(mut st.editor, codepoint, key_code, mods)
 }
 
 pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
