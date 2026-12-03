@@ -63,6 +63,12 @@ pub type WorkbenchMsg =
     | FilePick(u64)
     | FilesExpandAll
     | FilesCollapseAll
+    // The pages built from the demo modules; each carries that page's own message.
+    | PgMenus(demo_menus.DemoMsg)
+    | PgControls(demo_controls.DemoMsg)
+    | PgInputs(demo_inputs.DemoMsg)
+    | PgData(demo_data.DemoMsg)
+    | PgViews(demo_views.DemoMsg)
     | Noop
 
 // What a title bar button asked of the window; the host carries it out (`take_window_request`).
@@ -78,6 +84,12 @@ pub const TAB_TREE: u32 = 1u32
 pub const TAB_METRICS: u32 = 2u32
 pub const TAB_WIDGETS: u32 = 3u32
 pub const TAB_LISTS: u32 = 4u32
+// The demo pages (`demo_*.hirsel`).
+pub const TAB_MENUS: u32 = 5u32
+pub const TAB_CONTROLS: u32 = 6u32
+pub const TAB_INPUTS: u32 = 7u32
+pub const TAB_DATA: u32 = 8u32
+pub const TAB_VIEWS: u32 = 9u32
 
 // Which list on the Lists tab the keys go to: the one last clicked.
 pub const LISTS_NONE: u32 = 0u32
@@ -96,6 +108,7 @@ pub const TIP_RUN: u32 = 2u32
 
 const SIDEBAR_W: f32 = 228.0f32
 const TITLEBAR_PAD_X: f32 = 18.0f32
+const TITLEBAR_H: f32 = 48.0f32
 const MAIN_PAD: f32 = 20.0f32
 const NAV_ROW_H: f32 = 32.0f32
 const NAV_GAP: f32 = 3.0f32
@@ -214,6 +227,12 @@ pub type WorkbenchState {
     board_moved: bool,
     // The same for a Favourites row.
     fav_moved: bool,
+    // The demo pages' own state.
+    pg_menus: demo_menus.Demo,
+    pg_controls: demo_controls.Demo,
+    pg_inputs: demo_inputs.Demo,
+    pg_data: demo_data.Demo,
+    pg_views: demo_views.Demo,
 }
 
 pub type TreeRow {
@@ -412,7 +431,7 @@ fn tab_pill(idx: u32, active: u32, take text: String, p: Pal, fonts: FontSet) ->
     ui_core.vnode.button(
         ui_core.vnode.key_indexed("tab", int.widen(idx)),
         take text,
-        [PadXY(x: 12.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(12.0), FontId(f)],
+        [PadXY(x: 8.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(11.5), FontId(f)],
         [Bg(p.th.surface_alt)],
         SelectTab(idx),
     )
@@ -491,16 +510,20 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
         list.push(mut left, ui_core.vnode.image(ui_core.vnode.key_str("studio_emblem"), fonts.logo_img, [W(22.0), H(22.0), Squircle(6.0)]))
     }
     list.push(mut left, label(string.from("Hirsel Studio"), 14.0f32, fonts.bold, p.th.text))
-    list.push(mut left, chip(string.from("uber-quad · Windfoil"), p.th.accent, p.th.surface_alt, fonts.mono))
 
     let mut tabs: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut tabs, tab_pill(TAB_OVERVIEW, st.active_tab, string.from("Overview"), p, fonts))
-    list.push(mut tabs, tab_pill(TAB_TREE, st.active_tab, string.from("Scene Tree"), p, fonts))
-    list.push(mut tabs, tab_pill(TAB_METRICS, st.active_tab, string.from("Pass Metrics"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_TREE, st.active_tab, string.from("Tree"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_METRICS, st.active_tab, string.from("Metrics"), p, fonts))
     list.push(mut tabs, tab_pill(TAB_WIDGETS, st.active_tab, string.from("Widgets"), p, fonts))
     list.push(mut tabs, tab_pill(TAB_LISTS, st.active_tab, string.from("Lists"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_MENUS, st.active_tab, string.from("Menus"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_CONTROLS, st.active_tab, string.from("Controls"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_INPUTS, st.active_tab, string.from("Inputs"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_DATA, st.active_tab, string.from("Data"), p, fonts))
+    list.push(mut tabs, tab_pill(TAB_VIEWS, st.active_tab, string.from("Views"), p, fonts))
     let tabs_box = ui_core.vnode.row(
-        [Gap(4.0), Pad(3.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
+        [Gap(2.0), Pad(3.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
         take tabs,
     )
 
@@ -555,7 +578,7 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     list.push(mut kids, take tabs_box)
     list.push(mut kids, ui_core.vnode.row([Gap(10.0), AlignItems(AlignCenter)], take right))
     ui_core.vnode.row(
-        [H(48.0), PadXY(x: TITLEBAR_PAD_X, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), WindowDrag],
+        [H(TITLEBAR_H), PadXY(x: TITLEBAR_PAD_X, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), WindowDrag],
         take kids,
     )
 }
@@ -2220,6 +2243,8 @@ fn render_with_memos(
         widgets_tab(st, p, fonts)
     } else if st.active_tab == TAB_LISTS {
         lists_tab(st, p, fonts)
+    } else if is_page_tab(st.active_tab) {
+        one_kid(page_view(st, p))
     } else {
         overview_tab(st, p, fonts, live, memos, anim)
     }
@@ -2440,6 +2465,202 @@ fn editor_point(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchStat
     (line, ui_widgets.textarea.textarea_col_of_byte(text, byte))
 }
 
+// ============================================================================
+// Demo pages
+// ============================================================================
+// Each page is a module of its own (`demo_menus`, `demo_controls`, `demo_inputs`, `demo_data`,
+// `demo_views`) with its own state and messages. The app shows the one whose tab is open and
+// hands it the signals, the clock and the root.
+
+fn is_page_tab(tab: u32) -> bool noalloc {
+    tab >= TAB_MENUS && tab <= TAB_VIEWS
+}
+
+// Height left for the main column's content.
+fn main_inner_h(st: WorkbenchState) -> f32 {
+    std.float.max_f32(st.view_h - TITLEBAR_H - MAIN_PAD * 2.0f32, 200.0f32)
+}
+
+fn wrap_menus(take m: demo_menus.DemoMsg) -> WorkbenchMsg { PgMenus(m) }
+fn wrap_controls(take m: demo_controls.DemoMsg) -> WorkbenchMsg { PgControls(m) }
+fn wrap_inputs(take m: demo_inputs.DemoMsg) -> WorkbenchMsg { PgInputs(m) }
+fn wrap_data(take m: demo_data.DemoMsg) -> WorkbenchMsg { PgData(m) }
+fn wrap_views(take m: demo_views.DemoMsg) -> WorkbenchMsg { PgViews(m) }
+
+fn page_view(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
+    let tab = st.active_tab
+    let w = main_inner_w(st)
+    let h = main_inner_h(st)
+    if tab == TAB_MENUS {
+        ui_core.vnode.map_msg(demo_menus.demo_view(p.th, st.pg_menus, w, h), wrap_menus)
+    } else if tab == TAB_CONTROLS {
+        ui_core.vnode.map_msg(demo_controls.demo_view(p.th, st.pg_controls, w, h), wrap_controls)
+    } else if tab == TAB_INPUTS {
+        ui_core.vnode.map_msg(demo_inputs.demo_view(p.th, st.pg_inputs, w, h), wrap_inputs)
+    } else if tab == TAB_DATA {
+        ui_core.vnode.map_msg(demo_data.demo_view(p.th, st.pg_data, w, h), wrap_data)
+    } else if tab == TAB_VIEWS {
+        ui_core.vnode.map_msg(demo_views.demo_view(p.th, st.pg_views, w, h), wrap_views)
+    } else {
+        empty_view()
+    }
+}
+
+fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
+    let tab = st.active_tab
+    let now = st.now_s
+    let focus = st.focus_key
+    if tab == TAB_MENUS {
+        demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.on_key(mut st.pg_controls, focus, codepoint, key_code, mods, now)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.on_key(mut st.pg_inputs, focus, codepoint, key_code, mods, now)
+    } else if tab == TAB_DATA {
+        demo_data.on_key(mut st.pg_data, focus, codepoint, key_code, mods, now)
+    } else if tab == TAB_VIEWS {
+        demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now)
+    } else {
+        false
+    }
+}
+
+fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
+    let tab = st.active_tab
+    let now = st.now_s
+    if tab == TAB_MENUS {
+        demo_menus.on_drag(mut st.pg_menus, d, now)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.on_drag(mut st.pg_controls, d, now)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.on_drag(mut st.pg_inputs, d, now)
+    } else if tab == TAB_DATA {
+        demo_data.on_drag(mut st.pg_data, d, now)
+    } else if tab == TAB_VIEWS {
+        demo_views.on_drag(mut st.pg_views, d, now)
+    } else {
+        false
+    }
+}
+
+fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
+    let tab = st.active_tab
+    if tab == TAB_MENUS {
+        demo_menus.on_drag_end(mut st.pg_menus, key, cancelled)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.on_drag_end(mut st.pg_controls, key, cancelled)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.on_drag_end(mut st.pg_inputs, key, cancelled)
+    } else if tab == TAB_DATA {
+        demo_data.on_drag_end(mut st.pg_data, key, cancelled)
+    } else if tab == TAB_VIEWS {
+        demo_views.on_drag_end(mut st.pg_views, key, cancelled)
+    } else {
+        false
+    }
+}
+
+fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
+    let tab = st.active_tab
+    if tab == TAB_MENUS {
+        demo_menus.on_text(mut st.pg_menus, key, value)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.on_text(mut st.pg_controls, key, value)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.on_text(mut st.pg_inputs, key, value)
+    } else if tab == TAB_DATA {
+        demo_data.on_text(mut st.pg_data, key, value)
+    } else if tab == TAB_VIEWS {
+        demo_views.on_text(mut st.pg_views, key, value)
+    } else {
+        false
+    }
+}
+
+fn page_right_click(mut st: WorkbenchState, key: u64, x: f32, y: f32) -> bool {
+    let tab = st.active_tab
+    if tab == TAB_MENUS {
+        demo_menus.on_right_click(mut st.pg_menus, key, x, y)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.on_right_click(mut st.pg_controls, key, x, y)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.on_right_click(mut st.pg_inputs, key, x, y)
+    } else if tab == TAB_DATA {
+        demo_data.on_right_click(mut st.pg_data, key, x, y)
+    } else if tab == TAB_VIEWS {
+        demo_views.on_right_click(mut st.pg_views, key, x, y)
+    } else {
+        false
+    }
+}
+
+// After layout: the open page reads rects, hover, focus and scroll back from the root.
+fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState) -> bool {
+    let tab = st.active_tab
+    let now = st.now_s
+    if tab == TAB_MENUS {
+        demo_menus.sync(mut st.pg_menus, mut rr, now)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.sync(mut st.pg_controls, mut rr, now)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.sync(mut st.pg_inputs, mut rr, now)
+    } else if tab == TAB_DATA {
+        demo_data.sync(mut st.pg_data, mut rr, now)
+    } else if tab == TAB_VIEWS {
+        demo_views.sync(mut st.pg_views, mut rr, now)
+    } else {
+        false
+    }
+}
+
+fn page_tick(mut st: WorkbenchState, dt_s: f32) -> bool {
+    let tab = st.active_tab
+    let now = st.now_s
+    if tab == TAB_MENUS {
+        demo_menus.tick(mut st.pg_menus, now, dt_s)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.tick(mut st.pg_controls, now, dt_s)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.tick(mut st.pg_inputs, now, dt_s)
+    } else if tab == TAB_DATA {
+        demo_data.tick(mut st.pg_data, now, dt_s)
+    } else if tab == TAB_VIEWS {
+        demo_views.tick(mut st.pg_views, now, dt_s)
+    } else {
+        false
+    }
+}
+
+fn page_wants_frames(st: WorkbenchState) -> bool {
+    let tab = st.active_tab
+    if tab == TAB_MENUS {
+        demo_menus.wants_frames(st.pg_menus, st.now_s)
+    } else if tab == TAB_CONTROLS {
+        demo_controls.wants_frames(st.pg_controls, st.now_s)
+    } else if tab == TAB_INPUTS {
+        demo_inputs.wants_frames(st.pg_inputs, st.now_s)
+    } else if tab == TAB_DATA {
+        demo_data.wants_frames(st.pg_data, st.now_s)
+    } else if tab == TAB_VIEWS {
+        demo_views.wants_frames(st.pg_views, st.now_s)
+    } else {
+        false
+    }
+}
+
+// A page's own message. True when `msg` was one.
+fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
+    let now = st.now_s
+    match msg {
+        PgMenus(m) => { demo_menus.update(mut st.pg_menus, m, now); true },
+        PgControls(m) => { demo_controls.update(mut st.pg_controls, m, now); true },
+        PgInputs(m) => { demo_inputs.update(mut st.pg_inputs, m, now); true },
+        PgData(m) => { demo_data.update(mut st.pg_data, m, now); true },
+        PgViews(m) => { demo_views.update(mut st.pg_views, m, now); true },
+        _ => false,
+    }
+}
+
 // What became of a signal from the root (`on_signal`).
 pub type Routed =
     // The app took it; `changed` when the view must be rebuilt.
@@ -2470,6 +2691,11 @@ pub fn on_signal(
         SigTextChanged(key: k, value: take v) => RoutedApp(changed: handle_text_changed(mut st, k, take v)),
         SigPaste(take t) => RoutedApp(changed: handle_paste(mut st, t)),
         SigDoubleClick(key: k) => RoutedApp(changed: handle_double_click(mut st, k)),
+        // Only the zoom stage on the Views page takes the wheel.
+        SigWheel(turn) => {
+            let now = st.now_s
+            RoutedApp(changed: st.active_tab == TAB_VIEWS && demo_views.on_wheel(mut st.pg_views, turn, now))
+        },
         other => RoutedHost(other),
     }
 }
@@ -2519,6 +2745,7 @@ pub fn handle_drag(
     live: Live,
     d: ui_core.root.PointerDrag,
 ) -> bool {
+    if is_page_tab(st.active_tab) { return page_drag(mut st, d) }
     let key = d.key
     let now = st.now_s
     if key == ui_core.vnode.key_str("split_divider") {
@@ -2605,6 +2832,7 @@ pub fn handle_drag(
 // The drag on the node with `key` is over (`SigPointerDragEnd`); a cancelled one puts back
 // what it moved. Returns true when the view must be rebuilt.
 pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
+    if is_page_tab(st.active_tab) { return page_drag_end(mut st, key, cancelled) }
     if key == ui_core.vnode.key_str("split_divider") {
         // Rebuilt either way: the divider drops its dragging colour.
         let _ = ui_widgets.split.drag_ended(mut st.split, cancelled)
@@ -2725,6 +2953,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         ui_core.root.clipboard_request(mut rr)
     }
     if st.active_tab == TAB_LISTS && sync_lists(mut rr, mut st) { changed = true }
+    if page_sync(mut rr, mut st) { changed = true }
     st.board_moved = false
     st.fav_moved = false
 
@@ -2916,7 +3145,7 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         None => false,
     }
     let lists = ui_widgets.sortable.wants_ticks(st.board_sort) || reveal_due
-    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending
+    st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st)
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
@@ -2956,8 +3185,9 @@ pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
         let fx = ui_widgets.sortable.tick(mut st.board_sort, dt_s)
         scrolled = board_effects(mut st, take fx)
     }
+    let paged = page_tick(mut st, dt_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed || scrolled
+        return closed.changed || scrolled || paged
     }
     st.run_progress = st.run_progress + dt_s / 2.5f32
     if float.ge(st.run_progress, 1.0f32) {
@@ -2971,6 +3201,7 @@ pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
 
 // Handles secondary/right clicks (`SigRightClick`) to open a context menu on Scene Tree rows or the canvas.
 pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, y: f32) -> bool {
+    if is_page_tab(st.active_tab) { return page_right_click(mut st, key, x, y) }
     let mut matched_row = st.inspect_row
     if st.active_tab == TAB_TREE {
         let total = list.len(live.tree_rows)
@@ -2996,6 +3227,7 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
 
 // Routes `SigTextChanged` from either the sidebar search input or the native `vnode.text_area`.
 pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String) -> bool {
+    if is_page_tab(st.active_tab) { return page_text(mut st, key, value) }
     if key == ui_core.vnode.key_str("code_textarea") {
         st.editor = ui_widgets.textarea.textarea_from_string(string.from(value))
         st.notes_text = take value
@@ -3146,6 +3378,10 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
             _ => false,
         }
     }
+    // An open demo page has first refusal on the keys.
+    if is_page_tab(st.active_tab) && st.modal == MODAL_NONE && !st.ctx_open {
+        if page_key(mut st, codepoint, key_code, mods) { return true }
+    }
     // The focused divider takes the arrows, Home, End and Enter.
     if st.active_tab == TAB_OVERVIEW && key_code != ui_core.root.KEY_ESCAPE && st.focus_key == ui_widgets.split.focus_key(ui_core.vnode.key_str("split_divider")) {
         let shared = split_shared(st)
@@ -3223,6 +3459,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
 }
 
 pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
+    if page_msg(mut st, msg) { return }
     // Any click other than on the editor takes the keyboard away from it.
     let keep_editor = match msg {
         FocusEditor => true,
@@ -3358,6 +3595,8 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         FilesExpandAll => { ui_widgets.tree.expand_all(mut st.files) },
         FilesCollapseAll => { ui_widgets.tree.collapse_all(mut st.files) },
         Noop => {},
+        // The pages' messages were taken by `page_msg` above.
+        _ => {},
     }
 }
 
@@ -3502,6 +3741,11 @@ pub fn initial_state() -> WorkbenchState {
         files_scroll: 0.0f32,
         board_moved: false,
         fav_moved: false,
+        pg_menus: demo_menus.demo_new(),
+        pg_controls: demo_controls.demo_new(),
+        pg_inputs: demo_inputs.demo_new(),
+        pg_data: demo_data.demo_new(),
+        pg_views: demo_views.demo_new(),
     )
 }
 
