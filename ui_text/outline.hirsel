@@ -5,6 +5,18 @@
 pub const TEXEL_WORDS: u64 = 4
 pub const OUTLINE_BANDS: u32 = 8
 
+// Reserved font_id for resolution-independent Windfoil vector icons in OutlineStore.
+pub const ICON_FONT_ID: u32 = 0xFFFFFFFEu32
+pub const ICON_SEARCH: u32 = 1u32
+pub const ICON_CHECK: u32 = 2u32
+pub const ICON_PLAY: u32 = 3u32
+pub const ICON_CHEVRON_RIGHT: u32 = 4u32
+pub const ICON_CHEVRON_DOWN: u32 = 5u32
+pub const ICON_CLOSE: u32 = 6u32
+pub const ICON_FOLDER: u32 = 7u32
+pub const ICON_CODE: u32 = 8u32
+pub const ICON_SPARKLE: u32 = 9u32
+
 pub type QuadCurve {
     p0x: f32,
     p0y: f32,
@@ -363,4 +375,112 @@ pub fn eval_outline_coverage(
         }
     }
     std.float.clamp_f32(total_cov * 0.25f32, 0.0f32, 1.0f32)
+}
+
+// ============================================================================
+// Resolution-independent Windfoil vector icons (normalized [0..1] x [0..1] y-up)
+// ============================================================================
+
+pub fn push_line_curve(mut out: List[QuadCurve], x0: f32, y0: f32, x1: f32, y1: f32) {
+    let mx = (x0 + x1) * 0.5f32
+    let my = (y0 + y1) * 0.5f32
+    list.push(mut out, QuadCurve(p0x: x0, p0y: y0, p1x: mx, p1y: my, p2x: x1, p2y: y1))
+}
+
+// Emits a closed thick line segment (stroke width `w`) as a 4-edge CCW quad contour.
+pub fn push_stroke_segment(mut out: List[QuadCurve], x0: f32, y0: f32, x1: f32, y1: f32, w: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = float.sqrt(dx * dx + dy * dy)
+    if float.le(len, 1.0e-5f32) {
+        return
+    }
+    let hw = w * 0.5f32
+    let nx = (-dy / len) * hw
+    let ny = (dx / len) * hw
+    let ax = x0 + nx
+    let ay = y0 + ny
+    let bx = x1 + nx
+    let by = y1 + ny
+    let cx = x1 - nx
+    let cy = y1 - ny
+    let dxp = x0 - nx
+    let dyp = y0 - ny
+    push_line_curve(mut out, ax, ay, bx, by)
+    push_line_curve(mut out, bx, by, cx, cy)
+    push_line_curve(mut out, cx, cy, dxp, dyp)
+    push_line_curve(mut out, dxp, dyp, ax, ay)
+}
+
+fn push_circle_contour(mut out: List[QuadCurve], cx: f32, cy: f32, r: f32, ccw: bool) {
+    // 8 quadratic Bezier arcs approximating a smooth circle (control points at tangent intersections).
+    let k = r * 0.41421356f32
+    let d = r * 0.70710678f32
+    let px: Inline[f32, 8] = [cx + r, cx + d, cx, cx - d, cx - r, cx - d, cx, cx + d]
+    let py: Inline[f32, 8] = [cy, cy + d, cy + r, cy + d, cy, cy - d, cy - r, cy - d]
+    let qx: Inline[f32, 8] = [cx + r, cx + k, cx - k, cx - r, cx - r, cx - k, cx + k, cx + r]
+    let qy: Inline[f32, 8] = [cy + k, cy + r, cy + r, cy + k, cy - k, cy - r, cy - r, cy - k]
+    for i in 0u64 .. 8 {
+        let j = (i + 1) % 8
+        if ccw {
+            list.push(mut out, QuadCurve(p0x: px[i], p0y: py[i], p1x: qx[i], p1y: qy[i], p2x: px[j], p2y: py[j]))
+        } else {
+            list.push(mut out, QuadCurve(p0x: px[j], p0y: py[j], p1x: qx[i], p1y: qy[i], p2x: px[i], p2y: py[i]))
+        }
+    }
+}
+
+pub fn store_register_icon(mut store: OutlineStore, icon_id: u32, curves: List[QuadCurve]) -> GlyphRecord {
+    store_insert_glyph(mut store, ICON_FONT_ID, icon_id, curves, 1.0f32)
+}
+
+pub fn ensure_builtin_icon(mut store: OutlineStore, icon_id: u32) -> GlyphRecord {
+    if let Some(cached) = store_lookup(store, ICON_FONT_ID, icon_id) {
+        return cached
+    }
+    let mut c: List[QuadCurve] = list.new()
+    if icon_id == ICON_SEARCH {
+        // Magnifying glass ring + diagonal handle.
+        push_circle_contour(mut c, 0.43f32, 0.58f32, 0.30f32, true)
+        push_circle_contour(mut c, 0.43f32, 0.58f32, 0.19f32, false)
+        push_stroke_segment(mut c, 0.63f32, 0.38f32, 0.88f32, 0.13f32, 0.11f32)
+    } else if icon_id == ICON_CHECK {
+        push_stroke_segment(mut c, 0.16f32, 0.48f32, 0.41f32, 0.23f32, 0.12f32)
+        push_stroke_segment(mut c, 0.36f32, 0.23f32, 0.84f32, 0.75f32, 0.12f32)
+    } else if icon_id == ICON_PLAY {
+        // Filled right-pointing play triangle.
+        push_line_curve(mut c, 0.24f32, 0.16f32, 0.84f32, 0.50f32)
+        push_line_curve(mut c, 0.84f32, 0.50f32, 0.24f32, 0.84f32)
+        push_line_curve(mut c, 0.24f32, 0.84f32, 0.24f32, 0.16f32)
+    } else if icon_id == ICON_CHEVRON_RIGHT {
+        push_stroke_segment(mut c, 0.34f32, 0.80f32, 0.66f32, 0.50f32, 0.11f32)
+        push_stroke_segment(mut c, 0.66f32, 0.50f32, 0.34f32, 0.20f32, 0.11f32)
+    } else if icon_id == ICON_CHEVRON_DOWN {
+        push_stroke_segment(mut c, 0.20f32, 0.64f32, 0.50f32, 0.34f32, 0.11f32)
+        push_stroke_segment(mut c, 0.50f32, 0.34f32, 0.80f32, 0.64f32, 0.11f32)
+    } else if icon_id == ICON_CLOSE {
+        push_stroke_segment(mut c, 0.22f32, 0.22f32, 0.78f32, 0.78f32, 0.11f32)
+        push_stroke_segment(mut c, 0.22f32, 0.78f32, 0.78f32, 0.22f32, 0.11f32)
+    } else if icon_id == ICON_FOLDER {
+        // Crisp filled folder silhouette.
+        push_line_curve(mut c, 0.12f32, 0.20f32, 0.88f32, 0.20f32)
+        push_line_curve(mut c, 0.88f32, 0.20f32, 0.88f32, 0.72f32)
+        push_line_curve(mut c, 0.88f32, 0.72f32, 0.48f32, 0.72f32)
+        push_line_curve(mut c, 0.48f32, 0.72f32, 0.40f32, 0.82f32)
+        push_line_curve(mut c, 0.40f32, 0.82f32, 0.12f32, 0.82f32)
+        push_line_curve(mut c, 0.12f32, 0.82f32, 0.12f32, 0.20f32)
+    } else if icon_id == ICON_CODE {
+        // `< >` code brackets.
+        push_stroke_segment(mut c, 0.38f32, 0.76f32, 0.14f32, 0.50f32, 0.10f32)
+        push_stroke_segment(mut c, 0.14f32, 0.50f32, 0.38f32, 0.24f32, 0.10f32)
+        push_stroke_segment(mut c, 0.62f32, 0.76f32, 0.86f32, 0.50f32, 0.10f32)
+        push_stroke_segment(mut c, 0.86f32, 0.50f32, 0.62f32, 0.24f32, 0.10f32)
+    } else {
+        // ICON_SPARKLE: 4-point star with smooth quadratic concave curves.
+        list.push(mut c, QuadCurve(p0x: 0.50f32, p0y: 0.90f32, p1x: 0.50f32, p1y: 0.50f32, p2x: 0.90f32, p2y: 0.50f32))
+        list.push(mut c, QuadCurve(p0x: 0.90f32, p0y: 0.50f32, p1x: 0.50f32, p1y: 0.50f32, p2x: 0.50f32, p2y: 0.10f32))
+        list.push(mut c, QuadCurve(p0x: 0.50f32, p0y: 0.10f32, p1x: 0.50f32, p1y: 0.50f32, p2x: 0.10f32, p2y: 0.50f32))
+        list.push(mut c, QuadCurve(p0x: 0.10f32, p0y: 0.50f32, p1x: 0.50f32, p1y: 0.50f32, p2x: 0.50f32, p2y: 0.90f32))
+    }
+    store_register_icon(mut store, icon_id, c)
 }

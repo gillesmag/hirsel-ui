@@ -17,6 +17,11 @@ pub type PixelDiff {
     max_channel_delta: u8,
 }
 
+type LayerFrame {
+    fb: FrameBuffer,
+    opacity: f32,
+}
+
 pub fn fb_new(width: u32, height: u32, bg: ui_core.geom.Color) -> FrameBuffer {
     let w64: u64 = int.widen(width)
     let h64: u64 = int.widen(height)
@@ -190,6 +195,174 @@ pub fn render_scene(
     render_scene_with_images(sc, outlines, empty_imgs, width, height, scale, bg)
 }
 
+fn apply_backdrop_blur(
+    mut fb: FrameBuffer,
+    px0: u64,
+    py0: u64,
+    px1: u64,
+    py1: u64,
+    mid_x: f32,
+    mid_y: f32,
+    hx: f32,
+    hy: f32,
+    rtl: f32,
+    rtr: f32,
+    rbr: f32,
+    rbl: f32,
+    sigma: f32,
+    scale: f32,
+    inv_scale: f32,
+) {
+    let w64: u64 = int.widen(fb.width)
+    let h64: u64 = int.widen(fb.height)
+    let rad_f = std.float.clamp_f32(float.round(sigma * scale), 1.0f32, 24.0f32)
+    let rad_res: Result[u64, FloatError] = float.to_int(rad_f)
+    let rad: u64 = match rad_res {
+        Ok(r) => if r == 0 { 1u64 } else { r },
+        Error(_) => 2u64,
+    }
+    let sx0 = if px0 > rad { px0 - rad } else { 0u64 }
+    let sy0 = if py0 > rad { py0 - rad } else { 0u64 }
+    let sx1 = if px1 + rad < w64 { px1 + rad } else { w64 }
+    let sy1 = if py1 + rad < h64 { py1 + rad } else { h64 }
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return
+    }
+    let rw = sx1 - sx0
+    let rh = sy1 - sy0
+    let mut buf_a: List[u8] = list.with_capacity(rw * rh * 3)
+    for y in sy0 .. sy1 {
+        for x in sx0 .. sx1 {
+            let o = (y * w64 + x) * 4
+            list.push(mut buf_a, fb.pixels[o])
+            list.push(mut buf_a, fb.pixels[o + 1])
+            list.push(mut buf_a, fb.pixels[o + 2])
+        }
+    }
+    let mut buf_b: List[u8] = list.with_capacity(rw * rh * 3)
+    for _ in 0u64 .. (rw * rh * 3) {
+        list.push(mut buf_b, 0u8)
+    }
+
+    // Two separable box-blur passes (horizontal + vertical) for smooth frosted glass.
+    for _pass in 0u64 .. 2 {
+        // Horizontal pass: buf_a -> buf_b
+        for y in 0u64 .. rh {
+            let row_off = y * rw
+            for x in 0u64 .. rw {
+                let x_lo = if x > rad { x - rad } else { 0u64 }
+                let x_hi = if x + rad + 1 < rw { x + rad + 1 } else { rw }
+                let cnt = x_hi - x_lo
+                let mut sr: u64 = 0
+                let mut sg: u64 = 0
+                let mut sb: u64 = 0
+                for k in x_lo .. x_hi {
+                    let idx = (row_off + k) * 3
+                    let r_v: u64 = int.widen(buf_a[idx])
+                    let g_v: u64 = int.widen(buf_a[idx + 1])
+                    let b_v: u64 = int.widen(buf_a[idx + 2])
+                    sr += r_v
+                    sg += g_v
+                    sb += b_v
+                }
+                let dst = (row_off + x) * 3
+                let nr: u8 = int.narrow(sr / cnt)
+                let ng: u8 = int.narrow(sg / cnt)
+                let nb: u8 = int.narrow(sb / cnt)
+                buf_b[dst] = nr
+                buf_b[dst + 1] = ng
+                buf_b[dst + 2] = nb
+            }
+        }
+        // Vertical pass: buf_b -> buf_a
+        for x in 0u64 .. rw {
+            for y in 0u64 .. rh {
+                let y_lo = if y > rad { y - rad } else { 0u64 }
+                let y_hi = if y + rad + 1 < rh { y + rad + 1 } else { rh }
+                let cnt = y_hi - y_lo
+                let mut sr: u64 = 0
+                let mut sg: u64 = 0
+                let mut sb: u64 = 0
+                for k in y_lo .. y_hi {
+                    let idx = (k * rw + x) * 3
+                    let r_v: u64 = int.widen(buf_b[idx])
+                    let g_v: u64 = int.widen(buf_b[idx + 1])
+                    let b_v: u64 = int.widen(buf_b[idx + 2])
+                    sr += r_v
+                    sg += g_v
+                    sb += b_v
+                }
+                let dst = (y * rw + x) * 3
+                let nr: u8 = int.narrow(sr / cnt)
+                let ng: u8 = int.narrow(sg / cnt)
+                let nb: u8 = int.narrow(sb / cnt)
+                buf_a[dst] = nr
+                buf_a[dst + 1] = ng
+                buf_a[dst + 2] = nb
+            }
+        }
+    }
+
+    // Write blurred pixels back inside the rounded-box SDF mask.
+    let inv = 1.0f32 / 255.0f32
+    for py in py0 .. py1 {
+        let py_f: f32 = float.from_int(py)
+        let ly = (py_f + 0.5f32) * inv_scale
+        for px in px0 .. px1 {
+            let px_f: f32 = float.from_int(px)
+            let lx = (px_f + 0.5f32) * inv_scale
+            let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
+            let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
+            if float.gt(cov, 0.0f32) {
+                let src = ((py - sy0) * rw + (px - sx0)) * 3
+                let o = (py * w64 + px) * 4
+                let br_f: f32 = float.from_int(buf_a[src])
+                let bg_f: f32 = float.from_int(buf_a[src + 1])
+                let bb_f: f32 = float.from_int(buf_a[src + 2])
+                let dr_f: f32 = float.from_int(fb.pixels[o])
+                let dg_f: f32 = float.from_int(fb.pixels[o + 1])
+                let db_f: f32 = float.from_int(fb.pixels[o + 2])
+                let omc = 1.0f32 - cov
+                fb.pixels[o] = to_u8((br_f * cov + dr_f * omc) * inv)
+                fb.pixels[o + 1] = to_u8((bg_f * cov + dg_f * omc) * inv)
+                fb.pixels[o + 2] = to_u8((bb_f * cov + db_f * omc) * inv)
+            }
+        }
+    }
+}
+
+fn composite_layer_over(mut dst: FrameBuffer, src: FrameBuffer, opacity: f32) noalloc {
+    let op = std.float.clamp_f32(opacity, 0.0f32, 1.0f32)
+    let inv = 1.0f32 / 255.0f32
+    let n = list.len(src.owners)
+    for i in 0u64 .. n {
+        let o = i * 4
+        let sa_u8 = src.pixels[o + 3]
+        if sa_u8 == 0u8 {
+            continue
+        }
+        let sa_f: f32 = float.from_int(sa_u8)
+        let sr_f: f32 = float.from_int(src.pixels[o])
+        let sg_f: f32 = float.from_int(src.pixels[o + 1])
+        let sb_f: f32 = float.from_int(src.pixels[o + 2])
+        let sa = sa_f * inv * op
+        let sr = sr_f * inv * sa
+        let sg = sg_f * inv * sa
+        let sb = sb_f * inv * sa
+        let (nr, ng, nb, na) = blend_premul(
+            dst.pixels[o], dst.pixels[o + 1], dst.pixels[o + 2], dst.pixels[o + 3],
+            sr, sg, sb, sa,
+        )
+        dst.pixels[o] = nr
+        dst.pixels[o + 1] = ng
+        dst.pixels[o + 2] = nb
+        dst.pixels[o + 3] = na
+        if src.owners[i] != ui_core.arena.NONE_NODE {
+            dst.owners[i] = src.owners[i]
+        }
+    }
+}
+
 pub fn render_scene_with_images(
     sc: ui_core.scene.Scene,
     outlines: ui_text.outline.OutlineStore,
@@ -200,6 +373,7 @@ pub fn render_scene_with_images(
     bg: ui_core.geom.Color,
 ) -> FrameBuffer {
     let mut fb = fb_new(width, height, bg)
+    let mut layer_stack: List[LayerFrame] = list.new()
     let inv_scale = 1.0f32 / std.float.max_f32(scale, 0.25f32)
     let n_inst: u64 = int.widen(ui_core.scene.scene_instance_count(sc))
     let w64: u64 = int.widen(width)
@@ -237,6 +411,20 @@ pub fn render_scene_with_images(
         let aux1 = sc.words[base + 29]
         let node_id = sc.words[base + 31]
 
+        if kind == ui_core.scene.KIND_LAYER {
+            let parent_fb = replace(mut fb, fb_new(width, height, ui_core.geom.transparent()))
+            list.push(mut layer_stack, LayerFrame(fb: take parent_fb, opacity: sigma))
+            continue
+        }
+        if kind == ui_core.scene.KIND_LAYER_END {
+            if let Some(take lf) = list.pop(mut layer_stack) {
+                let LayerFrame(fb: take parent_fb, opacity: op) = take lf
+                let child_fb = replace(mut fb, take parent_fb)
+                composite_layer_over(mut fb, child_fb, op)
+            }
+            continue
+        }
+
         let x0 = std.float.max_f32(rx, cx0) * scale
         let y0 = std.float.max_f32(ry, cy0) * scale
         let x1 = std.float.min_f32(rx + rw, cx1) * scale
@@ -254,6 +442,14 @@ pub fn render_scene_with_images(
         let hy = rh * 0.5f32
         let mid_x = rx + hx
         let mid_y = ry + hy
+
+        if kind == ui_core.scene.KIND_BACKDROP_BLUR {
+            apply_backdrop_blur(
+                mut fb, px0, py0, px1, py1, mid_x, mid_y, hx, hy,
+                rtl, rtr, rbr, rbl, sigma, scale, inv_scale,
+            )
+            continue
+        }
 
         for py in py0 .. py1 {
             let py_f: f32 = float.from_int(py)
@@ -446,4 +642,42 @@ pub fn diff_framebuffers(a: FrameBuffer, b: FrameBuffer, tolerance: u8) -> Pixel
         if pix_max > tolerance { bad += 1 }
     }
     PixelDiff(mismatched_pixels: bad, max_channel_delta: max_d)
+}
+
+// Produces a visual diff heatmap (dimmed grayscale for matching pixels, hot magenta/yellow for mismatches).
+pub fn diff_heatmap(a: FrameBuffer, b: FrameBuffer, tolerance: u8) -> FrameBuffer {
+    assert(a.width == b.width && a.height == b.height)
+    let n = list.len(a.pixels) / 4
+    let mut pixels: Bytes = list.with_capacity(n * 4)
+    let mut owners: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let o = i * 4
+        let mut pix_max: u8 = 0
+        for c in 0u64 .. 4 {
+            let av = a.pixels[o + c]
+            let bv = b.pixels[o + c]
+            let d = if av >= bv { av - bv } else { bv - av }
+            if d > pix_max { pix_max = d }
+        }
+        if pix_max <= tolerance {
+            let ar: u32 = int.widen(a.pixels[o])
+            let ag: u32 = int.widen(a.pixels[o + 1])
+            let ab: u32 = int.widen(a.pixels[o + 2])
+            let luma: u8 = int.narrow(((ar * 3u32 + ag * 6u32 + ab) / 10u32) / 3u32)
+            list.push(mut pixels, luma)
+            list.push(mut pixels, luma)
+            list.push(mut pixels, luma)
+            list.push(mut pixels, 255u8)
+        } else {
+            let boost: u32 = int.widen(pix_max)
+            let g_ch: u8 = int.narrow(if boost > 180u32 { 220u32 } else { (boost * 200u32) / 180u32 })
+            let b_ch: u8 = if boost > 120u32 { 40u8 } else { 140u8 }
+            list.push(mut pixels, 255u8)
+            list.push(mut pixels, g_ch)
+            list.push(mut pixels, b_ch)
+            list.push(mut pixels, 255u8)
+        }
+        list.push(mut owners, a.owners[i])
+    }
+    FrameBuffer(width: a.width, height: a.height, pixels: take pixels, owners: take owners)
 }

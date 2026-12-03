@@ -2,42 +2,54 @@
 
 Cross-platform, custom-rendered UI framework written in Hirsel for Linux (Wayland + Vulkan 1.3), macOS (AppKit + Metal), and Fuchsia (Flatland + Vulkan/Sysmem2).
 
+![Hirsel Studio workbench rendered by hirsel-ui](docs/workbench.png)
+
+## Architecture
+
+Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128-byte (`32 x u32`) uber-quad instance stream, and Windfoil quadratic Bezier outline store. Platform hosts sit behind thin `FFI-3`/`FFI-5`/`FFI-7` C shims split across `thread: Initial` (windowing and events) and `thread: Any` (GPU submission and cross-thread wakeups).
+
 ## Packages
 
-- **`ui_text`** (pure Hirsel, `authority: []`): SFNT/TrueType parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound, `kern` format 0), Windfoil xy-monotone quadratic Bezier band encoder (`Rgba32Uint` outline store), shaper, word wrapper with `BrushIndex` runs, `TextEdit` buffer, and IME composition state machine.
-- **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `View[Msg]` value trees (including `MemoNode` O(1) subtree skip) diffing into a retained SoA `RenderRoot` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative Flexbox layout with 4-slot `MeasureCache`, between-prepaint-and-paint two-tier `Hitbox` hit-testing, contextual focus-path `Keymap`, sub-stepped analytic `SpringState`, 128-byte scalar `Instance` uber-quad stream (`32 x u32`), 8-lane `Simd[f32, 8]` `BoundsTree` batching, CPU opaque interior/edge splitting, 3-fragment paint caching, and `VisualLayerPlan` for native compositor sublayers.
-- **`ui_core.fps`**: `FpsMeter` and a small top-right overlay pill (`fps.overlay`); the host loop feeds it a monotonic timestamp per presented frame. `demo_darwin` and `workbench_darwin` toggle it with Ctrl+F or Cmd+F.
-- **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` `List[u32]` buffers, per-pixel `owners` provenance, pure-Hirsel RGBA8 PNG encoder (`std.flate` + `std.crc32`), `TestHarness`, and `motion_gate` snap detector.
-- **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`) + XKB + `eventfd` pump on `thread: Initial`, paired with Vulkan 1.3 + `eventfd` `wake_pump` on `thread: Any`.
-- **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink` via `[NSView displayLinkWithTarget:selector:]`, `CALayer` sublayers) on `thread: Initial`, paired with a Metal renderer (early-Z opaque pre-pass + premultiplied alpha pass over `shaders/uber.metal`, compiled at start-up from a copy embedded in the archive) + an `NSEvent` pump wake on `thread: Any`.
-- **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland / Flatland2 + `zx_port_wait` + off-by-one release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` (plus linear VMO `zx_cache_flush` fallback) + `zx_port_queue` on `thread: Any`.
-- **`examples/demo_linux`**: Native Linux desktop counter app demonstrating `View[AppMsg]`, `RenderRoot`, and `ui_host_linux`.
-- **`examples/demo_darwin`**: The same counter app on `ui_host_darwin` (AppKit window, Metal renderer) plus a text field and a layout that follows the window size, with text from the system `Arial.ttf` through a read-only `Dir` grant. Needs a Hirsel toolchain whose runtime runs `thread: Initial` calls on the main thread.
-- **`examples/workbench_darwin`**: The Hirsel Studio workbench on `ui_host_darwin`. It reuses the view in `examples/workbench/app.hirsel`; `examples/workbench/main.hirsel` is the Linux entry.
+- **`ui_text`** (pure Hirsel, `authority: []`): TrueType/SFNT parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound, `kern` format 0, OpenType `GPOS` pair kerning, and `GSUB` `liga` ligatures), font fallback chains, Windfoil 8-band quadratic Bezier outline store (`Rgba32Uint` texels), built-in resolution-independent vector icons, single-paragraph `layout_rich_text` styled spans with underline runs, word wrapping, `TextEdit` buffer (word jumps, undo, clipboard), and IME composition state machine.
+- **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `View[Msg]` value trees (`BoxNode`, `TextNode`, `RichTextNode`, `TextInputNode`, `ImageNode`, `IconNode`, `ScrollNode`, `OverlayNode`, `FocusableNode`, `MemoNode`), SoA `RetainedTree` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative layout (Flexbox, `FlexWrap`, equal-column `GridCols`, 4-slot `MeasureCache` with cache-purity verification, physical-pixel snapping), `ImageStore` with RFC 1950/1951 PNG decoding via `std.flate`, AccessKit-style `A11yTree`, deterministic `SpringState` animation loop, `ui_core.fps` frame-rate meter overlay (`Ctrl+F` / `Cmd+F`), two-tier `Hitbox` hit-testing, focus-path `Keymap` bubbling, 8-lane `Simd[f32, 8]` `BoundsTree` batching, opaque interior/edge splitting, 3-fragment paint caching, frosted-glass `KIND_BACKDROP_BLUR`, and offscreen `KIND_LAYER`/`KIND_LAYER_END` group opacity.
+- **`ui_widgets`** (pure Hirsel, `authority: []`): Dark and light `Theme` design tokens, O(visible) `virtual_list` (handles 10,000+ rows in constant arena size), multi-line `TextArea` state and renderer, `split_pane`, `slider`, `checkbox`, `toggle_switch`, `select_dropdown`, `tooltip`, `modal_dialog`, `tab_pill`, `icon_button`, `progress_bar`, `badge`, and dividers.
+- **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` + `ImageStore` buffers (including separable `KIND_BACKDROP_BLUR` and `KIND_LAYER` compositing), per-pixel `owners` provenance, RGBA8 PNG encoder, visual `diff_heatmap`, semantic `TestHarness` queries (`find_by_role`, `find_by_label`, `click_label`, `click_role`), virtual clock support, and `motion_gate` snap checks.
+- **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`) + XKB + `eventfd` on `thread: Initial`, paired with Vulkan 1.3 dynamic rendering (live swapchain + headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`.
+- **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink`, `CALayer` sublayers, live-resize transaction presentation) on `thread: Initial`, paired with Metal (`shaders/uber.metal`) + `NSEvent` wake on `thread: Any`.
+- **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): Flatland/Flatland2 + `zx_port_wait` + release-fence tracking on `thread: Initial`, paired with Sysmem2 + `VK_FUCHSIA_buffer_collection` + `zx_port_queue` on `thread: Any`.
+- **`examples/workbench`** & **`examples/workbench_darwin`**: Hirsel Studio desktop inspector sharing `examples/workbench/app.hirsel` across Linux (Wayland + Vulkan with automatic headless 2x HiDPI PNG output) and macOS (AppKit + Metal).
+- **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
 
 ## Shaders and host protocol
 
-- `shaders/uber.metal`: Metal early-Z opaque pre-pass + alpha pass + Windfoil band evaluator.
-- `shaders/uber.vert`, `shaders/uber.frag`: Vulkan 1.3 GLSL 450 shaders shared by Linux and Fuchsia.
+- `shaders/uber.vert`, `shaders/uber.frag`, `shaders/uber.vert.spv`, `shaders/uber.frag.spv`: Vulkan 1.3 GLSL 450 shaders and compiled SPIR-V binaries shared by Linux and Fuchsia (`./shaders/build.sh` compiles via `naga`).
+- `shaders/uber.metal`: Metal early-Z opaque pre-pass, alpha pass, SDF shapes, image sampler, and Windfoil band evaluator.
 - `hosts/PROTOCOL.md`: Two-module `Initial`/`Any` `FFI-7` split and 8-word scalar event ring specification.
 
 ## Commands
 
-Run all pure-Hirsel tests (100% deterministic, cached pass reuse):
+Run all deterministic workspace tests (100% cached on repeat runs):
 
 ```bash
 hirsel test --workspace .
 ```
 
-Build and admit the Linux native host archives and link the desktop demo:
+Compile SPIR-V shaders (requires `naga-cli` or `glslc`):
+
+```bash
+./shaders/build.sh
+```
+
+Rebuild and verify the Linux FFI-3 native archives and run the Linux workbench (opens a Wayland + Vulkan window when available, or writes `out/workbench.png` headlessly):
 
 ```bash
 ./ui_host_linux/native/build.sh
 hirsel check ui_host_linux
-hirsel build examples/demo_linux
+hirsel build --release -o out/workbench examples/workbench
+./out/workbench
 ```
 
-Build and admit the macOS native host archives (needs the toolchain's Darwin foreign kit) and link the desktop demo:
+Build and admit the macOS native host archives and run the macOS demos:
 
 ```bash
 ./ui_host_darwin/native/build.sh
@@ -47,3 +59,9 @@ hirsel build examples/demo_darwin -o target/demo_darwin
 hirsel build examples/workbench_darwin -o target/workbench_darwin
 ./target/workbench_darwin
 ```
+
+## Platform bring-up
+
+- **Linux**: Tested on x86_64 Linux with Clang + `naga-cli`. Live presentation uses a Wayland compositor and a Vulkan 1.3 ICD (such as Mesa RADV, ANV, or lavapipe).
+- **macOS**: Tested on Apple Silicon with Xcode Command Line Tools (`./ui_host_darwin/native/build.sh`).
+- **Fuchsia**: Point `FUCHSIA_SDK` at the Fuchsia SDK sysroot, run `./ui_host_fuchsia/native/build.sh`, then `hirsel check ui_host_fuchsia`.

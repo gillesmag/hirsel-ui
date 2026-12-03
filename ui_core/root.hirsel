@@ -935,15 +935,8 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 // Lazy 3-fragment paint pass (reuses cached fragments across compose-only scrolls!)
 // ============================================================================
 
-fn paint_node_into_fragment[Msg](
-    mut t: arena.RetainedTree[Msg],
-    fonts: ui_text.text.FontRegistry,
-    images: image.ImageStore,
-    id: u32,
-) {
-    let idx: u64 = int.widen(id)
-    let wr = t.window_rects[idx]
-    let vis = if t.flags[idx].focused {
+fn effective_visual[Msg](t: arena.RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
+    if t.flags[idx].focused {
         match t.focus_visuals[idx] {
             Some(fv) => fv,
             None => if t.flags[idx].hovered {
@@ -963,9 +956,27 @@ fn paint_node_into_fragment[Msg](
     } else {
         t.visuals[idx]
     }
+}
+
+fn paint_node_into_fragment[Msg](
+    mut t: arena.RetainedTree[Msg],
+    fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    id: u32,
+) {
+    let idx: u64 = int.widen(id)
+    let wr = t.window_rects[idx]
+    let vis = effective_visual(t, idx)
+    let is_group_layer = t.links[idx].first_child != arena.NONE_NODE && float.lt(vis.opacity, 0.999f32)
+    let eff_opacity = if is_group_layer { 1.0f32 } else { vis.opacity }
 
     let mut scratch = scene.scene_new(geom.rect(-1.0e6f32, -1.0e6f32, 2.0e6f32, 2.0e6f32))
     let pre_start = scene.scene_instance_count(scratch)
+
+    // Pre-paint 0: frosted-glass backdrop blur (samples framebuffer behind this node).
+    if float.gt(vis.backdrop_blur, 0.0f32) {
+        scene.scene_push_backdrop_blur(mut scratch, wr, vis.radii, vis.squircle, vis.backdrop_blur, id)
+    }
 
     // Pre-paint 1: outer drop shadow (painted behind background).
     if !vis.shadow_inset && geom.color_is_visible(vis.shadow_color) && float.gt(vis.shadow_blur, 0.0f32) {
@@ -973,7 +984,7 @@ fn paint_node_into_fragment[Msg](
             mut scratch,
             wr,
             vis.radii,
-            geom.color_scale_alpha(vis.shadow_color, vis.opacity),
+            geom.color_scale_alpha(vis.shadow_color, eff_opacity),
             vis.shadow_blur,
             vis.shadow_offset_x,
             vis.shadow_offset_y,
@@ -994,8 +1005,8 @@ fn paint_node_into_fragment[Msg](
                 wr,
                 vis.radii,
                 vis.squircle,
-                geom.color_scale_alpha(vis.bg, vis.opacity),
-                geom.color_scale_alpha(bot, vis.opacity),
+                geom.color_scale_alpha(vis.bg, eff_opacity),
+                geom.color_scale_alpha(bot, eff_opacity),
                 id,
             )
             if has_inset_shadow {
@@ -1003,7 +1014,7 @@ fn paint_node_into_fragment[Msg](
                     mut scratch,
                     wr,
                     vis.radii,
-                    geom.color_scale_alpha(vis.shadow_color, vis.opacity),
+                    geom.color_scale_alpha(vis.shadow_color, eff_opacity),
                     vis.shadow_blur,
                     vis.shadow_offset_x,
                     vis.shadow_offset_y,
@@ -1017,7 +1028,7 @@ fn paint_node_into_fragment[Msg](
                     wr,
                     vis.radii,
                     vis.squircle,
-                    geom.color_scale_alpha(vis.border_color, vis.opacity),
+                    geom.color_scale_alpha(vis.border_color, eff_opacity),
                     vis.border_width,
                     vis.border_dash,
                     vis.border_gap,
@@ -1030,7 +1041,7 @@ fn paint_node_into_fragment[Msg](
                     vis.radii,
                     vis.squircle,
                     geom.transparent(),
-                    geom.color_scale_alpha(vis.border_color, vis.opacity),
+                    geom.color_scale_alpha(vis.border_color, eff_opacity),
                     vis.border_width,
                     id,
                 )
@@ -1044,7 +1055,7 @@ fn paint_node_into_fragment[Msg](
                         wr,
                         vis.radii,
                         vis.squircle,
-                        geom.color_scale_alpha(vis.bg, vis.opacity),
+                        geom.color_scale_alpha(vis.bg, eff_opacity),
                         geom.transparent(),
                         0.0f32,
                         id,
@@ -1055,7 +1066,7 @@ fn paint_node_into_fragment[Msg](
                         mut scratch,
                         wr,
                         vis.radii,
-                        geom.color_scale_alpha(vis.shadow_color, vis.opacity),
+                        geom.color_scale_alpha(vis.shadow_color, eff_opacity),
                         vis.shadow_blur,
                         vis.shadow_offset_x,
                         vis.shadow_offset_y,
@@ -1069,7 +1080,7 @@ fn paint_node_into_fragment[Msg](
                         wr,
                         vis.radii,
                         vis.squircle,
-                        geom.color_scale_alpha(vis.border_color, vis.opacity),
+                        geom.color_scale_alpha(vis.border_color, eff_opacity),
                         vis.border_width,
                         vis.border_dash,
                         vis.border_gap,
@@ -1082,7 +1093,7 @@ fn paint_node_into_fragment[Msg](
                         vis.radii,
                         vis.squircle,
                         geom.transparent(),
-                        geom.color_scale_alpha(vis.border_color, vis.opacity),
+                        geom.color_scale_alpha(vis.border_color, eff_opacity),
                         vis.border_width,
                         id,
                     )
@@ -1093,8 +1104,8 @@ fn paint_node_into_fragment[Msg](
                     wr,
                     vis.radii,
                     vis.squircle,
-                    geom.color_scale_alpha(vis.bg, vis.opacity),
-                    geom.color_scale_alpha(vis.border_color, vis.opacity),
+                    geom.color_scale_alpha(vis.bg, eff_opacity),
+                    geom.color_scale_alpha(vis.border_color, eff_opacity),
                     vis.border_width,
                     id,
                 )
@@ -1111,12 +1122,42 @@ fn paint_node_into_fragment[Msg](
         let st = t.styles[idx]
         let ox = wr.x + st.pad.left
         let oy = wr.y + st.pad.top
-        let col = geom.color_scale_alpha(vis.text_color, vis.opacity)
+        let col = geom.color_scale_alpha(vis.text_color, eff_opacity)
         if let Some(lay) = t.text_layouts[idx] {
             for g in lay.glyphs {
                 if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
                     scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
                 }
+            }
+        }
+    } else if kind == KindRichText {
+        let st = t.styles[idx]
+        let ox = wr.x + st.pad.left
+        let oy = wr.y + st.pad.top
+        let span_n = list.len(t.rich_spans[idx])
+        if let Some(lay) = t.text_layouts[idx] {
+            for g in lay.glyphs {
+                let bi: u64 = int.widen(g.brush_index)
+                let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
+                let col = geom.color_scale_alpha(base_col, eff_opacity)
+                if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
+                    scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
+                }
+            }
+            for u in lay.underlines {
+                let bi: u64 = int.widen(u.brush_index)
+                let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
+                let col = geom.color_scale_alpha(base_col, eff_opacity)
+                scene.scene_push_rect(
+                    mut scratch,
+                    geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2f32),
+                    geom.corners_zero(),
+                    false,
+                    col,
+                    geom.transparent(),
+                    0.0f32,
+                    id,
+                )
             }
         }
     } else if kind == KindTextInput {
@@ -1150,7 +1191,7 @@ fn paint_node_into_fragment[Msg](
                         geom.rect(ox + sx0, oy, sx1 - sx0, lh),
                         geom.corners_all(3.0f32),
                         false,
-                        geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), vis.opacity),
+                        geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), eff_opacity),
                         geom.transparent(),
                         0.0f32,
                         id,
@@ -1160,9 +1201,9 @@ fn paint_node_into_fragment[Msg](
 
             // 2. Shaped glyphs (muted color for placeholder, full text_color for active text).
             let col = if is_empty {
-                geom.color_scale_alpha(geom.rgba_u8(108, 112, 134, 215), vis.opacity)
+                geom.color_scale_alpha(geom.rgba_u8(108, 112, 134, 215), eff_opacity)
             } else {
-                geom.color_scale_alpha(vis.text_color, vis.opacity)
+                geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
             for g in lay.glyphs {
                 if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
@@ -1178,7 +1219,7 @@ fn paint_node_into_fragment[Msg](
                     geom.rect(ox + cx, oy + 1.0f32, 1.5f32, std.float.max_f32(lh - 2.0f32, 10.0f32)),
                     geom.corners_all(0.75f32),
                     false,
-                    geom.color_scale_alpha(geom.hex(0x89B4FA), vis.opacity),
+                    geom.color_scale_alpha(geom.hex(0x89B4FA), eff_opacity),
                     geom.transparent(),
                     0.0f32,
                     id,
@@ -1194,8 +1235,16 @@ fn paint_node_into_fragment[Msg](
                 std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
                 std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
             )
-            let tint = geom.color_scale_alpha(geom.rgba(1.0, 1.0, 1.0, 1.0), vis.opacity)
+            let tint = geom.color_scale_alpha(geom.rgba(1.0, 1.0, 1.0, 1.0), eff_opacity)
             scene.scene_push_image(mut scratch, img_r, vis.radii, vis.squircle, tint, rec, id)
+        }
+    } else if kind == KindIcon {
+        let icon_id = t.icon_ids[idx]
+        let icon_sz = std.float.max_f32(t.icon_sizes[idx], 1.0f32)
+        if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, ui_text.outline.ICON_FONT_ID, icon_id) {
+            let st = t.styles[idx]
+            let col = geom.color_scale_alpha(vis.text_color, eff_opacity)
+            scene.scene_push_glyph(mut scratch, wr.x + st.pad.left, wr.y + st.pad.top + icon_sz, icon_sz, rec, col, id)
         }
     }
 
@@ -1244,6 +1293,13 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let dx = wr.x - fr.cached_origin_x
     let dy = wr.y - fr.cached_origin_y
 
+    let vis = effective_visual(rr.tree, idx)
+    let is_group_layer = rr.tree.links[idx].first_child != arena.NONE_NODE && float.lt(vis.opacity, 0.999f32)
+    let layer_bounds = rr.tree.bounding_boxes[idx]
+    if is_group_layer {
+        scene.scene_push_layer_begin(mut rr.scene, layer_bounds, vis.opacity, id)
+    }
+
     // Pre-paint (unclipped: shadow, background, border).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.pre_start, fr.pre_count, dx, dy)
 
@@ -1269,6 +1325,10 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
 
     // Post-paint (unclipped overlays / focus rings).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
+
+    if is_group_layer {
+        scene.scene_push_layer_end(mut rr.scene, layer_bounds, id)
+    }
 
     // Emit native compositor layer sync signal when requested (Raph Levien / Next 100 GUIs).
     if st.compositor_layer {

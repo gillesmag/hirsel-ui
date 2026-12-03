@@ -325,7 +325,6 @@ fn render_root_spring_animation_schedules_and_settles() -> Result[(), ()] {
     assert(float.lt(float.abs(v_end - 16.0f32), 0.1f32))
     Ok(())
 }
-
 @test
 fn fps_meter_reports_rate_per_window() -> Result[(), ()] {
     let mut m = fps.meter_new()
@@ -341,5 +340,114 @@ fn fps_meter_reports_rate_per_window() -> Result[(), ()] {
     assert(changes == 1u64)
     assert(m.fps == 100u64)
     assert(m.frame_us == 10000u64)
+    Ok(())
+}
+
+@test
+fn rich_text_and_vector_icon_layout_and_scene_emission() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 200.0f32, 1.0f32)
+    let mut spans: List[vnode.RichSpan] = list.new()
+    list.push(mut spans, vnode.span(string.from("fn "), 0u32, 14.0f32, geom.hex(0xCBA6F7), false))
+    list.push(mut spans, vnode.span(string.from("main"), 0u32, 14.0f32, geom.hex(0x89B4FA), true))
+    list.push(mut spans, vnode.span(string.from("()"), 0u32, 14.0f32, geom.hex(0xCDD6F4), false))
+
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.icon(ui_text.outline.ICON_PLAY, 16.0f32, geom.hex(0xA6E3A1)))
+    list.push(mut kids, vnode.rich_text(take spans, [W(240.0)]))
+    root.set_view(mut rr, vnode.row([W(400.0), H(60.0), Gap(8.0)], take kids))
+    root.redraw(mut rr)
+
+    let inst_n = scene.scene_instance_count(rr.scene)
+    let mut glyph_cnt: u32 = 0
+    let mut rect_cnt: u32 = 0
+    for i in 0u64 .. int.widen(inst_n) {
+        let kind = rr.scene.words[i * scene.INSTANCE_WORDS + 17]
+        if kind == scene.KIND_GLYPH { glyph_cnt += 1 }
+        if kind == scene.KIND_RECT { rect_cnt += 1 }
+    }
+    // 1 vector icon glyph + glyphs for "fn main()" + 1 underline rect for "main".
+    assert(glyph_cnt >= 6u32)
+    assert(rect_cnt >= 1u32)
+
+    assert(root.sync_a11y(mut rr))
+    let mut saw_rich_label = false
+    for n in rr.a11y.nodes {
+        if n.role == RoleLabel && n.label == "fn main()" {
+            saw_rich_label = true
+        }
+    }
+    assert(saw_rich_label)
+    Ok(())
+}
+
+@test
+fn flex_wrap_and_grid_cols_responsive_layout() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 300.0f32, 1.0f32)
+
+    // FlexWrap: 4 items of width 80px + gap 10px inside 200px container -> 2 lines of 2 items.
+    let mut wrap_kids: List[vnode.View[TestMsg]] = list.new()
+    for i in 0u64 .. 4 {
+        let empty_k: List[vnode.View[TestMsg]] = list.new()
+        list.push(mut wrap_kids, vnode.keyed_box(vnode.key_indexed("w", i), [W(80.0), H(24.0)], take empty_k))
+    }
+    // GridCols(3): 5 items inside 300px with gap 12px -> col_w = (300 - 24) / 3 = 92px, 2 rows.
+    let mut grid_kids: List[vnode.View[TestMsg]] = list.new()
+    for i in 0u64 .. 5 {
+        let empty_k: List[vnode.View[TestMsg]] = list.new()
+        list.push(mut grid_kids, vnode.keyed_box(vnode.key_indexed("g", i), [H(30.0)], take empty_k))
+    }
+    let mut root_kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut root_kids, vnode.row([W(200.0), Gap(10.0), Wrap], take wrap_kids))
+    list.push(mut root_kids, vnode.col([W(300.0), Gap(12.0), GridCols(3u32)], take grid_kids))
+    root.set_view(mut rr, vnode.col([W(300.0), H(300.0), Gap(10.0)], take root_kids))
+
+    // Verify wrap container height = 24 + 10 + 24 = 58px and grid container height = 30 + 12 + 30 = 72px.
+    let root_id = rr.tree.root
+    let wrap_id = rr.tree.links[int.widen(root_id)].first_child
+    let grid_id = rr.tree.links[int.widen(wrap_id)].next_sibling
+    let wrap_r = rr.tree.window_rects[int.widen(wrap_id)]
+    let grid_r = rr.tree.window_rects[int.widen(grid_id)]
+    assert(float.lt(float.abs(wrap_r.h - 58.0f32), 1.0f32))
+    assert(float.lt(float.abs(grid_r.h - 72.0f32), 1.0f32))
+
+    let g0 = rr.tree.links[int.widen(grid_id)].first_child
+    let g1 = rr.tree.links[int.widen(g0)].next_sibling
+    let g2 = rr.tree.links[int.widen(g1)].next_sibling
+    let g3 = rr.tree.links[int.widen(g2)].next_sibling
+    // g3 should be on row 2 (y = g0.y + 30 + 12) at column 0 (x == g0.x), and width == 92px.
+    let g0r = rr.tree.window_rects[int.widen(g0)]
+    let g3r = rr.tree.window_rects[int.widen(g3)]
+    assert(float.lt(float.abs(g0r.w - 92.0f32), 1.0f32))
+    assert(float.lt(float.abs(g3r.x - g0r.x), 1.0f32))
+    assert(float.lt(float.abs(g3r.y - (g0r.y + 42.0f32)), 1.0f32))
+    Ok(())
+}
+
+@test
+fn backdrop_blur_and_group_opacity_layer_emission() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(240.0f32, 140.0f32, 1.0f32)
+    let mut inner: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut inner, vnode.text_v(string.from("Glass"), [TextColor(geom.hex(0xFFFFFF)), FontSize(14.0)]))
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.box_v([
+        W(160.0), H(60.0), Pad(10.0), Radius(12.0),
+        Bg(geom.rgba(0.12, 0.14, 0.20, 0.65)),
+        BackdropBlur(8.0),
+        Opacity(0.5),
+    ], take inner))
+    root.set_view(mut rr, vnode.col([W(240.0), H(140.0)], take kids))
+    root.redraw(mut rr)
+
+    let inst_n = scene.scene_instance_count(rr.scene)
+    let mut saw_blur = false
+    let mut saw_layer_begin = false
+    let mut saw_layer_end = false
+    for i in 0u64 .. int.widen(inst_n) {
+        let kind = rr.scene.words[i * scene.INSTANCE_WORDS + 17]
+        if kind == scene.KIND_BACKDROP_BLUR { saw_blur = true }
+        if kind == scene.KIND_LAYER { saw_layer_begin = true }
+        if kind == scene.KIND_LAYER_END { saw_layer_end = true }
+    }
+    assert(saw_blur && saw_layer_begin && saw_layer_end)
     Ok(())
 }

@@ -105,20 +105,24 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2                   1000314002u
 
 // Formats, layouts, stages, usage flags
+#define VK_FORMAT_R8G8B8A8_UNORM 37u
 #define VK_FORMAT_B8G8R8A8_UNORM 44u
 #define VK_FORMAT_B8G8R8A8_SRGB  50u
 #define VK_FORMAT_D32_SFLOAT     126u
 #define VK_IMAGE_LAYOUT_UNDEFINED                        0u
 #define VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL         2u
 #define VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL 3u
+#define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL             6u
 #define VK_IMAGE_LAYOUT_PRESENT_SRC_KHR                  1000001002u
 #define VK_IMAGE_ASPECT_COLOR_BIT 0x00000001u
 #define VK_IMAGE_ASPECT_DEPTH_BIT 0x00000002u
 #define VK_IMAGE_TYPE_2D 1u
 #define VK_IMAGE_VIEW_TYPE_2D 1u
 #define VK_IMAGE_TILING_OPTIMAL 0u
+#define VK_IMAGE_USAGE_TRANSFER_SRC_BIT             0x00000001u
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT         0x00000010u
 #define VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT 0x00000020u
+#define VK_BUFFER_USAGE_TRANSFER_DST_BIT            0x00000002u
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT          0x00000020u
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT         0x00000001u
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT         0x00000002u
@@ -155,9 +159,11 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT               0x00000001ULL
 #define VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT      0x00000100ULL
 #define VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT   0x00000400ULL
+#define VK_PIPELINE_STAGE_2_TRANSFER_BIT                  0x00001000ULL
 #define VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT            0x00002000ULL
 #define VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT            0x00000100ULL
 #define VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT    0x00000400ULL
+#define VK_ACCESS_2_TRANSFER_READ_BIT                     0x00000800ULL
 
 typedef struct { uint32_t width; uint32_t height; } VkExtent2D;
 typedef struct { uint32_t width; uint32_t height; uint32_t depth; } VkExtent3D;
@@ -792,7 +798,28 @@ typedef void (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelin
 typedef void (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void (*PFN_vkCmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport *);
 typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D *);
+typedef struct {
+    uint32_t aspectMask;
+    uint32_t mipLevel;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceLayers;
+
+typedef struct {
+    int32_t x, y, z;
+} VkOffset3D;
+
+typedef struct {
+    VkDeviceSize bufferOffset;
+    uint32_t bufferRowLength;
+    uint32_t bufferImageHeight;
+    VkImageSubresourceLayers imageSubresource;
+    VkOffset3D imageOffset;
+    VkExtent3D imageExtent;
+} VkBufferImageCopy;
+
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
 
 // ============================================================================
 // Renderer state
@@ -909,6 +936,7 @@ typedef struct {
     PFN_vkCmdSetViewport pfn_cmd_viewport;
     PFN_vkCmdSetScissor pfn_cmd_scissor;
     PFN_vkCmdDraw pfn_cmd_draw;
+    PFN_vkCmdCopyImageToBuffer pfn_cmd_copy_img_to_buf;
 
     uint32_t width;
     uint32_t height;
@@ -1250,7 +1278,7 @@ static int create_graphics_pipelines(LinuxGpuState *st) {
     dyn.dynamicStateCount = 2;
     dyn.pDynamicStates = dyn_states;
 
-    uint32_t color_fmt = st->swap_format ? st->swap_format : VK_FORMAT_B8G8R8A8_UNORM;
+    uint32_t color_fmt = st->swap_format ? st->swap_format : VK_FORMAT_R8G8B8A8_UNORM;
     VkPipelineRenderingCreateInfo prci = {0};
     prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     prci.colorAttachmentCount = 1;
@@ -1377,6 +1405,7 @@ static void load_device_procs(LinuxGpuState *st) {
     st->pfn_cmd_viewport        = (PFN_vkCmdSetViewport)vkGetDeviceProcAddr(d, "vkCmdSetViewport");
     st->pfn_cmd_scissor         = (PFN_vkCmdSetScissor)vkGetDeviceProcAddr(d, "vkCmdSetScissor");
     st->pfn_cmd_draw            = (PFN_vkCmdDraw)vkGetDeviceProcAddr(d, "vkCmdDraw");
+    st->pfn_cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)vkGetDeviceProcAddr(d, "vkCmdCopyImageToBuffer");
 }
 
 // ============================================================================
@@ -1874,6 +1903,284 @@ int32_t hling_submit_frame(
     st->frame_slot = (slot + 1u) % MAX_FRAMES_IN_FLIGHT;
     st->frames_submitted += 1u;
     return 0;
+}
+
+int32_t hling_render_offscreen(
+    void *gpu,
+    const uint32_t *instances_ptr, uint64_t instances_len,
+    uint32_t width, uint32_t height,
+    float scale_factor,
+    uint32_t bg_rgba,
+    uint8_t *out_rgba_ptr, uint64_t out_rgba_len)
+{
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || width == 0u || height == 0u || !out_rgba_ptr) return -1;
+    uint64_t byte_len = (uint64_t)width * (uint64_t)height * 4u;
+    if (out_rgba_len < byte_len) return -2;
+
+    if (!st->device || !st->pipe_opaque || !st->pipe_alpha || !st->cmd_bufs[0] || !st->pfn_cmd_copy_img_to_buf) {
+        return -3;
+    }
+
+    uint32_t inst_count = (uint32_t)(instances_len / 32u);
+    if (inst_count > 0u) {
+        VkDeviceSize bytes = (VkDeviceSize)instances_len * sizeof(uint32_t);
+        int brc = ensure_mapped_buffer(st, &st->instance_ssbo, bytes);
+        if (brc != 0) return brc;
+        memcpy(st->instance_ssbo.mapped, instances_ptr, (size_t)bytes);
+    }
+
+    uint32_t color_fmt = st->swap_format ? st->swap_format : VK_FORMAT_R8G8B8A8_UNORM;
+    VkImage color_img = 0, depth_img = 0;
+    VkDeviceMemory color_mem = 0, depth_mem = 0, stage_mem = 0;
+    VkImageView color_view = 0, depth_view = 0;
+    VkBuffer stage_buf = 0;
+    VkFence fence = 0;
+    int32_t rc = 0;
+
+    VkImageCreateInfo cci = {0};
+    cci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    cci.imageType = VK_IMAGE_TYPE_2D;
+    cci.format = color_fmt;
+    cci.extent.width = width;
+    cci.extent.height = height;
+    cci.extent.depth = 1u;
+    cci.mipLevels = 1u;
+    cci.arrayLayers = 1u;
+    cci.samples = VK_SAMPLE_COUNT_1_BIT;
+    cci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    cci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    cci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    cci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (st->pfn_create_image(st->device, &cci, NULL, &color_img) != VK_SUCCESS) { rc = -10; goto cleanup; }
+
+    VkMemoryRequirements creq = {0};
+    st->pfn_img_mem_req(st->device, color_img, &creq);
+    int32_t cmt = find_memory_type(st, creq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (cmt < 0) cmt = find_memory_type(st, creq.memoryTypeBits, 0);
+    if (cmt < 0) { rc = -11; goto cleanup; }
+    VkMemoryAllocateInfo cmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, creq.size, (uint32_t)cmt };
+    if (st->pfn_alloc_mem(st->device, &cmai, NULL, &color_mem) != VK_SUCCESS) { rc = -12; goto cleanup; }
+    if (st->pfn_bind_img_mem(st->device, color_img, color_mem, 0) != VK_SUCCESS) { rc = -13; goto cleanup; }
+
+    VkImageViewCreateInfo cvci = {0};
+    cvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    cvci.image = color_img;
+    cvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    cvci.format = color_fmt;
+    cvci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    cvci.subresourceRange.levelCount = 1u;
+    cvci.subresourceRange.layerCount = 1u;
+    if (st->pfn_create_view(st->device, &cvci, NULL, &color_view) != VK_SUCCESS) { rc = -14; goto cleanup; }
+
+    VkImageCreateInfo dci = {0};
+    dci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dci.imageType = VK_IMAGE_TYPE_2D;
+    dci.format = VK_FORMAT_D32_SFLOAT;
+    dci.extent.width = width;
+    dci.extent.height = height;
+    dci.extent.depth = 1u;
+    dci.mipLevels = 1u;
+    dci.arrayLayers = 1u;
+    dci.samples = VK_SAMPLE_COUNT_1_BIT;
+    dci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    dci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    dci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    dci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (st->pfn_create_image(st->device, &dci, NULL, &depth_img) != VK_SUCCESS) { rc = -15; goto cleanup; }
+
+    VkMemoryRequirements dreq = {0};
+    st->pfn_img_mem_req(st->device, depth_img, &dreq);
+    int32_t dmt = find_memory_type(st, dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (dmt < 0) dmt = find_memory_type(st, dreq.memoryTypeBits, 0);
+    if (dmt < 0) { rc = -16; goto cleanup; }
+    VkMemoryAllocateInfo dmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, dreq.size, (uint32_t)dmt };
+    if (st->pfn_alloc_mem(st->device, &dmai, NULL, &depth_mem) != VK_SUCCESS) { rc = -17; goto cleanup; }
+    if (st->pfn_bind_img_mem(st->device, depth_img, depth_mem, 0) != VK_SUCCESS) { rc = -18; goto cleanup; }
+
+    VkImageViewCreateInfo dvci = {0};
+    dvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    dvci.image = depth_img;
+    dvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    dvci.format = VK_FORMAT_D32_SFLOAT;
+    dvci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    dvci.subresourceRange.levelCount = 1u;
+    dvci.subresourceRange.layerCount = 1u;
+    if (st->pfn_create_view(st->device, &dvci, NULL, &depth_view) != VK_SUCCESS) { rc = -19; goto cleanup; }
+
+    VkBufferCreateInfo bci = {0};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = (VkDeviceSize)byte_len;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (st->pfn_create_buffer(st->device, &bci, NULL, &stage_buf) != VK_SUCCESS) { rc = -20; goto cleanup; }
+
+    VkMemoryRequirements breq = {0};
+    st->pfn_buf_mem_req(st->device, stage_buf, &breq);
+    int32_t smt = find_memory_type(st, breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (smt < 0) { rc = -21; goto cleanup; }
+    VkMemoryAllocateInfo smai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, breq.size, (uint32_t)smt };
+    if (st->pfn_alloc_mem(st->device, &smai, NULL, &stage_mem) != VK_SUCCESS) { rc = -22; goto cleanup; }
+    if (st->pfn_bind_buf_mem(st->device, stage_buf, stage_mem, 0) != VK_SUCCESS) { rc = -23; goto cleanup; }
+
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0u };
+    if (st->pfn_create_fence(st->device, &fci, NULL, &fence) != VK_SUCCESS) { rc = -24; goto cleanup; }
+
+    if (st->pfn_wait_idle) st->pfn_wait_idle(st->device);
+    VkCommandBuffer cmd = st->cmd_bufs[0];
+    st->pfn_reset_cb(cmd, 0);
+    VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    st->pfn_begin_cb(cmd, &cbbi);
+
+    VkImageMemoryBarrier2 pre[2];
+    memset(pre, 0, sizeof(pre));
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    pre[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    pre[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    pre[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    pre[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = color_img;
+    pre[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    pre[0].subresourceRange.levelCount = 1u;
+    pre[0].subresourceRange.layerCount = 1u;
+
+    pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    pre[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    pre[1].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+    pre[1].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].image = depth_img;
+    pre[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    pre[1].subresourceRange.levelCount = 1u;
+    pre[1].subresourceRange.layerCount = 1u;
+
+    VkDependencyInfo pre_dep = {0};
+    pre_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    pre_dep.imageMemoryBarrierCount = 2u;
+    pre_dep.pImageMemoryBarriers = pre;
+    st->pfn_cmd_barrier2(cmd, &pre_dep);
+
+    VkRenderingAttachmentInfo color_att = {0};
+    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_att.imageView = color_view;
+    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.clearValue.float32[0] = (float)((bg_rgba >> 24) & 0xFFu) / 255.0f;
+    color_att.clearValue.float32[1] = (float)((bg_rgba >> 16) & 0xFFu) / 255.0f;
+    color_att.clearValue.float32[2] = (float)((bg_rgba >> 8) & 0xFFu) / 255.0f;
+    color_att.clearValue.float32[3] = (float)(bg_rgba & 0xFFu) / 255.0f;
+
+    VkRenderingAttachmentInfo depth_att = {0};
+    depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    depth_att.imageView = depth_view;
+    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_att.clearValue.depthStencil.depth = 1.0f;
+
+    VkExtent2D ext = { width, height };
+    VkRenderingInfo rinfo = {0};
+    rinfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    rinfo.renderArea.extent = ext;
+    rinfo.layerCount = 1u;
+    rinfo.colorAttachmentCount = 1u;
+    rinfo.pColorAttachments = &color_att;
+    rinfo.pDepthAttachment = &depth_att;
+    st->pfn_cmd_begin_rendering(cmd, &rinfo);
+
+    VkViewport vp = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, ext };
+    st->pfn_cmd_viewport(cmd, 0, 1, &vp);
+    st->pfn_cmd_scissor(cmd, 0, 1, &sc);
+    st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_layout, 0, 1, &st->desc_set, 0, NULL);
+
+    if (inst_count > 0u) {
+        float logical_w = (float)width / (scale_factor > 0.25f ? scale_factor : 1.0f);
+        float logical_h = (float)height / (scale_factor > 0.25f ? scale_factor : 1.0f);
+        PushGlobals pc = { logical_w, logical_h, scale_factor, 1.0f / 65536.0f, 1u };
+        st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
+        st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, (uint32_t)sizeof(pc), &pc);
+        st->pfn_cmd_draw(cmd, 4, inst_count, 0, 0);
+
+        pc.opaque_pass = 0u;
+        st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_alpha);
+        st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, (uint32_t)sizeof(pc), &pc);
+        st->pfn_cmd_draw(cmd, 4, inst_count, 0, 0);
+    }
+
+    st->pfn_cmd_end_rendering(cmd);
+
+    VkImageMemoryBarrier2 to_copy = {0};
+    to_copy.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    to_copy.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    to_copy.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    to_copy.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    to_copy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    to_copy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    to_copy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    to_copy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_copy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_copy.image = color_img;
+    to_copy.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_copy.subresourceRange.levelCount = 1u;
+    to_copy.subresourceRange.layerCount = 1u;
+
+    VkDependencyInfo copy_dep = {0};
+    copy_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    copy_dep.imageMemoryBarrierCount = 1u;
+    copy_dep.pImageMemoryBarriers = &to_copy;
+    st->pfn_cmd_barrier2(cmd, &copy_dep);
+
+    VkBufferImageCopy reg = {0};
+    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1u;
+    reg.imageExtent.width = width;
+    reg.imageExtent.height = height;
+    reg.imageExtent.depth = 1u;
+    st->pfn_cmd_copy_img_to_buf(cmd, color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage_buf, 1u, &reg);
+    st->pfn_end_cb(cmd);
+
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &cmd;
+    if (st->pfn_queue_submit(st->queue, 1u, &si, fence) != VK_SUCCESS) { rc = -25; goto cleanup; }
+    if (st->pfn_wait_fences(st->device, 1u, &fence, VK_TRUE, ~0ULL) != VK_SUCCESS) { rc = -26; goto cleanup; }
+
+    void *mapped = NULL;
+    if (st->pfn_map_mem(st->device, stage_mem, 0, (VkDeviceSize)byte_len, 0, &mapped) != VK_SUCCESS || !mapped) {
+        rc = -27;
+        goto cleanup;
+    }
+    memcpy(out_rgba_ptr, mapped, (size_t)byte_len);
+    st->pfn_unmap_mem(st->device, stage_mem);
+
+    if (color_fmt == VK_FORMAT_B8G8R8A8_UNORM || color_fmt == VK_FORMAT_B8G8R8A8_SRGB) {
+        for (uint64_t i = 0; i < byte_len; i += 4u) {
+            uint8_t tmp = out_rgba_ptr[i];
+            out_rgba_ptr[i] = out_rgba_ptr[i + 2u];
+            out_rgba_ptr[i + 2u] = tmp;
+        }
+    }
+
+cleanup:
+    if (fence && st->pfn_destroy_fence) st->pfn_destroy_fence(st->device, fence, NULL);
+    if (stage_buf && st->pfn_destroy_buffer) st->pfn_destroy_buffer(st->device, stage_buf, NULL);
+    if (stage_mem && st->pfn_free_mem) st->pfn_free_mem(st->device, stage_mem, NULL);
+    if (depth_view && st->pfn_destroy_view) st->pfn_destroy_view(st->device, depth_view, NULL);
+    if (depth_img && st->pfn_destroy_image) st->pfn_destroy_image(st->device, depth_img, NULL);
+    if (depth_mem && st->pfn_free_mem) st->pfn_free_mem(st->device, depth_mem, NULL);
+    if (color_view && st->pfn_destroy_view) st->pfn_destroy_view(st->device, color_view, NULL);
+    if (color_img && st->pfn_destroy_image) st->pfn_destroy_image(st->device, color_img, NULL);
+    if (color_mem && st->pfn_free_mem) st->pfn_free_mem(st->device, color_mem, NULL);
+    return rc;
 }
 
 int32_t hling_wake_pump(uint64_t wake_fd) {

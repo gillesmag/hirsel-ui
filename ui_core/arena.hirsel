@@ -8,8 +8,10 @@ pub type NodeKind: key =
     KindEmpty
     | KindBox
     | KindText
+    | KindRichText
     | KindTextInput
     | KindImage
+    | KindIcon
     | KindScroll
     | KindOverlay
     | KindFocusable
@@ -84,12 +86,15 @@ pub type RetainedTree[Msg] {
     hover_visuals: List[Option[style.VisualStyle]],
     focus_visuals: List[Option[style.VisualStyle]],
     texts: List[String],
+    rich_spans: List[List[vnode.RichSpan]],
     placeholders: List[String],
     edits: List[Option[ui_text.text.TextEdit]],
     text_layouts: List[Option[ui_text.text.TextLayout]],
     clicks: List[Option[Msg]],
     submits: List[Option[Msg]],
     image_ids: List[u32],
+    icon_ids: List[u32],
+    icon_sizes: List[f32],
     scrolls: List[ScrollState],
     overlays: List[Option[vnode.OverlaySpec]],
     focus_meta: List[FocusMeta],
@@ -142,12 +147,15 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let hover_visuals: List[Option[style.VisualStyle]] = list.new()
     let focus_visuals: List[Option[style.VisualStyle]] = list.new()
     let texts: List[String] = list.new()
+    let rich_spans: List[List[vnode.RichSpan]] = list.new()
     let placeholders: List[String] = list.new()
     let edits: List[Option[ui_text.text.TextEdit]] = list.new()
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
     let clicks: List[Option[Msg]] = list.new()
     let submits: List[Option[Msg]] = list.new()
     let image_ids: List[u32] = list.new()
+    let icon_ids: List[u32] = list.new()
+    let icon_sizes: List[f32] = list.new()
     let scrolls: List[ScrollState] = list.new()
     let overlays: List[Option[vnode.OverlaySpec]] = list.new()
     let focus_meta: List[FocusMeta] = list.new()
@@ -168,12 +176,15 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         hover_visuals: take hover_visuals,
         focus_visuals: take focus_visuals,
         texts: take texts,
+        rich_spans: take rich_spans,
         placeholders: take placeholders,
         edits: take edits,
         text_layouts: take text_layouts,
         clicks: take clicks,
         submits: take submits,
         image_ids: take image_ids,
+        icon_ids: take icon_ids,
+        icon_sizes: take icon_sizes,
         scrolls: take scrolls,
         overlays: take overlays,
         focus_meta: take focus_meta,
@@ -231,12 +242,16 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.hover_visuals[idx] = None
         t.focus_visuals[idx] = None
         t.texts[idx] = string.new()
+        let empty_spans: List[vnode.RichSpan] = list.new()
+        t.rich_spans[idx] = take empty_spans
         t.placeholders[idx] = string.new()
         t.edits[idx] = None
         t.text_layouts[idx] = None
         t.clicks[idx] = None
         t.submits[idx] = None
         t.image_ids[idx] = 0u32
+        t.icon_ids[idx] = 0u32
+        t.icon_sizes[idx] = 16.0f32
         t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
         t.overlays[idx] = None
         t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false)
@@ -269,12 +284,16 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.hover_visuals, None)
     list.push(mut t.focus_visuals, None)
     list.push(mut t.texts, string.new())
+    let empty_spans2: List[vnode.RichSpan] = list.new()
+    list.push(mut t.rich_spans, take empty_spans2)
     list.push(mut t.placeholders, string.new())
     list.push(mut t.edits, None)
     list.push(mut t.text_layouts, None)
     list.push(mut t.clicks, None)
     list.push(mut t.submits, None)
     list.push(mut t.image_ids, 0u32)
+    list.push(mut t.icon_ids, 0u32)
+    list.push(mut t.icon_sizes, 16.0f32)
     list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
     list.push(mut t.overlays, None)
     list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false))
@@ -311,6 +330,8 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.submits[idx] = None
     t.edits[idx] = None
     t.text_layouts[idx] = None
+    let cleared_spans: List[vnode.RichSpan] = list.new()
+    t.rich_spans[idx] = take cleared_spans
     list.push(mut t.free_list, id)
 }
 
@@ -414,6 +435,8 @@ fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noallo
         && float.to_bits32(a.pad.bottom) == float.to_bits32(b.pad.bottom)
         && float.to_bits32(a.pad.left) == float.to_bits32(b.pad.left)
         && float.to_bits32(a.gap) == float.to_bits32(b.gap)
+        && a.flex_wrap == b.flex_wrap
+        && a.grid_cols == b.grid_cols
         && a.hit_behavior == b.hit_behavior
         && a.compositor_layer == b.compositor_layer
 }
@@ -456,9 +479,39 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && float.to_bits32(a.shadow_blur) == float.to_bits32(b.shadow_blur)
         && a.shadow_inset == b.shadow_inset
         && float.to_bits32(a.opacity) == float.to_bits32(b.opacity)
+        && float.to_bits32(a.backdrop_blur) == float.to_bits32(b.backdrop_blur)
         && color_eq(a.text_color, b.text_color)
         && float.to_bits32(a.font_size) == float.to_bits32(b.font_size)
         && a.font_id == b.font_id
+}
+
+fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if a[i].text != b[i].text
+            || a[i].font_id != b[i].font_id
+            || float.to_bits32(a[i].size_px) != float.to_bits32(b[i].size_px)
+        {
+            return false
+        }
+    }
+    true
+}
+
+fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if !color_eq(a[i].color, b[i].color) || a[i].underline != b[i].underline {
+            return false
+        }
+    }
+    true
 }
 
 fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
@@ -466,8 +519,10 @@ fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
         Empty => KindEmpty,
         BoxNode(..) => KindBox,
         TextNode(..) => KindText,
+        RichTextNode(..) => KindRichText,
         TextInputNode(..) => KindTextInput,
         ImageNode(..) => KindImage,
+        IconNode(..) => KindIcon,
         ScrollNode(..) => KindScroll,
         OverlayNode(..) => KindOverlay,
         FocusableNode(..) => KindFocusable,
@@ -480,8 +535,10 @@ fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
         Empty => 0,
         BoxNode(key, ..) => key,
         TextNode(key, ..) => key,
+        RichTextNode(key, ..) => key,
         TextInputNode(key, ..) => key,
         ImageNode(key, ..) => key,
+        IconNode(key, ..) => key,
         ScrollNode(key, ..) => key,
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
@@ -548,6 +605,24 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 mark_dirty_paint_only(mut t, id)
             }
         },
+        RichTextNode(key: _, spans: take spans, style: rs) => {
+            let lay_changed = !rich_spans_layout_eq(t.rich_spans[idx], spans)
+            let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
+            if !compact_style_eq(t.styles[idx], rs.layout) || lay_changed {
+                t.styles[idx] = rs.layout
+                t.rich_spans[idx] = take spans
+                t.text_layouts[idx] = None
+                mark_dirty_layout(mut t, id)
+                std.bitset.set(mut t.dirty_a11y, idx)
+            } else if vis_changed {
+                t.rich_spans[idx] = take spans
+                mark_dirty_paint_only(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+        },
         TextInputNode(key: _, value: take value, placeholder: take placeholder, style: rs, focus_style, on_submit: take os) => {
             let value_changed = match t.edits[idx] {
                 None => true,
@@ -592,6 +667,20 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 mark_dirty_layout(mut t, id)
             }
             if !visual_style_eq(t.visuals[idx], rs.visual) || img_changed {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+        },
+        IconNode(key: _, icon_id, size, style: rs) => {
+            let id_changed = t.icon_ids[idx] != icon_id
+            let sz_changed = float.to_bits32(t.icon_sizes[idx]) != float.to_bits32(size)
+            if !compact_style_eq(t.styles[idx], rs.layout) || sz_changed || id_changed {
+                t.styles[idx] = rs.layout
+                t.icon_ids[idx] = icon_id
+                t.icon_sizes[idx] = size
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) || id_changed || sz_changed {
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }

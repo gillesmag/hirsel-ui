@@ -8,7 +8,10 @@ const uint KIND_GLYPH        = 2u;
 const uint KIND_INSET_SHADOW = 3u;
 const uint KIND_GRADIENT     = 4u;
 const uint KIND_SEGMENT      = 5u;
+const uint KIND_BACKDROP_BLUR = 6u;
 const uint KIND_IMAGE        = 7u;
+const uint KIND_LAYER        = 8u;
+const uint KIND_LAYER_END    = 9u;
 const uint KIND_DASHED       = 10u;
 
 layout(push_constant) uniform Globals {
@@ -225,6 +228,15 @@ void main() {
         vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
         out_color = tex * inst.fill * cov;
         return;
+    } else if (kind == KIND_BACKDROP_BLUR) {
+        // Frosted-glass single-pass fallback tint (multi-pass render targets handle full Gaussian blur).
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
+        out_color = vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
+        return;
+    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+        discard;
     } else if (kind == KIND_GLYPH) {
         vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));
         vec2 em_pt = vec2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));

@@ -10,9 +10,12 @@ constant uint KIND_SHADOW       = 1u;
 constant uint KIND_GLYPH        = 2u;
 constant uint KIND_INSET_SHADOW = 3u;
 constant uint KIND_GRADIENT     = 4u;
-constant uint KIND_SEGMENT      = 5u;
-constant uint KIND_IMAGE        = 7u;
-constant uint KIND_DASHED       = 10u;
+constant uint KIND_SEGMENT       = 5u;
+constant uint KIND_BACKDROP_BLUR = 6u;
+constant uint KIND_IMAGE         = 7u;
+constant uint KIND_LAYER         = 8u;
+constant uint KIND_LAYER_END     = 9u;
+constant uint KIND_DASHED        = 10u;
 constant uint FLAG_OPAQUE       = 1u;
 
 struct Globals {
@@ -283,6 +286,13 @@ fragment float4 fs_main(
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
         return tex * inst.fill * cov;
+    } else if (kind == KIND_BACKDROP_BLUR) {
+        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
+        float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
+        float frost = clamp(sigma * 0.012f, 0.0f, 0.14f) * cov;
+        return float4(float3(0.85f, 0.90f, 1.0f) * frost, frost);
+    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+        discard_fragment();
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));

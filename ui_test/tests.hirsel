@@ -211,3 +211,82 @@ fn virtual_clock_drives_render_root_spring_animations() -> Result[(), ()] {
     assert(float.lt(float.abs(settled - 100.0f32), 0.25f32))
     Ok(())
 }
+
+@test
+fn backdrop_blur_and_group_opacity_layer_rasterize_accurately() -> Result[(), ()] {
+    // 1. Sharp red/blue split behind a frosted-glass pane: blur must blend red + blue across the seam!
+    let vp = ui_core.geom.rect(0.0, 0.0, 120.0, 80.0)
+    let mut sc = ui_core.scene.scene_new(vp)
+    ui_core.scene.scene_push_rect(
+        mut sc, ui_core.geom.rect(0.0, 0.0, 60.0, 80.0), ui_core.geom.corners_zero(), false,
+        ui_core.geom.rgba(1.0, 0.0, 0.0, 1.0), ui_core.geom.transparent(), 0.0f32, 1u32,
+    )
+    ui_core.scene.scene_push_rect(
+        mut sc, ui_core.geom.rect(60.0, 0.0, 60.0, 80.0), ui_core.geom.corners_zero(), false,
+        ui_core.geom.rgba(0.0, 0.0, 1.0, 1.0), ui_core.geom.transparent(), 0.0f32, 2u32,
+    )
+    ui_core.scene.scene_push_backdrop_blur(
+        mut sc, ui_core.geom.rect(30.0, 20.0, 60.0, 40.0), ui_core.geom.corners_all(8.0), false, 6.0f32, 3u32,
+    )
+    let outlines = ui_text.outline.store_new()
+    let fb_blur = raster.render_scene(sc, outlines, 120u32, 80u32, 1.0f32, ui_core.geom.hex(0x000000))
+    // At the seam inside the blur (x=60, y=40), both red and blue channels must be mixed (> 80).
+    let (sr, _, sb, _) = raster.fb_pixel_at(fb_blur, 60u32, 40u32)
+    assert(sr > 80u8 && sb > 80u8)
+    // Outside the blur (x=59, y=5), red stays pure and blue stays 0.
+    let (or_c, _, ob_c, _) = raster.fb_pixel_at(fb_blur, 59u32, 5u32)
+    assert(or_c > 240u8 && ob_c < 10u8)
+
+    // 2. Group opacity layer: overlapping white rect + green child inside a 0.5-opacity layer
+    // must composite as a single 0.5-opacity green pixel (NOT green blended onto 0.5 white!).
+    let mut sc2 = ui_core.scene.scene_new(vp)
+    ui_core.scene.scene_push_layer_begin(mut sc2, vp, 0.5f32, 10u32)
+    ui_core.scene.scene_push_rect(
+        mut sc2, ui_core.geom.rect(10.0, 10.0, 80.0, 60.0), ui_core.geom.corners_zero(), false,
+        ui_core.geom.rgba(1.0, 1.0, 1.0, 1.0), ui_core.geom.transparent(), 0.0f32, 10u32,
+    )
+    ui_core.scene.scene_push_rect(
+        mut sc2, ui_core.geom.rect(20.0, 20.0, 40.0, 40.0), ui_core.geom.corners_zero(), false,
+        ui_core.geom.rgba(0.0, 1.0, 0.0, 1.0), ui_core.geom.transparent(), 0.0f32, 11u32,
+    )
+    ui_core.scene.scene_push_layer_end(mut sc2, vp, 10u32)
+    let fb_lay = raster.render_scene(sc2, outlines, 120u32, 80u32, 1.0f32, ui_core.geom.rgba(0.0, 0.0, 0.0, 1.0))
+    // Inside child (x=30, y=30): pure green * 0.5 over black -> R == 0, G ~ 128!
+    let (lr, lg, lb, _) = raster.fb_pixel_at(fb_lay, 30u32, 30u32)
+    assert(lr < 5u8 && lg > 115u8 && lg < 140u8 && lb < 5u8)
+    Ok(())
+}
+
+@test
+fn semantic_a11y_queries_click_by_label_and_role_and_diff_heatmap() -> Result[(), ()] {
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(320.0f32, 180.0f32, 1.0f32)
+    harness.set_view(mut h, demo_app(0u64))
+    let fb0 = harness.render(mut h)
+
+    // Find buttons by semantic role and click by label without hardcoded pixel coordinates!
+    let btns = harness.find_by_role(mut h, RoleButton)
+    assert(list.len(btns) == 2)
+    let act1 = harness.click_label(mut h, string.from("Add"))
+    assert(list.len(act1) == 1)
+    match act1[0] {
+        Increment => {},
+        Reset => { fail("expected Increment from click_label(Add)") },
+    }
+    let act2 = harness.click_role(mut h, RoleButton, 1u64)
+    assert(list.len(act2) == 1)
+    match act2[0] {
+        Reset => {},
+        Increment => { fail("expected Reset from click_role(RoleButton, 1)") },
+    }
+
+    // Update view to Count: 1 and verify diff_heatmap flags only the changed region.
+    harness.set_view(mut h, demo_app(1u64))
+    let fb1 = harness.render(mut h)
+    let d = raster.diff_framebuffers(fb0, fb1, 2u8)
+    assert(d.mismatched_pixels > 0u64)
+    let hm = raster.diff_heatmap(fb0, fb1, 2u8)
+    // Unchanged background corner (4, 4) is dimmed grayscale (R == G == B).
+    let (hr, hg, hb, _) = raster.fb_pixel_at(hm, 4u32, 4u32)
+    assert(hr == hg && hg == hb)
+    Ok(())
+}

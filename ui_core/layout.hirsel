@@ -41,6 +41,23 @@ fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
     }
 }
 
+fn build_styled_spans(spans: List[vnode.RichSpan]) -> List[ui_text.text.StyledSpan] {
+    let n = list.len(spans)
+    let mut out: List[ui_text.text.StyledSpan] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let sp = spans[i]
+        let bi: u32 = int.narrow(i)
+        list.push(mut out, ui_text.text.StyledSpan(
+            text: string.from(sp.text),
+            font_id: sp.font_id,
+            size_px: sp.size_px,
+            brush_index: bi,
+            underline: sp.underline,
+        ))
+    }
+    out
+}
+
 pub fn measure_node[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
@@ -112,6 +129,23 @@ fn measure_node_uncached[Msg](
         )
     }
 
+    if kind == KindRichText {
+        let wrap_w: Option[f32] = if float.lt(inner_avail_w, style.INF_SIZE * 0.5f32) {
+            Some(inner_avail_w)
+        } else {
+            None
+        }
+        let styled = build_styled_spans(t.rich_spans[idx])
+        let lay = ui_text.text.layout_rich_text(mut fonts, styled, wrap_w)
+        let cw = float.ceil(lay.width) + pad_h
+        let ch = float.ceil(lay.height) + pad_v
+        t.text_layouts[idx] = Some(take lay)
+        return geom.size(
+            resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
+        )
+    }
+
     if kind == KindTextInput {
         let vis = t.visuals[idx]
         let disp = match t.edits[idx] {
@@ -147,7 +181,93 @@ fn measure_node_uncached[Msg](
         )
     }
 
+    if kind == KindIcon {
+        let _ = ui_text.outline.ensure_builtin_icon(mut fonts.outlines, t.icon_ids[idx])
+        let sz = std.float.max_f32(t.icon_sizes[idx], 1.0f32)
+        return geom.size(
+            resolve_axis(st.width, avail_w, sz + pad_h, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, sz + pad_v, st.min_h, st.max_h),
+        )
+    }
+
+    if st.grid_cols > 0u32 {
+        let cols_u64: u64 = int.widen(st.grid_cols)
+        let cols_f: f32 = float.from_int(st.grid_cols)
+        let gaps_w = if st.grid_cols > 1u32 { st.gap * float.from_int(st.grid_cols - 1u32) } else { 0.0f32 }
+        let col_w = std.float.max_f32(0.0f32, (inner_avail_w - gaps_w) / cols_f)
+        let mut total_h: f32 = 0.0
+        let mut row_h: f32 = 0.0
+        let mut col_idx: u64 = 0
+        let mut rows: u64 = 0
+        let mut ch = t.links[idx].first_child
+        while ch != arena.NONE_NODE {
+            let cidx: u64 = int.widen(ch)
+            let next = t.links[cidx].next_sibling
+            if !t.flags[cidx].stashed && t.links[cidx].kind != KindOverlay {
+                let csz = measure_node(mut t, mut fonts, images, ch, col_w, inner_avail_h, verify_purity)
+                row_h = std.float.max_f32(row_h, csz.h)
+                col_idx += 1
+                if col_idx == cols_u64 {
+                    total_h += row_h
+                    row_h = 0.0
+                    col_idx = 0
+                    rows += 1
+                }
+            }
+            ch = next
+        }
+        if col_idx > 0 {
+            total_h += row_h
+            rows += 1
+        }
+        let row_gaps = if rows > 1 { st.gap * float.from_int(rows - 1) } else { 0.0f32 }
+        return geom.size(
+            resolve_axis(st.width, avail_w, inner_avail_w + pad_h, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, total_h + row_gaps + pad_v, st.min_h, st.max_h),
+        )
+    }
+
     let is_row = st.dir == RowDir
+    if st.flex_wrap && is_row {
+        let mut line_w: f32 = 0.0
+        let mut line_h: f32 = 0.0
+        let mut max_w: f32 = 0.0
+        let mut total_h: f32 = 0.0
+        let mut line_count: u32 = 0
+        let mut ch = t.links[idx].first_child
+        while ch != arena.NONE_NODE {
+            let cidx: u64 = int.widen(ch)
+            let next = t.links[cidx].next_sibling
+            if !t.flags[cidx].stashed && t.links[cidx].kind != KindOverlay {
+                let csz = measure_node(mut t, mut fonts, images, ch, inner_avail_w, inner_avail_h, verify_purity)
+                if float.gt(line_w, 0.0f32) && float.gt(line_w + st.gap + csz.w, inner_avail_w) {
+                    max_w = std.float.max_f32(max_w, line_w)
+                    total_h += line_h
+                    line_count += 1
+                    line_w = csz.w
+                    line_h = csz.h
+                } else {
+                    if float.gt(line_w, 0.0f32) {
+                        line_w += st.gap
+                    }
+                    line_w += csz.w
+                    line_h = std.float.max_f32(line_h, csz.h)
+                }
+            }
+            ch = next
+        }
+        if float.gt(line_w, 0.0f32) || float.gt(line_h, 0.0f32) {
+            max_w = std.float.max_f32(max_w, line_w)
+            total_h += line_h
+            line_count += 1
+        }
+        let line_gaps = if line_count > 1u32 { st.gap * float.from_int(line_count - 1u32) } else { 0.0f32 }
+        return geom.size(
+            resolve_axis(st.width, avail_w, max_w + pad_h, st.min_w, st.max_w),
+            resolve_axis(st.height, avail_h, total_h + line_gaps + pad_v, st.min_h, st.max_h),
+        )
+    }
+
     let mut main_sum: f32 = 0.0
     let mut cross_max: f32 = 0.0
     let mut vis_count: u32 = 0
@@ -238,6 +358,18 @@ pub fn layout_node[Msg](
         return laid_out
     }
 
+    if kind == KindRichText {
+        let styled = build_styled_spans(t.rich_spans[idx])
+        let lay = ui_text.text.layout_rich_text(mut fonts, styled, Some(inner_w))
+        t.text_layouts[idx] = Some(take lay)
+        return laid_out
+    }
+
+    if kind == KindIcon {
+        let _ = ui_text.outline.ensure_builtin_icon(mut fonts.outlines, t.icon_ids[idx])
+        return laid_out
+    }
+
     if kind == KindTextInput {
         let vis = t.visuals[idx]
         let disp = match t.edits[idx] {
@@ -270,7 +402,104 @@ pub fn layout_node[Msg](
     }
 
     let n = list.len(kids)
-    if n > 0 {
+    if n > 0 && st.grid_cols > 0u32 {
+        let cols_u64: u64 = int.widen(st.grid_cols)
+        let cols_f: f32 = float.from_int(st.grid_cols)
+        let gaps_w = if st.grid_cols > 1u32 { st.gap * float.from_int(st.grid_cols - 1u32) } else { 0.0f32 }
+        let col_w = std.float.max_f32(0.0f32, (inner_w - gaps_w) / cols_f)
+        let mut child_hs: List[f32] = list.with_capacity(n)
+        for cid in kids {
+            let m = measure_node(mut t, mut fonts, images, cid, col_w, inner_h, verify_purity)
+            list.push(mut child_hs, m.h)
+        }
+        let mut y_cur: f32 = 0.0
+        let mut row_start: u64 = 0
+        while row_start < n {
+            let row_end = if row_start + cols_u64 < n { row_start + cols_u64 } else { n }
+            let mut rh: f32 = 0.0
+            for j in row_start .. row_end {
+                rh = std.float.max_f32(rh, child_hs[j])
+            }
+            for j in row_start .. row_end {
+                let col_i: f32 = float.from_int(j - row_start)
+                let cx = st.pad.left + col_i * (col_w + st.gap)
+                let cy = st.pad.top + y_cur
+                laid_out += layout_node(mut t, mut fonts, images, kids[j], geom.rect(cx, cy, col_w, rh), scale, verify_purity)
+            }
+            y_cur += rh + st.gap
+            row_start = row_end
+        }
+        if kind == KindScroll {
+            let content_h = if float.gt(y_cur, st.gap) { y_cur - st.gap + pad_v } else { pad_v }
+            t.scrolls[idx].content_w = snapped.w
+            t.scrolls[idx].content_h = content_h
+        }
+    } else if n > 0 && st.flex_wrap && st.dir == RowDir {
+        let mut cws: List[f32] = list.with_capacity(n)
+        let mut chs: List[f32] = list.with_capacity(n)
+        for cid in kids {
+            let m = measure_node(mut t, mut fonts, images, cid, inner_w, inner_h, verify_purity)
+            list.push(mut cws, m.w)
+            list.push(mut chs, m.h)
+        }
+        let mut y_cur: f32 = 0.0
+        let mut i: u64 = 0
+        while i < n {
+            let line_start = i
+            let mut line_w: f32 = 0.0
+            let mut line_h: f32 = 0.0
+            while i < n {
+                let w = cws[i]
+                let h = chs[i]
+                if i > line_start && float.gt(line_w + st.gap + w, inner_w) {
+                    break
+                }
+                if i > line_start {
+                    line_w += st.gap
+                }
+                line_w += w
+                line_h = std.float.max_f32(line_h, h)
+                i += 1
+            }
+            let line_n = i - line_start
+            let rem = std.float.max_f32(0.0f32, inner_w - line_w)
+            let (x0, extra) = match st.justify {
+                JustifyStart => (0.0f32, 0.0f32),
+                JustifyCenter => (rem * 0.5f32, 0.0f32),
+                JustifyEnd => (rem, 0.0f32),
+                JustifyBetween => if line_n > 1 {
+                    let denom: f32 = float.from_int(line_n - 1)
+                    (0.0f32, rem / denom)
+                } else {
+                    (0.0f32, 0.0f32)
+                },
+            }
+            let mut x_cur = x0
+            for j in line_start .. i {
+                let cw = cws[j]
+                let ch_j = chs[j]
+                let y_off = match st.align {
+                    AlignStart => 0.0f32,
+                    AlignStretch => 0.0f32,
+                    AlignCenter => std.float.max_f32(0.0f32, (line_h - ch_j) * 0.5f32),
+                    AlignEnd => std.float.max_f32(0.0f32, line_h - ch_j),
+                }
+                let final_h = match st.align {
+                    AlignStretch => line_h,
+                    _ => ch_j,
+                }
+                let child_r = geom.rect(st.pad.left + x_cur, st.pad.top + y_cur + y_off, cw, final_h)
+                laid_out += layout_node(mut t, mut fonts, images, kids[j], child_r, scale, verify_purity)
+                x_cur += cw + st.gap + extra
+            }
+            y_cur += line_h + st.gap
+        }
+        if kind == KindScroll {
+            let content_h = if float.gt(y_cur, st.gap) { y_cur - st.gap + pad_v } else { pad_v }
+            t.scrolls[idx].content_w = snapped.w
+            t.scrolls[idx].content_h = content_h
+        }
+    } else if n > 0 {
         let is_row = st.dir == RowDir
         let main_avail = if is_row { inner_w } else { inner_h }
         let cross_avail = if is_row { inner_h } else { inner_w }

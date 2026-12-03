@@ -1,0 +1,86 @@
+// O(visible) virtualized list widget: only builds and retains rows intersecting the viewport
+// plus a small overscan margin, allowing 10,000+ rows at constant layout & paint cost.
+
+pub type VirtualRange {
+    start: u64,
+    end: u64,
+    top_spacer: f32,
+    bottom_spacer: f32,
+    total_height: f32,
+}
+
+pub fn visible_range(
+    total_items: u64,
+    row_height: f32,
+    viewport_height: f32,
+    scroll_y: f32,
+    overscan: u64,
+) -> VirtualRange noalloc {
+    let rh = std.float.max_f32(row_height, 1.0f32)
+    let total_f: f32 = float.from_int(total_items)
+    let total_h = total_f * rh
+    if total_items == 0 {
+        return VirtualRange(start: 0, end: 0, top_spacer: 0.0f32, bottom_spacer: 0.0f32, total_height: 0.0f32)
+    }
+
+    let clamped_scroll = std.float.clamp_f32(scroll_y, 0.0f32, std.float.max_f32(0.0f32, total_h - viewport_height))
+    let first_res: Result[u64, FloatError] = float.to_int(float.floor(clamped_scroll / rh))
+    let first_raw: u64 = match first_res {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+    let start = if first_raw > overscan { first_raw - overscan } else { 0u64 }
+
+    let vis_res: Result[u64, FloatError] = float.to_int(float.ceil(std.float.max_f32(viewport_height, rh) / rh))
+    let vis_count: u64 = match vis_res {
+        Ok(v) => v,
+        Error(_) => 1u64,
+    }
+    let end_raw = first_raw + vis_count + overscan + 1u64
+    let end = if end_raw < total_items { end_raw } else { total_items }
+
+    let start_f: f32 = float.from_int(start)
+    let rem_f: f32 = float.from_int(total_items - end)
+    VirtualRange(
+        start: start,
+        end: end,
+        top_spacer: start_f * rh,
+        bottom_spacer: rem_f * rh,
+        total_height: total_h,
+    )
+}
+
+pub fn virtual_list[Msg](
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    total_items: u64,
+    row_height: f32,
+    viewport_height: f32,
+    scroll_y: f32,
+    overscan: u64,
+    render_row: fn(u64) -> ui_core.vnode.View[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let vr = visible_range(total_items, row_height, viewport_height, scroll_y, overscan)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity((vr.end - vr.start) + 2)
+    if float.gt(vr.top_spacer, 0.0f32) {
+        let empty_top: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.keyed_box(
+            ui_core.vnode.key_indexed("vlist_top", key),
+            [H(vr.top_spacer)],
+            take empty_top,
+        ))
+    }
+    for i in vr.start .. vr.end {
+        list.push(mut kids, render_row(i))
+    }
+    if float.gt(vr.bottom_spacer, 0.0f32) {
+        let empty_bot: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.keyed_box(
+            ui_core.vnode.key_indexed("vlist_bot", key),
+            [H(vr.bottom_spacer)],
+            take empty_bot,
+        ))
+    }
+    let content = ui_core.vnode.col([AlignItems(AlignStretch)], take kids)
+    ui_core.vnode.scroll(key, ops, 0.0f32, scroll_y, take content)
+}

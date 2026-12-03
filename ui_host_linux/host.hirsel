@@ -369,3 +369,56 @@ pub fn present_root[Msg](
     }
     Ok(())
 }
+
+// Headless Vulkan 1.3 offscreen render + RGBA8 readback for differential GPU-vs-CPU testing
+// (requires a Vulkan 1.3 ICD such as Mesa lavapipe or hardware Vulkan).
+pub fn render_offscreen_rgba[Msg](
+    gpu_cap: Foreign[LinuxGpu],
+    mut rr: ui_core.root.RenderRoot[Msg],
+    width: u32,
+    height: u32,
+    bg: ui_core.geom.Color,
+    vert_spv: Bytes,
+    frag_spv: Bytes,
+) -> Result[Bytes, HostError] waits {
+    let gpu_opt = gpu_native.create(gpu_cap, 0u64, 0u64, width, height, vert_spv, frag_spv)
+    let gpu = match gpu_opt {
+        Some(g) => g,
+        None => return Error(GpuInitFailed),
+    }
+    ui_core.root.redraw(mut rr)
+    let _ = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels, rr.fonts.outlines.generation)
+    let _ = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
+
+    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.r, 0.0f32, 1.0f32) * 255.0f32))
+    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.g, 0.0f32, 1.0f32) * 255.0f32))
+    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.b, 0.0f32, 1.0f32) * 255.0f32))
+    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.a, 0.0f32, 1.0f32) * 255.0f32))
+    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
+    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
+    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
+    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
+    let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
+
+    let w64: u64 = int.widen(width)
+    let h64: u64 = int.widen(height)
+    let byte_len: u64 = w64 * h64 * 4u64
+    let mut rgba: Bytes = list.with_capacity(byte_len)
+    list.fill(mut rgba, byte_len, 0u8)
+
+    let rc = gpu_native.render_offscreen(
+        gpu_cap,
+        gpu,
+        rr.scene.words,
+        width,
+        height,
+        rr.scale_factor,
+        bg_rgba,
+        mut rgba,
+    )
+    gpu_native.destroy(gpu_cap, take gpu)
+    if rc != 0i32 {
+        return Error(FrameSubmitFailed(rc))
+    }
+    Ok(take rgba)
+}

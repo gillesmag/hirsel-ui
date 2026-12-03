@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout hirsel-ui
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libvulkan-dev fonts-liberation fonts-noto-mono
+
+      - name: Install naga-cli for SPIR-V verification
+        run: cargo install --locked naga-cli
+
+      - name: Build Hirsel compiler from upstream
+        run: |
+          git clone --depth 1 https://github.com/hirsel-lang/hirsel.git /tmp/hirsel
+          cargo build --release --manifest-path /tmp/hirsel/Cargo.toml --bin hirsel
+          echo "/tmp/hirsel/target/release" >> "$GITHUB_PATH"
+
+      - name: Verify SPIR-V shaders compile cleanly
+        run: ./shaders/build.sh
+
+      - name: Rebuild Linux native host archives and check FFI-3 admission
+        run: |
+          ./ui_host_linux/native/build.sh
+          hirsel check ui_host_linux
+
+      - name: Run workspace tests (fresh + cached reuse check)
+        run: |
+          hirsel test --workspace .
+          hirsel test --workspace .
+
+      - name: Build and run headless workbench smoke render
+        run: |
+          hirsel build --release -o out/workbench examples/workbench
+          ./out/workbench
+          test -s out/workbench.png

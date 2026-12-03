@@ -1,0 +1,211 @@
+// Multi-line TextArea state + cursor navigation + themed View[Msg] renderer.
+
+pub type TextAreaState {
+    lines: List[String],
+    cursor_line: u64,
+    cursor_col: u64,
+}
+
+fn slice_utf8(s: String, start: u64, end: u64) -> String {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let lo = if start < n { start } else { n }
+    let hi = if end < n { end } else { n }
+    if lo >= hi {
+        return string.new()
+    }
+    let mut out: List[u8] = list.with_capacity(hi - lo)
+    for i in lo .. hi {
+        list.push(mut out, raw[i])
+    }
+    match string.from_utf8(take out) {
+        Ok(take res) => take res,
+        Error(_) => string.new(),
+    }
+}
+
+fn join_two(a: String, b: String) -> String {
+    let mut out: List[u8] = list.with_capacity(string.byte_len(a) + string.byte_len(b))
+    list.append(mut out, string.as_bytes(a))
+    list.append(mut out, string.as_bytes(b))
+    match string.from_utf8(take out) {
+        Ok(take res) => take res,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn textarea_from_string(s: String) -> TextAreaState {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut lines: List[String] = list.new()
+    let mut start: u64 = 0
+    for i in 0u64 .. n {
+        if raw[i] == 10u8 {
+            list.push(mut lines, slice_utf8(s, start, i))
+            start = i + 1
+        }
+    }
+    list.push(mut lines, slice_utf8(s, start, n))
+    let last_line = list.len(lines) - 1
+    let last_col = string.byte_len(lines[last_line])
+    TextAreaState(lines: take lines, cursor_line: last_line, cursor_col: last_col)
+}
+
+pub fn textarea_to_string(st: TextAreaState) -> String {
+    let mut out: List[u8] = list.new()
+    let n = list.len(st.lines)
+    for i in 0u64 .. n {
+        if i > 0 {
+            list.push(mut out, 10u8)
+        }
+        list.append(mut out, string.as_bytes(st.lines[i]))
+    }
+    match string.from_utf8(take out) {
+        Ok(take res) => take res,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn textarea_insert_ascii(mut st: TextAreaState, ch: u8) {
+    if list.len(st.lines) == 0 {
+        list.push(mut st.lines, string.new())
+    }
+    let line = string.from(st.lines[st.cursor_line])
+    let col = if st.cursor_col <= string.byte_len(line) { st.cursor_col } else { string.byte_len(line) }
+    let left = slice_utf8(line, 0, col)
+    let right = slice_utf8(line, col, string.byte_len(line))
+    let mut mid_bytes: List[u8] = list.new()
+    list.push(mut mid_bytes, ch)
+    let mid = match string.from_utf8(take mid_bytes) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+    st.lines[st.cursor_line] = join_two(join_two(left, mid), right)
+    st.cursor_col = col + 1
+}
+
+pub fn textarea_newline(mut st: TextAreaState) {
+    if list.len(st.lines) == 0 {
+        list.push(mut st.lines, string.new())
+    }
+    let line = string.from(st.lines[st.cursor_line])
+    let col = if st.cursor_col <= string.byte_len(line) { st.cursor_col } else { string.byte_len(line) }
+    let left = slice_utf8(line, 0, col)
+    let right = slice_utf8(line, col, string.byte_len(line))
+    st.lines[st.cursor_line] = take left
+    let old_n = list.len(st.lines)
+    let mut next_lines: List[String] = list.with_capacity(old_n + 1)
+    for i in 0u64 .. old_n {
+        list.push(mut next_lines, string.from(st.lines[i]))
+        if i == st.cursor_line {
+            list.push(mut next_lines, string.from(right))
+        }
+    }
+    st.lines = take next_lines
+    st.cursor_line += 1
+    st.cursor_col = 0
+}
+
+pub fn textarea_backspace(mut st: TextAreaState) {
+    if list.len(st.lines) == 0 {
+        return
+    }
+    let line = string.from(st.lines[st.cursor_line])
+    if st.cursor_col > 0 {
+        let col = if st.cursor_col <= string.byte_len(line) { st.cursor_col } else { string.byte_len(line) }
+        let left = slice_utf8(line, 0, col - 1)
+        let right = slice_utf8(line, col, string.byte_len(line))
+        st.lines[st.cursor_line] = join_two(left, right)
+        st.cursor_col = col - 1
+    } else if st.cursor_line > 0 {
+        let prev_idx = st.cursor_line - 1
+        let prev_len = string.byte_len(st.lines[prev_idx])
+        let merged = join_two(st.lines[prev_idx], line)
+        let old_n = list.len(st.lines)
+        let mut next_lines: List[String] = list.with_capacity(old_n - 1)
+        for i in 0u64 .. old_n {
+            if i == prev_idx {
+                list.push(mut next_lines, string.from(merged))
+            } else if i != st.cursor_line {
+                list.push(mut next_lines, string.from(st.lines[i]))
+            }
+        }
+        st.lines = take next_lines
+        st.cursor_line = prev_idx
+        st.cursor_col = prev_len
+    }
+}
+
+pub fn textarea_move_up(mut st: TextAreaState) noalloc {
+    if st.cursor_line > 0 {
+        st.cursor_line -= 1
+        let max_c = string.byte_len(st.lines[st.cursor_line])
+        if st.cursor_col > max_c {
+            st.cursor_col = max_c
+        }
+    }
+}
+
+pub fn textarea_move_down(mut st: TextAreaState) noalloc {
+    let n = list.len(st.lines)
+    if st.cursor_line + 1 < n {
+        st.cursor_line += 1
+        let max_c = string.byte_len(st.lines[st.cursor_line])
+        if st.cursor_col > max_c {
+            st.cursor_col = max_c
+        }
+    }
+}
+
+pub fn textarea_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    st: TextAreaState,
+    focused: bool,
+    line_numbers: bool,
+    width: f32,
+    height: f32,
+) -> ui_core.vnode.View[Msg] {
+    let n = list.len(st.lines)
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let is_cur = focused && i == st.cursor_line
+        let mut r_kids: List[ui_core.vnode.View[Msg]] = list.new()
+        if line_numbers {
+            let ln = i + 1
+            list.push(mut r_kids, ui_core.vnode.text_v(
+                "\(ln)",
+                [W(28.0), FontSize(12.0), FontId(th.font_mono), TextColor(if is_cur { th.accent } else { th.text_muted })],
+            ))
+        }
+        let line_text = if string.byte_len(st.lines[i]) > 0 { string.from(st.lines[i]) } else { string.from(" ") }
+        list.push(mut r_kids, ui_core.vnode.text_v(
+            take line_text,
+            [FontSize(13.0), FontId(th.font_mono), TextColor(th.text)],
+        ))
+        let row_bg = if is_cur {
+            ui_core.geom.color_scale_alpha(th.accent, 0.10f32)
+        } else {
+            ui_core.geom.transparent()
+        }
+        list.push(mut rows, ui_core.vnode.row(
+            [Gap(8.0), PadXY(x: 8.0, y: 2.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter)],
+            take r_kids,
+        ))
+    }
+    ui_core.vnode.keyed_box(
+        key,
+        [
+            Col,
+            W(width),
+            H(height),
+            Pad(8.0),
+            Gap(2.0),
+            Radius(th.radius_md),
+            Bg(th.surface),
+            Border(width: 1.0, color: if focused { th.border_focus } else { th.border }),
+            Clip,
+        ],
+        take rows,
+    )
+}
