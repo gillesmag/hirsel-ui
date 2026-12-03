@@ -75,8 +75,8 @@ fn click_and_apply(
 ) {
     let _ = ui_core.root.drain_signals(mut rr)
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
-    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0))
-    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0u32))
     drain_and_apply_headless(mut rr, mut st, mut live, fonts)
 }
 
@@ -157,6 +157,8 @@ pub fn main(
     ui_core.root.bind_key(mut sess.root, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, workbench.app.ACTION_RUN_SUITE)
     let fonts = load_fonts(mut sess.root, fonts_root)
     let mut st = workbench.app.initial_state()
+    // The workbench draws its own title bar; `chrome` tells it what the system still draws.
+    ui_host_linux.host.set_integrated_titlebar(win, true)
     let mut live = workbench.app.live_new()
     let anim0 = workbench.app.animate(mut sess.root, st)
     ui_core.app.set_view(mut sess, fonts.mono, workbench.app.render(st, fonts, live, anim0))
@@ -211,6 +213,8 @@ pub fn main(
                 },
             }
         }
+        if workbench.app.set_chrome(mut st, ui_host_linux.host.chrome(win)) { changed = true }
+        apply_window_request(mut win, workbench.app.take_window_request(mut st))
         if ui_core.app.take_meter_dirty(mut sess) { changed = true }
         if workbench.app.sync_from_root(mut sess.root, mut st, live) { changed = true }
         if animating && workbench.app.tick(mut st, dt_s) { changed = true }
@@ -245,6 +249,7 @@ pub fn main(
                 other => { ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other) },
             }
         }
+        apply_window_request(mut win, workbench.app.take_window_request(mut st))
         let want = springs_active || sess.meter.visible || workbench.app.wants_frames(st) || st.active_tab == workbench.app.TAB_METRICS
         if want != animating {
             animating = want
@@ -255,6 +260,17 @@ pub fn main(
 
     ui_host_linux.host.close_window(take win)
     Ok(())
+}
+
+// Carries out what a title bar button of the workbench asked of the window.
+fn apply_window_request(mut win: ui_host_linux.host.LinuxWindow, req: u32) waits {
+    if req == workbench.app.WINDOW_REQ_MINIMIZE {
+        ui_host_linux.host.minimize(win)
+    } else if req == workbench.app.WINDOW_REQ_TOGGLE_MAXIMIZE {
+        ui_host_linux.host.toggle_maximize(win)
+    } else if req == workbench.app.WINDOW_REQ_CLOSE {
+        ui_host_linux.host.request_close(mut win)
+    }
 }
 
 @test

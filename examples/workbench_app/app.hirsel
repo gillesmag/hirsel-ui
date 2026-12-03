@@ -40,7 +40,16 @@ pub type WorkbenchMsg =
     | CtxInspectNode
     | CtxCopyNodeInfo
     | DismissToasts
+    | WindowMinimize
+    | WindowToggleMaximize
+    | WindowClose
     | Noop
+
+// What a title bar button asked of the window; the host carries it out (`take_window_request`).
+pub const WINDOW_REQ_NONE: u32 = 0u32
+pub const WINDOW_REQ_MINIMIZE: u32 = 1u32
+pub const WINDOW_REQ_TOGGLE_MAXIMIZE: u32 = 2u32
+pub const WINDOW_REQ_CLOSE: u32 = 3u32
 
 pub const ACTION_RUN_SUITE: u32 = 1u32
 
@@ -58,6 +67,7 @@ pub const TIP_THEME: u32 = 1u32
 pub const TIP_RUN: u32 = 2u32
 
 const SIDEBAR_W: f32 = 228.0f32
+const TITLEBAR_PAD_X: f32 = 18.0f32
 const MAIN_PAD: f32 = 20.0f32
 const NAV_ROW_H: f32 = 32.0f32
 const NAV_GAP: f32 = 3.0f32
@@ -114,6 +124,9 @@ pub type WorkbenchState {
     notifications: List[ui_widgets.desktop.ToastItem],
     editor_gen: u64,
     search_gen: u64,
+    // Who draws the title bar and window buttons, as the host last reported it.
+    chrome: ui_core.window.WindowChrome,
+    window_request: u32,
 }
 
 pub type TreeRow {
@@ -348,14 +361,47 @@ fn tip_below(p: Pal, fonts: FontSet, key_name: String, take text: String, width:
     ui_core.vnode.box_v([], take kids)
 }
 
-fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let mut lights: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut lights, dot(11.0, p.th.danger))
-    list.push(mut lights, dot(11.0, p.th.warning))
-    list.push(mut lights, dot(11.0, p.th.success))
+// One of the window buttons the app draws when nothing else in the window offers them.
+fn window_button(
+    p: Pal,
+    key: String,
+    hover: ui_core.geom.Color,
+    take msg: WorkbenchMsg,
+    take glyph: ui_core.vnode.View[WorkbenchMsg],
+) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, take glyph)
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_str(key),
+        [W(30.0), H(26.0), Row, JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(6.0)],
+        [Bg(hover)],
+        take msg,
+        take kids,
+    )
+}
 
+fn window_buttons(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
+    let min_glyph: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.box_v([W(10.0), H(1.5), Bg(p.th.text)], no_kids())
+    // A restored window shows the outline of a full one; a maximized window a smaller one.
+    let side = if st.chrome.maximized { 7.0f32 } else { 10.0f32 }
+    let max_glyph: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.box_v([W(side), H(side), Radius(2.0), Border(width: 1.5, color: p.th.text)], no_kids())
+    let close_glyph: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 11.0f32, p.th.text)
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    list.push(mut kids, window_button(p, string.from("win_minimize"), p.well, WindowMinimize, take min_glyph))
+    list.push(mut kids, window_button(p, string.from("win_maximize"), p.well, WindowToggleMaximize, take max_glyph))
+    list.push(mut kids, window_button(p, string.from("win_close"), p.th.danger, WindowClose, take close_glyph))
+    ui_core.vnode.row([Gap(2.0), AlignItems(AlignCenter)], take kids)
+}
+
+// The bar is the window's title bar where the host lets the app draw one: pressing it moves
+// the window, and it leaves room for the system's window buttons or draws its own.
+fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut left, ui_core.vnode.row([Gap(7.0), AlignItems(AlignCenter)], take lights))
+    // The bar's own padding already covers part of the room the system buttons need.
+    let lead = st.chrome.leading_inset - TITLEBAR_PAD_X
+    if float.gt(lead, 0.0f32) {
+        list.push(mut left, ui_core.vnode.box_v([W(lead), H(1.0)], no_kids()))
+    }
     if fonts.logo_img != 0u32 {
         list.push(mut left, ui_core.vnode.image(ui_core.vnode.key_str("studio_emblem"), fonts.logo_img, [W(22.0), H(22.0), Squircle(6.0)]))
     }
@@ -409,13 +455,20 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     let mut right: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut right, take theme_btn)
     list.push(mut right, take run_btn)
+    if ui_core.window.app_draws_window_buttons(st.chrome) {
+        list.push(mut right, window_buttons(st, p))
+    }
+    let trail = st.chrome.trailing_inset - TITLEBAR_PAD_X
+    if float.gt(trail, 0.0f32) {
+        list.push(mut right, ui_core.vnode.box_v([W(trail), H(1.0)], no_kids()))
+    }
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([Gap(14.0), AlignItems(AlignCenter)], take left))
     list.push(mut kids, take tabs_box)
     list.push(mut kids, ui_core.vnode.row([Gap(10.0), AlignItems(AlignCenter)], take right))
     ui_core.vnode.row(
-        [H(48.0), PadXY(x: 18.0, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border)],
+        [H(48.0), PadXY(x: TITLEBAR_PAD_X, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), WindowDrag],
         take kids,
     )
 }
@@ -991,6 +1044,10 @@ fn titlebar_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 noalloc {
     h = hash_mix(h, if st.light { 1u64 } else { 0u64 })
     h = hash_mix(h, tip_u)
     h = hash_mix(h, st.runs_completed)
+    h = hash_mix(h, if st.chrome.maximized { 1u64 } else { 0u64 })
+    h = hash_mix(h, if ui_core.window.app_draws_window_buttons(st.chrome) { 1u64 } else { 0u64 })
+    h = hash_mix(h, int.widen(float.to_bits32(st.chrome.leading_inset)))
+    h = hash_mix(h, int.widen(float.to_bits32(st.chrome.trailing_inset)))
     h = hash_mix(h, f0)
     h = hash_mix(h, f1)
     h = hash_mix(h, f2)
@@ -2052,8 +2109,31 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             push_toast(mut st, string.from("Node Inspected"), take detail, ToastInfo)
         },
         DismissToasts => { list.clear(mut st.notifications) },
+        WindowMinimize => { st.window_request = WINDOW_REQ_MINIMIZE },
+        WindowToggleMaximize => { st.window_request = WINDOW_REQ_TOGGLE_MAXIMIZE },
+        WindowClose => { st.window_request = WINDOW_REQ_CLOSE },
         Noop => {},
     }
+}
+
+// Records what the host reports about the window's chrome. True when the title bar has to be
+// rebuilt for it.
+pub fn set_chrome(mut st: WorkbenchState, c: ui_core.window.WindowChrome) -> bool {
+    let same = st.chrome.maximized == c.maximized
+        && st.chrome.fullscreen == c.fullscreen
+        && st.chrome.system_titlebar == c.system_titlebar
+        && float.eq(st.chrome.leading_inset, c.leading_inset)
+        && float.eq(st.chrome.trailing_inset, c.trailing_inset)
+        && float.eq(st.chrome.titlebar_height, c.titlebar_height)
+    st.chrome = c
+    !same
+}
+
+// The window operation a title bar button asked for since the last call (WINDOW_REQ_*).
+pub fn take_window_request(mut st: WorkbenchState) -> u32 {
+    let req = st.window_request
+    st.window_request = WINDOW_REQ_NONE
+    req
 }
 
 pub fn initial_state() -> WorkbenchState {
@@ -2102,6 +2182,8 @@ pub fn initial_state() -> WorkbenchState {
         notifications: take notifications,
         editor_gen: 0u64,
         search_gen: 0u64,
+        chrome: ui_core.window.chrome_default(),
+        window_request: WINDOW_REQ_NONE,
     )
 }
 
@@ -2160,5 +2242,39 @@ fn workbench_app_renders_purely_without_host_capabilities() -> Result[(), ()] {
     ui_core.root.redraw(mut rr)
     snapshot(rr, st, mut live)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 40u32)
+    Ok(())
+}
+
+@test
+fn title_bar_moves_the_window_and_draws_buttons_when_the_system_draws_none() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    // No system title bar and no system buttons inside the content: the app draws them.
+    assert(set_chrome(mut st, ui_core.window.chrome_from_event(0u32, 0.0f32, 0.0f32, 0.0f32)))
+    assert(!set_chrome(mut st, ui_core.window.chrome_from_event(0u32, 0.0f32, 0.0f32, 0.0f32)))
+    ui_core.root.set_view(mut rr, render(st, fonts, live, settled_anim(st)))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.drain_signals(mut rr)
+
+    // The close button is the last thing before the bar's right padding.
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 1007.0, y: 24.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 1007.0, y: 24.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0u32))
+    // The bar's top padding holds no control.
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 500.0, y: 3.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 500.0, y: 3.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0u32))
+    let mut drags = 0u32
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        match take s {
+            SigAction(m) => { apply_msg(mut st, m) },
+            SigWindowDrag(..) => { drags += 1u32 },
+            _ => {},
+        }
+    }
+    assert(drags == 1u32)
+    assert(take_window_request(mut st) == WINDOW_REQ_CLOSE)
+    assert(take_window_request(mut st) == WINDOW_REQ_NONE)
     Ok(())
 }

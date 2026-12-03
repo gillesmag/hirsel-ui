@@ -17,8 +17,10 @@ pub const EV_RESIZE: u32 = 8u32
 pub const EV_SCALE: u32 = 9u32
 pub const EV_FRAME_TICK: u32 = 10u32
 pub const EV_CLOSE_REQ: u32 = 11u32
+pub const EV_FOCUS: u32 = 12u32
 pub const EV_IME_PREEDIT: u32 = 13u32
 pub const EV_IME_COMMIT: u32 = 14u32
+pub const EV_WINDOW_STATE: u32 = 15u32
 
 pub const EVENT_WORDS: u64 = 8u64
 pub const RING_CAP_EVENTS: u64 = 128u64
@@ -45,6 +47,7 @@ pub opaque resource type DarwinWindow {
     // Scratch for text crossing the FFI boundary: IME payloads and the clipboard.
     io_buf: Bytes,
     uploaded_a11y_update: u64,
+    chrome: ui_core.window.WindowChrome,
     should_close: bool,
 }
     drop(w) {
@@ -54,6 +57,11 @@ pub opaque resource type DarwinWindow {
 
 pub fn should_close(w: DarwinWindow) -> bool noalloc {
     w.should_close
+}
+
+// Closes the window as the system's own close button would: `should_close` turns true.
+pub fn request_close(mut w: DarwinWindow) noalloc {
+    w.should_close = true
 }
 
 pub fn scale_factor(w: DarwinWindow) -> f32 noalloc {
@@ -114,10 +122,11 @@ pub fn open_window(
         uploaded_image_words: 0,
         io_buf: take io_buf,
         uploaded_a11y_update: 0,
+        chrome: ui_core.window.chrome_default(),
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -142,6 +151,38 @@ pub fn set_cursor(w: DarwinWindow, cursor_kind: u32) waits {
 
 pub fn set_title(w: DarwinWindow, title: String) waits {
     win_native.set_title(w.win_cap, w.win, string.as_bytes(title))
+}
+
+// Who draws the title bar, whether the window is zoomed or full screen, and the room the
+// traffic lights take in an app-drawn title bar. Current as of the last `pump_into_root`.
+pub fn chrome(w: DarwinWindow) -> ui_core.window.WindowChrome noalloc {
+    w.chrome
+}
+
+pub fn minimize(w: DarwinWindow) waits {
+    win_native.window_command(w.win_cap, w.win, ui_core.window.CMD_MINIMIZE)
+}
+
+// Zooms the window, or returns it to its size from before the zoom.
+pub fn toggle_maximize(w: DarwinWindow) waits {
+    win_native.window_command(w.win_cap, w.win, ui_core.window.CMD_TOGGLE_MAXIMIZE)
+}
+
+pub fn set_fullscreen(w: DarwinWindow, on: bool) waits {
+    let cmd = if on { ui_core.window.CMD_ENTER_FULLSCREEN } else { ui_core.window.CMD_EXIT_FULLSCREEN }
+    win_native.window_command(w.win_cap, w.win, cmd)
+}
+
+// Extends the app's content under a transparent title bar. The traffic lights stay; `chrome`
+// reports the room to leave for them.
+pub fn set_integrated_titlebar(w: DarwinWindow, on: bool) waits {
+    let cmd = if on { ui_core.window.CMD_INTEGRATED_TITLEBAR_ON } else { ui_core.window.CMD_INTEGRATED_TITLEBAR_OFF }
+    win_native.window_command(w.win_cap, w.win, cmd)
+}
+
+// Smallest content size the window may be resized to, in points.
+pub fn set_min_size(w: DarwinWindow, width: u32, height: u32) waits {
+    win_native.set_min_size(w.win_cap, w.win, width, height)
 }
 
 pub fn set_ime_active(w: DarwinWindow, active: bool) waits {
@@ -175,8 +216,8 @@ pub fn clipboard_get(mut w: DarwinWindow) -> String waits {
     bytes_prefix_to_string(w.io_buf, n)
 }
 
-// Applies the platform signals `RenderRoot` emits: window title, cursor, text input (IME) and
-// the clipboard (NSPasteboard). Mirrors ui_host_linux.host.handle_host_signal.
+// Applies the platform signals `RenderRoot` emits: window title, cursor, text input (IME),
+// window drags and the clipboard (NSPasteboard). Mirrors ui_host_linux.host.handle_host_signal.
 pub fn handle_host_signal[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -188,6 +229,10 @@ pub fn handle_host_signal[Msg](
         SigStartIme => { set_ime_active(w, true) },
         SigEndIme => { set_ime_active(w, false) },
         SigImeMoved(r) => { set_ime_rect(w, r) },
+        SigWindowDrag(double_click) => {
+            let cmd = if double_click { ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK } else { ui_core.window.CMD_BEGIN_MOVE }
+            win_native.window_command(w.win_cap, w.win, cmd)
+        },
         SigClipboardStore(text) => { clipboard_set(w, text) },
         SigClipboardRequest => {
             let clip = clipboard_get(mut w)
@@ -225,10 +270,10 @@ pub fn pump_into_root[Msg: plain](
             // A move only needs a frame when it changed something painted, such as a hover style.
             if rr.needs_redraw { needs_redraw = true }
         } else if kind == EV_POINTER_DOWN {
-            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2))
+            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xffu32, clicks: a3 >> 8u32))
             needs_redraw = true
         } else if kind == EV_POINTER_UP {
-            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2))
+            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xffu32))
             needs_redraw = true
         } else if kind == EV_POINTER_WHEEL {
             ui_core.root.handle_pointer_event(mut rr, PointerWheel(
@@ -279,6 +324,17 @@ pub fn pump_into_root[Msg: plain](
             let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
             let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
             ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+            needs_redraw = true
+        } else if kind == EV_FOCUS {
+            ui_core.root.handle_window_focus(mut rr, a0 != 0u32)
+            needs_redraw = true
+        } else if kind == EV_WINDOW_STATE {
+            w.chrome = ui_core.window.chrome_from_event(
+                a0,
+                float.from_bits32(a1),
+                float.from_bits32(a2),
+                float.from_bits32(a3),
+            )
             needs_redraw = true
         } else if kind == EV_CLOSE_REQ {
             w.should_close = true

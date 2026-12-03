@@ -52,6 +52,8 @@ extern const void *NSDefaultRunLoopMode;
 extern const void *NSRunLoopCommonModes;
 extern const void *NSWindowWillCloseNotification;
 extern const void *NSWindowDidResizeNotification;
+extern const void *NSWindowDidEnterFullScreenNotification;
+extern const void *NSWindowDidExitFullScreenNotification;
 extern const void *kCGColorSpaceSRGB;
 extern void *CGColorSpaceCreateWithName(const void *name);
 extern void CGColorSpaceRelease(void *cs);
@@ -75,9 +77,45 @@ enum {
     EV_SCALE         = 9,
     EV_FRAME_TICK    = 10,
     EV_CLOSE_REQ     = 11,
+    EV_FOCUS         = 12,
     EV_IME_PREEDIT   = 13,
     EV_IME_COMMIT    = 14,
+    EV_WINDOW_STATE  = 15,
 };
+
+// EV_WINDOW_STATE a0 bits (ui_core.window).
+#define WIN_MAXIMIZED       1u
+#define WIN_FULLSCREEN      2u
+#define WIN_SYSTEM_TITLEBAR 4u
+
+// hdarw_window_command commands (ui_core.window).
+enum {
+    CMD_MINIMIZE = 1,
+    CMD_TOGGLE_MAXIMIZE = 2,
+    CMD_ENTER_FULLSCREEN = 3,
+    CMD_EXIT_FULLSCREEN = 4,
+    CMD_BEGIN_MOVE = 5,
+    CMD_WINDOW_MENU = 6,
+    CMD_INTEGRATED_TITLEBAR_ON = 7,
+    CMD_INTEGRATED_TITLEBAR_OFF = 8,
+    CMD_TITLEBAR_DOUBLE_CLICK = 9,
+};
+
+// ui_core.root modifier bits.
+#define MOD_SHIFT 1u
+#define MOD_CTRL  2u
+#define MOD_ALT   4u
+#define MOD_META  8u
+
+// NSEventModifierFlags.
+#define NS_SHIFT   (1ull << 17)
+#define NS_CONTROL (1ull << 18)
+#define NS_OPTION  (1ull << 19)
+#define NS_COMMAND (1ull << 20)
+
+// NSWindowStyleMask.
+#define NS_STYLE_FULLSCREEN        (1ull << 14)
+#define NS_STYLE_FULL_SIZE_CONTENT (1ull << 15)
 
 // Text payloads of IME events, taken by hdarw_ime_take_text in event order.
 #define IME_QUEUE 8u
@@ -111,6 +149,23 @@ typedef struct {
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL resized_since_tick;
     BOOL ticks_paused;
+
+    // Pointer: whether it is over the view, which buttons the app saw go down (bit per
+    // ui_core button), and the press a window drag starts from.
+    BOOL pointer_inside;
+    uint32_t buttons_down;
+    id last_down_event;
+    BOOL pending_drag;
+
+    // Title bar drawn by the app in a full-size content view, and the window state last sent
+    // as EV_WINDOW_STATE.
+    BOOL integrated_titlebar;
+    // AppKit's own title bar already zoomed or miniaturized the window on the last press.
+    BOOL titlebar_acted;
+    BOOL state_sent;
+    uint32_t sent_state;
+    float sent_leading;
+    float sent_height;
 
     // Text input (NSTextInputClient): active while a text field has focus.
     BOOL ime_active;
@@ -288,6 +343,8 @@ static void request_full_frame_rate(DarwinWinState *st) {
     MSG1(void, st->display_link, sel_registerName("setPreferredFrameRateRange:"), CAFrameRateRange, range);
 }
 
+static void emit_window_state(DarwinWinState *st);
+
 // Reports live resizes and display changes so layout, hit-testing and the drawable follow.
 static void note_geometry(DarwinWinState *st) {
     if (!st->view || st->closed) return;
@@ -306,6 +363,8 @@ static void note_geometry(DarwinWinState *st) {
         st->width = bw;
         st->height = bh;
         push_event(st, EV_RESIZE, bw, bh, 0, 0);
+        // Zooming and unzooming show up as a size change.
+        emit_window_state(st);
     }
 }
 
@@ -380,6 +439,91 @@ static void view_on_window_close(id self, SEL _cmd, id note) {
         g_active_win->closed = 1;
         push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
     }
+}
+
+// Reports who draws the title bar, the zoom and full-screen state, and the room the traffic
+// lights take inside an app-drawn title bar.
+static void emit_window_state(DarwinWinState *st) {
+    if (!st->window || st->closed) return;
+    uint64_t style = MSG0(uint64_t, st->window, sel_registerName("styleMask"));
+    BOOL fullscreen = (style & NS_STYLE_FULLSCREEN) != 0u;
+    uint32_t bits = 0u;
+    if (!fullscreen && MSG0(BOOL, st->window, sel_registerName("isZoomed"))) bits |= WIN_MAXIMIZED;
+    if (fullscreen) bits |= WIN_FULLSCREEN;
+    if (!st->integrated_titlebar) bits |= WIN_SYSTEM_TITLEBAR;
+    float leading = 0.0f, height = 0.0f;
+    if (st->integrated_titlebar && !fullscreen) {
+        // The title bar is the part of the content view outside the content layout rectangle.
+        CGRect layout = MSG0(CGRect, st->window, sel_registerName("contentLayoutRect"));
+        CGRect bounds = MSG0(CGRect, st->view, sel_registerName("bounds"));
+        if (bounds.size.height > layout.size.height) height = (float)(bounds.size.height - layout.size.height);
+        // Buttons run close, miniaturize, zoom from the leading edge; leave the gap before
+        // the first one after the last one too.
+        id close_btn = MSG1(id, st->window, sel_registerName("standardWindowButton:"), uint64_t, 0ull);
+        id zoom_btn = MSG1(id, st->window, sel_registerName("standardWindowButton:"), uint64_t, 2ull);
+        if (close_btn && zoom_btn) {
+            CGRect cf = MSG0(CGRect, close_btn, sel_registerName("frame"));
+            CGRect zf = MSG0(CGRect, zoom_btn, sel_registerName("frame"));
+            leading = (float)(zf.origin.x + zf.size.width + cf.origin.x);
+        }
+    }
+    if (st->state_sent && bits == st->sent_state && leading == st->sent_leading && height == st->sent_height) return;
+    st->state_sent = 1;
+    st->sent_state = bits;
+    st->sent_leading = leading;
+    st->sent_height = height;
+    push_event(st, EV_WINDOW_STATE, bits, f32_bits(leading), f32_bits(0.0f), f32_bits(height));
+}
+
+static void view_on_fullscreen_change(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    if (g_active_win) emit_window_state(g_active_win);
+}
+
+static void view_on_become_key(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_FOCUS, 1, 0, 0, 0);
+}
+
+static void view_on_resign_key(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_FOCUS, 0, 0, 0, 0);
+}
+
+static void pointer_left(DarwinWinState *st) {
+    if (!st->pointer_inside) return;
+    st->pointer_inside = 0;
+    push_event(st, EV_POINTER_LEAVE, 0, 0, 0, 0);
+}
+
+// From the view's tracking area: the pointer left the view. Not sent while a button is held,
+// so a drag keeps its pointer capture.
+static void view_mouse_exited(id self, SEL _cmd, id event) {
+    (void)self; (void)_cmd; (void)event;
+    if (g_active_win && !g_active_win->closed) pointer_left(g_active_win);
+}
+
+static void view_mouse_entered(id self, SEL _cmd, id event) {
+    (void)self; (void)_cmd; (void)event;
+}
+
+// Quit from the app menu: a close request, so the app shuts down through its own loop.
+static void view_on_quit(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
+}
+
+// An Edit menu item: its tag holds the ui_core key code in the low 16 bits and MOD_SHIFT
+// above them. The app gets the same key press its shortcut would have produced.
+static void view_on_edit(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd;
+    DarwinWinState *st = g_active_win;
+    if (!st || st->closed || !sender) return;
+    int64_t tag = MSG0(int64_t, sender, sel_registerName("tag"));
+    uint32_t key = (uint32_t)tag & 0xffffu;
+    uint32_t mods = MOD_META | (((uint32_t)tag >> 16) & MOD_SHIFT);
+    push_event(st, EV_KEY_DOWN, 0u, key, mods, 0);
+    push_event(st, EV_KEY_UP, 0u, key, mods, 0);
 }
 
 // ============================================================================
@@ -517,6 +661,13 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnMove:"), (IMP)view_on_window_move, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnFullScreen:"), (IMP)view_on_fullscreen_change, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnBecomeKey:"), (IMP)view_on_become_key, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnResignKey:"), (IMP)view_on_resign_key, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnQuit:"), (IMP)view_on_quit, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnEdit:"), (IMP)view_on_edit, "v@:@");
+    class_addMethod(cls, sel_registerName("mouseExited:"), (IMP)view_mouse_exited, "v@:@");
+    class_addMethod(cls, sel_registerName("mouseEntered:"), (IMP)view_mouse_entered, "v@:@");
     class_addMethod(cls, sel_registerName("insertText:replacementRange:"), (IMP)view_insert_text, "v@:@{_NSRange=QQ}");
     class_addMethod(cls, sel_registerName("setMarkedText:selectedRange:replacementRange:"), (IMP)view_set_marked_text, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
     class_addMethod(cls, sel_registerName("unmarkText"), (IMP)view_unmark_text, "v@:");
@@ -555,27 +706,128 @@ static uint32_t first_scalar(id str) {
     return hi;
 }
 
-// ui_core.root key codes (KEY_TAB = 9, KEY_ENTER = 13, KEY_A = 65, ...) from a macOS virtual
-// key code and the key's unmodified character. Unmapped keys land above the ASCII range.
+// ui_core.root key codes (KEY_TAB = 9, KEY_LEFT = 0x125, KEY_A = 65, ...) from a macOS virtual
+// key code and the key's unmodified character. Keys with no name there are 0x1000 plus the
+// virtual key code.
 static uint32_t virtual_key(uint16_t kc, uint32_t base) {
     switch (kc) {
         case 51: return 8u;   // Delete (backspace)
         case 48: return 9u;   // Tab
         case 36: case 76: return 13u; // Return, keypad Enter
         case 53: return 27u;  // Escape
-        case 119: return 35u; // End
-        case 115: return 36u; // Home
-        case 123: return 37u; // Left
-        case 126: return 38u; // Up
-        case 124: return 39u; // Right
-        case 125: return 40u; // Down
+        case 116: return 0x121u; // Page Up
+        case 121: return 0x122u; // Page Down
+        case 119: return 0x123u; // End
+        case 115: return 0x124u; // Home
+        case 123: return 0x125u; // Left
+        case 126: return 0x126u; // Up
+        case 124: return 0x127u; // Right
+        case 125: return 0x128u; // Down
         case 117: return 127u; // Forward delete (ui_core.root.KEY_DELETE)
         default: break;
     }
     if (base >= 'a' && base <= 'z') return base - 'a' + 'A';
     if (base >= 1u && base <= 26u) return base - 1u + 'A'; // a letter reported as its control code
     if (base >= 0x20u && base < 0x7fu) return base;
-    return 0x100u + (uint32_t)kc;
+    return 0x1000u + (uint32_t)kc;
+}
+
+static uint32_t event_mods(id ev) {
+    uint64_t flags = MSG0(uint64_t, ev, sel_registerName("modifierFlags"));
+    uint32_t mods = 0u;
+    if (flags & NS_SHIFT) mods |= MOD_SHIFT;
+    if (flags & NS_CONTROL) mods |= MOD_CTRL;
+    if (flags & NS_OPTION) mods |= MOD_ALT;
+    if (flags & NS_COMMAND) mods |= MOD_META;
+    return mods;
+}
+
+// Writes prefix followed by name (which may be NULL) into out, truncated to fit.
+static void join_title(char *out, size_t cap, const char *prefix, const char *name) {
+    size_t n = strlen(prefix);
+    if (n > cap - 1u) n = cap - 1u;
+    memcpy(out, prefix, n);
+    size_t m = name ? strlen(name) : 0u;
+    if (m > cap - 1u - n) m = cap - 1u - n;
+    if (m > 0u) memcpy(out + n, name, m);
+    out[n + m] = 0;
+}
+
+static id add_menu_item(id menu, const char *title, const char *action, const char *key, uint64_t key_mods, id target, int64_t tag) {
+    id title_str = make_nsstring((const uint8_t *)title, strlen(title));
+    id key_str = make_nsstring((const uint8_t *)key, strlen(key));
+    id item = MSG3(id, MSG0(id, (id)objc_getClass("NSMenuItem"), sel_registerName("alloc")),
+                   sel_registerName("initWithTitle:action:keyEquivalent:"),
+                   id, title_str, SEL, action ? sel_registerName(action) : NULL, id, key_str);
+    MSG1(void, item, sel_registerName("setKeyEquivalentModifierMask:"), uint64_t, key_mods);
+    if (target) MSG1(void, item, sel_registerName("setTarget:"), id, target);
+    MSG1(void, item, sel_registerName("setTag:"), int64_t, tag);
+    MSG1(void, menu, sel_registerName("addItem:"), id, item);
+    MSG0(void, item, sel_registerName("release"));
+    MSG0(void, key_str, sel_registerName("release"));
+    MSG0(void, title_str, sel_registerName("release"));
+    return item;
+}
+
+static void add_menu_separator(id menu) {
+    id sep = MSG0(id, (id)objc_getClass("NSMenuItem"), sel_registerName("separatorItem"));
+    MSG1(void, menu, sel_registerName("addItem:"), id, sep);
+}
+
+// Adds a titled submenu to the menu bar and returns it (owned by the bar).
+static id add_submenu(id bar, const char *title) {
+    id title_str = make_nsstring((const uint8_t *)title, strlen(title));
+    id menu = MSG1(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")),
+                   sel_registerName("initWithTitle:"), id, title_str);
+    id item = MSG0(id, MSG0(id, (id)objc_getClass("NSMenuItem"), sel_registerName("alloc")), sel_registerName("init"));
+    MSG1(void, item, sel_registerName("setSubmenu:"), id, menu);
+    MSG1(void, bar, sel_registerName("addItem:"), id, item);
+    MSG0(void, item, sel_registerName("release"));
+    MSG0(void, menu, sel_registerName("release"));
+    MSG0(void, title_str, sel_registerName("release"));
+    return menu;
+}
+
+// The menu bar every Mac app is expected to have: the app menu (Hide, Quit), Edit and Window.
+// Edit items and Quit go to the view, which turns them into events for the app; the rest are
+// AppKit's own actions.
+static void install_main_menu(DarwinWinState *st, id app) {
+    id bar = MSG0(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")), sel_registerName("init"));
+
+    id info = MSG0(id, (id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id name = info ? MSG0(id, info, sel_registerName("processName")) : NULL;
+    const char *name_utf8 = name ? MSG0(const char *, name, sel_registerName("UTF8String")) : NULL;
+    char hide_title[160], quit_title[160];
+    join_title(hide_title, sizeof(hide_title), "Hide ", name_utf8);
+    join_title(quit_title, sizeof(quit_title), "Quit ", name_utf8);
+
+    // The first submenu is the app menu; AppKit titles it with the process name.
+    id app_menu = add_submenu(bar, "");
+    add_menu_item(app_menu, hide_title, "hide:", "h", NS_COMMAND, app, 0);
+    add_menu_item(app_menu, "Hide Others", "hideOtherApplications:", "h", NS_COMMAND | NS_OPTION, app, 0);
+    add_menu_item(app_menu, "Show All", "unhideAllApplications:", "", 0u, app, 0);
+    add_menu_separator(app_menu);
+    add_menu_item(app_menu, quit_title, "hdarwOnQuit:", "q", NS_COMMAND, st->view, 0);
+
+    id edit_menu = add_submenu(bar, "Edit");
+    add_menu_item(edit_menu, "Undo", "hdarwOnEdit:", "z", NS_COMMAND, st->view, 'Z');
+    add_menu_item(edit_menu, "Redo", "hdarwOnEdit:", "z", NS_COMMAND | NS_SHIFT, st->view, 'Z' | ((int64_t)MOD_SHIFT << 16));
+    add_menu_separator(edit_menu);
+    add_menu_item(edit_menu, "Cut", "hdarwOnEdit:", "x", NS_COMMAND, st->view, 'X');
+    add_menu_item(edit_menu, "Copy", "hdarwOnEdit:", "c", NS_COMMAND, st->view, 'C');
+    add_menu_item(edit_menu, "Paste", "hdarwOnEdit:", "v", NS_COMMAND, st->view, 'V');
+    add_menu_item(edit_menu, "Select All", "hdarwOnEdit:", "a", NS_COMMAND, st->view, 'A');
+
+    // A nil target sends these up the responder chain, where the key window answers them.
+    id window_menu = add_submenu(bar, "Window");
+    add_menu_item(window_menu, "Minimize", "performMiniaturize:", "m", NS_COMMAND, NULL, 0);
+    add_menu_item(window_menu, "Zoom", "performZoom:", "", 0u, NULL, 0);
+    add_menu_separator(window_menu);
+    add_menu_item(window_menu, "Enter Full Screen", "toggleFullScreen:", "f", NS_COMMAND | NS_CONTROL, NULL, 0);
+
+    MSG1(void, app, sel_registerName("setMainMenu:"), id, bar);
+    MSG1(void, app, sel_registerName("setWindowsMenu:"), id, window_menu);
+    MSG0(void, bar, sel_registerName("release"));
 }
 
 void *hdarw_open(
@@ -627,6 +879,18 @@ void *hdarw_open(
     MSG1(void, st->view, sel_registerName("setLayer:"), id, st->metal_layer);
     MSG1(void, st->window, sel_registerName("setContentView:"), id, st->view);
     MSG1(void, st->window, sel_registerName("setAcceptsMouseMovedEvents:"), BOOL, 1);
+    // NSWindowCollectionBehaviorFullScreenPrimary: the window can take a full-screen space.
+    MSG1(void, st->window, sel_registerName("setCollectionBehavior:"), uint64_t, 1ull << 7);
+    // Reports the pointer leaving the view: mouse-moved events simply stop there.
+    // Options: MouseEnteredAndExited | ActiveAlways | InVisibleRect (the area follows the view's size).
+    CGRect no_rect = { { 0.0, 0.0 }, { 0.0, 0.0 } };
+    id tracking = MSG4(id, MSG0(id, (id)objc_getClass("NSTrackingArea"), sel_registerName("alloc")),
+                       sel_registerName("initWithRect:options:owner:userInfo:"),
+                       CGRect, no_rect, uint64_t, 0x01ull | 0x80ull | 0x200ull, id, st->view, id, NULL);
+    if (tracking) {
+        MSG1(void, st->view, sel_registerName("addTrackingArea:"), id, tracking);
+        MSG0(void, tracking, sel_registerName("release"));
+    }
     // The app sets the cursor itself (hdarw_set_cursor); AppKit's cursor rects would reset it
     // to the arrow on every mouse move.
     MSG0(void, st->window, sel_registerName("disableCursorRects"));
@@ -642,6 +906,20 @@ void *hdarw_open(
     MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
          id, st->view, SEL, sel_registerName("hdarwOnMove:"), id, move_note, id, st->window);
     MSG0(void, move_note, sel_registerName("release"));
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnFullScreen:"), id, (id)NSWindowDidEnterFullScreenNotification, id, st->window);
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnFullScreen:"), id, (id)NSWindowDidExitFullScreenNotification, id, st->window);
+    id key_note = make_nsstring((const uint8_t *)"NSWindowDidBecomeKeyNotification", 32u);
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnBecomeKey:"), id, key_note, id, st->window);
+    MSG0(void, key_note, sel_registerName("release"));
+    id resign_note = make_nsstring((const uint8_t *)"NSWindowDidResignKeyNotification", 32u);
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnResignKey:"), id, resign_note, id, st->window);
+    MSG0(void, resign_note, sel_registerName("release"));
+
+    if (!MSG0(id, app, sel_registerName("mainMenu"))) install_main_menu(st, app);
 
     pin_contents_top_left(st);
 
@@ -665,6 +943,7 @@ void *hdarw_open(
     MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, (CGFloat)st->scale);
 
     g_active_win = st;
+    emit_window_state(st);
     if (out_meta_ptr && out_meta_len >= 4u) {
         out_meta_ptr[0] = (uint64_t)(uintptr_t)st->metal_layer;
         // Wake token for hdarg_wake_pump: the NSApplication that receives its wake event.
@@ -689,6 +968,10 @@ void hdarw_close(void *win) {
             id nc = MSG0(id, nc_cls, sel_registerName("defaultCenter"));
             MSG1(void, nc, sel_registerName("removeObserver:"), id, st->view);
         }
+        if (st->last_down_event) {
+            MSG0(void, st->last_down_event, sel_registerName("release"));
+            st->last_down_event = NULL;
+        }
         if (st->window) {
             if (!st->closed) MSG0(void, st->window, sel_registerName("close"));
             MSG0(void, st->window, sel_registerName("release"));
@@ -709,6 +992,38 @@ void hdarw_close(void *win) {
     objc_autoreleasePoolPop(pool);
 }
 
+// A nested tracking loop on the fiber is over: back to ordinary display-paced presents.
+static void end_tracking(DarwinWinState *st) {
+    if (g_active_win == st && g_dispatching == 0 && st->sync_present) {
+        st->sync_present = 0;
+        present_pending();
+        MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
+    }
+}
+
+static BOOL window_zoomed_or_miniaturized(DarwinWinState *st) {
+    return MSG0(BOOL, st->window, sel_registerName("isZoomed")) || MSG0(BOOL, st->window, sel_registerName("isMiniaturized"));
+}
+
+// Moves the window with the mouse from the press the app asked to drag from. AppKit tracks
+// the drag in a nested loop and swallows the release, so the app gets one from here.
+static void run_window_drag(DarwinWinState *st) {
+    st->pending_drag = 0;
+    id ev = st->last_down_event;
+    uint64_t pressed = MSG0(uint64_t, (id)objc_getClass("NSEvent"), sel_registerName("pressedMouseButtons"));
+    if (!ev || !(pressed & 1ull)) return;
+    g_dispatching += 1;
+    MSG1(void, st->window, sel_registerName("performWindowDragWithEvent:"), id, ev);
+    g_dispatching -= 1;
+    end_tracking(st);
+    if (g_active_win != st) return;
+    if (st->buttons_down & 1u) {
+        st->buttons_down &= ~1u;
+        CGPoint loc = MSG0(CGPoint, st->window, sel_registerName("mouseLocationOutsideOfEventStream"));
+        push_event(st, EV_POINTER_UP, f32_bits((float)loc.x), f32_bits((float)((double)st->height - loc.y)), 0u, 0u);
+    }
+}
+
 // One pass of the AppKit event pump for the active window. Runs on the fiber, so it may be
 // suspended inside sendEvent and resumed by a later poll.
 static void pump_once(void) {
@@ -716,6 +1031,14 @@ static void pump_once(void) {
     if (!st) return;
     uint32_t timeout_ms = g_poll_timeout_ms;
     void *pool = objc_autoreleasePoolPush();
+
+    if (st->pending_drag) {
+        run_window_drag(st);
+        if (g_active_win != st) {
+            objc_autoreleasePoolPop(pool);
+            return;
+        }
+    }
 
     Class ns_date = objc_getClass("NSDate");
     double secs = (double)timeout_ms / 1000.0;
@@ -736,16 +1059,59 @@ static void pump_once(void) {
         until = MSG0(id, ns_date, sel_registerName("distantPast"));
 
         uint64_t etype = MSG0(uint64_t, ev, sel_registerName("type"));
-        CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-        float fx = (float)loc.x;
-        float fy = (float)((double)st->height - loc.y);
-        if (etype == 5u || etype == 6u || etype == 7u) { // MouseMoved / LeftMouseDragged / RightMouseDragged
-            push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
-        } else if (etype == 1u || etype == 3u) { // LeftMouseDown / RightMouseDown
-            push_event(st, EV_POINTER_DOWN, f32_bits(fx), f32_bits(fy), (etype == 1u) ? 0u : 1u, 0);
-        } else if (etype == 2u || etype == 4u) { // LeftMouseUp / RightMouseUp
-            push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), (etype == 2u) ? 0u : 1u, 0);
+        BOOL is_down = etype == 1u || etype == 3u || etype == 25u;  // Left / Right / Other MouseDown
+        BOOL is_up = etype == 2u || etype == 4u || etype == 26u;    // Left / Right / Other MouseUp
+        BOOL is_drag = etype == 6u || etype == 7u || etype == 27u;  // Left / Right / Other MouseDragged
+        BOOL watch_titlebar = 0;
+        BOOL titlebar_state = 0;
+        if (etype == 5u || is_down || is_up || is_drag) {
+            CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
+            float fx = (float)loc.x;
+            float fy = (float)((double)st->height - loc.y);
+            // The system title bar and the screen around the window are not the app's.
+            BOOL inside = fx >= 0.0f && fy >= 0.0f && fx < (float)st->width && fy < (float)st->height;
+            // ui_core buttons: 0 primary, 1 secondary, 2 middle. Further buttons are not reported.
+            uint32_t button = 0u;
+            BOOL known = 1;
+            if (etype == 3u || etype == 4u) button = 1u;
+            if (etype == 25u || etype == 26u) {
+                button = 2u;
+                known = MSG0(int64_t, ev, sel_registerName("buttonNumber")) == 2;
+            }
+            if (etype == 5u) {
+                if (inside) {
+                    st->pointer_inside = 1;
+                    push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
+                } else {
+                    pointer_left(st);
+                }
+            } else if (is_drag) {
+                // A drag keeps reporting past the window's edge: the app holds the capture.
+                if (st->buttons_down) push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
+            } else if (is_down) {
+                if (inside && known) {
+                    uint32_t clicks = (uint32_t)MSG0(int64_t, ev, sel_registerName("clickCount"));
+                    if (clicks < 1u) clicks = 1u;
+                    if (clicks > 0xffffu) clicks = 0xffffu;
+                    st->pointer_inside = 1;
+                    st->buttons_down |= 1u << button;
+                    if (button == 0u) {
+                        if (st->last_down_event) MSG0(void, st->last_down_event, sel_registerName("release"));
+                        st->last_down_event = MSG0(id, ev, sel_registerName("retain"));
+                        st->titlebar_acted = 0;
+                        watch_titlebar = st->integrated_titlebar;
+                        if (watch_titlebar) titlebar_state = window_zoomed_or_miniaturized(st);
+                    }
+                    push_event(st, EV_POINTER_DOWN, f32_bits(fx), f32_bits(fy), button, event_mods(ev) | (clicks << 8));
+                }
+            } else if (known && (st->buttons_down & (1u << button))) {
+                st->buttons_down &= ~(1u << button);
+                push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), button, event_mods(ev));
+            }
         } else if (etype == 22u) { // ScrollWheel
+            CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
+            float fx = (float)loc.x;
+            float fy = (float)((double)st->height - loc.y);
             CGFloat dx = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaX"));
             CGFloat dy = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaY"));
             // scrollingDelta already follows the system's scroll direction setting, and ui_core
@@ -757,6 +1123,17 @@ static void pump_once(void) {
             }
             push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)dy));
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
+            uint32_t mods = event_mods(ev);
+            if (etype == 10u && (mods & MOD_META)) {
+                // Keys never reach sendEvent, so the menu bar gets its shortcuts from here.
+                id menu = MSG0(id, app, sel_registerName("mainMenu"));
+                g_dispatching += 1;
+                BOOL taken = menu ? MSG1(BOOL, menu, sel_registerName("performKeyEquivalent:"), id, ev) : 0;
+                g_dispatching -= 1;
+                end_tracking(st);
+                if (g_active_win != st) break;
+                if (taken) continue;
+            }
             if (etype == 10u && st->ime_active) {
                 // Let the input method see the key first. Text it commits and compositions it
                 // changes arrive through the NSTextInputClient methods; then the key is done.
@@ -770,14 +1147,8 @@ static void pump_once(void) {
             uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
             uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
             uint32_t base = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
-            uint64_t flags = MSG0(uint64_t, ev, sel_registerName("modifierFlags"));
-            uint32_t mods = 0u;
-            if (flags & (1ull << 17)) mods |= 1u;
-            if (flags & (1ull << 18)) mods |= 2u;
-            if (flags & (1ull << 19)) mods |= 4u;
-            if (flags & (1ull << 20)) mods |= 8u;
             // Text comes from printable characters typed without Control or Command.
-            if (cp < 0x20u || cp == 0x7fu || (cp >= 0xf700u && cp <= 0xf8ffu) || (mods & (2u | 8u))) cp = 0u;
+            if (cp < 0x20u || cp == 0x7fu || (cp >= 0xf700u && cp <= 0xf8ffu) || (mods & (MOD_CTRL | MOD_META))) cp = 0u;
             push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, virtual_key(kc, base), mods, 0);
         }
         // Key events stay out of the responder chain: the view implements no keyDown:, so
@@ -786,14 +1157,10 @@ static void pump_once(void) {
             g_dispatching += 1;
             MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
             g_dispatching -= 1;
-            if (g_active_win == st && g_dispatching == 0 && st->sync_present) {
-                // The tracking loop is over: back to ordinary display-paced presents.
-                st->sync_present = 0;
-                present_pending();
-                MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
-            }
+            end_tracking(st);
             // The window may have been closed and its state freed while this was suspended.
             if (g_active_win != st) break;
+            if (watch_titlebar && window_zoomed_or_miniaturized(st) != titlebar_state) st->titlebar_acted = 1;
         }
     }
 
@@ -831,6 +1198,80 @@ void hdarw_set_frame_ticks(void *win, uint32_t on) {
         st->ticks_paused = paused;
         MSG1(void, st->display_link, sel_registerName("setPaused:"), BOOL, paused);
     }
+}
+
+// Window operations the app asks for (ui_core.window CMD_*).
+void hdarw_window_command(void *win, uint32_t command) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || !st->window || st->closed) return;
+    void *pool = objc_autoreleasePoolPush();
+    uint64_t style = MSG0(uint64_t, st->window, sel_registerName("styleMask"));
+    BOOL fullscreen = (style & NS_STYLE_FULLSCREEN) != 0u;
+    switch (command) {
+        case CMD_MINIMIZE:
+            MSG1(void, st->window, sel_registerName("miniaturize:"), id, NULL);
+            break;
+        case CMD_TOGGLE_MAXIMIZE:
+            MSG1(void, st->window, sel_registerName("zoom:"), id, NULL);
+            break;
+        case CMD_ENTER_FULLSCREEN:
+            if (!fullscreen) MSG1(void, st->window, sel_registerName("toggleFullScreen:"), id, NULL);
+            break;
+        case CMD_EXIT_FULLSCREEN:
+            if (fullscreen) MSG1(void, st->window, sel_registerName("toggleFullScreen:"), id, NULL);
+            break;
+        case CMD_BEGIN_MOVE:
+            // AppKit tracks the drag in a nested loop, which has to run on the event fiber.
+            st->pending_drag = 1;
+            break;
+        case CMD_INTEGRATED_TITLEBAR_ON:
+        case CMD_INTEGRATED_TITLEBAR_OFF: {
+            BOOL on = command == CMD_INTEGRATED_TITLEBAR_ON;
+            if (on == st->integrated_titlebar) break;
+            st->integrated_titlebar = on;
+            uint64_t next = on ? (style | NS_STYLE_FULL_SIZE_CONTENT) : (style & ~NS_STYLE_FULL_SIZE_CONTENT);
+            MSG1(void, st->window, sel_registerName("setStyleMask:"), uint64_t, next);
+            MSG1(void, st->window, sel_registerName("setTitlebarAppearsTransparent:"), BOOL, on);
+            // NSWindowTitleVisible = 0, NSWindowTitleHidden = 1.
+            MSG1(void, st->window, sel_registerName("setTitleVisibility:"), int64_t, on ? 1 : 0);
+            // Changing the style mask can drop the first responder.
+            MSG1(BOOL, st->window, sel_registerName("makeFirstResponder:"), id, st->view);
+            break;
+        }
+        case CMD_TITLEBAR_DOUBLE_CLICK: {
+            // AppKit's title bar may have handled the same double click already.
+            if (st->titlebar_acted) {
+                st->titlebar_acted = 0;
+                break;
+            }
+            // System Settings > Desktop & Dock > "Double-click a window's title bar to".
+            id defaults = MSG0(id, (id)objc_getClass("NSUserDefaults"), sel_registerName("standardUserDefaults"));
+            id key = make_nsstring((const uint8_t *)"AppleActionOnDoubleClick", 24u);
+            id action = MSG1(id, defaults, sel_registerName("stringForKey:"), id, key);
+            MSG0(void, key, sel_registerName("release"));
+            const char *name = action ? MSG0(const char *, action, sel_registerName("UTF8String")) : NULL;
+            if (name && strcmp(name, "None") == 0) break;
+            if (name && strcmp(name, "Minimize") == 0) {
+                MSG1(void, st->window, sel_registerName("miniaturize:"), id, NULL);
+            } else {
+                MSG1(void, st->window, sel_registerName("zoom:"), id, NULL);
+            }
+            break;
+        }
+        default:
+            // CMD_WINDOW_MENU: macOS has no per-window menu.
+            break;
+    }
+    if (!st->closed) emit_window_state(st);
+    objc_autoreleasePoolPop(pool);
+}
+
+// Smallest content size the user can resize the window to, in points. Zero lifts the limit.
+void hdarw_set_min_size(void *win, uint32_t width, uint32_t height) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || !st->window || st->closed) return;
+    CGSize size = { (CGFloat)width, (CGFloat)height };
+    MSG1(void, st->window, sel_registerName("setContentMinSize:"), CGSize, size);
 }
 
 // ui_core.style cursor kinds: 0 default, 1 pointer, 2 text, 3 col-resize, 4 row-resize, 5 grab.
@@ -905,7 +1346,7 @@ static BOOL a11y_perform_press(id self, SEL _cmd) {
         uint32_t x = f32_bits((float)(r.origin.x + r.size.width * 0.5));
         uint32_t y = f32_bits((float)(r.origin.y + r.size.height * 0.5));
         push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
-        push_event(st, EV_POINTER_DOWN, x, y, 0, 0);
+        push_event(st, EV_POINTER_DOWN, x, y, 0, 1u << 8);
         push_event(st, EV_POINTER_UP, x, y, 0, 0);
         // An idle pump is asleep in its event wait; hand it the click now.
         if (g_on_fiber && g_dispatching == 0 && g_waiting) fiber_yield();

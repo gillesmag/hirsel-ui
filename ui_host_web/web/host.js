@@ -27,12 +27,15 @@ function mapKey(e) {
     case 'Tab':       return { cp: 0, kc: 9, mods };
     case 'Enter':     return { cp: 13, kc: 13, mods };
     case 'Escape':    return { cp: 0, kc: 27, mods };
-    case 'End':       return { cp: 0, kc: 35, mods };
-    case 'Home':      return { cp: 0, kc: 36, mods };
-    case 'ArrowLeft': return { cp: 0, kc: 37, mods };
-    case 'ArrowUp':   return { cp: 0, kc: 38, mods };
-    case 'ArrowRight':return { cp: 0, kc: 39, mods };
-    case 'ArrowDown': return { cp: 0, kc: 40, mods };
+    // ui_core.root navigation key codes sit above the printable ASCII range.
+    case 'PageUp':    return { cp: 0, kc: 0x121, mods };
+    case 'PageDown':  return { cp: 0, kc: 0x122, mods };
+    case 'End':       return { cp: 0, kc: 0x123, mods };
+    case 'Home':      return { cp: 0, kc: 0x124, mods };
+    case 'ArrowLeft': return { cp: 0, kc: 0x125, mods };
+    case 'ArrowUp':   return { cp: 0, kc: 0x126, mods };
+    case 'ArrowRight':return { cp: 0, kc: 0x127, mods };
+    case 'ArrowDown': return { cp: 0, kc: 0x128, mods };
     case 'Delete':    return { cp: 0, kc: 127, mods };
     default: break;
   }
@@ -277,7 +280,7 @@ export async function mountHirselApp({
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId);
     const [x, y] = canvasCoords(e);
-    pushEvent({ tag: 'EvPointerDown', values: [x, y, mapButton(e.button)] });
+    pushEvent({ tag: 'EvPointerDown', values: [x, y, mapButton(e.button), mapMods(e), Math.max(1, e.detail | 0)] });
   });
 
   canvas.addEventListener('pointerup', (e) => {
@@ -285,7 +288,7 @@ export async function mountHirselApp({
       canvas.releasePointerCapture(e.pointerId);
     }
     const [x, y] = canvasCoords(e);
-    pushEvent({ tag: 'EvPointerUp', values: [x, y, mapButton(e.button)] });
+    pushEvent({ tag: 'EvPointerUp', values: [x, y, mapButton(e.button), mapMods(e)] });
   });
 
   canvas.addEventListener('pointerleave', () => {
@@ -300,7 +303,8 @@ export async function mountHirselApp({
     e.preventDefault();
     const [x, y] = canvasCoords(e);
     const scale = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? dims.cssH : 1);
-    pushEvent({ tag: 'EvWheel', values: [x, y, e.deltaX * scale, e.deltaY * scale] });
+    // ui_core moves content by the delta (positive dy shows what is above), the opposite of a DOM wheel delta.
+    pushEvent({ tag: 'EvWheel', values: [x, y, -e.deltaX * scale, -e.deltaY * scale] });
   }, { passive: false });
 
   let composing = false;

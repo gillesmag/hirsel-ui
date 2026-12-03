@@ -1,5 +1,5 @@
 // Safe Hirsel wrapper for Linux (Wayland + XKB + Vulkan 1.3).
-// Decodes the 8-word scalar event ring (hosts/PROTOCOL.md) directly into ui_core.root events
+// Decodes the 8-word scalar event records (hosts/PROTOCOL.md) directly into ui_core.root events
 // and submits ui_core.scene.Scene + ui_text.outline.OutlineStore zero-copy via FFI-5 loans.
 
 pub opaque type LinuxWin {}
@@ -23,6 +23,7 @@ pub const EV_CLOSE_REQ: u32 = 11u32
 pub const EV_FOCUS: u32 = 12u32
 pub const EV_IME_PREEDIT: u32 = 13u32
 pub const EV_IME_COMMIT: u32 = 14u32
+pub const EV_WINDOW_STATE: u32 = 15u32
 
 pub const EVENT_WORDS: u64 = 8u64
 pub const RING_CAP_EVENTS: u64 = 128u64
@@ -49,6 +50,7 @@ pub opaque resource type LinuxWindow {
     uploaded_outline_gen: u64,
     uploaded_image_words: u64,
     uploaded_a11y_update: u64,
+    chrome: ui_core.window.WindowChrome,
     should_close: bool,
 }
     drop(w) {
@@ -58,6 +60,11 @@ pub opaque resource type LinuxWindow {
 
 pub fn should_close(w: LinuxWindow) -> bool noalloc {
     w.should_close
+}
+
+// Closes the window as the system's own close button would: `should_close` turns true.
+pub fn request_close(mut w: LinuxWindow) noalloc {
+    w.should_close = true
 }
 
 pub fn scale_factor(w: LinuxWindow) -> f32 noalloc {
@@ -124,10 +131,11 @@ pub fn open_window(
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
         uploaded_a11y_update: 0,
+        chrome: ui_core.window.chrome_default(),
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -146,6 +154,42 @@ pub fn wake(gpu_cap: Foreign[LinuxGpu], fd: u64) {
 
 pub fn set_title(w: LinuxWindow, title: String) waits {
     win_native.set_title(w.win_cap, w.win, string.as_bytes(title))
+}
+
+// Who draws the title bar and window buttons, and whether the window is maximized or
+// fullscreen. Current as of the last `pump_into_root`.
+pub fn chrome(w: LinuxWindow) -> ui_core.window.WindowChrome noalloc {
+    w.chrome
+}
+
+pub fn minimize(w: LinuxWindow) waits {
+    win_native.window_command(w.win_cap, w.win, ui_core.window.CMD_MINIMIZE)
+}
+
+pub fn toggle_maximize(w: LinuxWindow) waits {
+    win_native.window_command(w.win_cap, w.win, ui_core.window.CMD_TOGGLE_MAXIMIZE)
+}
+
+pub fn set_fullscreen(w: LinuxWindow, on: bool) waits {
+    let cmd = if on { ui_core.window.CMD_ENTER_FULLSCREEN } else { ui_core.window.CMD_EXIT_FULLSCREEN }
+    win_native.window_command(w.win_cap, w.win, cmd)
+}
+
+// Asks to draw the title bar in the app's own content (`chrome` reports what the compositor
+// granted). A compositor without xdg-decoration leaves the title bar to the app regardless.
+pub fn set_integrated_titlebar(w: LinuxWindow, on: bool) waits {
+    let cmd = if on { ui_core.window.CMD_INTEGRATED_TITLEBAR_ON } else { ui_core.window.CMD_INTEGRATED_TITLEBAR_OFF }
+    win_native.window_command(w.win_cap, w.win, cmd)
+}
+
+// Opens the compositor's window menu at the pointer, for a secondary click on an app-drawn title bar.
+pub fn show_window_menu(w: LinuxWindow) waits {
+    win_native.window_command(w.win_cap, w.win, ui_core.window.CMD_WINDOW_MENU)
+}
+
+// Smallest content size the window may be resized to, in logical pixels.
+pub fn set_min_size(w: LinuxWindow, width: u32, height: u32) waits {
+    win_native.set_min_size(w.win_cap, w.win, width, height)
 }
 
 pub fn set_cursor(w: LinuxWindow, cursor_kind: u32) waits {
@@ -178,7 +222,7 @@ pub fn clipboard_get(mut w: LinuxWindow) -> String waits {
     bytes_prefix_to_string(w.io_buf, n)
 }
 
-// Applies platform signals (clipboard, IME, cursor, title) emitted by `RenderRoot`.
+// Applies platform signals (clipboard, IME, cursor, title, window drag) emitted by `RenderRoot`.
 pub fn handle_host_signal[Msg](
     mut w: LinuxWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -190,6 +234,10 @@ pub fn handle_host_signal[Msg](
         SigStartIme => { set_ime_active(w, true) },
         SigEndIme => { set_ime_active(w, false) },
         SigImeMoved(r) => { set_ime_rect(w, r) },
+        SigWindowDrag(double_click) => {
+            let cmd = if double_click { ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK } else { ui_core.window.CMD_BEGIN_MOVE }
+            win_native.window_command(w.win_cap, w.win, cmd)
+        },
         SigClipboardStore(text) => { clipboard_set(w, text) },
         SigClipboardRequest => {
             let clip = clipboard_get(mut w)
@@ -240,12 +288,12 @@ pub fn pump_into_root[Msg: plain](
         } else if kind == EV_POINTER_DOWN {
             let x = float.from_bits32(a0)
             let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: a2))
+            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: a2, mods: a3 & 0xffu32, clicks: a3 >> 8u32))
             needs_redraw = true
         } else if kind == EV_POINTER_UP {
             let x = float.from_bits32(a0)
             let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: a2))
+            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: a2, mods: a3 & 0xffu32))
             needs_redraw = true
         } else if kind == EV_POINTER_WHEEL {
             let x = float.from_bits32(a0)
@@ -296,6 +344,17 @@ pub fn pump_into_root[Msg: plain](
             let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
             let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
             ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+            needs_redraw = true
+        } else if kind == EV_FOCUS {
+            ui_core.root.handle_window_focus(mut rr, a0 != 0u32)
+            needs_redraw = true
+        } else if kind == EV_WINDOW_STATE {
+            w.chrome = ui_core.window.chrome_from_event(
+                a0,
+                float.from_bits32(a1),
+                float.from_bits32(a2),
+                float.from_bits32(a3),
+            )
             needs_redraw = true
         } else if kind == EV_CLOSE_REQ {
             w.should_close = true

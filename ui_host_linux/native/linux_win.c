@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
+#include <time.h>
 
 #include "hlinw_abi.h"
 
@@ -113,6 +114,11 @@ extern int xkb_compose_state_feed(struct xkb_compose_state *s, uint32_t sym);
 extern int xkb_compose_state_get_status(struct xkb_compose_state *s);
 extern uint32_t xkb_compose_state_get_one_sym(struct xkb_compose_state *s);
 extern uint32_t xkb_keysym_to_utf32(uint32_t keysym);
+extern uint32_t xkb_keymap_mod_get_index(struct xkb_keymap *km, const char *name);
+extern int xkb_keymap_key_repeats(struct xkb_keymap *km, uint32_t key);
+extern uint32_t xkb_keymap_num_layouts(struct xkb_keymap *km);
+extern int xkb_keymap_key_get_syms_by_level(
+    struct xkb_keymap *km, uint32_t key, uint32_t layout, uint32_t level, const uint32_t **syms_out);
 
 // ============================================================================
 // Static xdg-shell + wp-fractional-scale protocol definitions (zero unprefixed globals!)
@@ -161,6 +167,21 @@ static const struct wl_message xdg_toplevel_requests[] = {
     { "set_parent", "?o", xdg_types_none },
     { "set_title", "s", xdg_types_none },
     { "set_app_id", "s", xdg_types_none },
+    { "show_window_menu", "ouii", xdg_types_none },
+    { "move", "ou", xdg_types_none },
+    { "resize", "ouu", xdg_types_none },
+    { "set_max_size", "ii", xdg_types_none },
+    { "set_min_size", "ii", xdg_types_none },
+    { "set_maximized", "", xdg_types_none },
+    { "unset_maximized", "", xdg_types_none },
+    { "set_fullscreen", "?o", xdg_types_none },
+    { "unset_fullscreen", "", xdg_types_none },
+    { "set_minimized", "", xdg_types_none },
+};
+enum {
+    TL_SET_TITLE = 2, TL_SHOW_WINDOW_MENU = 4, TL_MOVE = 5, TL_RESIZE = 6, TL_SET_MIN_SIZE = 8,
+    TL_SET_MAXIMIZED = 9, TL_UNSET_MAXIMIZED = 10, TL_SET_FULLSCREEN = 11, TL_UNSET_FULLSCREEN = 12,
+    TL_SET_MINIMIZED = 13,
 };
 static const struct wl_message xdg_toplevel_events[] = {
     { "configure", "iia", xdg_types_none },
@@ -169,8 +190,35 @@ static const struct wl_message xdg_toplevel_events[] = {
     { "wm_capabilities", "5a", xdg_types_none },
 };
 static const struct wl_interface xdg_toplevel_iface = {
-    "xdg_toplevel", 6, 4, xdg_toplevel_requests, 4, xdg_toplevel_events
+    "xdg_toplevel", 6, 14, xdg_toplevel_requests, 4, xdg_toplevel_events
 };
+
+// Static zxdg_decoration_manager_v1 protocol definitions: asks the compositor to draw the title
+// bar and borders. Where it is missing (GNOME), the window is client-decorated.
+static const struct wl_interface zxdg_toplevel_decoration_v1_iface;
+static const struct wl_interface *zxdg_deco_mgr_get_types[] = {
+    &zxdg_toplevel_decoration_v1_iface, &xdg_toplevel_iface
+};
+static const struct wl_message zxdg_deco_mgr_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "get_toplevel_decoration", "no", zxdg_deco_mgr_get_types },
+};
+static const struct wl_interface zxdg_decoration_manager_v1_iface = {
+    "zxdg_decoration_manager_v1", 1, 2, zxdg_deco_mgr_requests, 0, NULL
+};
+static const struct wl_message zxdg_deco_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "set_mode", "u", xdg_types_none },
+    { "unset_mode", "", xdg_types_none },
+};
+static const struct wl_message zxdg_deco_events[] = {
+    { "configure", "u", xdg_types_none },
+};
+static const struct wl_interface zxdg_toplevel_decoration_v1_iface = {
+    "zxdg_toplevel_decoration_v1", 1, 3, zxdg_deco_requests, 1, zxdg_deco_events
+};
+#define DECO_CLIENT_SIDE 1u
+#define DECO_SERVER_SIDE 2u
 
 static const struct wl_interface wp_fractional_scale_v1_iface;
 static const struct wl_interface *wp_frac_mgr_get_types[] = {
@@ -268,7 +316,42 @@ enum {
     EV_FOCUS         = 12,
     EV_IME_PREEDIT   = 13,
     EV_IME_COMMIT    = 14,
+    EV_WINDOW_STATE  = 15,
 };
+
+// EV_WINDOW_STATE a0 bits (ui_core.window).
+#define WIN_MAXIMIZED       1u
+#define WIN_FULLSCREEN      2u
+#define WIN_SYSTEM_TITLEBAR 4u
+
+// hlinw_window_command commands (ui_core.window).
+enum {
+    CMD_MINIMIZE = 1,
+    CMD_TOGGLE_MAXIMIZE = 2,
+    CMD_ENTER_FULLSCREEN = 3,
+    CMD_EXIT_FULLSCREEN = 4,
+    CMD_BEGIN_MOVE = 5,
+    CMD_WINDOW_MENU = 6,
+    CMD_INTEGRATED_TITLEBAR_ON = 7,
+    CMD_INTEGRATED_TITLEBAR_OFF = 8,
+    CMD_TITLEBAR_DOUBLE_CLICK = 9,
+};
+
+// ui_core.root key codes and modifier bits.
+#define MOD_SHIFT 1u
+#define MOD_CTRL  2u
+#define MOD_ALT   4u
+#define MOD_META  8u
+#define XKB_MOD_INVALID 0xffffffffu
+
+// Presses within this time and distance of the previous one count as a double or triple click.
+#define MULTI_CLICK_MS 400u
+#define MULTI_CLICK_SLOP 4.0f
+
+// A client-decorated window is resized by pressing within this many pixels of its edge.
+#define RESIZE_MARGIN 6.0f
+// One wheel notch scrolls this many pixels (about three lines of text).
+#define WHEEL_NOTCH_PX 48.0f
 
 #define RING_CAP 256u
 #define EV_WORDS 8u
@@ -305,6 +388,8 @@ typedef struct {
     struct wl_proxy *xdg_surface;
     struct wl_proxy *xdg_toplevel;
     struct wl_proxy *frame_cb;
+    struct wl_proxy *deco_mgr;
+    struct wl_proxy *deco;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -320,10 +405,44 @@ typedef struct {
     uint32_t scale_x120;
     float pointer_x;
     float pointer_y;
-    uint32_t mods;
+    uint32_t mods; // ui_core.root MOD_* bits
+    uint32_t mod_shift, mod_ctrl, mod_alt, mod_meta; // xkb modifier indices of the keymap
     uint32_t last_serial;
     uint32_t ptr_enter_serial;
+    uint32_t press_serial; // serial of the latest pointer press, for move and resize requests
     int configured;
+
+    // Window state reported by the compositor, and what was last sent as EV_WINDOW_STATE.
+    uint32_t pending_state;
+    uint32_t win_state;
+    uint32_t sent_state;
+    int state_sent;
+    int integrated_titlebar; // the app draws its own title bar
+    int server_decorated;
+
+    // Multi-click detection: presses of one button in quick succession at one spot.
+    uint32_t click_button;
+    uint32_t click_time_ms;
+    float click_x;
+    float click_y;
+    uint32_t click_count;
+
+    // Edge of a client-decorated window under the pointer (xdg_toplevel resize_edge), or 0.
+    uint32_t resize_edge;
+    uint32_t app_cursor;
+
+    // Scroll deltas of the wl_pointer frame being received.
+    float axis_px[2];
+    int32_t axis_v120[2];
+    int32_t axis_discrete[2];
+    uint32_t axis_source;
+    int axis_pending;
+
+    // Key repeat (wl_keyboard.repeat_info); the pump synthesizes the repeats.
+    int32_t repeat_rate;     // repeats per second, 0 disables
+    int32_t repeat_delay_ms;
+    uint32_t repeat_key;     // evdev code of the held key, 0 when none
+    uint64_t repeat_next_ms;
 
     char clip_buf[CLIP_MAX];
     uint32_t clip_len;
@@ -390,6 +509,9 @@ static void on_wm_ping(void *data, struct wl_proxy *wm, uint32_t serial) {
 }
 static void (*wm_base_listener[])(void) = { (void (*)(void))on_wm_ping };
 
+static void emit_window_state(LinuxWinState *st);
+static void update_resize_edge(LinuxWinState *st);
+
 static void on_xdg_surface_configure(void *data, struct wl_proxy *xs, uint32_t serial) {
     LinuxWinState *st = (LinuxWinState *)data;
     wl_proxy_marshal_flags(xs, 4u, NULL, wl_proxy_get_version(xs), 0u, serial);
@@ -404,17 +526,44 @@ static void on_xdg_surface_configure(void *data, struct wl_proxy *xs, uint32_t s
     }
     st->pending_w = 0u;
     st->pending_h = 0u;
+    st->win_state = st->pending_state;
+    emit_window_state(st);
+    update_resize_edge(st);
 }
 static void (*xdg_surface_listener[])(void) = { (void (*)(void))on_xdg_surface_configure };
 
-static void on_toplevel_configure(void *data, struct wl_proxy *tl, int32_t w, int32_t h, void *states) {
+// The window state the app sees: what the compositor reported plus who draws the title bar.
+static void emit_window_state(LinuxWinState *st) {
+    uint32_t bits = st->win_state | (st->server_decorated ? WIN_SYSTEM_TITLEBAR : 0u);
+    if (st->state_sent && bits == st->sent_state) return;
+    st->state_sent = 1;
+    st->sent_state = bits;
+    push_event(st, EV_WINDOW_STATE, bits, 0, 0, 0);
+}
+
+struct wl_array {
+    size_t size;
+    size_t alloc;
+    void *data;
+};
+
+static void on_toplevel_configure(void *data, struct wl_proxy *tl, int32_t w, int32_t h, struct wl_array *states) {
     (void)tl;
-    (void)states;
     LinuxWinState *st = (LinuxWinState *)data;
     if (w > 0 && h > 0) {
         st->pending_w = (uint32_t)w;
         st->pending_h = (uint32_t)h;
     }
+    uint32_t bits = 0u;
+    if (states && states->data) {
+        const uint32_t *v = (const uint32_t *)states->data;
+        size_t n = states->size / sizeof(uint32_t);
+        for (size_t i = 0; i < n; i++) {
+            if (v[i] == 1u) bits |= WIN_MAXIMIZED;       // xdg_toplevel.state.maximized
+            else if (v[i] == 2u) bits |= WIN_FULLSCREEN; // xdg_toplevel.state.fullscreen
+        }
+    }
+    st->pending_state = bits;
 }
 static void on_toplevel_close(void *data, struct wl_proxy *tl) {
     (void)tl;
@@ -434,6 +583,22 @@ static void (*xdg_toplevel_listener[])(void) = {
     (void (*)(void))on_toplevel_caps,
 };
 
+static void on_deco_configure(void *data, struct wl_proxy *deco, uint32_t mode) {
+    (void)deco;
+    LinuxWinState *st = (LinuxWinState *)data;
+    st->server_decorated = (mode == DECO_SERVER_SIDE);
+    if (st->configured) emit_window_state(st);
+}
+static void (*deco_listener[])(void) = { (void (*)(void))on_deco_configure };
+
+// Asks for the decoration mode the app wants; the compositor answers with the one it grants.
+static void request_decoration_mode(LinuxWinState *st) {
+    if (!st->deco) return;
+    // zxdg_toplevel_decoration_v1.set_mode (opcode 1)
+    wl_proxy_marshal_flags(st->deco, 1u, NULL, 1u, 0u,
+                           st->integrated_titlebar ? DECO_CLIENT_SIDE : DECO_SERVER_SIDE);
+}
+
 static void on_frac_scale(void *data, struct wl_proxy *fs, uint32_t scale) {
     (void)fs;
     LinuxWinState *st = (LinuxWinState *)data;
@@ -444,6 +609,65 @@ static void on_frac_scale(void *data, struct wl_proxy *fs, uint32_t scale) {
 }
 static void (*frac_scale_listener[])(void) = { (void (*)(void))on_frac_scale };
 
+// wp_cursor_shape_device_v1.shape of a ui_core.style cursor kind:
+// 0 default, 1 pointer, 2 text, 3 col-resize, 4 row-resize, 5 grab.
+static uint32_t app_cursor_shape(uint32_t kind) {
+    switch (kind) {
+        case 1u: return 4u;  // pointer
+        case 2u: return 9u;  // text
+        case 3u: return 30u; // col_resize
+        case 4u: return 31u; // row_resize
+        case 5u: return 16u; // grab
+        default: return 1u;  // default
+    }
+}
+
+// wp_cursor_shape_device_v1.shape of an xdg_toplevel.resize_edge.
+static uint32_t edge_cursor_shape(uint32_t edge) {
+    switch (edge) {
+        case 1u: return 19u;  // top: n_resize
+        case 2u: return 22u;  // bottom: s_resize
+        case 4u: return 25u;  // left: w_resize
+        case 8u: return 18u;  // right: e_resize
+        case 5u: return 21u;  // top_left: nw_resize
+        case 9u: return 20u;  // top_right: ne_resize
+        case 6u: return 24u;  // bottom_left: sw_resize
+        case 10u: return 23u; // bottom_right: se_resize
+        default: return 1u;
+    }
+}
+
+static void apply_cursor(LinuxWinState *st) {
+    if (!st->cursor_dev) return;
+    uint32_t shape = st->resize_edge ? edge_cursor_shape(st->resize_edge) : app_cursor_shape(st->app_cursor);
+    // wp_cursor_shape_device_v1.set_shape (opcode 1)
+    wl_proxy_marshal_flags(st->cursor_dev, 1u, NULL, 1u, 0u, st->ptr_enter_serial, shape);
+}
+
+// The compositor resizes a window it decorates. One the app decorates is resized from its
+// edges here, since nothing else would.
+static void update_resize_edge(LinuxWinState *st) {
+    uint32_t edge = 0u;
+    if (!st->server_decorated && (st->win_state & (WIN_MAXIMIZED | WIN_FULLSCREEN)) == 0u) {
+        // Corners reach further along each edge, so they are easy to hit.
+        float corner = RESIZE_MARGIN * 3.0f;
+        float w = (float)st->width, h = (float)st->height;
+        float x = st->pointer_x, y = st->pointer_y;
+        int near_l = x < RESIZE_MARGIN, near_r = x >= w - RESIZE_MARGIN;
+        int near_t = y < RESIZE_MARGIN, near_b = y >= h - RESIZE_MARGIN;
+        if (near_l || near_r || near_t || near_b) {
+            if (y < corner && (near_l || near_r || near_t)) edge |= 1u;
+            else if (y >= h - corner && (near_l || near_r || near_b)) edge |= 2u;
+            if (x < corner && (near_t || near_b || near_l)) edge |= 4u;
+            else if (x >= w - corner && (near_t || near_b || near_r)) edge |= 8u;
+        }
+    }
+    if (edge != st->resize_edge) {
+        st->resize_edge = edge;
+        apply_cursor(st);
+    }
+}
+
 static void on_ptr_enter(void *data, struct wl_proxy *p, uint32_t serial, struct wl_proxy *s, int32_t sx, int32_t sy) {
     (void)p; (void)s;
     LinuxWinState *st = (LinuxWinState *)data;
@@ -451,6 +675,10 @@ static void on_ptr_enter(void *data, struct wl_proxy *p, uint32_t serial, struct
     st->ptr_enter_serial = serial;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
+    // The cursor is undefined on entry until the client sets one.
+    st->resize_edge = 0u;
+    update_resize_edge(st);
+    if (st->resize_edge == 0u) apply_cursor(st);
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
 }
 static void on_ptr_leave(void *data, struct wl_proxy *p, uint32_t serial, struct wl_proxy *s) {
@@ -463,28 +691,103 @@ static void on_ptr_motion(void *data, struct wl_proxy *p, uint32_t t, int32_t sx
     LinuxWinState *st = (LinuxWinState *)data;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
+    update_resize_edge(st);
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
 }
 static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p; (void)t;
+    (void)p;
     LinuxWinState *st = (LinuxWinState *)data;
     st->last_serial = serial;
-    uint32_t mapped = (btn == 0x110u) ? 0u : (btn == 0x111u ? 1u : 2u);
-    push_event(st, state ? EV_POINTER_DOWN : EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, 0);
+    // evdev BTN_LEFT / BTN_RIGHT / BTN_MIDDLE -> ui_core buttons 0 / 1 / 2; others are not forwarded.
+    uint32_t mapped;
+    if (btn == 0x110u) mapped = 0u;
+    else if (btn == 0x111u) mapped = 1u;
+    else if (btn == 0x112u) mapped = 2u;
+    else return;
+    if (state) {
+        st->press_serial = serial;
+        if (mapped == 0u && st->resize_edge && st->xdg_toplevel && st->seat) {
+            // The compositor takes the pointer for the resize; the app never sees this press.
+            wl_proxy_marshal_flags(st->xdg_toplevel, TL_RESIZE, NULL, wl_proxy_get_version(st->xdg_toplevel), 0u,
+                                   st->seat, serial, st->resize_edge);
+            return;
+        }
+        float dx = st->pointer_x - st->click_x, dy = st->pointer_y - st->click_y;
+        int again = st->click_count > 0u && mapped == st->click_button && t - st->click_time_ms <= MULTI_CLICK_MS
+            && dx >= -MULTI_CLICK_SLOP && dx <= MULTI_CLICK_SLOP && dy >= -MULTI_CLICK_SLOP && dy <= MULTI_CLICK_SLOP;
+        st->click_count = again ? st->click_count + 1u : 1u;
+        st->click_button = mapped;
+        st->click_time_ms = t;
+        st->click_x = st->pointer_x;
+        st->click_y = st->pointer_y;
+        // Pointer events carry the held modifiers in the low byte of a3 and, for a press, the click count above it.
+        push_event(st, EV_POINTER_DOWN, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods | (st->click_count << 8));
+        return;
+    }
+    push_event(st, EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods);
+}
+
+#define AXIS_SOURCE_NONE 0xffffffffu
+
+// Emits the scroll of one wl_pointer frame. ui_core moves content by the delta (positive dy
+// shows what is above), the opposite sign of a Wayland axis value.
+static void flush_axis(LinuxWinState *st) {
+    if (!st->axis_pending) return;
+    float d[2];
+    // wl_pointer.axis_source: 0 wheel, 1 finger, 2 continuous, 3 wheel_tilt.
+    int wheel = (st->axis_source == 0u || st->axis_source == 3u);
+    for (int a = 0; a < 2; a++) {
+        float px = st->axis_px[a];
+        if (wheel) {
+            // A wheel reports notches; its axis value is in an arbitrary unit (15 per notch from libinput).
+            if (st->axis_v120[a] != 0) px = (float)st->axis_v120[a] / 120.0f * WHEEL_NOTCH_PX;
+            else if (st->axis_discrete[a] != 0) px = (float)st->axis_discrete[a] * WHEEL_NOTCH_PX;
+            else px = px / 15.0f * WHEEL_NOTCH_PX;
+        }
+        d[a] = -px;
+        st->axis_px[a] = 0.0f;
+        st->axis_v120[a] = 0;
+        st->axis_discrete[a] = 0;
+    }
+    st->axis_pending = 0;
+    st->axis_source = AXIS_SOURCE_NONE;
+    if (d[0] != 0.0f || d[1] != 0.0f) {
+        // wl_pointer.axis: 0 vertical, 1 horizontal.
+        push_event(st, EV_POINTER_WHEEL, f32_bits(st->pointer_x), f32_bits(st->pointer_y), f32_bits(d[1]), f32_bits(d[0]));
+    }
 }
 static void on_ptr_axis(void *data, struct wl_proxy *p, uint32_t t, uint32_t axis, int32_t val) {
-    (void)p; (void)t;
+    (void)t;
     LinuxWinState *st = (LinuxWinState *)data;
-    float d = (float)val / 256.0f;
-    float dx = (axis == 1u) ? d : 0.0f;
-    float dy = (axis == 0u) ? d : 0.0f;
-    push_event(st, EV_POINTER_WHEEL, f32_bits(st->pointer_x), f32_bits(st->pointer_y), f32_bits(dx), f32_bits(dy));
+    if (axis > 1u) return;
+    st->axis_px[axis] += (float)val / 256.0f;
+    st->axis_pending = 1;
+    // wl_pointer.frame groups axis events since version 5; before that each one stands alone.
+    if (wl_proxy_get_version(p) < 5u) flush_axis(st);
 }
-static void on_ptr_frame(void *data, struct wl_proxy *p) { (void)data; (void)p; }
-static void on_ptr_axis_source(void *data, struct wl_proxy *p, uint32_t s) { (void)data; (void)p; (void)s; }
+static void on_ptr_frame(void *data, struct wl_proxy *p) {
+    (void)p;
+    flush_axis((LinuxWinState *)data);
+}
+static void on_ptr_axis_source(void *data, struct wl_proxy *p, uint32_t s) {
+    (void)p;
+    ((LinuxWinState *)data)->axis_source = s;
+}
 static void on_ptr_axis_stop(void *data, struct wl_proxy *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
-static void on_ptr_axis_discrete(void *data, struct wl_proxy *p, uint32_t a, int32_t d) { (void)data; (void)p; (void)a; (void)d; }
-static void on_ptr_axis_value120(void *data, struct wl_proxy *p, uint32_t a, int32_t d) { (void)data; (void)p; (void)a; (void)d; }
+static void on_ptr_axis_discrete(void *data, struct wl_proxy *p, uint32_t a, int32_t d) {
+    (void)p;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (a > 1u) return;
+    st->axis_discrete[a] += d;
+    st->axis_pending = 1;
+}
+static void on_ptr_axis_value120(void *data, struct wl_proxy *p, uint32_t a, int32_t d) {
+    (void)p;
+    LinuxWinState *st = (LinuxWinState *)data;
+    if (a > 1u) return;
+    st->axis_v120[a] += d;
+    st->axis_pending = 1;
+}
 static void on_ptr_axis_rel_dir(void *data, struct wl_proxy *p, uint32_t a, uint32_t d) { (void)data; (void)p; (void)a; (void)d; }
 static void (*pointer_listener[])(void) = {
     (void (*)(void))on_ptr_enter,
@@ -500,6 +803,12 @@ static void (*pointer_listener[])(void) = {
     (void (*)(void))on_ptr_axis_rel_dir,
 };
 
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static void on_kbd_keymap(void *data, struct wl_proxy *k, uint32_t fmt, int fd, uint32_t size) {
     (void)k;
     LinuxWinState *st = (LinuxWinState *)data;
@@ -511,6 +820,12 @@ static void on_kbd_keymap(void *data, struct wl_proxy *k, uint32_t fmt, int fd, 
             st->xkb_keymap = xkb_keymap_new_from_string(st->xkb_ctx, map, 1u, 0u);
             st->xkb_state = st->xkb_keymap ? xkb_state_new(st->xkb_keymap) : NULL;
             munmap(map, size);
+            if (st->xkb_keymap) {
+                st->mod_shift = xkb_keymap_mod_get_index(st->xkb_keymap, "Shift");
+                st->mod_ctrl = xkb_keymap_mod_get_index(st->xkb_keymap, "Control");
+                st->mod_alt = xkb_keymap_mod_get_index(st->xkb_keymap, "Mod1");
+                st->mod_meta = xkb_keymap_mod_get_index(st->xkb_keymap, "Mod4");
+            }
         }
     }
     close(fd);
@@ -521,16 +836,67 @@ static void on_kbd_enter(void *data, struct wl_proxy *k, uint32_t s, struct wl_p
 }
 static void on_kbd_leave(void *data, struct wl_proxy *k, uint32_t s, struct wl_proxy *surf) {
     (void)k; (void)s; (void)surf;
-    push_event((LinuxWinState *)data, EV_FOCUS, 0, 0, 0, 0);
+    LinuxWinState *st = (LinuxWinState *)data;
+    st->repeat_key = 0u;
+    push_event(st, EV_FOCUS, 0, 0, 0, 0);
 }
+
+// A printable ASCII keysym as a ui_core.root key code (letters upper-case), or 0.
+static uint32_t ascii_key(uint32_t sym) {
+    if (sym >= 'a' && sym <= 'z') return sym - 'a' + 'A';
+    if (sym >= 0x20u && sym < 0x7fu) return sym;
+    return 0u;
+}
+
+// The ui_core.root key code (KEY_TAB = 9, KEY_LEFT = 0x125, KEY_A = 65, ...) of a key.
+static uint32_t core_key_code(LinuxWinState *st, uint32_t xkb_key, uint32_t sym) {
+    switch (sym) {
+        case 0xff08u: return 8u;                    // BackSpace
+        case 0xff09u: case 0xfe20u: return 9u;      // Tab, ISO_Left_Tab
+        case 0xff0du: case 0xff8du: return 13u;     // Return, KP_Enter
+        case 0xff1bu: return 27u;                   // Escape
+        case 0xffffu: case 0xff9fu: return 127u;    // Delete, KP_Delete
+        case 0xff55u: case 0xff9au: return 0x121u;  // Page_Up, KP_Page_Up
+        case 0xff56u: case 0xff9bu: return 0x122u;  // Page_Down, KP_Page_Down
+        case 0xff57u: case 0xff9cu: return 0x123u;  // End, KP_End
+        case 0xff50u: case 0xff95u: return 0x124u;  // Home, KP_Home
+        case 0xff51u: case 0xff96u: return 0x125u;  // Left, KP_Left
+        case 0xff52u: case 0xff97u: return 0x126u;  // Up, KP_Up
+        case 0xff53u: case 0xff98u: return 0x127u;  // Right, KP_Right
+        case 0xff54u: case 0xff99u: return 0x128u;  // Down, KP_Down
+        default: break;
+    }
+    uint32_t code = ascii_key(sym);
+    if (code) return code;
+    // A non-Latin layout: shortcuts follow the Latin letter another layout has on this key.
+    if (st->xkb_keymap) {
+        uint32_t layouts = xkb_keymap_num_layouts(st->xkb_keymap);
+        for (uint32_t l = 0; l < layouts; l++) {
+            const uint32_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(st->xkb_keymap, xkb_key, l, 0u, &syms) > 0 && syms) {
+                code = ascii_key(syms[0]);
+                if (code) return code;
+            }
+        }
+    }
+    return 0x1000u + (xkb_key - 8u);
+}
+
+// Text comes from printable characters typed without Control, Alt or Super.
+static uint32_t text_codepoint(LinuxWinState *st, uint32_t cp) {
+    if (cp < 0x20u || cp == 0x7fu || (st->mods & (MOD_CTRL | MOD_ALT | MOD_META))) return 0u;
+    return cp;
+}
+
 static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
     (void)k; (void)t;
     LinuxWinState *st = (LinuxWinState *)data;
     st->last_serial = s;
     uint32_t cp = 0;
+    uint32_t sym = 0;
     uint32_t xkb_key = key + 8u;
     if (st->xkb_state) {
-        uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
+        sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
         if (state && st->compose_st) {
             xkb_compose_state_feed(st->compose_st, sym);
             int cst = xkb_compose_state_get_status(st->compose_st);
@@ -544,18 +910,56 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
             cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
         }
     }
-    push_event(st, state ? EV_KEY_DOWN : EV_KEY_UP, cp, key, st->mods, 0);
+    if (state) {
+        if (st->repeat_rate > 0 && st->xkb_keymap && xkb_keymap_key_repeats(st->xkb_keymap, xkb_key)) {
+            st->repeat_key = key;
+            st->repeat_next_ms = now_ms() + (uint64_t)st->repeat_delay_ms;
+        }
+    } else if (key == st->repeat_key) {
+        st->repeat_key = 0u;
+    }
+    push_event(st, state ? EV_KEY_DOWN : EV_KEY_UP, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 0);
 }
+
+// Synthesizes the key presses of a held key that are due. Returns the milliseconds until the
+// next one, or -1 when no key repeats.
+static int pump_key_repeat(LinuxWinState *st) {
+    if (st->repeat_key == 0u || st->repeat_rate <= 0 || !st->xkb_state) return -1;
+    uint64_t now = now_ms();
+    uint64_t interval = 1000u / (uint64_t)st->repeat_rate;
+    if (interval == 0u) interval = 1u;
+    if (now >= st->repeat_next_ms) {
+        uint32_t xkb_key = st->repeat_key + 8u;
+        uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
+        uint32_t cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
+        push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 0);
+        // A pump that fell behind does not replay the repeats it missed.
+        st->repeat_next_ms += interval;
+        if (st->repeat_next_ms <= now) st->repeat_next_ms = now + interval;
+    }
+    return (int)(st->repeat_next_ms - now);
+}
+
 static void on_kbd_mods(void *data, struct wl_proxy *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
     (void)k; (void)s;
     LinuxWinState *st = (LinuxWinState *)data;
-    st->mods = dep | lat;
+    uint32_t active = dep | lat;
+    uint32_t mods = 0u;
+    if (st->mod_shift < 32u && (active & (1u << st->mod_shift))) mods |= MOD_SHIFT;
+    if (st->mod_ctrl < 32u && (active & (1u << st->mod_ctrl))) mods |= MOD_CTRL;
+    if (st->mod_alt < 32u && (active & (1u << st->mod_alt))) mods |= MOD_ALT;
+    if (st->mod_meta < 32u && (active & (1u << st->mod_meta))) mods |= MOD_META;
+    st->mods = mods;
     if (st->xkb_state) {
         xkb_state_update_mask(st->xkb_state, dep, lat, lock, 0, 0, grp);
     }
 }
 static void on_kbd_repeat(void *data, struct wl_proxy *k, int32_t rate, int32_t delay) {
-    (void)data; (void)k; (void)rate; (void)delay;
+    (void)k;
+    LinuxWinState *st = (LinuxWinState *)data;
+    st->repeat_rate = rate;
+    st->repeat_delay_ms = delay;
+    if (rate <= 0) st->repeat_key = 0u;
 }
 static void (*keyboard_listener[])(void) = {
     (void (*)(void))on_kbd_keymap,
@@ -741,7 +1145,7 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
     } else if (strcmp(iface, "wl_subcompositor") == 0 && !st->subcompositor) {
         st->subcompositor = wl_proxy_marshal_flags(reg, 0u, &wl_subcompositor_interface, 1u, 0u, name, "wl_subcompositor", 1u, NULL);
     } else if (strcmp(iface, "wl_seat") == 0 && !st->seat) {
-        uint32_t v = ver < 7u ? ver : 7u;
+        uint32_t v = ver < 8u ? ver : 8u; // 8: wl_pointer.axis_value120
         st->seat = wl_proxy_marshal_flags(reg, 0u, &wl_seat_interface, v, 0u, name, "wl_seat", v, NULL);
         if (st->seat) wl_proxy_add_listener(st->seat, seat_listener, st);
     } else if (strcmp(iface, "xdg_wm_base") == 0 && !st->xdg_wm_base) {
@@ -755,6 +1159,8 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
     } else if (strcmp(iface, "wl_data_device_manager") == 0 && !st->data_mgr) {
         uint32_t v = ver < 3u ? ver : 3u;
         st->data_mgr = wl_proxy_marshal_flags(reg, 0u, &wl_data_device_manager_interface, v, 0u, name, "wl_data_device_manager", v, NULL);
+    } else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0 && !st->deco_mgr) {
+        st->deco_mgr = wl_proxy_marshal_flags(reg, 0u, &zxdg_decoration_manager_v1_iface, 1u, 0u, name, "zxdg_decoration_manager_v1", 1u, NULL);
     } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !st->ti_mgr) {
         st->ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
     }
@@ -798,6 +1204,11 @@ void *hlinw_open(
     st->width = width ? width : 800u;
     st->height = height ? height : 600u;
     st->scale_x120 = 120u;
+    st->axis_source = AXIS_SOURCE_NONE;
+    st->mod_shift = st->mod_ctrl = st->mod_alt = st->mod_meta = XKB_MOD_INVALID;
+    // wl_keyboard.repeat_info replaces these on seats that send it (version 4 and later).
+    st->repeat_rate = 25;
+    st->repeat_delay_ms = 600;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (st->wake_fd < 0) {
         free(st);
@@ -850,6 +1261,16 @@ void *hlinw_open(
         st->xdg_surface, 1u, &xdg_toplevel_iface, wl_proxy_get_version(st->xdg_surface), 0u, NULL);
     wl_proxy_add_listener(st->xdg_toplevel, xdg_toplevel_listener, st);
 
+    if (st->deco_mgr) {
+        // zxdg_decoration_manager_v1.get_toplevel_decoration (opcode 1)
+        st->deco = wl_proxy_marshal_flags(
+            st->deco_mgr, 1u, &zxdg_toplevel_decoration_v1_iface, 1u, 0u, NULL, st->xdg_toplevel);
+        if (st->deco) {
+            wl_proxy_add_listener(st->deco, deco_listener, st);
+            request_decoration_mode(st);
+        }
+    }
+
     if (st->frac_mgr) {
         st->frac_scale = wl_proxy_marshal_flags(
             st->frac_mgr, 1u, &wp_fractional_scale_v1_iface, 1u, 0u, NULL, st->surface);
@@ -895,6 +1316,8 @@ void hlinw_close(void *win) {
         if (st->sublayers[i].surface) wl_proxy_destroy(st->sublayers[i].surface);
     }
     if (st->frame_cb) wl_proxy_destroy(st->frame_cb);
+    if (st->deco) wl_proxy_destroy(st->deco);
+    if (st->deco_mgr) wl_proxy_destroy(st->deco_mgr);
     if (st->frac_scale) wl_proxy_destroy(st->frac_scale);
     if (st->text_input) wl_proxy_destroy(st->text_input);
     if (st->ti_mgr) wl_proxy_destroy(st->ti_mgr);
@@ -936,6 +1359,9 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     }
     wl_display_flush(st->display);
 
+    int repeat_in_ms = pump_key_repeat(st);
+    if (repeat_in_ms >= 0 && (uint32_t)repeat_in_ms < timeout_ms) timeout_ms = (uint32_t)repeat_in_ms;
+
     if (st->ring_count == 0u) {
         struct pollfd fds[2];
         fds[0].fd = wl_display_get_fd(st->display);
@@ -958,6 +1384,7 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             (void)_r;
             push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
         }
+        pump_key_repeat(st);
     } else {
         wl_display_cancel_read(st->display);
     }
@@ -983,23 +1410,68 @@ void hlinw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
     uint64_t n = title_len < 255u ? title_len : 255u;
     if (n > 0u) memcpy(buf, title_ptr, (size_t)n);
     buf[n] = '\0';
-    wl_proxy_marshal_flags(st->xdg_toplevel, 2u, NULL, wl_proxy_get_version(st->xdg_toplevel), 0u, buf);
+    wl_proxy_marshal_flags(st->xdg_toplevel, TL_SET_TITLE, NULL, wl_proxy_get_version(st->xdg_toplevel), 0u, buf);
+}
+
+void hlinw_window_command(void *win, uint32_t command) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->xdg_toplevel) return;
+    struct wl_proxy *tl = st->xdg_toplevel;
+    uint32_t v = wl_proxy_get_version(tl);
+    int maximized = (st->win_state & WIN_MAXIMIZED) != 0u;
+    switch (command) {
+        case CMD_MINIMIZE:
+            wl_proxy_marshal_flags(tl, TL_SET_MINIMIZED, NULL, v, 0u);
+            break;
+        case CMD_TOGGLE_MAXIMIZE:
+        case CMD_TITLEBAR_DOUBLE_CLICK:
+            wl_proxy_marshal_flags(tl, maximized ? TL_UNSET_MAXIMIZED : TL_SET_MAXIMIZED, NULL, v, 0u);
+            break;
+        case CMD_ENTER_FULLSCREEN:
+            wl_proxy_marshal_flags(tl, TL_SET_FULLSCREEN, NULL, v, 0u, NULL);
+            break;
+        case CMD_EXIT_FULLSCREEN:
+            wl_proxy_marshal_flags(tl, TL_UNSET_FULLSCREEN, NULL, v, 0u);
+            break;
+        case CMD_BEGIN_MOVE:
+            // Valid only in answer to a pointer press; the compositor then owns the pointer
+            // until release, so the app sees a pointer leave and no release.
+            if (st->seat) wl_proxy_marshal_flags(tl, TL_MOVE, NULL, v, 0u, st->seat, st->press_serial);
+            break;
+        case CMD_WINDOW_MENU:
+            if (st->seat) {
+                wl_proxy_marshal_flags(tl, TL_SHOW_WINDOW_MENU, NULL, v, 0u, st->seat, st->press_serial,
+                                       (int32_t)st->pointer_x, (int32_t)st->pointer_y);
+            }
+            break;
+        case CMD_INTEGRATED_TITLEBAR_ON:
+        case CMD_INTEGRATED_TITLEBAR_OFF:
+            st->integrated_titlebar = (command == CMD_INTEGRATED_TITLEBAR_ON);
+            request_decoration_mode(st);
+            break;
+        default:
+            break;
+    }
+    wl_display_flush(st->display);
+}
+
+void hlinw_set_min_size(void *win, uint32_t width, uint32_t height) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->xdg_toplevel) return;
+    wl_proxy_marshal_flags(st->xdg_toplevel, TL_SET_MIN_SIZE, NULL, wl_proxy_get_version(st->xdg_toplevel), 0u,
+                           (int32_t)width, (int32_t)height);
+    // Size limits are double-buffered state: they apply with the next wl_surface.commit.
 }
 
 void hlinw_set_cursor(void *win, uint32_t cursor_kind) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->cursor_dev) return;
-    // Map Hirsel cursor kinds to wp_cursor_shape_device_v1::shape enum:
-    // 0 -> default (1), 1 -> pointer (9), 2 -> text (10), 3 -> col-resize (15), 4 -> row-resize (16), 5 -> grab (11)
-    uint32_t shape = 1u;
-    if (cursor_kind == 1u) shape = 9u;
-    else if (cursor_kind == 2u) shape = 10u;
-    else if (cursor_kind == 3u) shape = 15u;
-    else if (cursor_kind == 4u) shape = 16u;
-    else if (cursor_kind == 5u) shape = 11u;
-    // wp_cursor_shape_device_v1.set_shape (opcode 1)
-    wl_proxy_marshal_flags(st->cursor_dev, 1u, NULL, 1u, 0u, st->ptr_enter_serial, shape);
-    wl_display_flush(st->display);
+    if (!st) return;
+    st->app_cursor = cursor_kind;
+    // Over a resize edge the edge's cursor stays; the app's returns when the pointer leaves it.
+    if (st->resize_edge == 0u && st->cursor_dev) {
+        apply_cursor(st);
+        wl_display_flush(st->display);
+    }
 }
 
 void hlinw_set_ime_active(void *win, uint32_t active) {
