@@ -87,6 +87,16 @@ typedef struct {
     uint64_t frames_submitted;
 } DarwinGpuState;
 
+// A frame drawn during a live resize, rendered but not yet presented. The window archive takes
+// it on the initial thread and presents it inside AppKit's own resize transaction, which is the
+// only place where new content and new window geometry reach the screen in the same update.
+static void *g_pending_drawable = NULL;
+
+// Imported by the window archive (darwin_win.c). Returns a retained drawable or NULL.
+void *hdarg_take_pending_drawable(void) {
+    return __atomic_exchange_n(&g_pending_drawable, NULL, __ATOMIC_ACQ_REL);
+}
+
 static id ns_string(const char *utf8) {
     return MSG1(id, (id)objc_getClass("NSString"), SEL_("stringWithUTF8String:"), const char *, utf8);
 }
@@ -397,8 +407,18 @@ int32_t hdarg_submit_frame(
         if (placeholder) MSG0(void, placeholder, SEL_("release"));
     }
     if (enc) MSG0(void, enc, SEL_("endEncoding"));
-    MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);
-    MSG0(void, cmd, SEL_("commit"));
+    if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
+        // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
+        // frame. Render it now and leave the present to the pump (see g_pending_drawable).
+        MSG0(void, cmd, SEL_("commit"));
+        MSG0(void, cmd, SEL_("waitUntilScheduled"));
+        MSG0(id, drawable, SEL_("retain"));
+        void *stale = __atomic_exchange_n(&g_pending_drawable, (void *)drawable, __ATOMIC_ACQ_REL);
+        if (stale) MSG0(void, (id)stale, SEL_("release"));
+    } else {
+        MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);
+        MSG0(void, cmd, SEL_("commit"));
+    }
 
     st->frames_submitted += 1u;
     objc_autoreleasePoolPop(pool);

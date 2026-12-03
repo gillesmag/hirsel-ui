@@ -1,0 +1,86 @@
+// Frames-per-second meter and its small overlay pill.
+// Pure: the host loop supplies a monotonic timestamp for every frame it presents.
+
+pub const WINDOW_NS: u64 = 500000000u64
+
+pub type FpsMeter {
+    visible: bool,
+    window_start_ns: u64,
+    frames: u64,
+    fps: u64,
+    frame_us: u64,
+}
+
+pub fn meter_new() -> FpsMeter noalloc {
+    FpsMeter(visible: false, window_start_ns: 0u64, frames: 0u64, fps: 0u64, frame_us: 0u64)
+}
+
+pub fn toggle(mut m: FpsMeter) noalloc {
+    m.visible = !m.visible
+    // Start a fresh window so the first value shown is not averaged over hidden time.
+    m.window_start_ns = 0u64
+    m.frames = 0u64
+}
+
+// Counts one presented frame. Returns true when a measuring window closed and the displayed
+// values changed, so the caller knows to rebuild its view.
+pub fn record_frame(mut m: FpsMeter, now_ns: u64) -> bool noalloc {
+    if m.window_start_ns == 0u64 || now_ns < m.window_start_ns {
+        m.window_start_ns = now_ns
+        m.frames = 0u64
+        return false
+    }
+    m.frames += 1u64
+    let elapsed = now_ns - m.window_start_ns
+    if elapsed < WINDOW_NS {
+        return false
+    }
+    let fps = (m.frames * 1000000000u64 + elapsed / 2u64) / elapsed
+    let frame_us = elapsed / m.frames / 1000u64
+    let changed = fps != m.fps || frame_us != m.frame_us
+    m.fps = fps
+    m.frame_us = frame_us
+    m.window_start_ns = now_ns
+    m.frames = 0u64
+    changed
+}
+
+// "120 fps · 8.3 ms"
+pub fn label(m: FpsMeter) -> String {
+    let mut s = string.new()
+    string.push_u64(mut s, m.fps)
+    string.push(mut s, " fps · ")
+    string.push_u64(mut s, m.frame_us / 1000u64)
+    string.push(mut s, ".")
+    string.push_u64(mut s, (m.frame_us % 1000u64) / 100u64)
+    string.push(mut s, " ms")
+    s
+}
+
+// A pill pinned to the top-right corner of its parent; nothing when the meter is hidden.
+pub fn overlay[Msg](m: FpsMeter, font_id: u32) -> vnode.View[Msg] {
+    if !m.visible {
+        return vnode.empty()
+    }
+    let good = m.fps >= 55u64
+    let text_color = if good { geom.hex(0xA6E3A1) } else { geom.hex(0xF9E2AF) }
+    let inner: vnode.View[Msg] = vnode.text_v(label(m), [FontSize(11.0), FontId(font_id), TextColor(text_color)])
+    vnode.overlay(
+        vnode.key_str("ui_core.fps"),
+        vnode.OverlaySpec(
+            target_anchor: AnchorTopRight,
+            self_anchor: AnchorTopRight,
+            offset_x: -10.0f32,
+            offset_y: 10.0f32,
+            z_index: 100,
+            capture_pointer: false,
+        ),
+        [
+            PadXY(x: 9.0, y: 5.0),
+            Radius(7.0),
+            Bg(geom.rgba_u8(17, 17, 27, 225)),
+            Border(width: 1.0, color: geom.hex(0x45475A)),
+        ],
+        take inner,
+    )
+}

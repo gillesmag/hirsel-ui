@@ -5,8 +5,12 @@ type AppMsg =
     Increment
     | Decrement
     | Reset
+    | ToggleFps
 
-fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32) -> ui_core.vnode.View[AppMsg] {
+// Ctrl+F and Cmd+F toggle the frame-rate pill from anywhere in the window.
+const ACTION_TOGGLE_FPS: u32 = 1u32
+
+fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32, meter: ui_core.fps.FpsMeter) -> ui_core.vnode.View[AppMsg] {
     let mut label = string.from("Count: ")
     string.push_u64(mut label, count)
 
@@ -69,6 +73,21 @@ fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32) -> ui_co
         [Bg(ui_core.geom.hex(0xEBA0AC))],
         Reset,
     ))
+    list.push(mut btn_row, ui_core.vnode.button(
+        ui_core.vnode.key_str("fps"),
+        if meter.visible { string.from("Hide FPS") } else { string.from("Show FPS") },
+        [
+            PadXY(x: 16.0, y: 10.0),
+            Bg(ui_core.geom.hex(0x313244)),
+            TextColor(ui_core.geom.hex(0xA6ADC8)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x45475A)),
+            Radius(8.0),
+            FontSize(15.0),
+            FontId(font_id),
+        ],
+        [Bg(ui_core.geom.hex(0x45475A))],
+        ToggleFps,
+    ))
 
     let mut card_kids: List[ui_core.vnode.View[AppMsg]] = list.new()
     list.push(mut card_kids, ui_core.vnode.text_v(
@@ -125,6 +144,8 @@ fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32) -> ui_co
         take card_kids,
     ))
 
+    list.push(mut root_kids, ui_core.fps.overlay(meter, font_id))
+
     ui_core.vnode.col(
         [W(vw), H(vh), Pad(32.0), Bg(ui_core.geom.hex(0x11111B))],
         take root_kids,
@@ -145,6 +166,7 @@ fn load_system_font(mut rr: ui_core.root.RenderRoot[AppMsg], font_dir: Dir) -> u
 pub fn main(
     win_cap: Foreign[ui_host_darwin.host.DarwinWin],
     gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
+    clock: Clock,
     font_dir: Dir,
 ) -> Result[(), ui_host_darwin.host.HostError] waits {
     // No precompiled metallib is passed: the host compiles its embedded copy of shaders/uber.metal.
@@ -159,19 +181,29 @@ pub fn main(
     let mut name = string.new()
     let mut view_w = rr.viewport.w
     let mut view_h = rr.viewport.h
-    ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h))
+    let mut meter = ui_core.fps.meter_new()
+    // Set when the meter closed a measuring window, so the next pass rebuilds the view.
+    let mut meter_dirty = false
+    ui_core.root.bind_key(mut rr, 0u64, ui_core.root.KEY_F, ui_core.root.MOD_CTRL, ACTION_TOGGLE_FPS)
+    ui_core.root.bind_key(mut rr, 0u64, ui_core.root.KEY_F, ui_core.root.MOD_META, ACTION_TOGGLE_FPS)
+    ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h, meter))
     let bg = ui_core.geom.hex(0x11111B)
     ui_host_darwin.host.present_root(mut win, mut rr, bg)?
 
     while !ui_host_darwin.host.should_close(win) {
         let redraw = ui_host_darwin.host.pump_into_root(mut win, mut rr, 16u32)
         let sigs = ui_core.root.drain_signals(mut rr)
-        let mut changed = false
+        let mut changed = meter_dirty
+        meter_dirty = false
         for take s in take sigs {
             match take s {
                 SigAction(Increment) => { count += 1; changed = true },
                 SigAction(Decrement) => { if count > 0 { count -= 1; changed = true } },
                 SigAction(Reset) => { count = 0; changed = true },
+                SigAction(ToggleFps) => { ui_core.fps.toggle(mut meter); changed = true },
+                SigKeyAction(aid) => {
+                    if aid == ACTION_TOGGLE_FPS { ui_core.fps.toggle(mut meter); changed = true }
+                },
                 SigTextChanged(key: _, value: take v) => { name = take v; changed = true },
                 _ => {},
             }
@@ -183,10 +215,13 @@ pub fn main(
             changed = true
         }
         if changed {
-            ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h))
+            ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h, meter))
         }
         if redraw || changed {
             ui_host_darwin.host.present_root(mut win, mut rr, bg)?
+            if ui_core.fps.record_frame(mut meter, std.clock.boot_ns(clock)) && meter.visible {
+                meter_dirty = true
+            }
         }
     }
 
@@ -197,7 +232,7 @@ pub fn main(
 @test
 fn demo_view_renders_and_handles_clicks_headlessly() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 440.0, 1.0)
-    ui_core.root.set_view(mut rr, render_app(0u64, 0u32, string.new(), 640.0, 440.0))
+    ui_core.root.set_view(mut rr, render_app(0u64, 0u32, string.new(), 640.0, 440.0, ui_core.fps.meter_new()))
     ui_core.root.redraw(mut rr)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 4u32)
     Ok(())

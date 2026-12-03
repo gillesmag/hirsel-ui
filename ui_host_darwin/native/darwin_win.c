@@ -48,6 +48,7 @@ extern id NSApp;
 extern const void *NSDefaultRunLoopMode;
 extern const void *NSRunLoopCommonModes;
 extern const void *NSWindowWillCloseNotification;
+extern const void *NSWindowDidResizeNotification;
 extern const void *kCGColorSpaceSRGB;
 extern void *CGColorSpaceCreateWithName(const void *name);
 extern void CGColorSpaceRelease(void *cs);
@@ -89,6 +90,8 @@ typedef struct {
     uint32_t height;
     float scale;
     BOOL closed;
+    BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
+    BOOL resized_since_tick;
     CGRect ime_rect;
 
     uint32_t ring[RING_CAP * EV_WORDS];
@@ -114,6 +117,20 @@ static Class g_view_cls = NULL;
 
 #define FIBER_STACK_BYTES (4u << 20)
 #define FIBER_FRAME_WORDS 22u // x19..x30, d8..d15, padded to 176 bytes
+
+static id make_nsstring(const uint8_t *ptr, uint64_t len);
+
+// Defined by the GPU archive (darwin_gpu.c): the frame it rendered while the layer presents
+// with the transaction, retained, or NULL.
+extern void *hdarg_take_pending_drawable(void);
+
+// Presents that frame on this (the initial) thread, inside the transaction AppKit is building.
+static void present_pending(void) {
+    id drawable = (id)hdarg_take_pending_drawable();
+    if (!drawable) return;
+    MSG0(void, drawable, sel_registerName("present"));
+    MSG0(void, drawable, sel_registerName("release"));
+}
 
 static void *g_fiber_stack = NULL;
 static void *g_fiber_sp = NULL;
@@ -247,8 +264,46 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
     // A tick inside sendEvent means AppKit is in a nested tracking loop (live resize, drag,
     // menu): let the app lay out and draw this frame, then come back here.
     if (g_on_fiber && g_dispatching > 0) {
+        // A resize step already drew a frame for this display interval.
+        BOOL drawn = st->sync_present && st->resized_since_tick;
+        st->resized_since_tick = 0;
+        if (drawn) return;
         note_geometry(st);
         fiber_yield();
+        present_pending();
+    }
+}
+
+// A frame whose size differs from the layer's (the last one, or one drawn for a size AppKit has
+// not committed yet) stays at its own size with its top-left corner on the window's, instead of
+// being stretched or sliding. Gravity names are in the layer's own coordinates ("bottom" is
+// minimum y), and AppKit flips a flipped view's layer only once it is in a window, so this is
+// decided again whenever a live resize starts.
+static void pin_contents_top_left(DarwinWinState *st) {
+    BOOL flipped = MSG0(BOOL, st->metal_layer, sel_registerName("contentsAreFlipped"));
+    id gravity = flipped ? make_nsstring((const uint8_t *)"bottomLeft", 10u) : make_nsstring((const uint8_t *)"topLeft", 7u);
+    MSG1(void, st->metal_layer, sel_registerName("setContentsGravity:"), id, gravity);
+    MSG0(void, gravity, sel_registerName("release"));
+}
+
+// Sent synchronously for every size step of a live resize, before AppKit commits the new
+// window geometry. Yielding here lets the app lay out and draw at exactly this size first;
+// the frame is then presented in AppKit's transaction, so content and window edge move together.
+static void view_on_window_resize(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    DarwinWinState *st = g_active_win;
+    if (!st || st->closed) return;
+    if (!st->sync_present && MSG0(BOOL, st->view, sel_registerName("inLiveResize"))) {
+        st->sync_present = 1;
+        MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 1);
+        pin_contents_top_left(st);
+    }
+    note_geometry(st);
+    if (g_on_fiber && g_dispatching > 0) {
+        st->resized_since_tick = 1;
+        fiber_yield();
+        // The app has laid out and rendered at the new size: put that frame in this transaction.
+        present_pending();
     }
 }
 
@@ -270,6 +325,7 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
     class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
+    class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
     objc_registerClassPair(cls);
     g_view_cls = cls;
 }
@@ -310,6 +366,7 @@ static uint32_t virtual_key(uint16_t kc, uint32_t base) {
         default: break;
     }
     if (base >= 'a' && base <= 'z') return base - 'a' + 'A';
+    if (base >= 1u && base <= 26u) return base - 1u + 'A'; // a letter reported as its control code
     if (base >= 0x20u && base < 0x7fu) return base;
     return 0x100u + (uint32_t)kc;
 }
@@ -368,6 +425,10 @@ void *hdarw_open(
     id nc = MSG0(id, nc_cls, sel_registerName("defaultCenter"));
     MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
          id, st->view, SEL, sel_registerName("hdarwOnClose:"), id, (id)NSWindowWillCloseNotification, id, st->window);
+    MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
+         id, st->view, SEL, sel_registerName("hdarwOnResize:"), id, (id)NSWindowDidResizeNotification, id, st->window);
+
+    pin_contents_top_left(st);
 
     // Attach macOS 14+ CADisplayLink directly to NSView (avoids CVDisplayLink teardown races).
     st->display_link = MSG2(id, st->view, sel_registerName("displayLinkWithTarget:selector:"),
@@ -487,6 +548,12 @@ static void pump_once(void) {
             g_dispatching += 1;
             MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
             g_dispatching -= 1;
+            if (g_active_win == st && g_dispatching == 0 && st->sync_present) {
+                // The tracking loop is over: back to ordinary display-paced presents.
+                st->sync_present = 0;
+                present_pending();
+                MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
+            }
             // The window may have been closed and its state freed while this was suspended.
             if (g_active_win != st) break;
         }
