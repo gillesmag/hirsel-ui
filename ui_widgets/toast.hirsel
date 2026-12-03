@@ -6,6 +6,11 @@
 // its own counts its time only while the stack is collapsed, no press is held in it and the
 // window shows.
 //
+// A toast that is dismissed or runs out of time does not vanish: it leaves, fading as it
+// slides down from where it was, while the others close the gap. A leaving toast has no
+// place in the stack and takes no input; `settle` removes it once it has faded. Showing its
+// key again brings it back from wherever it had got to.
+//
 // The app keeps a `ToastStack` in its state, steps it with what happens (`step`, or
 // `sync_pointer` after each batch of input) and shows it with `toast_stack`.
 //
@@ -51,12 +56,18 @@ pub type ToastTimer =
     // The stack is expanded or held, or the window is hidden: `left` seconds remain.
     | TimerPaused(left: f64)
 
+pub type ToastPhase =
+    ToastLive
+    // On its way out, toward `lift`; `content` when its contents showed as it left.
+    | ToastLeaving(lift: f32, content: bool)
+
 pub type ToastEntry {
     id: u64,
     // Coalesces copies: a toast shown again with the same key updates the one on screen.
     key: String,
     item: ToastItem,
     timer: ToastTimer,
+    phase: ToastPhase,
     // Its own height as last laid out (`sync_pointer`); 0 until measured.
     height: f32,
     // Where it is drawn right now, on its way to where `place` puts it: its lift, its width
@@ -120,6 +131,40 @@ pub type ToastEffects {
     changed: bool,
 }
 
+pub fn is_leaving(e: ToastEntry) -> bool noalloc {
+    match e.phase {
+        ToastLive => false,
+        ToastLeaving(lift: _, content: _) => true,
+    }
+}
+
+// Toasts that have not been dismissed and have not run out of time.
+pub fn live_count(st: ToastStack) -> u64 noalloc {
+    let mut n: u64 = 0
+    for i in 0u64 .. list.len(st.entries) {
+        if !is_leaving(st.entries[i]) { n += 1 }
+    }
+    n
+}
+
+// Position in `st.entries` of the toast in front: the newest that is not leaving.
+fn front_at(st: ToastStack) -> Option[u64] noalloc {
+    let n = list.len(st.entries)
+    for back in 0u64 .. n {
+        let at = n - 1u64 - back
+        if !is_leaving(st.entries[at]) { return Some(at) }
+    }
+    None
+}
+
+// Starts the entry at `at` on its way out from where it is drawn now.
+fn leave(mut st: ToastStack, at: u64) noalloc {
+    if is_leaving(st.entries[at]) { return }
+    let content = place(st, at).content
+    st.entries[at].phase = ToastLeaving(lift: st.entries[at].shown_lift - ENTER_DROP, content: content)
+    st.entries[at].timer = TimerForever
+}
+
 pub fn is_expanded(st: ToastStack) -> bool noalloc {
     st.stack != StackCollapsed
 }
@@ -166,26 +211,45 @@ fn shown(mut st: ToastStack, take key: String, take item: ToastItem, secs: Optio
     }
     let n = list.len(st.entries)
     // Shown again while still in front: update it in place.
-    if n > 0u64 && st.entries[n - 1u64].key == key {
-        st.entries[n - 1u64].item = take item
-        st.entries[n - 1u64].timer = timer
-        return Some(st.entries[n - 1u64].id)
+    match front_at(st) {
+        Some(f) => {
+            if st.entries[f].key == key {
+                st.entries[f].item = take item
+                st.entries[f].timer = timer
+                return Some(st.entries[f].id)
+            }
+        },
+        None => {},
     }
-    // A buried copy moves to the front as a new toast.
-    let mut keep: List[bool] = list.new()
-    for i in 0u64 .. n {
-        list.push(mut keep, st.entries[i].key != key)
+    // A copy on its way out comes back to the front from where it is; a buried one moves to
+    // the front as a new toast.
+    let old = replace(mut st.entries, list.new())
+    let mut back: Option[ToastEntry] = None
+    for take e in take old {
+        if e.key != key {
+            list.push(mut st.entries, take e)
+        } else if is_leaving(e) {
+            back = Some(take e)
+        }
     }
-    retain(mut st, keep)
-    st.issued += 1u64
-    list.push(mut st.entries, ToastEntry(id: st.issued, key: take key, item: take item, timer: timer, height: 0.0f32, shown_lift: 0.0f32 - ENTER_DROP, shown_scale: 1.0f32, shown_alpha: 0.0f32))
+    match take back {
+        Some(take e) => {
+            let ToastEntry(id, key: take old_key, item: _, timer: _, phase: _, height, shown_lift, shown_scale, shown_alpha) = take e
+            list.push(mut st.entries, ToastEntry(id: id, key: take old_key, item: take item, timer: timer, phase: ToastLive, height: height, shown_lift: shown_lift, shown_scale: shown_scale, shown_alpha: shown_alpha))
+        },
+        None => {
+            st.issued += 1u64
+            list.push(mut st.entries, ToastEntry(id: st.issued, key: take key, item: take item, timer: timer, phase: ToastLive, height: 0.0f32, shown_lift: 0.0f32 - ENTER_DROP, shown_scale: 1.0f32, shown_alpha: 0.0f32))
+        },
+    }
     None
 }
 
 // Advances the stack by one event at time `now`.
 pub fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffects {
     let was_paused = paused(st)
-    let before = list.len(st.entries)
+    let total = list.len(st.entries)
+    let before = live_count(st)
     let before_state = st.stack
     let mut fx = ToastEffects(pulsed: None, closed: list.new(), wake_at: None, changed: false)
     match take event {
@@ -194,14 +258,13 @@ pub fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffect
             fx.changed = true
         },
         ToastDismissed(id) => {
-            let mut keep: List[bool] = list.new()
-            for i in 0u64 .. before {
-                list.push(mut keep, match id {
-                    Some(want) => st.entries[i].id != want,
-                    None => false,
-                })
+            for i in 0u64 .. total {
+                let goes = match id {
+                    Some(want) => st.entries[i].id == want,
+                    None => true,
+                }
+                if goes { leave(mut st, i) }
             }
-            retain(mut st, keep)
         },
         ToastPointerOver => {
             st.stack = match st.stack {
@@ -228,21 +291,21 @@ pub fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffect
         ToastHotkey => { if st.stack == StackCollapsed { st.stack = StackExpanded } },
         ToastEscape => { if st.stack == StackExpanded { st.stack = StackCollapsed } },
         ToastTick => {
-            let mut keep: List[bool] = list.new()
-            for i in 0u64 .. before {
+            for i in 0u64 .. total {
                 let due = match st.entries[i].timer {
                     TimerRunning(due) => float.ge(now + 0.001f64, due),
                     _ => false,
                 }
-                if due { list.push(mut fx.closed, st.entries[i].id) }
-                list.push(mut keep, !due)
+                if due {
+                    list.push(mut fx.closed, st.entries[i].id)
+                    leave(mut st, i)
+                }
             }
-            retain(mut st, keep)
         },
         ToastPage(hidden) => { st.page_hidden = hidden },
     }
     // One toast left collapses the stack; a held press keeps it until it lets go.
-    let n = list.len(st.entries)
+    let n = live_count(st)
     if n <= 1u64 && n != before && st.stack == StackExpanded {
         st.stack = StackCollapsed
     }
@@ -250,7 +313,7 @@ pub fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffect
     // with what they had left once none of those holds.
     let now_paused = paused(st)
     if was_paused != now_paused {
-        for i in 0u64 .. n {
+        for i in 0u64 .. list.len(st.entries) {
             st.entries[i].timer = match st.entries[i].timer {
                 TimerRunning(due) => if now_paused { TimerPaused(left: if float.gt(due - now, 0.0f64) { due - now } else { 0.0f64 }) } else { TimerRunning(due: due) },
                 TimerPaused(left) => if now_paused { TimerPaused(left: left) } else { TimerRunning(due: now + left) },
@@ -285,24 +348,37 @@ pub type ToastPlacement {
     index: u64,
 }
 
-// Placement of the entry at position `at` in `st.entries`.
+// Placement of the entry at position `at` in `st.entries`. Leaving toasts have no place among
+// the others: each heads for where it is going out.
 pub fn place(st: ToastStack, at: u64) -> ToastPlacement noalloc {
     let n = list.len(st.entries)
-    let index = n - 1u64 - at
-    let visible = index < VISIBLE
     let own = height_of(st.entries[at])
-    if is_expanded(st) {
-        let mut lift = 0.0f32
-        for j in at + 1u64 .. n {
+    match st.entries[at].phase {
+        ToastLeaving(lift, content) => {
+            return ToastPlacement(lift: lift, scale: st.entries[at].shown_scale, height: own, content: content, visible: false, index: 0u64)
+        },
+        ToastLive => {},
+    }
+    // Its order from the front, and what the ones in front of it take up when expanded.
+    let mut index: u64 = 0
+    let mut lift = 0.0f32
+    let mut front_h = own
+    for j in at + 1u64 .. n {
+        if !is_leaving(st.entries[j]) {
+            index += 1
             lift += height_of(st.entries[j]) + GAP
+            front_h = height_of(st.entries[j])
         }
+    }
+    let visible = index < VISIBLE
+    if is_expanded(st) {
         return ToastPlacement(lift: lift, scale: 1.0f32, height: own, content: true, visible: visible, index: index)
     }
     if index == 0u64 {
         return ToastPlacement(lift: 0.0f32, scale: 1.0f32, height: own, content: true, visible: visible, index: index)
     }
     let k: f32 = float.from_int(index)
-    ToastPlacement(lift: k * PEEK, scale: 1.0f32 - k * SHRINK, height: height_of(st.entries[n - 1u64]), content: false, visible: visible, index: index)
+    ToastPlacement(lift: k * PEEK, scale: 1.0f32 - k * SHRINK, height: front_h, content: false, visible: visible, index: index)
 }
 
 fn toward(cur: f32, target: f32, share: f32, snap: f32) -> f32 noalloc {
@@ -310,11 +386,12 @@ fn toward(cur: f32, target: f32, share: f32, snap: f32) -> f32 noalloc {
     if float.lt(float.abs(target - next), snap) { target } else { next }
 }
 
-// The toasts are still on their way to their places: keep drawing frames.
+// The toasts are still on their way to their places, or one is leaving: keep drawing frames.
 pub fn animating(st: ToastStack) -> bool noalloc {
     for at in 0u64 .. list.len(st.entries) {
         let p = place(st, at)
         let e = st.entries[at]
+        if is_leaving(e) { return true }
         let alpha = if p.visible { 1.0f32 } else { 0.0f32 }
         if float.gt(float.abs(e.shown_lift - p.lift), 0.01f32) || float.gt(float.abs(e.shown_scale - p.scale), 0.0005f32) || float.gt(float.abs(e.shown_alpha - alpha), 0.005f32) {
             return true
@@ -323,9 +400,9 @@ pub fn animating(st: ToastStack) -> bool noalloc {
     false
 }
 
-// Moves each toast part of the way to its place, for the time since the last call. True when
-// any moved.
-pub fn settle(mut st: ToastStack, now: f64) -> bool noalloc {
+// Moves each toast part of the way to its place, for the time since the last call, and drops
+// the leaving ones that have faded out. True when any moved or went.
+pub fn settle(mut st: ToastStack, now: f64) -> bool {
     let dt = std.float.clamp_f32(float.narrow(now - st.moved_at), 0.0f32, 0.05f32)
     st.moved_at = now
     if !animating(st) { return false }
@@ -337,6 +414,11 @@ pub fn settle(mut st: ToastStack, now: f64) -> bool noalloc {
         st.entries[at].shown_scale = toward(st.entries[at].shown_scale, p.scale, share, 0.001f32)
         st.entries[at].shown_alpha = toward(st.entries[at].shown_alpha, alpha, share, 0.01f32)
     }
+    let mut keep: List[bool] = list.new()
+    for at in 0u64 .. list.len(st.entries) {
+        list.push(mut keep, !(is_leaving(st.entries[at]) && !float.gt(st.entries[at].shown_alpha, 0.0f32)))
+    }
+    retain(mut st, keep)
     true
 }
 
@@ -363,7 +445,7 @@ pub fn sync_pointer[Msg](mut st: ToastStack, rr: ui_core.root.RenderRoot[Msg], k
     for at in 0u64 .. n {
         // A toast behind the front one in a collapsed stack is drawn at the front one's
         // height, which says nothing about its own.
-        if place(st, at).content {
+        if place(st, at).content && !is_leaving(st.entries[at]) {
             match ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("toast_card", key ^ st.entries[at].id)) {
                 Some(r) => {
                     if float.gt(r.h, 0.0f32) && float.gt(float.abs(r.h - st.entries[at].height), 0.5f32) {
@@ -375,7 +457,11 @@ pub fn sync_pointer[Msg](mut st: ToastStack, rr: ui_core.root.RenderRoot[Msg], k
             }
         }
     }
-    if n == 0u64 {
+    if live_count(st) == 0u64 {
+        if st.stack != StackCollapsed {
+            st.stack = StackCollapsed
+            changed = true
+        }
         return changed
     }
     let over = ui_core.root.hover_within(rr, key)
@@ -424,6 +510,7 @@ pub fn toast_stack[Msg](
     for at in 0u64 .. n {
         let p = place(st, at)
         let e = st.entries[at]
+        let leaving = is_leaving(e)
         // One that has just gone behind the last visible toast fades out where it is.
         if p.visible || float.gt(e.shown_alpha, 0.0f32) {
             let mut card_kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -442,14 +529,22 @@ pub fn toast_stack[Msg](
                 let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
                 list.push(mut card_kids, ui_core.vnode.box_v([W(3.0), H(32.0), Radius(2.0), Bg(level_color(th, e.item.level))], take no_kids))
                 list.push(mut card_kids, ui_core.vnode.col([Gap(2.0), WGrow(1.0)], take body_kids))
-                list.push(mut card_kids, controls.icon_button(
-                    th,
-                    ui_core.vnode.key_indexed("toast_close", key ^ e.id),
-                    ui_text.outline.ICON_CLOSE,
-                    10.0f32,
-                    th.text_muted,
-                    on_dismiss(e.id),
-                ))
+                if leaving {
+                    // Its close button is only drawn: a leaving toast takes no input.
+                    list.push(mut card_kids, ui_core.vnode.box_v(
+                        [Pad(6.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border), AlignItems(AlignCenter), JustifyContent(JustifyCenter)],
+                        [ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 10.0f32, th.text_muted)],
+                    ))
+                } else {
+                    list.push(mut card_kids, controls.icon_button(
+                        th,
+                        ui_core.vnode.key_indexed("toast_close", key ^ e.id),
+                        ui_text.outline.ICON_CLOSE,
+                        10.0f32,
+                        th.text_muted,
+                        on_dismiss(e.id),
+                    ))
+                }
             }
             let mut ops: List[ui_core.style.StyleOp] = [
                 Row,
@@ -463,8 +558,10 @@ pub fn toast_stack[Msg](
                 BackdropBlur(10.0),
                 Border(width: 1.0, color: th.border),
                 Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
-                BlockMouse,
             ]
+            if !leaving {
+                list.push(mut ops, BlockMouse)
+            }
             if !p.content {
                 list.push(mut ops, H(p.height))
             }
@@ -472,7 +569,8 @@ pub fn toast_stack[Msg](
             list.push(mut cards, ui_core.vnode.overlay(
                 ui_core.vnode.key_indexed("toast_slot", key ^ e.id),
                 ui_core.vnode.spec_inline(AnchorBottomCenter, AnchorBottomCenter, 0.0f32, 0.0f32 - e.shown_lift),
-                [],
+                // A leaving toast lets the pointer through.
+                if leaving { [NoPointer] } else { [] },
                 take card,
             ))
         }
