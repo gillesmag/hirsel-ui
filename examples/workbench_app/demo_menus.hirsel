@@ -1,0 +1,644 @@
+// The Menus page of the workbench: a dropdown menu with nested submenus, a context menu, a
+// select and a combobox, each in a card that shows what was last chosen.
+
+pub type DemoMsg =
+    MnFileToggle
+    | MnFileItem(u64)
+    | MnFileDismiss
+    | MnCtxItem(u64)
+    | MnCtxDismiss
+    | MnSelToggle
+    | MnSelPick(u64)
+    | MnSelDismiss
+    | MnComboPick(u64)
+    | MnComboDismiss
+
+const ID_WRAP: u32 = 30u32
+
+// What the combobox last reported.
+const COMBO_NONE: u32 = 0u32
+const COMBO_PICKED: u32 = 1u32
+const COMBO_TYPED: u32 = 2u32
+const COMBO_CLEARED: u32 = 3u32
+
+pub type Demo {
+    file_menu: ui_widgets.menu.MenuModel,
+    file_state: ui_widgets.menu.MenuState,
+    // Id of the row last chosen from each menu; 0 for none yet.
+    file_last: u32,
+    ctx_menu: ui_widgets.menu.MenuModel,
+    ctx_state: ui_widgets.menu.MenuState,
+    ctx_last: u32,
+    // Where the context menu opened, inside its area, and where the area is in the window.
+    ctx_x: f32,
+    ctx_y: f32,
+    ctx_area: ui_core.geom.Rect,
+    langs: List[String],
+    langs_off: List[bool],
+    lang: Option[u64],
+    lang_state: ui_widgets.select.SelectState,
+    cities: List[String],
+    city: ui_widgets.combobox.ComboState,
+    city_note: u32,
+    // Key of the node with the keyboard, as of the last `sync`.
+    focus: u64,
+}
+
+fn file_key() -> u64 { ui_core.vnode.key_str("menus_file_menu") }
+fn file_trigger_key() -> u64 { ui_core.vnode.key_str("menus_file_trigger") }
+fn ctx_key() -> u64 { ui_core.vnode.key_str("menus_ctx_menu") }
+fn ctx_area_key() -> u64 { ui_core.vnode.key_str("menus_ctx_area") }
+fn lang_key() -> u64 { ui_core.vnode.key_str("menus_lang_select") }
+fn city_key() -> u64 { ui_core.vnode.key_str("menus_city_combo") }
+
+fn build_file_menu() -> ui_widgets.menu.MenuModel {
+    let mut m = ui_widgets.menu.model_new()
+    let new_file = ui_widgets.menu.add_action(mut m, None, 1u32, "New file")
+    ui_widgets.menu.set_shortcut(mut m, new_file, "Ctrl+N")
+    let open_file = ui_widgets.menu.add_action(mut m, None, 2u32, "Open")
+    ui_widgets.menu.set_shortcut(mut m, open_file, "Ctrl+O")
+    let recent = ui_widgets.menu.add_submenu(mut m, None, "Open recent")
+    let _ = ui_widgets.menu.add_action(mut m, Some(recent), 10u32, "README.md")
+    let _ = ui_widgets.menu.add_action(mut m, Some(recent), 11u32, "notes.txt")
+    let older = ui_widgets.menu.add_submenu(mut m, Some(recent), "Older")
+    let _ = ui_widgets.menu.add_action(mut m, Some(older), 20u32, "archive-2024.zip")
+    let _ = ui_widgets.menu.add_action(mut m, Some(older), 21u32, "archive-2025.zip")
+    let _ = ui_widgets.menu.add_separator(mut m, Some(recent))
+    let clear = ui_widgets.menu.add_action(mut m, Some(recent), 12u32, "Clear list")
+    ui_widgets.menu.set_disabled(mut m, clear, true)
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let wrap = ui_widgets.menu.add_action(mut m, None, ID_WRAP, "Word wrap")
+    ui_widgets.menu.set_checked(mut m, wrap, true)
+    let export = ui_widgets.menu.add_submenu(mut m, None, "Export as")
+    let _ = ui_widgets.menu.add_action(mut m, Some(export), 40u32, "PDF")
+    let _ = ui_widgets.menu.add_action(mut m, Some(export), 41u32, "HTML")
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let close = ui_widgets.menu.add_action(mut m, None, 3u32, "Close window")
+    ui_widgets.menu.set_danger(mut m, close, true)
+    m
+}
+
+fn build_ctx_menu() -> ui_widgets.menu.MenuModel {
+    let mut m = ui_widgets.menu.model_new()
+    let cut = ui_widgets.menu.add_action(mut m, None, 1u32, "Cut")
+    ui_widgets.menu.set_shortcut(mut m, cut, "Ctrl+X")
+    let copy_row = ui_widgets.menu.add_action(mut m, None, 2u32, "Copy")
+    ui_widgets.menu.set_shortcut(mut m, copy_row, "Ctrl+C")
+    let paste = ui_widgets.menu.add_action(mut m, None, 3u32, "Paste")
+    ui_widgets.menu.set_shortcut(mut m, paste, "Ctrl+V")
+    ui_widgets.menu.set_disabled(mut m, paste, true)
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let change = ui_widgets.menu.add_submenu(mut m, None, "Change case")
+    let _ = ui_widgets.menu.add_action(mut m, Some(change), 10u32, "UPPER CASE")
+    let _ = ui_widgets.menu.add_action(mut m, Some(change), 11u32, "lower case")
+    let _ = ui_widgets.menu.add_action(mut m, Some(change), 12u32, "Title Case")
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let del = ui_widgets.menu.add_action(mut m, None, 4u32, "Delete")
+    ui_widgets.menu.set_danger(mut m, del, true)
+    m
+}
+
+pub fn demo_new() -> Demo {
+    Demo(
+        file_menu: build_file_menu(),
+        file_state: ui_widgets.menu.menu_new(),
+        file_last: 0u32,
+        ctx_menu: build_ctx_menu(),
+        ctx_state: ui_widgets.menu.menu_new(),
+        ctx_last: 0u32,
+        ctx_x: 0.0f32,
+        ctx_y: 0.0f32,
+        ctx_area: ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
+        langs: ["C", "C++", "Go", "Haskell", "Hirsel", "Java", "JavaScript", "Kotlin", "OCaml", "Python", "Ruby", "Rust", "Swift", "Zig"],
+        // Haskell and Java cannot be chosen.
+        langs_off: [false, false, false, true, false, true],
+        lang: Some(4u64),
+        lang_state: ui_widgets.select.select_new(),
+        cities: ["Amsterdam", "Athens", "Berlin", "Bern", "Brussels", "Copenhagen", "Dublin", "Helsinki", "Lisbon", "Luxembourg", "Madrid", "Oslo", "Paris", "Prague", "Rome", "Stockholm", "Vienna", "Warsaw"],
+        city: ui_widgets.combobox.combo_new(true),
+        city_note: COMBO_NONE,
+        focus: 0u64,
+    )
+}
+
+fn file_item(i: u64) -> DemoMsg noalloc { MnFileItem(i) }
+fn ctx_item(i: u64) -> DemoMsg noalloc { MnCtxItem(i) }
+fn sel_pick(i: u64) -> DemoMsg noalloc { MnSelPick(i) }
+fn combo_pick(i: u64) -> DemoMsg noalloc { MnComboPick(i) }
+
+// Takes in what the File menu did: remembers the chosen row and flips the ticked one.
+fn file_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
+    match o {
+        MenuActivated(id) => {
+            d.file_last = id
+            if id == ID_WRAP {
+                if let Some(i) = ui_widgets.menu.item_of_id(d.file_menu, ID_WRAP) {
+                    let on = d.file_menu.items[i].checked
+                    ui_widgets.menu.set_checked(mut d.file_menu, i, !on)
+                }
+            }
+            true
+        },
+        MenuIgnored => false,
+        _ => true,
+    }
+}
+
+fn ctx_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
+    match o {
+        MenuActivated(id) => {
+            d.ctx_last = id
+            true
+        },
+        MenuIgnored => false,
+        _ => true,
+    }
+}
+
+fn city_outcome(mut d: Demo, o: ui_widgets.combobox.ComboOutcome) -> bool {
+    match o {
+        ComboPicked(_) => { d.city_note = COMBO_PICKED; true },
+        ComboFreeText => { d.city_note = COMBO_TYPED; true },
+        ComboCleared => { d.city_note = COMBO_CLEARED; true },
+        ComboChanged => true,
+        ComboIgnored => false,
+    }
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    let _ = now
+    match msg {
+        MnFileToggle => {
+            if d.file_state.open {
+                ui_widgets.menu.close_menu(mut d.file_state)
+            } else {
+                ui_widgets.menu.close_menu(mut d.ctx_state)
+                ui_widgets.menu.open_menu(mut d.file_state)
+            }
+        },
+        MnFileItem(i) => {
+            let o = ui_widgets.menu.clicked(d.file_menu, mut d.file_state, i)
+            let _ = file_outcome(mut d, o)
+        },
+        MnFileDismiss => { ui_widgets.menu.close_menu(mut d.file_state) },
+        MnCtxItem(i) => {
+            let o = ui_widgets.menu.clicked(d.ctx_menu, mut d.ctx_state, i)
+            let _ = ctx_outcome(mut d, o)
+        },
+        MnCtxDismiss => { ui_widgets.menu.close_menu(mut d.ctx_state) },
+        MnSelToggle => {
+            let picked = ui_widgets.select.trigger_pressed(mut d.lang_state, d.lang, list.len(d.langs), d.langs_off)
+            if let Some(i) = picked { d.lang = Some(i) }
+        },
+        MnSelPick(i) => {
+            let picked = ui_widgets.select.pick(mut d.lang_state, i, d.langs_off)
+            if let Some(p) = picked { d.lang = Some(p) }
+        },
+        MnSelDismiss => { ui_widgets.select.close_select(mut d.lang_state) },
+        MnComboPick(i) => {
+            let none: List[bool] = list.new()
+            let picked = ui_widgets.combobox.pick(mut d.city, d.cities, none, i)
+            if let Some(_) = picked { d.city_note = COMBO_PICKED }
+        },
+        MnComboDismiss => { ui_widgets.combobox.close_combo(mut d.city) },
+    }
+}
+
+// Keys go to an open menu first, then to whichever of the select and the combobox has the
+// keyboard. Escape arrives here as KEY_ESCAPE.
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if d.file_state.open {
+        let o = ui_widgets.menu.key_pressed(d.file_menu, mut d.file_state, codepoint, key_code, mods, now)
+        return file_outcome(mut d, o)
+    }
+    if d.ctx_state.open {
+        let o = ui_widgets.menu.key_pressed(d.ctx_menu, mut d.ctx_state, codepoint, key_code, mods, now)
+        return ctx_outcome(mut d, o)
+    }
+    if d.lang_state.open || focus_key == lang_key() {
+        return match ui_widgets.select.key_pressed(mut d.lang_state, d.lang, d.langs, d.langs_off, codepoint, key_code, mods, now) {
+            SelectPicked(i) => { d.lang = Some(i); true },
+            SelectChanged => true,
+            SelectIgnored => false,
+        }
+    }
+    if d.city.open || focus_key == city_key() {
+        let none: List[bool] = list.new()
+        let o = ui_widgets.combobox.key_pressed(mut d.city, d.cities, none, key_code, mods)
+        return city_outcome(mut d, o)
+    }
+    false
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let _ = d.focus
+    let _ = drag.key
+    let _ = now
+    false
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    let _ = d.focus
+    let _ = key
+    let _ = cancelled
+    false
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    if key != city_key() { return false }
+    let none: List[bool] = list.new()
+    ui_widgets.combobox.text_changed(mut d.city, d.cities, none, string.from(value))
+    d.city_note = COMBO_NONE
+    true
+}
+
+// A secondary press on the context area opens its menu at the pointer.
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    if key != ctx_area_key() { return false }
+    d.ctx_x = x - d.ctx_area.x
+    d.ctx_y = y - d.ctx_area.y
+    ui_widgets.menu.close_menu(mut d.file_state)
+    ui_widgets.menu.open_menu(mut d.ctx_state)
+    true
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    let focus = ui_core.root.focused_key(rr)
+    if focus != d.focus { d.focus = focus; changed = true }
+    if let Some(r) = ui_core.root.rect_of_key(rr, ctx_area_key()) { d.ctx_area = r }
+    if ui_widgets.menu.sync(d.file_menu, mut d.file_state, rr, file_key(), now) { changed = true }
+    if ui_widgets.menu.sync(d.ctx_menu, mut d.ctx_state, rr, ctx_key(), now) { changed = true }
+    if ui_widgets.select.sync(mut d.lang_state, mut rr, lang_key()) { changed = true }
+    if ui_widgets.combobox.sync(mut d.city, mut rr, city_key()) { changed = true }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let _ = dt_s
+    let a = ui_widgets.menu.tick(d.file_menu, mut d.file_state, now)
+    let b = ui_widgets.menu.tick(d.ctx_menu, mut d.ctx_state, now)
+    a || b
+}
+
+// A submenu is waiting to open or close.
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    let _ = now
+    let a = match ui_widgets.menu.next_due(d.file_state) {
+        Some(_) => true,
+        None => false,
+    }
+    let b = match ui_widgets.menu.next_due(d.ctx_state) {
+        Some(_) => true,
+        None => false,
+    }
+    a || b
+}
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color)])
+}
+
+fn card(
+    th: ui_widgets.theme.Theme,
+    w: f32,
+    h: f32,
+    take title: String,
+    take hint: String,
+    take body: ui_core.vnode.View[DemoMsg],
+    take status: String,
+) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, text(th, take title, 13.5f32, th.text))
+    list.push(mut kids, text(th, take hint, 11.5f32, th.text_muted))
+    list.push(mut kids, ui_core.vnode.col([W(w - 28.0f32), HGrow(1.0)], [take body]))
+    list.push(mut kids, text(th, take status, 12.0f32, th.accent))
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(14.0), Gap(8.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border), Clip],
+        take kids,
+    )
+}
+
+// The label of the row with `id`, for the "last chosen" lines.
+fn chosen_label(m: ui_widgets.menu.MenuModel, id: u32) -> String {
+    if id == 0u32 { return "Nothing chosen yet" }
+    match ui_widgets.menu.item_of_id(m, id) {
+        Some(i) => "Last chosen: \(m.items[i].label)",
+        None => "Nothing chosen yet",
+    }
+}
+
+fn file_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut trig: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut trig, text(th, "File", 12.5f32, th.text))
+    list.push(mut trig, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted))
+    let trigger = ui_core.vnode.clickable(
+        file_trigger_key(),
+        [Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(th.surface_alt), Border(width: 1.0, color: if d.file_state.open { th.border_focus } else { th.border }), Cursor(CursorPointer)],
+        [Bg(th.surface_raised)],
+        MnFileToggle,
+        take trig,
+    )
+    let dropdown = ui_widgets.menu.dropdown_view(th, file_key(), d.file_menu, d.file_state, 210.0f32, take trigger, file_item, MnFileDismiss)
+    let body = ui_core.vnode.row([AlignItems(AlignStart)], [take dropdown])
+    card(th, w, h, "Dropdown menu", "Arrows, Right and Left, Enter, or type a letter.", take body, chosen_label(d.file_menu, d.file_last))
+}
+
+fn ctx_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    list.push(mut kids, text(th, "Right-click anywhere in here", 12.0f32, th.text_muted))
+    list.push(mut kids, ui_widgets.menu.context_view(th, ctx_key(), d.ctx_menu, d.ctx_state, d.ctx_x, d.ctx_y, 190.0f32, ctx_item, MnCtxDismiss))
+    let area = ui_core.vnode.keyed_box(
+        ctx_area_key(),
+        [W(w - 28.0f32), HGrow(1.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(th.radius_sm), Bg(th.surface_alt), DashedBorder(width: 1.0, dash: 5.0, gap: 4.0, color: th.border)],
+        take kids,
+    )
+    card(th, w, h, "Context menu", "Opens at the pointer; flips at the window edge.", take area, chosen_label(d.ctx_menu, d.ctx_last))
+}
+
+fn lang_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let sel = ui_widgets.select.select_view(
+        th, lang_key(), std.float.min_f32(220.0f32, w - 28.0f32), d.langs, d.langs_off, d.lang, "Choose a language",
+        d.lang_state, d.focus == lang_key(), MnSelToggle, MnSelDismiss, sel_pick,
+    )
+    let status = match d.lang {
+        Some(i) => "Chosen: \(d.langs[i])",
+        None => "Nothing chosen yet",
+    }
+    card(th, w, h, "Select", "Click, then arrows; or focus it and type.", take sel, take status)
+}
+
+fn city_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let none: List[bool] = list.new()
+    let cb = ui_widgets.combobox.combo_view(th, city_key(), std.float.min_f32(240.0f32, w - 28.0f32), d.cities, none, "Type a city", d.city, combo_pick, MnComboDismiss)
+    let status = if d.city_note == COMBO_PICKED {
+        "Picked: \(d.city.query)"
+    } else if d.city_note == COMBO_TYPED {
+        "Kept as typed: \(d.city.query)"
+    } else if d.city_note == COMBO_CLEARED {
+        "Cleared"
+    } else {
+        "Nothing chosen yet"
+    }
+    card(th, w, h, "Combobox", "Type to filter; Enter picks; Escape closes, then clears.", take cb, take status)
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let gap = 12.0f32
+    let cw = float.floor((w - gap) / 2.0f32)
+    let ch = float.floor((h - gap) / 2.0f32)
+    let top = ui_core.vnode.row([Gap(gap)], [file_card(th, d, cw, ch), ctx_card(th, d, cw, ch)])
+    let bottom = ui_core.vnode.row([Gap(gap)], [lang_card(th, d, cw, ch), city_card(th, d, cw, ch)])
+    ui_core.vnode.keyed_box(ui_core.vnode.key_str("menus_page"), [Col, W(w), H(h), Gap(gap)], [take top, take bottom])
+}
+
+// ============================================================================
+// Tests: the page mounted in a root and driven by pointer and key events.
+// ============================================================================
+
+fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_dark(), d, w, h))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, now)
+        let _ = tick(mut d, now, 0.016f32)
+    }
+}
+
+// Hands the root's signals to the page as the app does, then lays it out again.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => { update(mut d, m, now) },
+            SigEscape => { let _ = on_key(mut d, d.focus, 0u32, ui_core.root.KEY_ESCAPE, 0u32, now) },
+            SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                if kc != ui_core.root.KEY_ESCAPE { let _ = on_key(mut d, d.focus, cp, kc, m, now) }
+            },
+            SigTextChanged(key: k, value: take v) => { let _ = on_text(mut d, k, v) },
+            SigRightClick(key: k, x: rx, y: ry) => { let _ = on_right_click(mut d, k, rx, ry) },
+            _ => {},
+        }
+    }
+    mount(mut rr, mut d, rr.viewport.w, rr.viewport.h, now)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.rect(-1.0, -1.0, 0.0, 0.0),
+    }
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], r: ui_core.geom.Rect) {
+    let x = r.x + r.w / 2.0f32
+    let y = r.y + r.h / 2.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn hover(mut rr: ui_core.root.RenderRoot[DemoMsg], r: ui_core.geom.Rect) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: r.x + r.w / 2.0f32, y: r.y + r.h / 2.0f32))
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[DemoMsg], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: 0u32))
+}
+
+fn file_row(d: Demo, id: u32) -> u64 {
+    match ui_widgets.menu.item_of_id(d.file_menu, id) {
+        Some(i) => ui_widgets.menu.item_key(file_key(), i),
+        None => 0u64,
+    }
+}
+
+@test
+fn menus_page_dropdown_opens_submenus_on_hover_and_by_keyboard() -> Result[(), ()] {
+    let mut d = demo_new()
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    mount(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+
+    let trigger = rect_of(rr, file_trigger_key())
+    press(mut rr, trigger)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.file_state.open)
+
+    // Resting on "Open recent" opens its submenu after the delay; a press inside chooses.
+    let recent = ui_widgets.menu.item_key(file_key(), 2u64)
+    let recent_at = rect_of(rr, recent)
+    hover(mut rr, recent_at)
+    route(mut rr, mut d, 1.0f64)
+    assert(!ui_widgets.menu.submenu_open(d.file_state, 2u64) && wants_frames(d, 1.0f64))
+    route(mut rr, mut d, 1.25f64)
+    assert(ui_widgets.menu.submenu_open(d.file_state, 2u64))
+    let readme = rect_of(rr, file_row(d, 10u32))
+    assert(float.ge(readme.x, recent_at.x + recent_at.w - 1.0f32))
+    press(mut rr, readme)
+    route(mut rr, mut d, 1.5f64)
+    assert(!d.file_state.open && d.file_last == 10u32)
+
+    // By keyboard: Down three times reaches the submenu row, Right twice goes two levels in.
+    press(mut rr, trigger)
+    route(mut rr, mut d, 2.0f64)
+    for _ in 0u64 .. 3 {
+        key_down(mut rr, 0u32, ui_core.root.KEY_DOWN)
+        route(mut rr, mut d, 2.0f64)
+    }
+    key_down(mut rr, 0u32, ui_core.root.KEY_RIGHT)
+    route(mut rr, mut d, 2.0f64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_END)
+    route(mut rr, mut d, 2.0f64)
+    // End lands on "Older": "Clear list" below it is disabled.
+    key_down(mut rr, 0u32, ui_core.root.KEY_RIGHT)
+    route(mut rr, mut d, 2.0f64)
+    assert(list.len(d.file_state.path) == 2u64)
+    let deep = rect_of(rr, file_row(d, 20u32))
+    assert(float.gt(deep.w, 1.0f32) && float.le(deep.x + deep.w, 1000.0f32))
+    // Escape closes one level; Enter then chooses from the level above.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 2.0f64)
+    assert(d.file_state.open && list.len(d.file_state.path) == 1u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_HOME)
+    route(mut rr, mut d, 2.0f64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
+    route(mut rr, mut d, 2.0f64)
+    assert(!d.file_state.open && d.file_last == 10u32)
+
+    // "Word wrap" flips its tick each time it is chosen.
+    press(mut rr, trigger)
+    route(mut rr, mut d, 3.0f64)
+    let wrap_at = rect_of(rr, file_row(d, ID_WRAP))
+    press(mut rr, wrap_at)
+    route(mut rr, mut d, 3.0f64)
+    let wrap_item = ui_widgets.menu.item_of_id(d.file_menu, ID_WRAP)
+    let ticked = match wrap_item {
+        Some(i) => d.file_menu.items[i].checked,
+        None => true,
+    }
+    assert(!ticked && d.file_last == ID_WRAP)
+    Ok(())
+}
+
+@test
+fn menus_page_context_menu_opens_at_the_pointer_and_closes_on_escape() -> Result[(), ()] {
+    let mut d = demo_new()
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    mount(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+
+    let area = rect_of(rr, ctx_area_key())
+    let px = area.x + 60.0f32
+    let py = area.y + 40.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: px, y: py))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: px, y: py, button: 1u32, mods: 0u32, clicks: 1u32))
+    route(mut rr, mut d, 0.0f64)
+    assert(d.ctx_state.open)
+    let panel = rect_of(rr, ctx_key())
+    assert(float.lt(float.abs(panel.x - px), 1.5f32) && float.lt(float.abs(panel.y - py), 1.5f32))
+
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.ctx_state.open && d.ctx_last == 0u32)
+
+    // Near the area's right edge the menu still ends inside the window.
+    let qx = area.x + area.w - 6.0f32
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: qx, y: py))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: qx, y: py, button: 1u32, mods: 0u32, clicks: 1u32))
+    route(mut rr, mut d, 0.0f64)
+    let edge = rect_of(rr, ctx_key())
+    assert(float.le(edge.x + edge.w, 1000.0f32))
+
+    // "Delete" is the last row.
+    let del = match ui_widgets.menu.item_of_id(d.ctx_menu, 4u32) {
+        Some(i) => rect_of(rr, ui_widgets.menu.item_key(ctx_key(), i)),
+        None => ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
+    }
+    press(mut rr, del)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.ctx_state.open && d.ctx_last == 4u32)
+    Ok(())
+}
+
+@test
+fn menus_page_select_picks_by_press_and_by_typing_at_the_closed_trigger() -> Result[(), ()] {
+    let mut d = demo_new()
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    mount(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+
+    let trigger = rect_of(rr, lang_key())
+    press(mut rr, trigger)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.lang_state.open && d.focus == lang_key())
+    // Fourteen options do not fit below the trigger in the lower card: the list is bounded
+    // to the window and the chosen option shows inside it.
+    let popup = rect_of(rr, ui_core.vnode.key_indexed("select_popup", lang_key()))
+    assert(float.ge(popup.y, 0.0f32) && float.le(popup.y + popup.h, 600.0f32))
+    let option = rect_of(rr, ui_widgets.select.option_key(lang_key(), 2u64))
+    press(mut rr, option)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.lang_state.open)
+    let after_press = match d.lang {
+        Some(i) => i,
+        None => 99u64,
+    }
+    assert(after_press == 2u64)
+
+    // Focus came back to the trigger, so typing "r" then "u" goes to Ruby then Rust.
+    route(mut rr, mut d, 0.0f64)
+    assert(d.focus == lang_key())
+    key_down(mut rr, 114u32, 82u32)
+    route(mut rr, mut d, 1.0f64)
+    key_down(mut rr, 117u32, 85u32)
+    route(mut rr, mut d, 1.1f64)
+    key_down(mut rr, 115u32, 83u32)
+    route(mut rr, mut d, 1.2f64)
+    let typed = match d.lang {
+        Some(i) => i,
+        None => 99u64,
+    }
+    assert(typed == 11u64)
+    Ok(())
+}
+
+@test
+fn menus_page_combobox_filters_picks_and_fits_a_small_window() -> Result[(), ()] {
+    let mut d = demo_new()
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
+    mount(mut rr, mut d, 700.0f32, 420.0f32, 0.0f64)
+
+    // At the small size every card is inside the page.
+    let input = rect_of(rr, city_key())
+    assert(float.le(input.x + input.w, 700.0f32) && float.le(input.y + input.h, 420.0f32))
+    let area = rect_of(rr, ctx_area_key())
+    assert(float.le(area.x + area.w, 700.0f32) && float.gt(area.h, 40.0f32))
+
+    press(mut rr, input)
+    route(mut rr, mut d, 0.0f64)
+    key_down(mut rr, 98u32, 66u32)
+    route(mut rr, mut d, 0.0f64)
+    key_down(mut rr, 101u32, 69u32)
+    route(mut rr, mut d, 0.0f64)
+    // "be": Berlin and Bern.
+    assert(d.city.open && list.len(d.city.shown) == 2u64)
+    let popup = rect_of(rr, ui_core.vnode.key_indexed("combo_popup", city_key()))
+    assert(float.ge(popup.y, 0.0f32) && float.le(popup.y + popup.h, 420.0f32))
+    key_down(mut rr, 0u32, ui_core.root.KEY_DOWN)
+    route(mut rr, mut d, 0.0f64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.city.open && d.city.query == "Bern" && d.city_note == COMBO_PICKED)
+
+    // Escape clears it; text with no match is kept on Enter.
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.city.query == "" && d.city_note == COMBO_CLEARED)
+    key_down(mut rr, 120u32, 88u32)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.city.open && list.len(d.city.shown) == 1u64)
+    key_down(mut rr, 121u32, 89u32)
+    route(mut rr, mut d, 0.0f64)
+    assert(list.len(d.city.shown) == 0u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.city.open && d.city.query == "xy" && d.city_note == COMBO_TYPED)
+    Ok(())
+}

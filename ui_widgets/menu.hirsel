@@ -1,0 +1,612 @@
+// A menu: rows that act, separators, and rows that open a further menu beside them, to any
+// depth. Used hanging under a button (`dropdown_view`) or at a point (`context_view`).
+//
+// The app builds a `MenuModel` once (`add_action`, `add_submenu`, `add_separator`), keeps a
+// `MenuState`, and feeds it:
+//   - key presses (`key_pressed`): Up, Down, Home and End move the highlight past disabled
+//     rows and round the ends, typing jumps to a row, Right or Enter opens a submenu with its
+//     first row highlighted, Left or Escape closes one level, Enter or Space chooses a row.
+//   - the row under the pointer after each batch of input (`sync`, or `pointer_over` with
+//     `hovered_item`): the highlight follows it; a submenu row opens its menu after
+//     OPEN_DELAY, and moving on to a sibling closes the open submenu after CLOSE_DELAY, so
+//     the pointer can cut the corner into a submenu without losing it.
+//   - the clock (`tick`), which carries out those two delays; `next_due` says when.
+//   - a press on a row (`clicked`), which the view sends as `on_item(row)`.
+// `MenuActivated(id)` from `key_pressed` or `clicked` is the chosen row; the menu has closed.
+//
+// The panel is a `DismissOutside` popup: a press outside sends `on_dismiss` (call
+// `close_menu`), and Escape reaches the app as a key so that it closes one level at a time.
+//
+// The key handling, hover delays and submenu rules follow anomalyco/rune (MIT, Copyright (c)
+// 2026 Anomaly): crates/rune-kit/src/overlays/menu/, overlays/popup_menu.rs and
+// overlays/popup_list.rs.
+
+// No row: an empty highlight, or the top level as a parent.
+pub const NO_ITEM: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// Seconds the pointer rests on a submenu row before its menu opens.
+pub const OPEN_DELAY: f64 = 0.20f64
+// Seconds an open submenu stays after the pointer has moved to another row of its parent.
+pub const CLOSE_DELAY: f64 = 0.30f64
+
+pub const ROW_H: f32 = 28.0f32
+const SEPARATOR_H: f32 = 9.0f32
+const PANEL_PAD: f32 = 4.0f32
+
+pub type RowKind: key = RowAction | RowSubmenu | RowSeparator
+
+pub type MenuItem {
+    // What `MenuActivated` carries for this row.
+    id: u32,
+    kind: RowKind,
+    // The submenu row this one sits under; NO_ITEM at the top level.
+    parent: u64,
+    label: String,
+    // Shown at the right edge ("Ctrl+S"); display only.
+    shortcut: String,
+    disabled: bool,
+    // Shows a tick. The app flips it when the row is chosen.
+    checked: bool,
+    danger: bool,
+    children: List[u64],
+}
+
+pub type MenuModel {
+    items: List[MenuItem],
+    roots: List[u64],
+}
+
+pub fn model_new() -> MenuModel {
+    MenuModel(items: list.new(), roots: list.new())
+}
+
+fn add(mut m: MenuModel, parent: Option[u64], id: u32, kind: RowKind, take label: String) -> u64 {
+    let i = list.len(m.items)
+    let p = match parent {
+        Some(v) => v,
+        None => NO_ITEM,
+    }
+    list.push(mut m.items, MenuItem(
+        id: id, kind: kind, parent: p, label: take label, shortcut: string.new(),
+        disabled: false, checked: false, danger: false, children: list.new(),
+    ))
+    if p == NO_ITEM {
+        list.push(mut m.roots, i)
+    } else {
+        list.push(mut m.items[p].children, i)
+    }
+    i
+}
+
+// Adds a row that acts, under the submenu row `parent` (None for the top level), and returns
+// its number.
+pub fn add_action(mut m: MenuModel, parent: Option[u64], id: u32, take label: String) -> u64 {
+    add(mut m, parent, id, RowAction, take label)
+}
+
+// Adds a row that opens a menu of its own; pass its number as the `parent` of that menu's rows.
+pub fn add_submenu(mut m: MenuModel, parent: Option[u64], take label: String) -> u64 {
+    add(mut m, parent, 0u32, RowSubmenu, take label)
+}
+
+pub fn add_separator(mut m: MenuModel, parent: Option[u64]) -> u64 {
+    add(mut m, parent, 0u32, RowSeparator, string.new())
+}
+
+pub fn set_shortcut(mut m: MenuModel, item: u64, take shortcut: String) {
+    m.items[item].shortcut = take shortcut
+}
+
+pub fn set_disabled(mut m: MenuModel, item: u64, disabled: bool) noalloc {
+    m.items[item].disabled = disabled
+}
+
+pub fn set_checked(mut m: MenuModel, item: u64, checked: bool) noalloc {
+    m.items[item].checked = checked
+}
+
+pub fn set_danger(mut m: MenuModel, item: u64, danger: bool) noalloc {
+    m.items[item].danger = danger
+}
+
+// The row carrying `id`, if any.
+pub fn item_of_id(m: MenuModel, id: u32) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(m.items) {
+        if m.items[i].kind == RowAction && m.items[i].id == id { return Some(i) }
+    }
+    None
+}
+
+fn level_len(m: MenuModel, parent: u64) -> u64 noalloc {
+    if parent == NO_ITEM { list.len(m.roots) } else { list.len(m.items[parent].children) }
+}
+
+fn level_at(m: MenuModel, parent: u64, k: u64) -> u64 noalloc {
+    if parent == NO_ITEM { m.roots[k] } else { m.items[parent].children[k] }
+}
+
+// A row the highlight may rest on.
+fn enabled(m: MenuModel, item: u64) -> bool noalloc {
+    m.items[item].kind != RowSeparator && !m.items[item].disabled
+}
+
+// How many submenu rows are above `item`: 0 at the top level.
+fn level_of(m: MenuModel, item: u64) -> u64 noalloc {
+    let mut n: u64 = 0
+    let mut cur = m.items[item].parent
+    while cur != NO_ITEM {
+        n += 1u64
+        cur = m.items[cur].parent
+    }
+    n
+}
+
+fn first_enabled(m: MenuModel, parent: u64) -> u64 noalloc {
+    for k in 0u64 .. level_len(m, parent) {
+        let i = level_at(m, parent, k)
+        if enabled(m, i) { return i }
+    }
+    NO_ITEM
+}
+
+pub type MenuState {
+    open: bool,
+    // The submenu rows whose menus are open, outermost first.
+    path: List[u64],
+    // The highlighted row of each open menu, one more than `path`; NO_ITEM for none.
+    at: List[u64],
+    typed: list_nav.TypeAhead,
+    // The row the pointer was last seen over.
+    hover: u64,
+    // A submenu row waiting out OPEN_DELAY.
+    open_item: u64,
+    open_due: f64,
+    // Open submenus past `close_keep` levels waiting out CLOSE_DELAY.
+    closing: bool,
+    close_keep: u64,
+    close_due: f64,
+}
+
+pub fn menu_new() -> MenuState {
+    MenuState(
+        open: false, path: list.new(), at: list.new(), typed: list_nav.type_ahead_new(),
+        hover: NO_ITEM, open_item: NO_ITEM, open_due: 0.0f64, closing: false, close_keep: 0u64, close_due: 0.0f64,
+    )
+}
+
+fn clear_timers(mut st: MenuState) noalloc {
+    st.open_item = NO_ITEM
+    st.closing = false
+}
+
+fn reset(mut st: MenuState, open: bool) {
+    st.open = open
+    st.path = list.new()
+    st.at = list.new()
+    if open { list.push(mut st.at, NO_ITEM) }
+    list_nav.type_ahead_reset(mut st.typed)
+    st.hover = NO_ITEM
+    clear_timers(mut st)
+}
+
+// Opens the menu with nothing highlighted, as a press does.
+pub fn open_menu(mut st: MenuState) {
+    reset(mut st, true)
+}
+
+// Opens the menu with its first row highlighted, as the keyboard does.
+pub fn open_menu_keyboard(m: MenuModel, mut st: MenuState) {
+    reset(mut st, true)
+    st.at[0] = first_enabled(m, NO_ITEM)
+}
+
+pub fn close_menu(mut st: MenuState) {
+    reset(mut st, false)
+}
+
+// The highlighted row of the innermost open menu, or NO_ITEM.
+pub fn highlighted(st: MenuState) -> u64 noalloc {
+    let n = list.len(st.at)
+    if n == 0u64 { NO_ITEM } else { st.at[n - 1u64] }
+}
+
+// The submenu of `item` is showing.
+pub fn submenu_open(st: MenuState, item: u64) -> bool noalloc {
+    for i in 0u64 .. list.len(st.path) {
+        if st.path[i] == item { return true }
+    }
+    false
+}
+
+// Keeps the first `keep` open submenus and closes the rest.
+fn truncate(mut st: MenuState, keep: u64) {
+    while list.len(st.path) > keep {
+        let _ = list.remove(mut st.path, list.len(st.path) - 1u64)
+    }
+    while list.len(st.at) > keep + 1u64 {
+        let _ = list.remove(mut st.at, list.len(st.at) - 1u64)
+    }
+}
+
+// Opens the submenu of `item`, closing any other open at or below its level.
+fn open_sub(m: MenuModel, mut st: MenuState, item: u64, highlight_first: bool) {
+    let lv = level_of(m, item)
+    if lv >= list.len(st.at) { return }
+    truncate(mut st, lv)
+    st.at[lv] = item
+    list.push(mut st.path, item)
+    list.push(mut st.at, if highlight_first { first_enabled(m, item) } else { NO_ITEM })
+    clear_timers(mut st)
+}
+
+pub type MenuOutcome =
+    // Not the menu's key, or a press on a row that does nothing.
+    MenuIgnored
+    // The highlight or the open submenus changed.
+    | MenuChanged
+    // The row with this id was chosen, and the menu has closed.
+    | MenuActivated(u32)
+    // The menu closed without a choice.
+    | MenuClosed
+
+// A key press while the menu is open. `codepoint`, `key_code` and `mods` are as `SigKey`
+// carries them (Escape as KEY_ESCAPE); `now` is in seconds on any monotonic clock.
+pub fn key_pressed(m: MenuModel, mut st: MenuState, codepoint: u32, key_code: u32, mods: u32, now: f64) -> MenuOutcome {
+    if !st.open { return MenuIgnored }
+    let depth = list.len(st.path)
+    let parent = if depth == 0u64 { NO_ITEM } else { st.path[depth - 1u64] }
+    let cur = st.at[depth]
+    let plain = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META)) == 0u32
+
+    if plain && key_code == ui_core.root.KEY_LEFT {
+        if depth == 0u64 { return MenuIgnored }
+        truncate(mut st, depth - 1u64)
+        clear_timers(mut st)
+        list_nav.type_ahead_reset(mut st.typed)
+        return MenuChanged
+    }
+    if plain && key_code == ui_core.root.KEY_RIGHT {
+        if cur != NO_ITEM && m.items[cur].kind == RowSubmenu && enabled(m, cur) {
+            open_sub(m, mut st, cur, true)
+            list_nav.type_ahead_reset(mut st.typed)
+            return MenuChanged
+        }
+        return MenuIgnored
+    }
+
+    let n = level_len(m, parent)
+    let mut labels: List[String] = list.new()
+    let mut off: List[bool] = list.new()
+    let mut at: Option[u64] = None
+    for k in 0u64 .. n {
+        let i = level_at(m, parent, k)
+        list.push(mut labels, string.from(m.items[i].label))
+        list.push(mut off, !enabled(m, i))
+        if i == cur { at = Some(k) }
+    }
+    match list_nav.roving_key(list_nav.roving_menu(), mut st.typed, at, codepoint, key_code, mods, now, labels, off) {
+        RovingMoved(k) => {
+            st.at[depth] = level_at(m, parent, k)
+            clear_timers(mut st)
+            MenuChanged
+        },
+        RovingActivate(k) => {
+            let i = level_at(m, parent, k)
+            if m.items[i].kind == RowSubmenu {
+                open_sub(m, mut st, i, true)
+                list_nav.type_ahead_reset(mut st.typed)
+                MenuChanged
+            } else {
+                let id = m.items[i].id
+                close_menu(mut st)
+                MenuActivated(id)
+            }
+        },
+        RovingEscape => {
+            if depth == 0u64 {
+                close_menu(mut st)
+                MenuClosed
+            } else {
+                truncate(mut st, depth - 1u64)
+                clear_timers(mut st)
+                list_nav.type_ahead_reset(mut st.typed)
+                MenuChanged
+            }
+        },
+        RovingIgnored => MenuIgnored,
+    }
+}
+
+// The pointer is over `item` (NO_ITEM when over none). Call it after each batch of input;
+// only a change of row does anything, so a pointer at rest leaves the keyboard's highlight
+// alone. True when the highlight changed.
+pub fn pointer_over(m: MenuModel, mut st: MenuState, item: u64, now: f64) -> bool {
+    if !st.open || item == st.hover { return false }
+    st.hover = item
+    if item == NO_ITEM {
+        // Off the rows: a submenu about to open no longer is; one closing still does.
+        st.open_item = NO_ITEM
+        return false
+    }
+    let lv = level_of(m, item)
+    if lv >= list.len(st.at) { return false }
+    let usable = enabled(m, item)
+    let mut changed = false
+    let next = if usable { item } else { NO_ITEM }
+    if st.at[lv] != next { st.at[lv] = next; changed = true }
+    for j in lv + 1u64 .. list.len(st.at) {
+        if st.at[j] != NO_ITEM { st.at[j] = NO_ITEM; changed = true }
+    }
+    // Inside a submenu, the rows it hangs from stay lit, and it is no longer closing.
+    for j in 0u64 .. lv {
+        if st.at[j] != st.path[j] { st.at[j] = st.path[j]; changed = true }
+    }
+    if st.closing && st.close_keep < lv { st.closing = false }
+    list_nav.type_ahead_reset(mut st.typed)
+
+    let has_open_below = lv < list.len(st.path)
+    let is_open_parent = has_open_below && st.path[lv] == item
+    if is_open_parent {
+        // Back on the row whose submenu is showing: it stays, and anything deeper that was
+        // closing still closes.
+        if st.closing && st.close_keep <= lv { st.closing = false }
+        st.open_item = NO_ITEM
+    } else {
+        if has_open_below && !(st.closing && st.close_keep <= lv) {
+            st.closing = true
+            st.close_keep = lv
+            st.close_due = now + CLOSE_DELAY
+        }
+        if usable && m.items[item].kind == RowSubmenu {
+            st.open_item = item
+            st.open_due = now + OPEN_DELAY
+        } else {
+            st.open_item = NO_ITEM
+        }
+    }
+    changed
+}
+
+// Carries out the hover delays that have run out. True when a submenu opened or closed.
+pub fn tick(m: MenuModel, mut st: MenuState, now: f64) -> bool {
+    if !st.open { return false }
+    let mut changed = false
+    if st.closing && float.ge(now, st.close_due) {
+        st.closing = false
+        if list.len(st.path) > st.close_keep {
+            truncate(mut st, st.close_keep)
+            changed = true
+        }
+    }
+    if st.open_item != NO_ITEM && float.ge(now, st.open_due) {
+        let item = st.open_item
+        st.open_item = NO_ITEM
+        if !submenu_open(st, item) {
+            open_sub(m, mut st, item, false)
+            changed = true
+        }
+    }
+    changed
+}
+
+// When `tick` next has something to do.
+pub fn next_due(st: MenuState) -> Option[f64] noalloc {
+    if !st.open { return None }
+    let mut due: Option[f64] = None
+    if st.closing { due = Some(st.close_due) }
+    if st.open_item != NO_ITEM {
+        due = match due {
+            Some(d) => Some(if float.lt(st.open_due, d) { st.open_due } else { d }),
+            None => Some(st.open_due),
+        }
+    }
+    due
+}
+
+// A press on `item`: a submenu row opens at once, any other enabled row is chosen.
+pub fn clicked(m: MenuModel, mut st: MenuState, item: u64) -> MenuOutcome {
+    if !st.open || item >= list.len(m.items) || !enabled(m, item) { return MenuIgnored }
+    if m.items[item].kind == RowSubmenu {
+        if submenu_open(st, item) {
+            clear_timers(mut st)
+            return MenuIgnored
+        }
+        open_sub(m, mut st, item, false)
+        return MenuChanged
+    }
+    let id = m.items[item].id
+    close_menu(mut st)
+    MenuActivated(id)
+}
+
+// Key of the node drawn for `item` in the menu with `key`.
+pub fn item_key(key: u64, item: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("menu_item", (key % 0xFFFFFFFFFFFFu64) * 65536u64 + item % 65536u64)
+}
+
+// Key of the panel of the submenu of `item`; the top panel has the menu's own `key`.
+pub fn panel_key(key: u64, item: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("menu_panel", (key % 0xFFFFFFFFFFFFu64) * 65536u64 + item % 65536u64)
+}
+
+// The row of an open menu under the pointer, or NO_ITEM. A row in a submenu wins over the
+// row the submenu hangs from.
+pub fn hovered_item[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64, m: MenuModel, st: MenuState) -> u64 noalloc {
+    if !st.open { return NO_ITEM }
+    let mut lv = list.len(st.path) + 1u64
+    while lv > 0u64 {
+        lv -= 1u64
+        let parent = if lv == 0u64 { NO_ITEM } else { st.path[lv - 1u64] }
+        for k in 0u64 .. level_len(m, parent) {
+            let i = level_at(m, parent, k)
+            if ui_core.root.hover_within(rr, item_key(key, i)) { return i }
+        }
+    }
+    NO_ITEM
+}
+
+// Reads the hovered row from the root and takes it in. Call once per frame after layout.
+pub fn sync[Msg](m: MenuModel, mut st: MenuState, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+    if !st.open { return false }
+    let item = hovered_item(rr, key, m, st)
+    pointer_over(m, mut st, item, now)
+}
+
+fn row_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    m: MenuModel,
+    st: MenuState,
+    item: u64,
+    level: u64,
+    width: f32,
+    on_item: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let it_kind = m.items[item].kind
+    if it_kind == RowSeparator {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        let line = ui_core.vnode.box_v([W(width - 2.0f32 * PANEL_PAD - 12.0f32), H(1.0), Bg(th.border)], take none)
+        return ui_core.vnode.keyed_box(
+            item_key(key, item),
+            [W(width - 2.0f32 * PANEL_PAD), H(SEPARATOR_H), AlignItems(AlignCenter), JustifyContent(JustifyCenter)],
+            [take line],
+        )
+    }
+    let off = m.items[item].disabled
+    let lit = level < list.len(st.at) && st.at[level] == item
+    let showing = level < list.len(st.path) && st.path[level] == item
+    let fg = if off { th.text_muted } else if m.items[item].danger { th.danger } else { th.text }
+
+    let mut left: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut tick_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if m.items[item].checked {
+        list.push(mut tick_kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 11.0f32, fg))
+    }
+    list.push(mut left, ui_core.vnode.box_v([W(14.0), H(14.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take tick_kids))
+    list.push(mut left, ui_core.vnode.text_v(string.from(m.items[item].label), [FontSize(12.5), FontId(th.font_ui), TextColor(fg)]))
+
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take left))
+    if it_kind == RowSubmenu {
+        list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_RIGHT, 10.0f32, th.text_muted))
+    } else if string.byte_len(m.items[item].shortcut) > 0u64 {
+        list.push(mut kids, ui_core.vnode.text_v(string.from(m.items[item].shortcut), [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)]))
+    }
+    if showing {
+        // The submenu hangs beside its row, level with it, and goes to the other side when
+        // the window's edge is in the way.
+        let depth: i32 = int.narrow(level)
+        let spec = ui_core.vnode.spec_popup(AnchorTopRight, AnchorTopLeft, PANEL_PAD + 2.0f32, 0.0f32 - PANEL_PAD - 1.0f32, 91 + depth, DismissNone)
+        list.push(mut kids, ui_core.vnode.overlay(
+            panel_key(key, item), spec, [],
+            panel_view(th, key, m, st, item, level + 1u64, width, on_item),
+        ))
+    }
+    let base: List[ui_core.style.StyleOp] = [
+        Row,
+        JustifyContent(JustifyBetween),
+        AlignItems(AlignCenter),
+        W(width - 2.0f32 * PANEL_PAD),
+        H(ROW_H),
+        PadXY(x: 8.0, y: 4.0),
+        Radius(th.radius_sm),
+        Opacity(if off { 0.55 } else { 1.0 }),
+        Bg(if lit || showing { th.surface_raised } else { ui_core.geom.transparent() }),
+        Cursor(if off { CursorDefault } else { CursorPointer }),
+    ]
+    if off {
+        return ui_core.vnode.keyed_box(item_key(key, item), base, take kids)
+    }
+    ui_core.vnode.clickable(item_key(key, item), base, [], on_item(item), take kids)
+}
+
+// One menu's panel: the rows under `parent` (NO_ITEM for the top level), with any open
+// submenu hanging off its row. `level` is 0 for the top panel.
+pub fn panel_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    m: MenuModel,
+    st: MenuState,
+    parent: u64,
+    level: u64,
+    width: f32,
+    on_item: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+    for k in 0u64 .. level_len(m, parent) {
+        list.push(mut rows, row_view(th, key, m, st, level_at(m, parent, k), level, width, on_item))
+    }
+    ui_core.vnode.col(
+        [
+            W(width),
+            Pad(PANEL_PAD),
+            Radius(th.radius_md),
+            Bg(th.surface),
+            Border(width: 1.0, color: th.border),
+            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+            BlockMouse,
+        ],
+        take rows,
+    )
+}
+
+// The open menu as a popup against its parent's box, below its left edge. Empty when closed.
+// `on_dismiss` is sent by a press outside every panel.
+pub fn popup_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    m: MenuModel,
+    st: MenuState,
+    width: f32,
+    on_item: fn(u64) -> Msg,
+    take on_dismiss: Msg,
+) -> ui_core.vnode.View[Msg] {
+    if !st.open { return ui_core.vnode.empty() }
+    let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 90, DismissOutside)
+    ui_core.vnode.popup(key, spec, [], take on_dismiss, panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item))
+}
+
+// A trigger with the menu hanging under it. The app opens the menu from the trigger's own
+// click message.
+pub fn dropdown_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    m: MenuModel,
+    st: MenuState,
+    width: f32,
+    take trigger: ui_core.vnode.View[Msg],
+    on_item: fn(u64) -> Msg,
+    take on_dismiss: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take trigger)
+    if st.open {
+        list.push(mut kids, popup_view(th, key, m, st, width, on_item, take on_dismiss))
+    }
+    ui_core.vnode.box_v([], take kids)
+}
+
+// The menu at the point (`x`, `y`) of its parent's box, opening down and to the right of it
+// where there is room. Empty when closed.
+pub fn context_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    m: MenuModel,
+    st: MenuState,
+    x: f32,
+    y: f32,
+    width: f32,
+    on_item: fn(u64) -> Msg,
+    take on_dismiss: Msg,
+) -> ui_core.vnode.View[Msg] {
+    if !st.open { return ui_core.vnode.empty() }
+    let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopLeft, 0.0f32, 0.0f32, 90, DismissOutside)
+    let panel = ui_core.vnode.popup(key, spec, [], take on_dismiss, panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item))
+    // A zero-size box at the point is what the menu flips around at the window's edge.
+    ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("menu_origin", key),
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, x, y),
+        [W(0.0), H(0.0)],
+        take panel,
+    )
+}
