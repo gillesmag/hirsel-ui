@@ -141,7 +141,8 @@ vertex VertexOut vs_opaque(
     float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
     float2 pos = inst.rect.xy + corner * inst.rect.zw;
     float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-    float z = 1.0f - float(inst.params.w + 1u) * g.depth_scale;
+    // Strict painter's order: overlapping opaque rects of one draw order must not share a depth.
+    float z = 1.0f - float(iid + 1u) * g.depth_scale;
     out.position = float4(ndc, z, 1.0f);
     out.local_pos = pos;
     out.inst_id = iid;
@@ -178,7 +179,8 @@ vertex VertexOut vs_main(
     float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
     float2 pos = inst.rect.xy + corner * inst.rect.zw;
     float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-    float z = 1.0f - float(inst.params.w + 1u) * g.depth_scale;
+    // Strict painter's order: overlapping opaque rects of one draw order must not share a depth.
+    float z = 1.0f - float(iid + 1u) * g.depth_scale;
     out.position = float4(ndc, z, 1.0f);
     out.local_pos = pos;
     out.inst_id = iid;
@@ -285,7 +287,8 @@ fragment float4 fs_main(
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
-        return tex * inst.fill * cov;
+        // ImageStore pixels are straight alpha; the pipeline blends premultiplied colour.
+        return float4(tex.rgb * tex.a, tex.a) * inst.fill * cov;
     } else if (kind == KIND_BACKDROP_BLUR) {
         // Drawn by the host's post passes (vs_post / fs_post), never as an uber quad.
         discard_fragment();

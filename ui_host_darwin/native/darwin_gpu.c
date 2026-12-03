@@ -28,6 +28,7 @@ typedef double CGFloat;
 typedef struct { CGFloat width; CGFloat height; } CGSize;
 typedef struct { CGFloat x; CGFloat y; } CGPoint;
 typedef struct { double red; double green; double blue; double alpha; } MTLClearColor;
+typedef struct { struct { uint64_t x, y, z; } origin; struct { uint64_t width, height, depth; } size; } MTLRegion;
 
 extern Class objc_getClass(const char *name);
 extern SEL sel_registerName(const char *name);
@@ -58,7 +59,6 @@ enum {
     LOAD_CLEAR = 2,
     STORE_DONT_CARE = 0,
     STORE_STORE = 1,
-    COMPARE_LESS = 1,
     COMPARE_LESS_EQUAL = 3,
     BLEND_ONE = 1,
     BLEND_ONE_MINUS_SRC_ALPHA = 5,
@@ -216,7 +216,8 @@ static void build_pipelines(DarwinGpuState *st, const uint8_t *metallib_ptr, uin
     MSG1(void, samp, SEL_("setMagFilter:"), uint64_t, (uint64_t)SAMPLER_FILTER_LINEAR);
     st->post_sampler = MSG1(id, st->device, SEL_("newSamplerStateWithDescriptor:"), id, samp);
     MSG0(void, samp, SEL_("release"));
-    st->depth_opaque = make_depth_state(st, COMPARE_LESS, 1);
+    // Depth comes from the instance index, so LessEqual lets a later opaque rect win a tie.
+    st->depth_opaque = make_depth_state(st, COMPARE_LESS_EQUAL, 1);
     st->depth_alpha = make_depth_state(st, COMPARE_LESS_EQUAL, 0);
     if (!st->pipe_alpha || !st->depth_opaque || !st->depth_alpha) release(&st->pipe_opaque);
 }
@@ -475,39 +476,13 @@ int32_t hdarg_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixe
     return 0;
 }
 
-int32_t hdarg_submit_frame(
-    void *gpu,
+// Encodes one whole frame of the instance stream into `color_tex`.
+static void encode_frame(
+    DarwinGpuState *st, id cmd, id color_tex, id depth_tex,
     const uint32_t *instances_ptr, uint64_t instances_len,
     float viewport_w, float viewport_h, float scale_factor,
     uint32_t bg_rgba)
 {
-    void *pool = objc_autoreleasePoolPush();
-    DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (!st || !st->queue || !st->layer || !st->pipe_opaque) {
-        objc_autoreleasePoolPop(pool);
-        return -1;
-    }
-
-    // The window opens before its backing scale is known here, so follow what the frame says.
-    uint32_t vw = viewport_w >= 1.0f ? (uint32_t)viewport_w : 1u;
-    uint32_t vh = viewport_h >= 1.0f ? (uint32_t)viewport_h : 1u;
-    if (scale_factor > 0.0f && (scale_factor != st->scale || vw != st->width || vh != st->height)) {
-        st->scale = scale_factor;
-        st->width = vw;
-        st->height = vh;
-        set_drawable_size(st);
-    }
-
-    id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
-    id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
-    if (!cmd) {
-        // No drawable (window occluded or closing): skip the frame.
-        objc_autoreleasePoolPop(pool);
-        return 0;
-    }
-    id color_tex = MSG0(id, drawable, SEL_("texture"));
-    id depth_tex = depth_texture_for(st, color_tex);
-
     MTLClearColor clear = {
         (double)((bg_rgba >> 24) & 0xffu) / 255.0,
         (double)((bg_rgba >> 16) & 0xffu) / 255.0,
@@ -531,7 +506,7 @@ int32_t hdarg_submit_frame(
             if (!bufs.images) bufs.images = placeholder;
         }
     }
-    Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 65536.0f };
+    Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f };
 
     // Blur and layer markers cut the stream into batches. Without the post pipelines or their
     // targets the markers are skipped and everything draws straight into the drawable.
@@ -630,6 +605,42 @@ int32_t hdarg_submit_frame(
     }
     if (bufs.instances) MSG0(void, bufs.instances, SEL_("release"));
     if (placeholder) MSG0(void, placeholder, SEL_("release"));
+}
+
+int32_t hdarg_submit_frame(
+    void *gpu,
+    const uint32_t *instances_ptr, uint64_t instances_len,
+    float viewport_w, float viewport_h, float scale_factor,
+    uint32_t bg_rgba)
+{
+    void *pool = objc_autoreleasePoolPush();
+    DarwinGpuState *st = (DarwinGpuState *)gpu;
+    if (!st || !st->queue || !st->layer || !st->pipe_opaque) {
+        objc_autoreleasePoolPop(pool);
+        return -1;
+    }
+
+    // The window opens before its backing scale is known here, so follow what the frame says.
+    uint32_t vw = viewport_w >= 1.0f ? (uint32_t)viewport_w : 1u;
+    uint32_t vh = viewport_h >= 1.0f ? (uint32_t)viewport_h : 1u;
+    if (scale_factor > 0.0f && (scale_factor != st->scale || vw != st->width || vh != st->height)) {
+        st->scale = scale_factor;
+        st->width = vw;
+        st->height = vh;
+        set_drawable_size(st);
+    }
+
+    id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
+    id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
+    if (!cmd) {
+        // No drawable (window occluded or closing): skip the frame.
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    id color_tex = MSG0(id, drawable, SEL_("texture"));
+    id depth_tex = depth_texture_for(st, color_tex);
+
+    encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
 
     if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
@@ -647,6 +658,53 @@ int32_t hdarg_submit_frame(
     st->frames_submitted += 1u;
     objc_autoreleasePoolPop(pool);
     return 0;
+}
+
+// Renders the stream into an offscreen texture of `width` x `height` pixels and reads it back
+// as RGBA8 (the drawable's BGRA order is swapped), for GPU-vs-CPU comparison. Needs no layer.
+int32_t hdarg_render_offscreen(
+    void *gpu,
+    const uint32_t *instances_ptr, uint64_t instances_len,
+    uint32_t width, uint32_t height, float scale_factor, uint32_t bg_rgba,
+    uint8_t *out_rgba_ptr, uint64_t out_rgba_len)
+{
+    void *pool = objc_autoreleasePoolPush();
+    DarwinGpuState *st = (DarwinGpuState *)gpu;
+    uint64_t need = (uint64_t)width * (uint64_t)height * 4u;
+    if (!st || !st->queue || !st->pipe_opaque || width == 0u || height == 0u || out_rgba_len < need) {
+        objc_autoreleasePoolPop(pool);
+        return -1;
+    }
+    int32_t rc = -2;
+    // Shared storage (0) so the CPU can read the pixels back.
+    id desc = MSG4(id, (id)objc_getClass("MTLTextureDescriptor"),
+                   SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                   uint64_t, (uint64_t)PIXEL_BGRA8_UNORM, uint64_t, (uint64_t)width, uint64_t, (uint64_t)height, BOOL, 0);
+    MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)(TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_RENDER_TARGET));
+    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, 0ull);
+    id color_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+    id cmd = color_tex ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
+    if (cmd) {
+        id depth_tex = depth_texture_for(st, color_tex);
+        float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
+        encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len,
+                     (float)width / scale, (float)height / scale, scale, bg_rgba);
+        MSG0(void, cmd, SEL_("commit"));
+        MSG0(void, cmd, SEL_("waitUntilCompleted"));
+        MTLRegion region = { { 0u, 0u, 0u }, { (uint64_t)width, (uint64_t)height, 1u } };
+        ((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))(void *)objc_msgSend)(
+            color_tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+            out_rgba_ptr, (uint64_t)width * 4u, region, 0ull);
+        for (uint64_t i = 0; i < need; i += 4u) {
+            uint8_t b = out_rgba_ptr[i];
+            out_rgba_ptr[i] = out_rgba_ptr[i + 2u];
+            out_rgba_ptr[i + 2u] = b;
+        }
+        rc = 0;
+    }
+    if (color_tex) MSG0(void, color_tex, SEL_("release"));
+    objc_autoreleasePoolPop(pool);
+    return rc;
 }
 
 // `runloop_ptr` is the wake token hdarw_open reports: the NSApplication. Posting an

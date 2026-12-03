@@ -7,10 +7,7 @@ type AppMsg =
     | Reset
     | ToggleFps
 
-// Ctrl+F and Cmd+F toggle the frame-rate pill from anywhere in the window.
-const ACTION_TOGGLE_FPS: u32 = 1u32
-
-fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32, meter: ui_core.fps.FpsMeter) -> ui_core.vnode.View[AppMsg] {
+fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32, fps_visible: bool) -> ui_core.vnode.View[AppMsg] {
     let mut label = string.from("Count: ")
     string.push_u64(mut label, count)
 
@@ -75,7 +72,7 @@ fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32, meter: u
     ))
     list.push(mut btn_row, ui_core.vnode.button(
         ui_core.vnode.key_str("fps"),
-        if meter.visible { string.from("Hide FPS") } else { string.from("Show FPS") },
+        if fps_visible { string.from("Hide FPS") } else { string.from("Show FPS") },
         [
             PadXY(x: 16.0, y: 10.0),
             Bg(ui_core.geom.hex(0x313244)),
@@ -144,8 +141,6 @@ fn render_app(count: u64, font_id: u32, name: String, vw: f32, vh: f32, meter: u
         take card_kids,
     ))
 
-    list.push(mut root_kids, ui_core.fps.overlay(meter, font_id))
-
     ui_core.vnode.col(
         [W(vw), H(vh), Pad(32.0), Bg(ui_core.geom.hex(0x11111B))],
         take root_kids,
@@ -175,62 +170,58 @@ pub fn main(
         win_cap, gpu_cap, "Hirsel UI Demo", 640u32, 440u32, no_metallib,
     )?
 
-    let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 440.0, ui_host_darwin.host.scale_factor(win))
-    let font_id = load_system_font(mut rr, font_dir)
+    // The session owns the RenderRoot and the FPS sess.meter, and binds Ctrl+F / Cmd+F to it.
+    let mut sess: ui_core.app.AppSession[AppMsg] = ui_core.app.session_new(640.0, 440.0, ui_host_darwin.host.scale_factor(win))
+    let font_id = load_system_font(mut sess.root, font_dir)
     let mut count: u64 = 0
     let mut name = string.new()
-    let mut view_w = rr.viewport.w
-    let mut view_h = rr.viewport.h
-    let mut meter = ui_core.fps.meter_new()
-    // Set when the meter closed a measuring window, so the next pass rebuilds the view.
-    let mut meter_dirty = false
-    ui_core.root.bind_key(mut rr, 0u64, ui_core.root.KEY_F, ui_core.root.MOD_CTRL, ACTION_TOGGLE_FPS)
-    ui_core.root.bind_key(mut rr, 0u64, ui_core.root.KEY_F, ui_core.root.MOD_META, ACTION_TOGGLE_FPS)
-    ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h, meter))
+    let mut view_w = sess.root.viewport.w
+    let mut view_h = sess.root.viewport.h
+    let fps_on = sess.meter.visible
+    ui_core.app.set_view(mut sess, font_id, render_app(count, font_id, name, view_w, view_h, fps_on))
     let bg = ui_core.geom.hex(0x11111B)
-    ui_host_darwin.host.present_root(mut win, mut rr, bg)?
+    ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
 
-    // The demo draws on demand. Only the FPS meter asks for a frame on every display refresh.
+    // The demo draws on demand. Only the FPS sess.meter asks for a frame on every display refresh.
     let mut ticking = false
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
-        if meter.visible != ticking {
-            ticking = meter.visible
+        if sess.meter.visible != ticking {
+            ticking = sess.meter.visible
             ui_host_darwin.host.set_frame_ticks(win, ticking)
         }
-        let input = ui_host_darwin.host.pump_into_root(mut win, mut rr, if ticking { 16u32 } else { 500u32 })
+        let input = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, if ticking { 16u32 } else { 500u32 })
         let redraw = input || ticking
-        let sigs = ui_core.root.drain_signals(mut rr)
-        let mut changed = meter_dirty
-        meter_dirty = false
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        let mut changed = ui_core.app.take_meter_dirty(mut sess)
         for take s in take sigs {
             match take s {
                 SigAction(Increment) => { count += 1; changed = true },
                 SigAction(Decrement) => { if count > 0 { count -= 1; changed = true } },
                 SigAction(Reset) => { count = 0; changed = true },
-                SigAction(ToggleFps) => { ui_core.fps.toggle(mut meter); changed = true },
+                SigAction(ToggleFps) => { ui_core.fps.toggle(mut sess.meter); changed = true },
                 SigKeyAction(aid) => {
-                    if aid == ACTION_TOGGLE_FPS { ui_core.fps.toggle(mut meter); changed = true }
+                    if ui_core.app.handle_builtin_key_action(mut sess, aid) { changed = true }
                 },
                 SigTextChanged(key: _, value: take v) => { name = take v; changed = true },
-                other => { ui_host_darwin.host.handle_host_signal(mut win, other) },
+                // Title, cursor, IME and clipboard (Cmd+C / Cmd+V in the text field).
+                other => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
             }
         }
         // pump_into_root has already applied a resize to the root's viewport.
-        if float.lt(rr.viewport.w, view_w) || float.lt(view_w, rr.viewport.w) || float.lt(rr.viewport.h, view_h) || float.lt(view_h, rr.viewport.h) {
-            view_w = rr.viewport.w
-            view_h = rr.viewport.h
+        if float.lt(sess.root.viewport.w, view_w) || float.lt(view_w, sess.root.viewport.w) || float.lt(sess.root.viewport.h, view_h) || float.lt(view_h, sess.root.viewport.h) {
+            view_w = sess.root.viewport.w
+            view_h = sess.root.viewport.h
             changed = true
         }
         if changed {
-            ui_core.root.set_view(mut rr, render_app(count, font_id, name, view_w, view_h, meter))
+            let fps_shown = sess.meter.visible
+            ui_core.app.set_view(mut sess, font_id, render_app(count, font_id, name, view_w, view_h, fps_shown))
         }
         if redraw || changed {
-            ui_host_darwin.host.present_root(mut win, mut rr, bg)?
-            if ui_core.fps.record_frame(mut meter, std.clock.boot_ns(clock)) && meter.visible {
-                meter_dirty = true
-            }
+            ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
+            let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
         }
     }
 
@@ -241,7 +232,7 @@ pub fn main(
 @test
 fn demo_view_renders_and_handles_clicks_headlessly() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 440.0, 1.0)
-    ui_core.root.set_view(mut rr, render_app(0u64, 0u32, string.new(), 640.0, 440.0, ui_core.fps.meter_new()))
+    ui_core.root.set_view(mut rr, render_app(0u64, 0u32, string.new(), 640.0, 440.0, false))
     ui_core.root.redraw(mut rr)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 4u32)
     Ok(())

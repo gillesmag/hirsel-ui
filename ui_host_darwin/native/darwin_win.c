@@ -38,6 +38,8 @@ extern SEL sel_registerName(const char *name);
 extern Class objc_allocateClassPair(Class superclass, const char *name, size_t extraBytes);
 extern void objc_registerClassPair(Class cls);
 extern BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types);
+extern BOOL class_addProtocol(Class cls, void *protocol);
+extern void *objc_getProtocol(const char *name);
 extern id objc_msgSend(id self, SEL op, ...);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -72,7 +74,16 @@ enum {
     EV_SCALE         = 9,
     EV_FRAME_TICK    = 10,
     EV_CLOSE_REQ     = 11,
+    EV_IME_PREEDIT   = 13,
+    EV_IME_COMMIT    = 14,
 };
+
+// Text payloads of IME events, taken by hdarw_ime_take_text in event order.
+#define IME_QUEUE 8u
+#define IME_TEXT_MAX 512u
+
+typedef struct { uint64_t location; uint64_t length; } NSRange;
+#define NS_NOT_FOUND 0x7fffffffffffffffull
 
 #define RING_CAP 256u
 #define EV_WORDS 8u
@@ -93,6 +104,15 @@ typedef struct {
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL resized_since_tick;
     BOOL ticks_paused;
+
+    // Text input (NSTextInputClient): active while a text field has focus.
+    BOOL ime_active;
+    BOOL ime_marked;   // a composition (preedit) is in progress
+    BOOL ime_consumed; // the key event being handled produced text or changed the composition
+    char ime_text[IME_QUEUE][IME_TEXT_MAX];
+    uint32_t ime_len[IME_QUEUE];
+    uint32_t ime_head;
+    uint32_t ime_count;
     CGRect ime_rect;
 
     uint32_t ring[RING_CAP * EV_WORDS];
@@ -338,6 +358,122 @@ static void view_on_window_close(id self, SEL _cmd, id note) {
     }
 }
 
+// ============================================================================
+// NSTextInputClient: composition (preedit) and committed text from the input method
+// ============================================================================
+
+static void ime_push(DarwinWinState *st, uint32_t kind, id text, uint32_t sel_start, uint32_t sel_end) {
+    // `text` is an NSString or an NSAttributedString.
+    if (text && MSG1(BOOL, text, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAttributedString"))) {
+        text = MSG0(id, text, sel_registerName("string"));
+    }
+    const char *utf8 = text ? MSG0(const char *, text, sel_registerName("UTF8String")) : NULL;
+    size_t len = utf8 ? strlen(utf8) : 0u;
+    if (len >= IME_TEXT_MAX) len = IME_TEXT_MAX - 1u;
+    if (st->ime_count >= IME_QUEUE) {
+        st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
+        st->ime_count -= 1u;
+    }
+    uint32_t slot = (st->ime_head + st->ime_count) % IME_QUEUE;
+    if (len) memcpy(st->ime_text[slot], utf8, len);
+    st->ime_len[slot] = (uint32_t)len;
+    st->ime_count += 1u;
+    push_event(st, kind, 0u, sel_start, sel_end, 0u);
+}
+
+// Byte offset in UTF-8 of a UTF-16 index into `str`.
+static uint32_t utf8_offset(id str, uint64_t utf16_index) {
+    if (!str) return 0u;
+    if (MSG1(BOOL, str, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAttributedString"))) {
+        str = MSG0(id, str, sel_registerName("string"));
+    }
+    uint64_t len = MSG0(uint64_t, str, sel_registerName("length"));
+    if (utf16_index > len) utf16_index = len;
+    id prefix = MSG1(id, str, sel_registerName("substringToIndex:"), uint64_t, utf16_index);
+    return (uint32_t)MSG1(uint64_t, prefix, sel_registerName("lengthOfBytesUsingEncoding:"), uint64_t, 4ull);
+}
+
+static void view_insert_text(id self, SEL _cmd, id text, NSRange replacement) {
+    (void)self; (void)_cmd; (void)replacement;
+    DarwinWinState *st = g_active_win;
+    if (!st) return;
+    st->ime_consumed = 1;
+    st->ime_marked = 0;
+    ime_push(st, EV_IME_COMMIT, text, 0u, 0u);
+}
+
+static void view_set_marked_text(id self, SEL _cmd, id text, NSRange selected, NSRange replacement) {
+    (void)self; (void)_cmd; (void)replacement;
+    DarwinWinState *st = g_active_win;
+    if (!st) return;
+    st->ime_consumed = 1;
+    uint32_t start = utf8_offset(text, selected.location);
+    uint32_t end = utf8_offset(text, selected.location + selected.length);
+    ime_push(st, EV_IME_PREEDIT, text, start, end);
+    st->ime_marked = st->ime_len[(st->ime_head + st->ime_count - 1u) % IME_QUEUE] > 0u;
+}
+
+static void view_unmark_text(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    DarwinWinState *st = g_active_win;
+    if (!st || !st->ime_marked) return;
+    st->ime_marked = 0;
+    ime_push(st, EV_IME_PREEDIT, NULL, 0u, 0u);
+}
+
+static NSRange view_selected_range(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    NSRange r = { NS_NOT_FOUND, 0u };
+    return r;
+}
+
+static NSRange view_marked_range(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    DarwinWinState *st = g_active_win;
+    NSRange r = { NS_NOT_FOUND, 0u };
+    if (st && st->ime_marked) {
+        r.location = 0u;
+        r.length = 1u;
+    }
+    return r;
+}
+
+static BOOL view_has_marked_text(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_active_win && g_active_win->ime_marked;
+}
+
+static id view_attributed_substring(id self, SEL _cmd, NSRange range, NSRange *actual) {
+    (void)self; (void)_cmd; (void)range; (void)actual;
+    return NULL;
+}
+
+static id view_valid_attributes(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return MSG0(id, (id)objc_getClass("NSArray"), sel_registerName("array"));
+}
+
+// Where the candidate window goes: the caret rectangle the app reported, in screen coordinates.
+static CGRect view_first_rect(id self, SEL _cmd, NSRange range, NSRange *actual) {
+    (void)_cmd; (void)range; (void)actual;
+    DarwinWinState *st = g_active_win;
+    CGRect r = { { 0.0, 0.0 }, { 0.0, 0.0 } };
+    if (!st || !st->window) return r;
+    r = MSG2(CGRect, self, sel_registerName("convertRect:toView:"), CGRect, st->ime_rect, id, NULL);
+    return MSG1(CGRect, st->window, sel_registerName("convertRectToScreen:"), CGRect, r);
+}
+
+static uint64_t view_character_index(id self, SEL _cmd, CGPoint point) {
+    (void)self; (void)_cmd; (void)point;
+    return NS_NOT_FOUND;
+}
+
+// Editing commands (moveLeft:, deleteBackward:, ...) are not interpreted here: the key event
+// that produced one goes to the app as an ordinary key.
+static void view_do_command(id self, SEL _cmd, SEL command) {
+    (void)self; (void)_cmd; (void)command;
+}
+
 static void ensure_view_class(void) {
     if (g_view_cls) return;
     Class ns_view = objc_getClass("NSView");
@@ -349,6 +485,19 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
+    class_addMethod(cls, sel_registerName("insertText:replacementRange:"), (IMP)view_insert_text, "v@:@{_NSRange=QQ}");
+    class_addMethod(cls, sel_registerName("setMarkedText:selectedRange:replacementRange:"), (IMP)view_set_marked_text, "v@:@{_NSRange=QQ}{_NSRange=QQ}");
+    class_addMethod(cls, sel_registerName("unmarkText"), (IMP)view_unmark_text, "v@:");
+    class_addMethod(cls, sel_registerName("selectedRange"), (IMP)view_selected_range, "{_NSRange=QQ}@:");
+    class_addMethod(cls, sel_registerName("markedRange"), (IMP)view_marked_range, "{_NSRange=QQ}@:");
+    class_addMethod(cls, sel_registerName("hasMarkedText"), (IMP)view_has_marked_text, "B@:");
+    class_addMethod(cls, sel_registerName("attributedSubstringForProposedRange:actualRange:"), (IMP)view_attributed_substring, "@@:{_NSRange=QQ}^{_NSRange=QQ}");
+    class_addMethod(cls, sel_registerName("validAttributesForMarkedText"), (IMP)view_valid_attributes, "@@:");
+    class_addMethod(cls, sel_registerName("firstRectForCharacterRange:actualRange:"), (IMP)view_first_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
+    class_addMethod(cls, sel_registerName("characterIndexForPoint:"), (IMP)view_character_index, "Q@:{CGPoint=dd}");
+    class_addMethod(cls, sel_registerName("doCommandBySelector:"), (IMP)view_do_command, "v@::");
+    void *text_input = objc_getProtocol("NSTextInputClient");
+    if (text_input) class_addProtocol(cls, text_input);
     objc_registerClassPair(cls);
     g_view_cls = cls;
 }
@@ -562,6 +711,16 @@ static void pump_once(void) {
             }
             push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)dy));
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
+            if (etype == 10u && st->ime_active) {
+                // Let the input method see the key first. Text it commits and compositions it
+                // changes arrive through the NSTextInputClient methods; then the key is done.
+                BOOL was_marked = st->ime_marked;
+                st->ime_consumed = 0;
+                id ctx = MSG0(id, st->view, sel_registerName("inputContext"));
+                BOOL handled = ctx ? MSG1(BOOL, ctx, sel_registerName("handleEvent:"), id, ev) : 0;
+                if (g_active_win != st) break;
+                if (st->ime_consumed || (handled && was_marked)) continue;
+            }
             uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
             uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
             uint32_t base = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
@@ -642,6 +801,81 @@ void hdarw_set_cursor(void *win, uint32_t cursor_kind) {
         if (cursor) MSG0(void, cursor, sel_registerName("set"));
     }
     objc_autoreleasePoolPop(pool);
+}
+
+void hdarw_set_ime_active(void *win, uint32_t active) {
+    void *pool = objc_autoreleasePoolPush();
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (st) {
+        BOOL on = active ? 1 : 0;
+        if (!on && st->ime_active && st->view) {
+            // Leaving the field abandons an unfinished composition.
+            id ctx = MSG0(id, st->view, sel_registerName("inputContext"));
+            if (ctx) MSG0(void, ctx, sel_registerName("discardMarkedText"));
+            st->ime_marked = 0;
+        }
+        st->ime_active = on;
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+// Copies the text of the oldest pending IME event into `out` and returns its length in bytes.
+uint32_t hdarw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || st->ime_count == 0u) return 0u;
+    uint32_t slot = st->ime_head;
+    uint32_t len = st->ime_len[slot];
+    if ((uint64_t)len > out_len) len = (uint32_t)out_len;
+    if (len) memcpy(out_ptr, st->ime_text[slot], len);
+    st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
+    st->ime_count -= 1u;
+    return len;
+}
+
+// NSPasteboardTypeString
+static id pasteboard_string_type(void) {
+    return make_nsstring((const uint8_t *)"public.utf8-plain-text", 22u);
+}
+
+int32_t hdarw_clipboard_set(void *win, const uint8_t *utf8_ptr, uint64_t utf8_len) {
+    (void)win;
+    void *pool = objc_autoreleasePoolPush();
+    int32_t rc = -1;
+    id board = MSG0(id, (id)objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"));
+    id text = make_nsstring(utf8_ptr, utf8_len);
+    id type = pasteboard_string_type();
+    if (board && text && type) {
+        MSG0(int64_t, board, sel_registerName("clearContents"));
+        rc = MSG2(BOOL, board, sel_registerName("setString:forType:"), id, text, id, type) ? 0 : -2;
+    }
+    if (text) MSG0(void, text, sel_registerName("release"));
+    if (type) MSG0(void, type, sel_registerName("release"));
+    objc_autoreleasePoolPop(pool);
+    return rc;
+}
+
+// Copies the pasteboard's text into `out` as UTF-8 and returns its length in bytes; text that
+// does not fit is cut at a character boundary.
+uint32_t hdarw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
+    (void)win;
+    void *pool = objc_autoreleasePoolPush();
+    uint32_t len = 0u;
+    id board = MSG0(id, (id)objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"));
+    id type = pasteboard_string_type();
+    id text = (board && type) ? MSG1(id, board, sel_registerName("stringForType:"), id, type) : NULL;
+    const char *utf8 = text ? MSG0(const char *, text, sel_registerName("UTF8String")) : NULL;
+    if (utf8) {
+        size_t n = strlen(utf8);
+        if ((uint64_t)n > out_len) {
+            n = (size_t)out_len;
+            while (n > 0u && ((uint8_t)utf8[n] & 0xc0u) == 0x80u) n -= 1u;
+        }
+        memcpy(out_ptr, utf8, n);
+        len = (uint32_t)n;
+    }
+    if (type) MSG0(void, type, sel_registerName("release"));
+    objc_autoreleasePoolPop(pool);
+    return len;
 }
 
 void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {

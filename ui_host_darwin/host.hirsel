@@ -17,6 +17,8 @@ pub const EV_RESIZE: u32 = 8u32
 pub const EV_SCALE: u32 = 9u32
 pub const EV_FRAME_TICK: u32 = 10u32
 pub const EV_CLOSE_REQ: u32 = 11u32
+pub const EV_IME_PREEDIT: u32 = 13u32
+pub const EV_IME_COMMIT: u32 = 14u32
 
 pub const EVENT_WORDS: u64 = 8u64
 pub const RING_CAP_EVENTS: u64 = 128u64
@@ -40,6 +42,8 @@ pub opaque resource type DarwinWindow {
     sublayer_buf: List[u32],
     uploaded_outline_gen: u64,
     uploaded_image_words: u64,
+    // Scratch for text crossing the FFI boundary: IME payloads and the clipboard.
+    io_buf: Bytes,
     should_close: bool,
 }
     drop(w) {
@@ -90,6 +94,8 @@ pub fn open_window(
     let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
     list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
     let sublayer_buf: List[u32] = list.new()
+    let mut io_buf: Bytes = list.with_capacity(65536)
+    list.fill(mut io_buf, 65536, 0u8)
 
     match DarwinWindow(
         win_cap: win_cap,
@@ -105,10 +111,11 @@ pub fn open_window(
         sublayer_buf: take sublayer_buf,
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
+        io_buf: take io_buf,
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -135,15 +142,57 @@ pub fn set_title(w: DarwinWindow, title: String) waits {
     win_native.set_title(w.win_cap, w.win, string.as_bytes(title))
 }
 
-// Applies the platform signals `RenderRoot` emits that this host implements: the cursor and the
-// window title. Clipboard and IME signals are ignored for now.
+pub fn set_ime_active(w: DarwinWindow, active: bool) waits {
+    win_native.set_ime_active(w.win_cap, w.win, if active { 1u32 } else { 0u32 })
+}
+
+// The caret rectangle in window points; the input method places its candidate window by it.
+pub fn set_ime_rect(w: DarwinWindow, r: ui_core.geom.Rect) waits {
+    win_native.set_ime_rect(w.win_cap, w.win, r.x, r.y, r.w, r.h)
+}
+
+pub fn clipboard_set(w: DarwinWindow, text: String) waits {
+    let _ = win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text))
+}
+
+fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
+    let n: u64 = int.widen(n_u32)
+    let lim = if n < list.len(buf) { n } else { list.len(buf) }
+    let mut sub: Bytes = list.with_capacity(lim)
+    for i in 0u64 .. lim {
+        list.push(mut sub, buf[i])
+    }
+    match string.from_utf8(take sub) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn clipboard_get(mut w: DarwinWindow) -> String waits {
+    let n = win_native.clipboard_get(w.win_cap, w.win, mut w.io_buf)
+    bytes_prefix_to_string(w.io_buf, n)
+}
+
+// Applies the platform signals `RenderRoot` emits: window title, cursor, text input (IME) and
+// the clipboard (NSPasteboard). Mirrors ui_host_linux.host.handle_host_signal.
 pub fn handle_host_signal[Msg](
     mut w: DarwinWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
     sig: ui_core.root.RenderRootSignal[Msg],
 ) waits {
     match sig {
         SigSetTitle(t) => { set_title(w, t) },
         SigSetCursor(k) => { set_cursor(w, k) },
+        SigStartIme => { set_ime_active(w, true) },
+        SigEndIme => { set_ime_active(w, false) },
+        SigImeMoved(r) => { set_ime_rect(w, r) },
+        SigClipboardStore(text) => { clipboard_set(w, text) },
+        SigClipboardRequest => {
+            let clip = clipboard_get(mut w)
+            if string.byte_len(clip) > 0 {
+                ui_core.root.handle_paste(mut rr, clip)
+            }
+        },
         _ => {},
     }
 }
@@ -216,6 +265,19 @@ pub fn pump_into_root[Msg: plain](
             }
         } else if kind == EV_FRAME_TICK {
             // A tick only paces the loop. The app redraws when its state or an animation moved.
+        } else if kind == EV_IME_PREEDIT {
+            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+            let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
+            ui_core.root.handle_ime_event(
+                mut rr,
+                ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
+            )
+            needs_redraw = true
+        } else if kind == EV_IME_COMMIT {
+            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+            let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
+            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+            needs_redraw = true
         } else if kind == EV_CLOSE_REQ {
             w.should_close = true
         }
@@ -263,15 +325,7 @@ pub fn present_root[Msg](
     }
     let _ = win_native.sync_sublayers(w.win_cap, w.win, w.sublayer_buf)
 
-    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.r, 0.0f32, 1.0f32) * 255.0f32))
-    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.g, 0.0f32, 1.0f32) * 255.0f32))
-    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.b, 0.0f32, 1.0f32) * 255.0f32))
-    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(bg.a, 0.0f32, 1.0f32) * 255.0f32))
-    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
-    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
-    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
-    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
-    let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
+    let bg_rgba = pack_rgba(bg)
 
     let rc = gpu_native.submit_frame(
         w.gpu_cap, w.gpu, rr.scene.words, rr.viewport.w, rr.viewport.h, w.scale_factor, bg_rgba,
@@ -280,4 +334,49 @@ pub fn present_root[Msg](
         return Error(FrameSubmitFailed(rc))
     }
     Ok(())
+}
+
+fn pack_rgba(c: ui_core.geom.Color) -> u32 {
+    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(c.r, 0.0f32, 1.0f32) * 255.0f32))
+    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(c.g, 0.0f32, 1.0f32) * 255.0f32))
+    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(c.b, 0.0f32, 1.0f32) * 255.0f32))
+    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp_f32(c.a, 0.0f32, 1.0f32) * 255.0f32))
+    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
+    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
+    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
+    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
+    (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
+}
+
+// Headless Metal offscreen render + RGBA8 readback, for differential GPU-vs-CPU testing.
+// `width` and `height` are in pixels; the scene is laid out at the root's scale factor.
+// Mirrors ui_host_linux.host.render_offscreen_rgba. An empty `metallib_bytes` uses the shader
+// embedded in the GPU archive.
+pub fn render_offscreen_rgba[Msg](
+    gpu_cap: Foreign[DarwinGpu],
+    mut rr: ui_core.root.RenderRoot[Msg],
+    width: u32,
+    height: u32,
+    bg: ui_core.geom.Color,
+    metallib_bytes: Bytes,
+) -> Result[Bytes, HostError] waits {
+    let gpu = match gpu_native.create(gpu_cap, 0u64, width, height, metallib_bytes) {
+        Some(g) => g,
+        None => return Error(GpuInitFailed),
+    }
+    ui_core.root.redraw(mut rr)
+    let _ = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels, rr.fonts.outlines.generation)
+    let _ = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
+
+    let w64: u64 = int.widen(width)
+    let h64: u64 = int.widen(height)
+    let byte_len = w64 * h64 * 4u64
+    let mut rgba: Bytes = list.with_capacity(byte_len)
+    list.fill(mut rgba, byte_len, 0u8)
+    let rc = gpu_native.render_offscreen(gpu_cap, gpu, rr.scene.words, width, height, rr.scale_factor, pack_rgba(bg), mut rgba)
+    gpu_native.destroy(gpu_cap, take gpu)
+    if rc != 0i32 {
+        return Error(FrameSubmitFailed(rc))
+    }
+    Ok(take rgba)
 }

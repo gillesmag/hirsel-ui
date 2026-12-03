@@ -1,0 +1,36 @@
+// Differential CPU-vs-Metal golden verification: renders the golden scene of examples/gpu_diff
+// through ui_test.raster and through ui_host_darwin.host.render_offscreen_rgba, and writes the
+// same PNGs and status file as the Vulkan harness into out/.
+//
+// Fails when fewer than 99% of the pixels agree (within 14 per channel).
+
+pub fn main(
+    gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
+    out_dir: Dir,
+) -> Result[(), ui_host_darwin.host.HostError] waits {
+    let mut rr = gpu_diff.scene.build_golden_root()
+    let bg = ui_core.geom.hex(0x11111B)
+    let cpu_fb = ui_test.raster.render_scene_with_images(
+        rr.scene, rr.fonts.outlines, rr.images, gpu_diff.scene.WIDTH, gpu_diff.scene.HEIGHT, 1.0f32, bg,
+    )
+    let _ = std.file.write(out_dir, "gpu_diff_cpu.png", ui_test.png.encode_rgba(cpu_fb))
+
+    // No metallib: the GPU archive compiles its embedded copy of shaders/uber.metal.
+    let no_metallib: Bytes = list.new()
+    let gpu_pixels = ui_host_darwin.host.render_offscreen_rgba(
+        gpu_cap, mut rr, gpu_diff.scene.WIDTH, gpu_diff.scene.HEIGHT, bg, no_metallib,
+    )?
+    let total: u64 = 256u64 * 192u64
+    let mismatched = gpu_diff.scene.write_report(out_dir, cpu_fb, take gpu_pixels)
+    if mismatched > (total / 100u64) {
+        return Error(FrameSubmitFailed(-99i32))
+    }
+    Ok(())
+}
+
+@test
+fn golden_scene_is_shared_with_the_vulkan_harness() -> Result[(), ()] {
+    let rr = gpu_diff.scene.build_golden_root()
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 10u32)
+    Ok(())
+}
