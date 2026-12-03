@@ -1,0 +1,167 @@
+// Tooltips for any number of targets, sharing one piece of state: which target the pointer
+// rests on or the keyboard has focused, and which tip shows.
+//
+// A tip opens once the pointer has rested on its target for OPEN_DELAY. It closes at once
+// when the pointer leaves, on a press and on Escape. For WARM_WINDOW after a tip closes, the
+// next target's tip opens with no delay, so sweeping along a toolbar reads every label.
+// Keyboard focus on a target opens its tip at once; a target under the pointer wins over the
+// focused one.
+//
+// The app keeps a `Tips`, calls `tips_sync` after each layout with the keys of its targets
+// (or `tips_point` with what it worked out itself), polls `tips_poll` on its clock and wraps
+// each target with `tooltip_view`. `tips_wake` is when the next poll will do something.
+//
+// Rune (anomalyco/rune, MIT) leaves these timers to its app; the bubble's place follows its
+// crates/rune-kit/src/overlays/overlay.rs (above the target, flipped below when there is no
+// room).
+
+// Seconds the pointer rests on a target before its tip opens.
+pub const OPEN_DELAY: f64 = 0.5f64
+// Seconds after a tip closes during which the next one opens without the delay.
+pub const WARM_WINDOW: f64 = 0.4f64
+
+pub type Tips {
+    // The target wanted now: under the pointer, or else focused. 0 for none.
+    target: u64,
+    // When `target` became the wanted one.
+    since: f64,
+    // The target whose tip shows. 0 for none.
+    open: u64,
+    // When a tip last closed by the pointer or focus moving away.
+    closed_at: Option[f64],
+    // A target pressed or dismissed while wanted: it gets no tip until it stops being wanted.
+    muted: u64,
+}
+
+pub fn tips_new() -> Tips noalloc {
+    Tips(target: 0u64, since: 0.0f64, open: 0u64, closed_at: None, muted: 0u64)
+}
+
+pub fn is_open(t: Tips, key: u64) -> bool noalloc {
+    key != 0u64 && t.open == key
+}
+
+fn warm(t: Tips, now: f64) -> bool noalloc {
+    match t.closed_at {
+        Some(at) => float.le(now - at, WARM_WINDOW),
+        None => false,
+    }
+}
+
+// Where the pointer and the keyboard are: `hovered` is the target under the pointer and
+// `focused` the target holding keyboard focus (0 for none); `pressed` while a pointer button
+// is down. Returns true when the tip shown changed.
+pub fn tips_point(mut t: Tips, hovered: u64, focused: u64, pressed: bool, now: f64) -> bool noalloc {
+    let want = if hovered != 0u64 { hovered } else { focused }
+    let by_focus = hovered == 0u64 && focused != 0u64
+    let before = t.open
+    if t.muted != 0u64 && want != t.muted {
+        t.muted = 0u64
+    }
+    if want != t.target {
+        t.target = want
+        t.since = now
+        if want == 0u64 {
+            if t.open != 0u64 {
+                t.open = 0u64
+                t.closed_at = Some(now)
+            }
+        } else if t.open != 0u64 || by_focus || warm(t, now) {
+            // Another tip is showing or just closed, or the keyboard chose this target.
+            t.open = want
+        }
+    }
+    if pressed && want != 0u64 {
+        // A press is a use of the target, not a question about it.
+        t.muted = want
+        t.open = 0u64
+        t.closed_at = None
+    }
+    if t.muted != 0u64 && t.open == t.muted {
+        t.open = 0u64
+    }
+    t.open != before
+}
+
+// Opens the tip of a target the pointer has rested on long enough. True when it opened.
+pub fn tips_poll(mut t: Tips, now: f64) -> bool noalloc {
+    if t.target == 0u64 || t.open == t.target || t.target == t.muted {
+        return false
+    }
+    if float.ge(now + 0.0005f64, t.since + OPEN_DELAY) {
+        t.open = t.target
+        return true
+    }
+    false
+}
+
+// When `tips_poll` will next open a tip, if it is waiting to.
+pub fn tips_wake(t: Tips) -> Option[f64] noalloc {
+    if t.target == 0u64 || t.open == t.target || t.target == t.muted {
+        return None
+    }
+    Some(t.since + OPEN_DELAY)
+}
+
+// Escape, a click on the target (its message arrived), or any key press the app counts as
+// use: closes the tip and keeps it closed while its target stays wanted. `tips_sync` sees a
+// press only while the button is held, so a quick click is reported here. True when a tip
+// closed.
+pub fn tips_dismiss(mut t: Tips) -> bool noalloc {
+    let was = t.open != 0u64
+    t.muted = t.target
+    t.open = 0u64
+    t.closed_at = None
+    was
+}
+
+// Reads the pointer and the focus from the root for the targets with `keys` and steps the
+// tips. Call after each layout. True when the tip shown changed.
+pub fn tips_sync[Msg](mut t: Tips, rr: ui_core.root.RenderRoot[Msg], keys: List[u64], now: f64) -> bool {
+    let mut hovered: u64 = 0u64
+    let mut focused: u64 = 0u64
+    let mut pressed = false
+    let by_keys = ui_core.root.focused_by_keyboard(rr)
+    for k in keys {
+        if hovered == 0u64 && ui_core.root.hover_within(rr, k) { hovered = k }
+        if focused == 0u64 && by_keys && ui_core.root.focus_within(rr, k) { focused = k }
+        if ui_core.root.press_within(rr, k) { pressed = true }
+    }
+    let a = tips_point(mut t, hovered, focused, pressed, now)
+    let b = tips_poll(mut t, now)
+    a || b
+}
+
+// `target` with its tip above it when `open` (below when there is no room above). The node
+// with `key` is the target as `tips_sync` knows it.
+pub fn tooltip_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    take tip_text: String,
+    open: bool,
+    take target: ui_core.vnode.View[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    list.push(mut kids, take target)
+    if open {
+        let mut tip_kids: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut tip_kids, ui_core.vnode.text_v(
+            take tip_text,
+            [FontSize(11.0), FontId(th.font_ui), TextColor(th.text)],
+        ))
+        let bubble = ui_core.vnode.box_v(
+            [
+                PadXY(x: 8.0, y: 5.0),
+                Radius(th.radius_sm),
+                Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.90f32)),
+                BackdropBlur(6.0),
+                Border(width: 1.0, color: th.border),
+                Shadow(blur: 8.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.40)),
+            ],
+            take tip_kids,
+        )
+        let spec = ui_core.vnode.spec_popup(AnchorTopCenter, AnchorBottomCenter, 0.0f32, -6.0f32, 50, DismissNone)
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("tooltip_bubble", key), spec, [], take bubble))
+    }
+    ui_core.vnode.keyed_box(key, [], take kids)
+}

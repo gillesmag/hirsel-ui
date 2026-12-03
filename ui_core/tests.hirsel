@@ -1321,3 +1321,54 @@ fn a_shadow_that_only_moves_is_repainted() -> Result[(), ()] {
     assert(rr.stats.painted_nodes > 0)
     Ok(())
 }
+
+@test
+fn tab_passes_over_no_tab_stop_nodes_that_focus_key_still_reaches() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 120.0f32, 1.0f32)
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let none2: List[vnode.View[TestMsg]] = list.new()
+    let none3: List[vnode.View[TestMsg]] = list.new()
+    let a = vnode.clickable(vnode.key_str("stop_a"), [W(40.0), H(20.0)], [], Clicked(1u32), take none)
+    let b = vnode.clickable(vnode.key_str("stop_b"), [W(40.0), H(20.0), NoTabStop], [], Clicked(2u32), take none2)
+    let c = vnode.clickable(vnode.key_str("stop_c"), [W(40.0), H(20.0)], [], Clicked(3u32), take none3)
+    root.set_view(mut rr, vnode.keyed_box(vnode.key_str("stop_group"), [Row], [take a, take b, take c]))
+    root.redraw(mut rr)
+
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("stop_a"))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("stop_c"))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: root.MOD_SHIFT))
+    assert(root.focused_key(rr) == vnode.key_str("stop_a"))
+
+    // The skipped node takes focus by key, with the keyboard's ring and activation, and Tab
+    // goes on from where it is.
+    assert(root.focus_key(mut rr, vnode.key_str("stop_b")))
+    assert(root.focused_key(rr) == vnode.key_str("stop_b"))
+    assert(root.focused_by_keyboard(rr))
+    assert(root.focus_within(rr, vnode.key_str("stop_group")))
+    assert(!root.focus_within(rr, vnode.key_str("stop_a")))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(root.focused_key(rr) == vnode.key_str("stop_c"))
+    Ok(())
+}
+
+@test
+fn fixed_width_box_wraps_its_text_at_its_own_width_wherever_it_is_measured() -> Result[(), ()] {
+    // A 200-pixel card in an overlay hung off a 30-pixel trigger: its text wraps at the
+    // card's width, not the trigger's, so the overlay is as tall as the card.
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let words: vnode.View[TestMsg] = vnode.text_v("one two three four five six seven eight", [FontSize(12.0)])
+    let card = vnode.keyed_box(vnode.key_str("fw_card"), [W(200.0), Pad(10.0)], [take words])
+    let layer = vnode.overlay(vnode.key_str("fw_layer"), vnode.spec_top(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 0.0f32, 10), [], take card)
+    let trigger = vnode.keyed_box(vnode.key_str("fw_trigger"), [W(30.0), H(20.0)], take none)
+    root.set_view(mut rr, vnode.col([AlignItems(AlignStart)], [vnode.box_v([], [take trigger, take layer])]))
+    root.redraw(mut rr)
+    let c = match root.rect_of_key(rr, vnode.key_str("fw_card")) { Some(r) => r, None => geom.rect_zero() }
+    let l = match root.rect_of_key(rr, vnode.key_str("fw_layer")) { Some(r) => r, None => geom.rect_zero() }
+    assert(float.lt(float.abs(c.w - 200.0f32), 0.5f32))
+    assert(float.gt(c.h, 20.0f32))
+    assert(float.lt(float.abs(l.h - c.h), 0.5f32))
+    Ok(())
+}

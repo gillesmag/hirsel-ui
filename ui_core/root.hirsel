@@ -1023,6 +1023,8 @@ pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
     if found == arena.NONE_NODE {
         return false
     }
+    // Focus moved by a key press shows its ring and takes Enter and Space, as Tab's does.
+    rr.focused_via_keyboard = rr.last_input_was_keyboard
     set_focus(mut rr, found)
     true
 }
@@ -1085,6 +1087,16 @@ pub fn hover_within[Msg](rr: RenderRoot[Msg], key: u64) -> bool noalloc {
 // A primary press that began on the node with `key`, or inside it, is still held.
 pub fn press_within[Msg](rr: RenderRoot[Msg], key: u64) -> bool noalloc {
     within_key(rr, rr.captured_node, key)
+}
+
+// Keyboard focus is on the node with `key` or something inside it.
+pub fn focus_within[Msg](rr: RenderRoot[Msg], key: u64) -> bool noalloc {
+    node_is_live(rr, rr.focused_node) && within_key(rr, rr.focused_node, key)
+}
+
+// Focus got where it is by the keyboard (Tab, or `focus_key` after a key press), not a click.
+pub fn focused_by_keyboard[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    rr.focused_via_keyboard && node_is_live(rr, rr.focused_node)
 }
 
 // Key of the node holding keyboard focus, or 0.
@@ -1738,24 +1750,31 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 let mut foc: List[u32] = list.new()
                 collect_focusables(rr.tree, scope, mut foc)
                 let n = list.len(foc)
-                if n > 0 {
-                    let mut cur_pos: Option[u64] = None
-                    for i in 0u64 .. n {
-                        if foc[i] == rr.focused_node {
-                            cur_pos = Some(i)
-                        }
+                let mut cur_pos: Option[u64] = None
+                for i in 0u64 .. n {
+                    if foc[i] == rr.focused_node {
+                        cur_pos = Some(i)
                     }
-                    let reverse = (mods & MOD_SHIFT) != 0
-                    let next_idx = match cur_pos {
-                        Some(p) => if reverse {
-                            if p == 0 { n - 1 } else { p - 1 }
-                        } else {
-                            (p + 1) % n
-                        },
-                        None => if reverse { n - 1 } else { 0u64 },
+                }
+                let reverse = (mods & MOD_SHIFT) != 0
+                // The next node in that direction that is a tab stop (`tab_index` not negative),
+                // going round once.
+                let mut at = match cur_pos {
+                    Some(p) => p,
+                    None => if reverse { 0u64 } else { if n > 0 { n - 1 } else { 0u64 } },
+                }
+                let mut next: Option[u64] = None
+                for _ in 0u64 .. n {
+                    at = if reverse { if at == 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
+                    let stop = rr.tree.focus_meta[int.widen(foc[at])].tab_index >= 0
+                    match next {
+                        None => { if stop { next = Some(at) } },
+                        Some(_) => {},
                     }
+                }
+                if let Some(i) = next {
                     rr.focused_via_keyboard = true
-                    set_focus(mut rr, foc[next_idx])
+                    set_focus(mut rr, foc[i])
                 }
             }
             if !consumed && key_code != KEY_TAB {

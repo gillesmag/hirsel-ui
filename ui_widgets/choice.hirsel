@@ -1,0 +1,292 @@
+// One choice out of a few, shown all at once: a radio group and a segmented control.
+//
+// Both take one tab stop, on the chosen option (the first enabled one when nothing is
+// chosen). With focus inside, the arrow keys move to the next enabled option, going round at
+// the ends, and choose it; Space chooses the focused one. A click chooses too.
+//
+// The app keeps a `Choice`, sends clicks to `choice_pick`, hands key presses to
+// `choice_key_pressed` with the root's focused key, calls `choice_sync` after each layout,
+// and shows it with `radio_group_view` or `segmented_view`. The segmented control's thumb
+// slides to the chosen segment; `choice_moving` says when it still needs frames.
+//
+// Looks and the segment geometry follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/controls/radio.rs and controls/segmented.rs.
+
+pub type ChoiceOption {
+    label: String,
+    disabled: bool,
+}
+
+pub fn choice_option(take label: String, disabled: bool) -> ChoiceOption noalloc {
+    ChoiceOption(label: take label, disabled: disabled)
+}
+
+pub type Choice {
+    selected: Option[u64],
+    // An option to focus once the next layout is in.
+    focus_want: Option[u64],
+    // The segmented control's thumb: offset from the control's left edge and width.
+    thumb: slide.Slide,
+}
+
+pub fn choice_new(selected: Option[u64]) -> Choice noalloc {
+    Choice(selected: selected, focus_want: None, thumb: slide.slide_new())
+}
+
+// Key of option `i` of the control with `key`: the node that takes focus and clicks.
+pub fn option_key(key: u64, i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("choice_option", key ^ ui_core.vnode.key_indexed("choice_index", i))
+}
+
+// The option with keyboard focus, when `focus_key` is one of the `count` options.
+pub fn focused_option(key: u64, focus_key: u64, count: u64) -> Option[u64] noalloc {
+    if focus_key == 0u64 { return None }
+    for i in 0u64 .. count {
+        if option_key(key, i) == focus_key { return Some(i) }
+    }
+    None
+}
+
+// An option was clicked.
+pub fn choice_pick(mut c: Choice, i: u64) noalloc {
+    c.selected = Some(i)
+}
+
+fn disabled_of(options: List[ChoiceOption]) -> List[bool] {
+    let n = list.len(options)
+    let mut out: List[bool] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, options[i].disabled)
+    }
+    out
+}
+
+// A key press while `focus_key` holds keyboard focus. Returns the option it chose, or None
+// when the key was not the control's.
+pub fn choice_key_pressed(mut c: Choice, key: u64, focus_key: u64, key_code: u32, mods: u32, options: List[ChoiceOption]) -> Option[u64] {
+    let n = list.len(options)
+    let at = match focused_option(key, focus_key, n) {
+        Some(i) => i,
+        None => { return None },
+    }
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META)) != 0u32 {
+        return None
+    }
+    if key_code == ui_core.root.KEY_SPACE {
+        if options[at].disabled { return None }
+        c.selected = Some(at)
+        return Some(at)
+    }
+    let mut step: Option[list_nav.NavStep] = None
+    if key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_LEFT { step = Some(StepUp) }
+    if key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_RIGHT { step = Some(StepDown) }
+    if key_code == ui_core.root.KEY_HOME { step = Some(StepHome) }
+    if key_code == ui_core.root.KEY_END { step = Some(StepEnd) }
+    let s = match step {
+        Some(v) => v,
+        None => { return None },
+    }
+    match list_nav.step_target(s, Some(at), n, true, disabled_of(options)) {
+        Some(i) => {
+            c.selected = Some(i)
+            c.focus_want = Some(i)
+            Some(i)
+        },
+        None => None,
+    }
+}
+
+// Call after each layout: moves focus to the option a key press chose. True when it did.
+pub fn choice_sync[Msg](mut c: Choice, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    if let Some(i) = replace(mut c.focus_want, None) {
+        let _ = ui_core.root.focus_key(mut rr, option_key(key, i))
+        return true
+    }
+    false
+}
+
+// The option that holds the control's tab stop.
+fn tab_stop(c: Choice, options: List[ChoiceOption]) -> Option[u64] noalloc {
+    let n = list.len(options)
+    match c.selected {
+        Some(i) => { if i < n && !options[i].disabled { return Some(i) } },
+        None => {},
+    }
+    for i in 0u64 .. n {
+        if !options[i].disabled { return Some(i) }
+    }
+    None
+}
+
+fn is_at(at: Option[u64], i: u64) -> bool noalloc {
+    match at {
+        Some(v) => v == i,
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Radio group
+// ---------------------------------------------------------------------------------------
+
+// The options stacked (`vertical`) or in a row. `on_pick` makes the message for a click on
+// option `i`.
+pub fn radio_group_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    c: Choice,
+    options: List[ChoiceOption],
+    vertical: bool,
+    on_pick: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let n = list.len(options)
+    let stop = tab_stop(c, options)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let on = is_at(c.selected, i)
+        let off = options[i].disabled
+        let mut ring_kids: List[ui_core.vnode.View[Msg]] = list.new()
+        if on {
+            let none: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut ring_kids, ui_core.vnode.box_v([W(6.0), H(6.0), Radius(3.0), Bg(th.text_inverse)], take none))
+        }
+        let ring = ui_core.vnode.box_v(
+            [
+                W(16.0), H(16.0), Radius(8.0), Row, AlignItems(AlignCenter), JustifyContent(JustifyCenter),
+                Bg(if on { th.accent } else { th.surface_alt }),
+                Border(width: 1.0, color: if on { th.accent } else { th.border }),
+            ],
+            take ring_kids,
+        )
+        let mut row_kids: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut row_kids, take ring)
+        list.push(mut row_kids, ui_core.vnode.text_v(
+            string.from(options[i].label),
+            [FontSize(12.5), FontId(th.font_ui), TextColor(if off { th.text_muted } else { th.text })],
+        ))
+        let mut ops: List[ui_core.style.StyleOp] = [Row, AlignItems(AlignCenter), Gap(8.0), PadXY(x: 6.0, y: 4.0), Radius(th.radius_sm)]
+        if off {
+            list.push(mut ops, Opacity(0.45))
+            list.push(mut kids, ui_core.vnode.keyed_box(option_key(key, i), ops, take row_kids))
+        } else {
+            list.push(mut ops, Cursor(CursorPointer))
+            if !is_at(stop, i) { list.push(mut ops, NoTabStop) }
+            list.push(mut kids, ui_core.vnode.clickable(option_key(key, i), ops, [Bg(th.surface_alt)], on_pick(i), take row_kids))
+        }
+    }
+    if vertical {
+        ui_core.vnode.keyed_box(key, [Col, AlignItems(AlignStart), Gap(2.0)], take kids)
+    } else {
+        ui_core.vnode.keyed_box(key, [Row, AlignItems(AlignCenter), Gap(10.0)], take kids)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Segmented control
+// ---------------------------------------------------------------------------------------
+
+pub const SEGMENT_HEIGHT: f32 = 30.0f32
+// The groove left around the segments, and the gap between two of them.
+pub const SEGMENT_INSET: f32 = 2.0f32
+pub const SEGMENT_GAP: f32 = 2.0f32
+
+// Width of one of `n` equal segments in a control `width` wide.
+pub fn segment_width(width: f32, n: u64) -> f32 noalloc {
+    if n == 0u64 { return 0.0f32 }
+    let count: f32 = float.from_int(n)
+    std.float.max_f32((width - 2.0f32 * SEGMENT_INSET - SEGMENT_GAP * (count - 1.0f32)) / count, 0.0f32)
+}
+
+// Left edge of segment `i`, from the control's left edge.
+pub fn segment_x(width: f32, n: u64, i: u64) -> f32 noalloc {
+    let k: f32 = float.from_int(i)
+    SEGMENT_INSET + (segment_width(width, n) + SEGMENT_GAP) * k
+}
+
+// Sends the thumb to the chosen segment of a control `width` wide with `n` segments. Call
+// whenever the choice or the width may have changed (each frame is fine). True when the
+// thumb has a new place to go or is still on its way.
+pub fn segmented_settle(mut c: Choice, width: f32, n: u64, now: f64) -> bool noalloc {
+    let fresh = match c.selected {
+        Some(i) => if i < n { slide.slide_to(mut c.thumb, segment_x(width, n, i), segment_width(width, n), now) } else { false },
+        None => false,
+    }
+    fresh || choice_moving(c, now)
+}
+
+pub fn choice_moving(c: Choice, now: f64) -> bool noalloc {
+    slide.slide_moving(c.thumb, now)
+}
+
+// The control, `width` wide, its segments equal. `on_pick` makes the message for a click on
+// segment `i`.
+pub fn segmented_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    c: Choice,
+    options: List[ChoiceOption],
+    width: f32,
+    now: f64,
+    on_pick: fn(u64) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let n = list.len(options)
+    let seg_w = segment_width(width, n)
+    let inner_h = SEGMENT_HEIGHT - 2.0f32 * SEGMENT_INSET
+    let stop = tab_stop(c, options)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(n + 1u64)
+    // The thumb goes in first so the labels are drawn over it.
+    let has_choice = match c.selected {
+        Some(i) => i < n,
+        None => false,
+    }
+    if has_choice {
+        let at = if c.thumb.placed {
+            slide.slide_at(c.thumb, now)
+        } else {
+            let i = match c.selected {
+                Some(v) => v,
+                None => 0u64,
+            }
+            slide.SlideAt(pos: segment_x(width, n, i), len: seg_w)
+        }
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut kids, ui_core.vnode.overlay(
+            ui_core.vnode.key_indexed("choice_thumb", key),
+            ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, at.pos, SEGMENT_INSET),
+            [
+                W(at.len), H(inner_h), Radius(th.radius_sm - 1.0f32), Bg(th.surface_raised),
+                Border(width: 1.0, color: th.border),
+                Shadow(blur: 4.0, dy: 1.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.25)),
+            ],
+            ui_core.vnode.box_v([], take none),
+        ))
+    }
+    for i in 0u64 .. n {
+        let on = is_at(c.selected, i)
+        let off = options[i].disabled
+        let label: ui_core.vnode.View[Msg] = ui_core.vnode.text_v(
+            string.from(options[i].label),
+            [FontSize(12.0), FontId(th.font_ui), TextColor(if on { th.text } else { th.text_muted })],
+        )
+        let mut ops: List[ui_core.style.StyleOp] = [
+            W(seg_w), H(inner_h), Row, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(th.radius_sm - 1.0f32), Clip,
+        ]
+        if off {
+            list.push(mut ops, Opacity(0.4))
+            list.push(mut kids, ui_core.vnode.keyed_box(option_key(key, i), ops, [take label]))
+        } else {
+            list.push(mut ops, Cursor(CursorPointer))
+            if !is_at(stop, i) { list.push(mut ops, NoTabStop) }
+            let hover: List[ui_core.style.StyleOp] = if on { [] } else { [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.5f32))] }
+            list.push(mut kids, ui_core.vnode.clickable(option_key(key, i), ops, hover, on_pick(i), [take label]))
+        }
+    }
+    ui_core.vnode.keyed_box(
+        key,
+        [
+            Row, AlignItems(AlignCenter), Gap(SEGMENT_GAP), W(width), H(SEGMENT_HEIGHT), Pad(SEGMENT_INSET),
+            Radius(th.radius_sm + 1.0f32), Bg(th.surface_alt), Border(width: 1.0, color: th.border),
+        ],
+        take kids,
+    )
+}

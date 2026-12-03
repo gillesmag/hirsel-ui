@@ -1,0 +1,76 @@
+// A position and a length that ease to a new place by the clock: the bar under the selected
+// tab, the thumb of a segmented control. The owner sets a target with `slide_to` whenever it
+// knows one and reads the place to draw with `slide_at`; while `slide_moving` it asks for
+// frames.
+
+// Seconds a move takes.
+pub const SLIDE_SECS: f64 = 0.18f64
+
+pub type Slide {
+    from_pos: f32,
+    from_len: f32,
+    to_pos: f32,
+    to_len: f32,
+    started: f64,
+    // False until the first target arrives: that one is taken at once, with no travel.
+    placed: bool,
+}
+
+pub type SlideAt {
+    pos: f32,
+    len: f32,
+}
+
+pub fn slide_new() -> Slide noalloc {
+    Slide(from_pos: 0.0f32, from_len: 0.0f32, to_pos: 0.0f32, to_len: 0.0f32, started: 0.0f64, placed: false)
+}
+
+fn near(a: f32, b: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), 0.25f32)
+}
+
+// How far a move begun at `started` has got at `now`, 0 to 1, fast first and slowing in.
+fn progress(started: f64, now: f64) -> f32 noalloc {
+    let t = std.float.clamp_f32(float.narrow((now - started) / SLIDE_SECS), 0.0f32, 1.0f32)
+    let back = 1.0f32 - t
+    1.0f32 - back * back * back
+}
+
+pub fn slide_at(s: Slide, now: f64) -> SlideAt noalloc {
+    let k = progress(s.started, now)
+    SlideAt(pos: s.from_pos + (s.to_pos - s.from_pos) * k, len: s.from_len + (s.to_len - s.from_len) * k)
+}
+
+pub fn slide_moving(s: Slide, now: f64) -> bool noalloc {
+    s.placed && float.lt(now - s.started, SLIDE_SECS) && (!near(s.from_pos, s.to_pos) || !near(s.from_len, s.to_len))
+}
+
+// Sends it to (`pos`, `len`), starting from wherever it is at `now`. Returns true when that
+// is a new target.
+pub fn slide_to(mut s: Slide, pos: f32, len: f32, now: f64) -> bool noalloc {
+    if !s.placed {
+        s.from_pos = pos
+        s.from_len = len
+        s.to_pos = pos
+        s.to_len = len
+        s.started = now - SLIDE_SECS
+        s.placed = true
+        return true
+    }
+    if near(s.to_pos, pos) && near(s.to_len, len) {
+        return false
+    }
+    let here = slide_at(s, now)
+    s.from_pos = here.pos
+    s.from_len = here.len
+    s.to_pos = pos
+    s.to_len = len
+    s.started = now
+    true
+}
+
+// Puts it at (`pos`, `len`) with no travel: after a resize, when the old place means nothing.
+pub fn slide_snap(mut s: Slide, pos: f32, len: f32, now: f64) noalloc {
+    s.placed = false
+    let _ = slide_to(mut s, pos, len, now)
+}
