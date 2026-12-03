@@ -8,6 +8,7 @@ type WidgetMsg =
     | SliderInc
     | ToggleSelect
     | CloseCtx
+    | DismissToast(u64)
     | PickOption(u32)
     | CloseModal
     | SelectTab(u32)
@@ -172,6 +173,10 @@ fn draggable_slider_split_scrollbar_and_interactive_textarea() -> Result[(), ()]
     Ok(())
 }
 
+fn make_dismiss_msg(id: u64) -> WidgetMsg {
+    DismissToast(id)
+}
+
 fn make_sort_msg(col: u32) -> WidgetMsg {
     SortColumn(col)
 }
@@ -193,9 +198,9 @@ fn desktop_widgets_context_menu_tree_data_table_and_toasts() -> Result[(), ()] {
     list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_copy"), string.from("Copy"), Some(string.from("Ctrl+C")), false, true, MenuAction(1u32)))
     list.push(mut menu_items, desktop.context_menu_item(dark, ui_core.vnode.key_str("mi_del"), string.from("Delete"), None, true, false, MenuAction(2u32)))
 
-    let mut toasts: List[desktop.ToastItem] = list.new()
-    list.push(mut toasts, desktop.toast_item(string.from("Saved"), string.from("Workspace snapshot written"), ToastSuccess))
-    list.push(mut toasts, desktop.toast_item(string.from("Warning"), string.from("High frame latency"), ToastWarning))
+    let mut toasts = toast.stack_new()
+    let _ = toast.step(mut toasts, ToastShown(key: string.from("saved"), item: toast.toast_item(string.from("Saved"), string.from("Workspace snapshot written"), ToastSuccess), secs: Some(5.0f64)), 0.0f64)
+    let _ = toast.step(mut toasts, ToastShown(key: string.from("warn"), item: toast.toast_item(string.from("Warning"), string.from("High frame latency"), ToastWarning), secs: None), 0.0f64)
 
     let mut kids: List[ui_core.vnode.View[WidgetMsg]] = list.new()
     list.push(mut kids, desktop.tree_row(dark, ui_core.vnode.key_str("tr_dir"), 0u32, string.from("ui_core"), true, true, false, SelectTree(0u32)))
@@ -203,7 +208,7 @@ fn desktop_widgets_context_menu_tree_data_table_and_toasts() -> Result[(), ()] {
     list.push(mut kids, desktop.data_table_header(dark, ui_core.vnode.key_str("tbl_h"), cols, Some(0u32), true, make_sort_msg))
     list.push(mut kids, desktop.data_table_row(dark, ui_core.vnode.key_str("tbl_r0"), cols, row0_cells, false, true, SelectTree(2u32)))
     list.push(mut kids, desktop.context_menu(dark, ui_core.vnode.key_str("ctx"), 120.0f32, 80.0f32, 180.0f32, true, CloseCtx, take menu_items))
-    list.push(mut kids, desktop.toast_stack(dark, ui_core.vnode.key_str("toasts"), toasts))
+    list.push(mut kids, toast.toast_stack(dark, ui_core.vnode.key_str("toasts"), toasts, 280.0f32, make_dismiss_msg))
 
     ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)], take kids))
     ui_core.root.redraw(mut rr)
@@ -342,5 +347,113 @@ fn list_key_policies_decode_arrows_selection_and_search_field_keys() -> Result[(
     assert(action_code(list_nav.decode(typed, ui_core.root.KEY_HOME, 0u32, 5u64)) == action_code(None))
     assert(action_code(list_nav.decode(typed, ui_core.root.KEY_PAGE_DOWN, 0u32, 5u64)) == action_code(Some(NavMove(step: StepPageDown(5u64), extend: false))))
     assert(action_code(list_nav.decode(typed, ui_core.root.KEY_ESCAPE, 0u32, 5u64)) == action_code(Some(NavEscape)))
+    Ok(())
+}
+
+fn show(mut st: toast.ToastStack, key: String, secs: Option[f64], now: f64) -> toast.ToastEffects {
+    let item = toast.toast_item(string.from(key), string.new(), ToastInfo)
+    toast.step(mut st, ToastShown(key: string.from(key), item: take item, secs: secs), now)
+}
+
+// When the stack wants its next tick, or -1 when no timer runs.
+fn wake(fx: toast.ToastEffects) -> f64 noalloc {
+    match fx.wake_at {
+        Some(t) => t,
+        None => -1.0f64,
+    }
+}
+
+fn running_due(st: toast.ToastStack, at: u64) -> f64 noalloc {
+    match st.entries[at].timer {
+        TimerRunning(due) => due,
+        _ => -1.0f64,
+    }
+}
+
+@test
+fn toast_stack_peeks_collapsed_spreads_under_the_pointer_and_pauses_its_timers() -> Result[(), ()] {
+    let mut st = toast.stack_new()
+    let _ = show(mut st, "a", Some(5.0f64), 0.0f64)
+    let second = show(mut st, "b", Some(5.0f64), 1.0f64)
+    assert(float.eq(wake(second), 5.0f64))
+    assert(list.len(st.entries) == 2u64)
+
+    // Collapsed: the newer toast in front, the older peeking out behind it without contents.
+    let behind = toast.place(st, 0u64)
+    let front = toast.place(st, 1u64)
+    assert(front.index == 0u64 && front.content && float.eq(front.lift, 0.0f32))
+    assert(behind.index == 1u64 && !behind.content)
+    assert(float.eq(behind.lift, toast.PEEK) && float.eq(behind.scale, 0.95f32))
+
+    // The pointer over the stack spreads it out and stops the clocks.
+    assert(toast.step(mut st, ToastPointerOver, 2.0f64).changed)
+    let spread = toast.place(st, 0u64)
+    assert(spread.content && float.eq(spread.lift, toast.DEFAULT_HEIGHT + toast.GAP))
+    assert(float.eq(toast.stack_height(st), toast.DEFAULT_HEIGHT * 2.0f32 + toast.GAP))
+    let waiting = toast.step(mut st, ToastTick, 10.0f64)
+    assert(list.len(waiting.closed) == 0u64 && float.lt(wake(waiting), 0.0f64))
+
+    // Leaving resumes each with what it had left: 3 and 4 seconds.
+    let resumed = toast.step(mut st, ToastPointerLeft, 10.0f64)
+    assert(float.eq(wake(resumed), 13.0f64))
+    assert(float.eq(running_due(st, 1u64), 14.0f64))
+    let closed = toast.step(mut st, ToastTick, 13.0f64)
+    assert(list.len(closed.closed) == 1u64 && closed.closed[0] == 1u64)
+    assert(list.len(st.entries) == 1u64 && st.entries[0].id == 2u64)
+    Ok(())
+}
+
+@test
+fn toast_shown_again_updates_the_front_one_and_a_held_press_keeps_the_stack_open() -> Result[(), ()] {
+    let mut st = toast.stack_new()
+    let _ = show(mut st, "a", None, 0.0f64)
+    let _ = show(mut st, "b", Some(5.0f64), 0.0f64)
+    // The front toast shown again pulses and restarts its time; no copy is stacked.
+    let again = show(mut st, "b", Some(5.0f64), 2.0f64)
+    assert(again.pulsed == Some(2u64))
+    assert(list.len(st.entries) == 2u64 && float.eq(running_due(st, 1u64), 7.0f64))
+    // A buried one shown again comes to the front as a new toast.
+    let buried = show(mut st, "a", None, 3.0f64)
+    assert(buried.pulsed == None)
+    assert(list.len(st.entries) == 2u64 && st.entries[1].id == 3u64 && st.entries[0].id == 2u64)
+
+    // A press holds the stack open while the pointer wanders off; letting go collapses it.
+    let _ = toast.step(mut st, ToastPointerOver, 4.0f64)
+    let _ = toast.step(mut st, ToastPressed, 4.0f64)
+    let _ = toast.step(mut st, ToastPointerLeft, 4.5f64)
+    assert(toast.is_expanded(st))
+    let _ = toast.step(mut st, ToastReleased, 5.0f64)
+    assert(!toast.is_expanded(st))
+
+    // With one toast left an expanded stack collapses by itself.
+    let _ = toast.step(mut st, ToastPointerOver, 6.0f64)
+    let _ = toast.step(mut st, ToastDismissed(id: Some(2u64)), 6.0f64)
+    assert(list.len(st.entries) == 1u64 && !toast.is_expanded(st))
+    let _ = toast.step(mut st, ToastDismissed(id: None), 6.0f64)
+    assert(list.len(st.entries) == 0u64)
+    Ok(())
+}
+
+@test
+fn toast_stack_expands_when_the_pointer_enters_its_view() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WidgetMsg] = ui_core.root.root_new(640.0f32, 420.0f32, 1.0f32)
+    let dark = theme.theme_dark()
+    let key = ui_core.vnode.key_str("toasts")
+    let mut st = toast.stack_new()
+    let _ = show(mut st, "first", Some(5.0f64), 0.0f64)
+    let _ = show(mut st, "second", Some(5.0f64), 0.0f64)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(420.0)], [toast.toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)]))
+    ui_core.root.redraw(mut rr)
+    // The first sync only measures the front toast.
+    let _ = toast.sync_pointer(mut st, rr, key, 0.1f64)
+    assert(float.gt(st.entries[1].height, 0.0f32) && !toast.is_expanded(st))
+
+    // The stack sits 16 pixels in from the bottom right corner.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 500.0f32, y: 390.0f32))
+    assert(toast.sync_pointer(mut st, rr, key, 0.2f64))
+    assert(toast.is_expanded(st))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 100.0f32, y: 100.0f32))
+    assert(toast.sync_pointer(mut st, rr, key, 0.3f64))
+    assert(!toast.is_expanded(st))
     Ok(())
 }

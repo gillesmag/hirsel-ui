@@ -41,6 +41,7 @@ pub type WorkbenchMsg =
     | CtxInspectNode
     | CtxCopyNodeInfo
     | DismissToasts
+    | DismissToast(u64)
     | WindowMinimize
     | WindowToggleMaximize
     | WindowClose
@@ -125,7 +126,9 @@ pub type WorkbenchState {
     ctx_typed: ui_widgets.list_nav.TypeAhead,
     metrics_sort_col: Option[u32],
     metrics_sort_asc: bool,
-    notifications: List[ui_widgets.desktop.ToastItem],
+    toasts: ui_widgets.toast.ToastStack,
+    // The host's monotonic clock in seconds, as of its last `set_clock`.
+    now_s: f64,
     editor_gen: u64,
     search_gen: u64,
     // Who draws the title bar and window buttons, as the host last reported it.
@@ -1607,8 +1610,8 @@ fn render_with_memos(
     }
     list.push(mut root, take tb_v)
     list.push(mut root, ui_core.vnode.row([HGrow(1.0)], take body))
-    if list.len(st.notifications) > 0 {
-        list.push(mut root, ui_widgets.desktop.toast_stack(p.th, ui_core.vnode.key_str("wb_toasts"), st.notifications))
+    if list.len(st.toasts.entries) > 0 {
+        list.push(mut root, ui_widgets.toast.toast_stack(p.th, ui_core.vnode.key_str("wb_toasts"), st.toasts, 300.0f32, dismiss_toast_msg))
     } else {
         list.push(mut root, toast(st, p, fonts, anim))
     }
@@ -1881,6 +1884,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
             }
         }
     }
+    if ui_widgets.toast.sync_pointer(mut st.toasts, rr, ui_core.vnode.key_str("wb_toasts"), st.now_s) { changed = true }
     if tip != st.tip { st.tip = tip; changed = true }
     if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
         st.inspect_on = inspect_on
@@ -1956,20 +1960,45 @@ pub fn record_frame(mut live: Live, last_frame_us: u64) {
 
 // True while something on screen is changing on its own and the loop should keep drawing.
 pub fn wants_frames(st: WorkbenchState) -> bool {
-    st.modal == MODAL_RUNNING
+    // A toast counting down needs the clock to keep coming.
+    let toast_due = match ui_widgets.toast.next_due(st.toasts) {
+        Some(_) => true,
+        None => false,
+    }
+    st.modal == MODAL_RUNNING || toast_due
 }
 
-fn push_toast(mut st: WorkbenchState, take title: String, take detail: String, level: ui_widgets.desktop.ToastLevel) {
-    if list.len(st.notifications) >= 3u64 {
-        let _ = std.list.remove(mut st.notifications, 0u64)
-    }
-    list.push(mut st.notifications, ui_widgets.desktop.toast_item(take title, take detail, level))
+// Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
+// the app input or ticking it: toasts and type-ahead measure their pauses against it.
+pub fn set_clock(mut st: WorkbenchState, now_s: f64) noalloc {
+    st.now_s = now_s
+}
+
+fn dismiss_toast_msg(id: u64) -> WorkbenchMsg noalloc {
+    DismissToast(id)
+}
+
+// Seconds a toast stays before it closes on its own.
+const TOAST_SECS: f64 = 5.0f64
+
+fn push_toast(mut st: WorkbenchState, take title: String, take detail: String, level: ui_widgets.toast.ToastLevel) {
+    // The same message shown again updates the toast already on screen.
+    let mut key = string.from(title)
+    string.push(mut key, "\n")
+    string.push(mut key, detail)
+    let item = ui_widgets.toast.toast_item(take title, take detail, level)
+    let _ = ui_widgets.toast.step(mut st.toasts, ToastShown(key: take key, item: take item, secs: Some(TOAST_SECS)), st.now_s)
+}
+
+fn clear_toasts(mut st: WorkbenchState) {
+    let _ = ui_widgets.toast.step(mut st.toasts, ToastDismissed(id: None), st.now_s)
 }
 
 // Advances time-based state by `dt_s` seconds. Returns true when the view must be rebuilt.
 pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
+    let closed = ui_widgets.toast.step(mut st.toasts, ToastTick, st.now_s)
     if st.modal != MODAL_RUNNING {
-        return false
+        return closed.changed
     }
     st.run_progress = st.run_progress + dt_s / 2.5f32
     if float.ge(st.run_progress, 1.0f32) {
@@ -2019,9 +2048,8 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
     true
 }
 
-// A key press nothing else consumed (`SigKey`). `now_s` is the time in seconds on the host's
-// monotonic clock. Returns true when the view must be rebuilt.
-pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32, now_s: f64) -> bool {
+// A key press nothing else consumed (`SigKey`). Returns true when the view must be rebuilt.
+pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
     // An open context menu takes the arrows, Home, End, Enter, Space and typed letters.
     if st.ctx_open && key_code != ui_core.root.KEY_ESCAPE {
         let mut labels: List[String] = list.new()
@@ -2030,7 +2058,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         }
         let none_disabled: List[bool] = list.new()
         let outcome = ui_widgets.list_nav.roving_key(
-            ui_widgets.list_nav.roving_menu(), mut st.ctx_typed, st.ctx_at, codepoint, key_code, mods, now_s, labels, none_disabled,
+            ui_widgets.list_nav.roving_menu(), mut st.ctx_typed, st.ctx_at, codepoint, key_code, mods, st.now_s, labels, none_disabled,
         )
         return match outcome {
             RovingMoved(i) => {
@@ -2047,8 +2075,8 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     // The context menu, the dialog and the density menu close themselves on Escape: they are
     // popups, and the root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
-        if list.len(st.notifications) > 0 {
-            list.clear(mut st.notifications)
+        if list.len(st.toasts.entries) > 0 {
+            clear_toasts(mut st)
             return true
         }
         if st.editor_focused {
@@ -2079,9 +2107,9 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
     }
     if !keep_ctx { st.ctx_open = false }
     match msg {
-        SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64; list.clear(mut st.notifications) },
+        SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1u64; clear_toasts(mut st) },
         SelectTab(i) => { st.active_tab = i; st.density_open = false; st.inspect_on = false },
-        SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64; list.clear(mut st.notifications) },
+        SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0f32; st.toast_gen += 1u64; clear_toasts(mut st) },
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
         ToggleMemo => { st.memo_enabled = !st.memo_enabled },
@@ -2128,7 +2156,10 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             string.push(mut detail, pkg_name(st.selected_pkg))
             push_toast(mut st, string.from("Node Inspected"), take detail, ToastInfo)
         },
-        DismissToasts => { list.clear(mut st.notifications) },
+        DismissToasts => { clear_toasts(mut st) },
+        DismissToast(id) => {
+            let _ = ui_widgets.toast.step(mut st.toasts, ToastDismissed(id: Some(id)), st.now_s)
+        },
         WindowMinimize => { st.window_request = WINDOW_REQ_MINIMIZE },
         WindowToggleMaximize => { st.window_request = WINDOW_REQ_TOGGLE_MAXIMIZE },
         WindowClose => { st.window_request = WINDOW_REQ_CLOSE },
@@ -2161,7 +2192,6 @@ pub fn initial_state() -> WorkbenchState {
     let mut editor = ui_widgets.textarea.textarea_from_string(string.from(code))
     editor.cursor_line = 3u64
     editor.cursor_col = string.byte_len(editor.lines[3])
-    let notifications: List[ui_widgets.desktop.ToastItem] = list.new()
     WorkbenchState(
         selected_pkg: 0u32,
         active_tab: TAB_OVERVIEW,
@@ -2201,7 +2231,8 @@ pub fn initial_state() -> WorkbenchState {
         ctx_typed: ui_widgets.list_nav.type_ahead_new(),
         metrics_sort_col: Some(0u32),
         metrics_sort_asc: true,
-        notifications: take notifications,
+        toasts: ui_widgets.toast.stack_new(),
+        now_s: 0.0f64,
         editor_gen: 0u64,
         search_gen: 0u64,
         chrome: ui_core.window.chrome_default(),
@@ -2305,13 +2336,16 @@ fn title_bar_moves_the_window_and_draws_buttons_when_the_system_draws_none() -> 
 fn context_menu_follows_arrows_typed_letters_and_enter() -> Result[(), ()] {
     let mut st = initial_state()
     st.ctx_open = true
-    assert(handle_key(mut st, 0u32, ui_core.root.KEY_DOWN, 0u32, 1.0f64))
+    set_clock(mut st, 1.0f64)
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_DOWN, 0u32))
     assert(st.ctx_at == Some(0u64))
     // "t" jumps to Toggle Theme; Enter chooses it and the menu closes.
-    assert(handle_key(mut st, 116u32, 84u32, 0u32, 1.5f64))
+    set_clock(mut st, 1.5f64)
+    assert(handle_key(mut st, 116u32, 84u32, 0u32))
     assert(st.ctx_at == Some(2u64))
     assert(!st.light)
-    assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32, 2.0f64))
+    set_clock(mut st, 2.0f64)
+    assert(handle_key(mut st, 0u32, ui_core.root.KEY_ENTER, 0u32))
     assert(st.light && !st.ctx_open)
     Ok(())
 }
