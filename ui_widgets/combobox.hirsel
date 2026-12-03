@@ -3,15 +3,16 @@
 // The app keeps a `ComboState` and its options (labels, and which are disabled). Keyboard
 // focus stays in the input throughout:
 //   - `text_changed` (from `SigTextChanged` for the input's `key`) filters the options and
-//     opens the list. An option matches when its label contains the text, ignoring ASCII
-//     case; labels that start with the text come first.
+//     opens the list. An option matches when its label contains the text, ignoring case;
+//     labels that start with the text come first.
 //   - `key_pressed` takes the keys the input leaves: Up, Down, Page Up, Page Down, Ctrl+N and
 //     Ctrl+P move the highlight (opening the list if need be), Enter picks the highlighted
 //     option, and Escape closes the list, or with the list closed clears the text.
 //   - the view sends `on_pick(option)` for a press on a row (`pick`) and `on_dismiss` for a
 //     press outside the list (`close_combo`).
 // With `free_text`, Enter with nothing highlighted keeps the typed text as the value
-// (`ComboFreeText`). `sync` runs after layout, as for a select.
+// (`ComboFreeText`). With `set_open_on_focus`, the list also opens when the input takes the
+// keyboard. `sync` runs after layout, as for a select, and notices that.
 //
 // The filter-then-navigate rules follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/overlays/combobox.rs and overlays/popup_list.rs.
@@ -30,21 +31,27 @@ pub type ComboState {
     reveal: bool,
     scroll: f32,
     room: f32,
+    // The list opens when the input takes the keyboard.
+    open_on_focus: bool,
+    // The input had the keyboard at the last `sync`.
+    focused: bool,
+    fade: fade.Fade,
 }
 
 pub fn combo_new(free_text: bool) -> ComboState {
     ComboState(
         query: string.new(), open: false, shown: list.new(), at: None, picked: None,
         free_text: free_text, reveal: false, scroll: 0.0f32, room: 0.0f32,
+        open_on_focus: false, focused: false, fade: fade.fade_new(),
     )
 }
 
-fn lower(b: u8) -> u8 noalloc {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+pub fn set_open_on_focus(mut st: ComboState, on: bool) noalloc {
+    st.open_on_focus = on
 }
 
-// Where `needle` first occurs in `text`, ignoring ASCII case.
-fn find_folded(text: String, needle: String) -> Option[u64] noalloc {
+// Where `needle` first occurs in `text`, both already case-folded.
+fn find_in(text: String, needle: String) -> Option[u64] noalloc {
     let t = string.as_bytes(text)
     let n = string.as_bytes(needle)
     let tl = list.len(t)
@@ -54,7 +61,7 @@ fn find_folded(text: String, needle: String) -> Option[u64] noalloc {
     for at in 0u64 .. tl - nl + 1u64 {
         let mut same = true
         for k in 0u64 .. nl {
-            if lower(t[at + k]) != lower(n[k]) { same = false }
+            if t[at + k] != n[k] { same = false }
         }
         if same { return Some(at) }
     }
@@ -66,8 +73,9 @@ fn find_folded(text: String, needle: String) -> Option[u64] noalloc {
 pub fn filter(labels: List[String], query: String) -> List[u64] {
     let mut out: List[u64] = list.new()
     let mut inner: List[u64] = list.new()
+    let needle = list_nav.folded(query)
     for i in 0u64 .. list.len(labels) {
-        match find_folded(labels[i], query) {
+        match find_in(list_nav.folded(labels[i]), needle) {
             Some(p) => { if p == 0u64 { list.push(mut out, i) } else { list.push(mut inner, i) } },
             None => {},
         }
@@ -209,13 +217,33 @@ pub fn option_key(key: u64, option: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("combo_option", (key % 0xFFFFFFFFFFFFu64) * 65536u64 + option % 65536u64)
 }
 
+// Whether the input has the keyboard. With `open_on_focus`, gaining it opens the list; a
+// list closed while the input keeps the keyboard stays closed. True when the list opened.
+pub fn focus_changed(mut st: ComboState, labels: List[String], disabled: List[bool], focused: bool) -> bool {
+    if focused == st.focused { return false }
+    st.focused = focused
+    if focused && st.open_on_focus && !st.open {
+        open_list(mut st, labels, disabled)
+        return true
+    }
+    false
+}
+
 // Call once per frame after layout.
-pub fn sync[Msg](mut st: ComboState, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+pub fn sync[Msg](mut st: ComboState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, labels: List[String], disabled: List[bool], now: f64) -> bool {
+    let opened = focus_changed(mut st, labels, disabled, ui_core.root.focus_within(rr, key))
     let item = match st.at {
         Some(r) => if r < list.len(st.shown) { Some(option_key(key, st.shown[r])) } else { None },
         None => None,
     }
-    select.sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
+    let a = select.sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
+    let b = fade.fade_step(mut st.fade, st.open, now)
+    opened || a || b
+}
+
+// The list is fading in or out: keep frames coming.
+pub fn moving(st: ComboState) -> bool noalloc {
+    fade.fade_moving(st.fade, st.open)
 }
 
 // The input (the node with `key`, `width` wide) and its list while open.
@@ -250,7 +278,7 @@ pub fn combo_view[Msg](
     )
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take input)
-    if st.open {
+    if fade.fade_visible(st.fade, st.open) {
         let n = list.len(st.shown)
         let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
         for r in 0u64 .. n {
@@ -274,9 +302,8 @@ pub fn combo_view[Msg](
             ))
         }
         let height = select.list_height(if n == 0u64 { 1u64 } else { n }, st.room)
-        let panel = select.list_panel(th, list_key(key), width, height, st.scroll, take rows)
-        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 60, DismissOutside)
-        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("combo_popup", key), spec, [], take on_dismiss, take panel))
+        let panel = select.list_panel(th, list_key(key), width, height, st.scroll, st.fade, take rows)
+        select.push_list_layer(mut kids, ui_core.vnode.key_indexed("combo_popup", key), st.open, DismissOutside, take on_dismiss, take panel)
     }
     ui_core.vnode.box_v([W(width)], take kids)
 }

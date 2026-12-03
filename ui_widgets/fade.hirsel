@@ -1,0 +1,70 @@
+// A popup's way in and out: it fades up over FADE_SECS while rising TRAVEL pixels into place,
+// and fades back down the same way when it closes. The owner keeps a `Fade` beside its
+// "open" flag and calls `fade_step` with that flag once per frame (the widgets here do it in
+// their `sync`); views draw the popup while `fade_visible`, with `fade_ops` on its panel and
+// `fade_layer_ops` on its layer. While `fade_moving` the app keeps frames coming.
+
+// Seconds a popup takes to arrive or to leave.
+pub const FADE_SECS: f64 = 0.12f64
+// Pixels below its place a popup starts from, and sinks back to.
+pub const TRAVEL: f32 = 3.0f32
+
+pub type Fade {
+    // How much of the popup shows now, 0 to 1.
+    alpha: f32,
+    // Where the present move began, and when.
+    from: f32,
+    started: f64,
+    // The "open" flag as last stepped.
+    shown: bool,
+}
+
+pub fn fade_new() -> Fade noalloc {
+    Fade(alpha: 0.0f32, from: 0.0f32, started: 0.0f64, shown: false)
+}
+
+// Takes in the owner's "open" flag at `now`. True when what is drawn changed.
+pub fn fade_step(mut f: Fade, shown: bool, now: f64) -> bool noalloc {
+    if shown != f.shown {
+        f.shown = shown
+        f.from = f.alpha
+        f.started = now
+    }
+    let goal = if f.shown { 1.0f32 } else { 0.0f32 }
+    let t = std.float.clamp_f32(float.narrow((now - f.started) / FADE_SECS), 0.0f32, 1.0f32)
+    let back = 1.0f32 - t
+    let k = 1.0f32 - back * back
+    let next = f.from + (goal - f.from) * k
+    let changed = float.gt(float.abs(next - f.alpha), 0.0005f32)
+    f.alpha = next
+    changed
+}
+
+// The popup has not yet arrived, or has not yet gone. `shown` is the owner's flag now, which
+// may be newer than the last step.
+pub fn fade_moving(f: Fade, shown: bool) -> bool noalloc {
+    if shown { float.lt(f.alpha, 0.999f32) } else { float.gt(f.alpha, 0.001f32) }
+}
+
+// The popup is to be drawn: open, or closed and still fading.
+pub fn fade_visible(f: Fade, shown: bool) -> bool noalloc {
+    shown || float.gt(f.alpha, 0.001f32)
+}
+
+// Styles for the popup's panel: its opacity and how far below its place it sits.
+pub fn fade_ops(f: Fade) -> List[ui_core.style.StyleOp] {
+    [Opacity(f.alpha), Offset(x: 0.0f32, y: (1.0f32 - f.alpha) * TRAVEL)]
+}
+
+// What goes in the popup's place among its parent's children while it fades out; the faded
+// copy follows it as the next child. The popup's own nodes are thereby dropped the moment it
+// closes, and the keyboard with them, instead of being handed on to the copy.
+pub fn fade_gap[Msg](key: u64) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("fade_gap", key), [W(0.0), H(0.0)], take none)
+}
+
+// Styles for the popup's layer: one that is leaving lets the pointer through.
+pub fn fade_layer_ops(shown: bool) -> List[ui_core.style.StyleOp] {
+    if shown { [] } else { [NoPointer] }
+}

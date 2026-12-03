@@ -11,7 +11,8 @@
 // The view sends `on_toggle` for a press on the trigger (`trigger_pressed`), `on_pick(i)` for a press
 // on an option (`pick`) and `on_dismiss` for Escape or a press outside (`close_select`).
 // `sync` runs after layout: it bounds the list to the room the window leaves, scrolls the
-// highlighted option into view and reads back the list's scroll offset.
+// highlighted option into view, reads back the list's scroll offset and steps the list's
+// fade in and out (`moving` while that runs).
 //
 // The open and closed key rules follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/overlays/select.rs and overlays/popup_list.rs.
@@ -32,10 +33,11 @@ pub type SelectState {
     scroll: f32,
     // Height the window leaves the list on the roomier side of the trigger; 0 until measured.
     room: f32,
+    fade: fade.Fade,
 }
 
 pub fn select_new() -> SelectState {
-    SelectState(open: false, at: None, typed: list_nav.type_ahead_new(), reveal: false, scroll: 0.0f32, room: 0.0f32)
+    SelectState(open: false, at: None, typed: list_nav.type_ahead_new(), reveal: false, scroll: 0.0f32, room: 0.0f32, fade: fade.fade_new())
 }
 
 fn off(disabled: List[bool], i: u64) -> bool noalloc {
@@ -205,12 +207,19 @@ pub fn sync_list[Msg](
 }
 
 // Call once per frame after layout.
-pub fn sync[Msg](mut st: SelectState, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+pub fn sync[Msg](mut st: SelectState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
     let item = match st.at {
         Some(i) => Some(option_key(key, i)),
         None => None,
     }
-    sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
+    let a = sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
+    let b = fade.fade_step(mut st.fade, st.open, now)
+    a || b
+}
+
+// The list is fading in or out: keep frames coming.
+pub fn moving(st: SelectState) -> bool noalloc {
+    fade.fade_moving(st.fade, st.open)
 }
 
 // One row of a dropped list. `lit`: the keyboard highlight is on it; `ticked`: it is the
@@ -249,30 +258,52 @@ pub fn option_row[Msg](
     ui_core.vnode.clickable(key, base, [Bg(th.surface_alt)], take on_pick, take kids)
 }
 
-// The panel a dropped list sits in: `rows` scroll inside a box `height` tall.
+// The panel a dropped list sits in: `rows` scroll inside a box `height` tall. `f` is the
+// list's fade.
 pub fn list_panel[Msg](
     th: theme.Theme,
     scroll_key: u64,
     width: f32,
     height: f32,
     scroll: f32,
+    f: fade.Fade,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
     let body = ui_core.vnode.col([W(width - 2.0f32 * PANEL_PAD)], take rows)
     let inner = ui_core.vnode.scroll(scroll_key, [W(width - 2.0f32 * PANEL_PAD), H(height - 2.0f32 * PANEL_PAD)], 0.0f32, scroll, take body)
-    ui_core.vnode.col(
-        [
-            W(width),
-            H(height),
-            Pad(PANEL_PAD),
-            Radius(th.radius_md),
-            Bg(th.surface),
-            Border(width: 1.0, color: th.border),
-            Shadow(blur: 12.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
-            BlockMouse,
-        ],
-        [take inner],
-    )
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Col,
+        W(width),
+        H(height),
+        Pad(PANEL_PAD),
+        Radius(th.radius_md),
+        Bg(th.surface),
+        Border(width: 1.0, color: th.border),
+        Shadow(blur: 12.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+        BlockMouse,
+    ]
+    for op in fade.fade_ops(f) { list.push(mut ops, op) }
+    ui_core.vnode.box_v(take ops, [take inner])
+}
+
+// Adds the layer a dropped list is on to `kids`: a popup that takes presses outside it while
+// `open`, or a plain overlay that lets the pointer through while the list fades out.
+pub fn push_list_layer[Msg](
+    mut kids: List[ui_core.vnode.View[Msg]],
+    key: u64,
+    open: bool,
+    dismiss: ui_core.vnode.OverlayDismiss,
+    take on_dismiss: Msg,
+    take panel: ui_core.vnode.View[Msg],
+) {
+    if open {
+        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, GAP, 60, dismiss)
+        list.push(mut kids, ui_core.vnode.popup(key, spec, [], take on_dismiss, take panel))
+        return
+    }
+    let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, GAP, 60, DismissNone)
+    list.push(mut kids, fade.fade_gap(key))
+    list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("list_leaving", key), spec, fade.fade_layer_ops(false), take panel))
 }
 
 // The trigger (the node with `key`), `width` wide, and its list while open. `focused`: the
@@ -318,7 +349,7 @@ pub fn select_view[Msg](
     )
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take trigger)
-    if st.open {
+    if fade.fade_visible(st.fade, st.open) {
         let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
         for i in 0u64 .. len {
             let lit = match st.at {
@@ -331,9 +362,8 @@ pub fn select_view[Msg](
             }
             list.push(mut rows, option_row(th, option_key(key, i), string.from(labels[i]), width - 2.0f32 * PANEL_PAD, lit, ticked, off(disabled, i), on_pick(i)))
         }
-        let panel = list_panel(th, list_key(key), width, list_height(len, st.room), st.scroll, take rows)
-        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, GAP, 60, DismissLight)
-        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("select_popup", key), spec, [], take on_dismiss, take panel))
+        let panel = list_panel(th, list_key(key), width, list_height(len, st.room), st.scroll, st.fade, take rows)
+        push_list_layer(mut kids, ui_core.vnode.key_indexed("select_popup", key), st.open, DismissLight, take on_dismiss, take panel)
     }
     ui_core.vnode.box_v([], take kids)
 }

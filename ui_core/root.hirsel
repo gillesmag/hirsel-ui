@@ -183,6 +183,9 @@ pub type RenderRoot[Msg] {
     window_focused: bool,
     last_cursor: u32,
     focused_node: u32,
+    // The generation of `focused_node`'s slot when it took the focus: a later node in the
+    // same slot is a different node.
+    focused_gen: u32,
     hitboxes: List[Hitbox],
     hover_hitbox_count: u64,
     // Index in `hitboxes` of the one `hovered_node` was found at.
@@ -227,6 +230,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         window_focused: true,
         last_cursor: 0u32,
         focused_node: arena.NONE_NODE,
+        focused_gen: 0u32,
         hitboxes: take hitboxes,
         hover_hitbox_count: 0,
         hovered_hit: 0,
@@ -675,6 +679,10 @@ fn is_inside[Msg](rr: RenderRoot[Msg], node: u32, ancestor: u32) -> bool noalloc
 // when the lowest closed one opened, if nothing else holds it; a modal that opened takes
 // focus away from the view behind it.
 fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
+    // A removed node's slot may already hold a new node; that one never took the focus.
+    if node_is_live(rr, rr.focused_node) && rr.tree.links[int.widen(rr.focused_node)].generation != rr.focused_gen {
+        rr.focused_node = arena.NONE_NODE
+    }
     let mut next: List[DismissLayer] = list.new()
     let mut opened_modal = arena.NONE_NODE
     for tl in rr.top_layers {
@@ -1028,6 +1036,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
     if next_focus != arena.NONE_NODE {
         let nidx: u64 = int.widen(next_focus)
         if nidx < list.len(rr.tree.flags) {
+            rr.focused_gen = rr.tree.links[nidx].generation
             rr.tree.flags[nidx].focused = rr.window_focused
             if rr.tree.links[nidx].kind == KindTextInput {
                 list.push(mut rr.signals, SigStartIme)

@@ -8,14 +8,20 @@
 //     first row highlighted, Left or Escape closes one level, Enter or Space chooses a row.
 //   - the row under the pointer after each batch of input (`sync`, or `pointer_over` with
 //     `hovered_item`): the highlight follows it; a submenu row opens its menu after
-//     OPEN_DELAY, and moving on to a sibling closes the open submenu after CLOSE_DELAY, so
-//     the pointer can cut the corner into a submenu without losing it.
-//   - the clock (`tick`), which carries out those two delays; `next_due` says when.
+//     OPEN_DELAY, and moving on to a sibling closes the open submenu after CLOSE_DELAY.
+//     While the pointer heads for an open submenu (inside the triangle from where it was
+//     to the submenu's near corners), the siblings it crosses are passed over.
+//   - the clock (`tick`), which carries out those delays; `next_due` says when.
 //   - a press on a row (`clicked`), which the view sends as `on_item(row)`.
 // `MenuActivated(id)` from `key_pressed` or `clicked` is the chosen row; the menu has closed.
 //
 // The panel is a `DismissOutside` popup: a press outside sends `on_dismiss` (call
 // `close_menu`), and Escape reaches the app as a key so that it closes one level at a time.
+//
+// `sync` also measures the window: a panel taller than the room it has is bounded to it and
+// scrolls (the wheel, and the keyboard's highlight is kept in view), and a submenu that fits
+// on neither side of its row is moved over its parent to stay inside the window. The menu
+// fades in and out (`fade`); `moving` says when frames are wanted for that.
 //
 // The key handling, hover delays and submenu rules follow anomalyco/rune (MIT, Copyright (c)
 // 2026 Anomaly): crates/rune-kit/src/overlays/menu/, overlays/popup_menu.rs and
@@ -32,6 +38,13 @@ pub const CLOSE_DELAY: f64 = 0.30f64
 pub const ROW_H: f32 = 28.0f32
 const SEPARATOR_H: f32 = 9.0f32
 const PANEL_PAD: f32 = 4.0f32
+// Gap between a dropdown and its trigger.
+const DROP_GAP: f32 = 4.0f32
+// Seconds a row the pointer crosses on its way to a submenu is passed over once the pointer
+// stops heading there.
+pub const AIM_GRACE: f64 = 0.15f64
+// Slack above and below a submenu's near corners when judging the pointer's heading.
+const AIM_SLACK: f32 = 6.0f32
 
 pub type RowKind: key = RowAction | RowSubmenu | RowSeparator
 
@@ -165,27 +178,50 @@ pub type MenuState {
     closing: bool,
     close_keep: u64,
     close_due: f64,
+    // Where the pointer was last seen, in the window.
+    px: f32,
+    py: f32,
+    // A row passed over while the pointer heads for a submenu, and until when.
+    aim_item: u64,
+    aim_until: f64,
+    // The scroll offset of each open menu's panel, alongside `at`.
+    scroll: List[f32],
+    // The innermost highlight is to be scrolled into view at the next `sync`.
+    reveal: bool,
+    // The window's size, and the height the top panel may take; 0 until `sync` has measured.
+    view_w: f32,
+    view_h: f32,
+    top_room: f32,
+    fade: fade.Fade,
 }
 
 pub fn menu_new() -> MenuState {
     MenuState(
         open: false, path: list.new(), at: list.new(), typed: list_nav.type_ahead_new(),
         hover: NO_ITEM, open_item: NO_ITEM, open_due: 0.0f64, closing: false, close_keep: 0u64, close_due: 0.0f64,
+        px: -1.0f32, py: -1.0f32, aim_item: NO_ITEM, aim_until: 0.0f64,
+        scroll: list.new(), reveal: false, view_w: 0.0f32, view_h: 0.0f32, top_room: 0.0f32, fade: fade.fade_new(),
     )
 }
 
 fn clear_timers(mut st: MenuState) noalloc {
     st.open_item = NO_ITEM
     st.closing = false
+    st.aim_item = NO_ITEM
 }
 
+// A menu that closes keeps its open submenus and highlights: they are what is drawn while
+// it fades out. Opening starts afresh.
 fn reset(mut st: MenuState, open: bool) {
     st.open = open
-    st.path = list.new()
-    st.at = list.new()
-    if open { list.push(mut st.at, NO_ITEM) }
+    if open {
+        st.path = list.new()
+        st.at = [NO_ITEM]
+        st.scroll = [0.0f32]
+    }
     list_nav.type_ahead_reset(mut st.typed)
     st.hover = NO_ITEM
+    st.reveal = false
     clear_timers(mut st)
 }
 
@@ -198,6 +234,7 @@ pub fn open_menu(mut st: MenuState) {
 pub fn open_menu_keyboard(m: MenuModel, mut st: MenuState) {
     reset(mut st, true)
     st.at[0] = first_enabled(m, NO_ITEM)
+    st.reveal = true
 }
 
 pub fn close_menu(mut st: MenuState) {
@@ -207,11 +244,12 @@ pub fn close_menu(mut st: MenuState) {
 // The highlighted row of the innermost open menu, or NO_ITEM.
 pub fn highlighted(st: MenuState) -> u64 noalloc {
     let n = list.len(st.at)
-    if n == 0u64 { NO_ITEM } else { st.at[n - 1u64] }
+    if !st.open || n == 0u64 { NO_ITEM } else { st.at[n - 1u64] }
 }
 
 // The submenu of `item` is showing.
 pub fn submenu_open(st: MenuState, item: u64) -> bool noalloc {
+    if !st.open { return false }
     for i in 0u64 .. list.len(st.path) {
         if st.path[i] == item { return true }
     }
@@ -226,6 +264,9 @@ fn truncate(mut st: MenuState, keep: u64) {
     while list.len(st.at) > keep + 1u64 {
         let _ = list.remove(mut st.at, list.len(st.at) - 1u64)
     }
+    while list.len(st.scroll) > keep + 1u64 {
+        let _ = list.remove(mut st.scroll, list.len(st.scroll) - 1u64)
+    }
 }
 
 // Opens the submenu of `item`, closing any other open at or below its level.
@@ -236,6 +277,8 @@ fn open_sub(m: MenuModel, mut st: MenuState, item: u64, highlight_first: bool) {
     st.at[lv] = item
     list.push(mut st.path, item)
     list.push(mut st.at, if highlight_first { first_enabled(m, item) } else { NO_ITEM })
+    list.push(mut st.scroll, 0.0f32)
+    if highlight_first { st.reveal = true }
     clear_timers(mut st)
 }
 
@@ -287,6 +330,7 @@ pub fn key_pressed(m: MenuModel, mut st: MenuState, codepoint: u32, key_code: u3
     match list_nav.roving_key(list_nav.roving_menu(), mut st.typed, at, codepoint, key_code, mods, now, labels, off) {
         RovingMoved(k) => {
             st.at[depth] = level_at(m, parent, k)
+            st.reveal = true
             clear_timers(mut st)
             MenuChanged
         },
@@ -367,10 +411,64 @@ pub fn pointer_over(m: MenuModel, mut st: MenuState, item: u64, now: f64) -> boo
     changed
 }
 
+fn cross(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 noalloc {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+// The point (`x`, `y`) lies in the triangle from (`ax`, `ay`) to the edge of `sub` nearer to
+// it, widened by AIM_SLACK: a pointer that was at the apex and is now here is heading for
+// `sub`.
+pub fn heading_for(sub: ui_core.geom.Rect, ax: f32, ay: f32, x: f32, y: f32) -> bool noalloc {
+    let ex = if float.ge(sub.x, ax) { sub.x } else { sub.x + sub.w }
+    // A pointer level with or past the edge is not on its way to it.
+    if float.lt(float.abs(ex - ax), 0.5f32) { return false }
+    let ty = sub.y - AIM_SLACK
+    let by = sub.y + sub.h + AIM_SLACK
+    let d1 = cross(ax, ay, ex, ty, x, y)
+    let d2 = cross(ex, ty, ex, by, x, y)
+    let d3 = cross(ex, by, ax, ay, x, y)
+    let neg = float.lt(d1, 0.0f32) || float.lt(d2, 0.0f32) || float.lt(d3, 0.0f32)
+    let pos = float.gt(d1, 0.0f32) || float.gt(d2, 0.0f32) || float.gt(d3, 0.0f32)
+    !(neg && pos)
+}
+
+// As `pointer_over`, with the pointer's place in the window and, when `item` is a sibling of
+// a row whose submenu is open, that submenu's panel (`sub`). A sibling crossed on the way to
+// the submenu is passed over: it takes no highlight and starts no delay, until the pointer
+// turns away or has rested there for AIM_GRACE.
+pub fn pointer_moved(m: MenuModel, mut st: MenuState, item: u64, x: f32, y: f32, sub: Option[ui_core.geom.Rect], now: f64) -> bool {
+    if !st.open { return false }
+    let ax = st.px
+    let ay = st.py
+    let moved = float.gt(float.abs(x - ax), 0.01f32) || float.gt(float.abs(y - ay), 0.01f32)
+    st.px = x
+    st.py = y
+    if item != NO_ITEM && item != st.hover {
+        if let Some(r) = sub {
+            if moved && float.ge(ax, 0.0f32) && heading_for(r, ax, ay, x, y) {
+                st.aim_item = item
+                st.aim_until = now + AIM_GRACE
+                return false
+            }
+            if !moved && st.aim_item == item && float.lt(now, st.aim_until) {
+                return false
+            }
+        }
+    }
+    st.aim_item = NO_ITEM
+    pointer_over(m, mut st, item, now)
+}
+
 // Carries out the hover delays that have run out. True when a submenu opened or closed.
 pub fn tick(m: MenuModel, mut st: MenuState, now: f64) -> bool {
     if !st.open { return false }
     let mut changed = false
+    if st.aim_item != NO_ITEM && float.ge(now, st.aim_until) {
+        // The pointer stopped on a row it was crossing: the row has it after all.
+        let item = st.aim_item
+        st.aim_item = NO_ITEM
+        if pointer_over(m, mut st, item, now) { changed = true }
+    }
     if st.closing && float.ge(now, st.close_due) {
         st.closing = false
         if list.len(st.path) > st.close_keep {
@@ -394,6 +492,12 @@ pub fn next_due(st: MenuState) -> Option[f64] noalloc {
     if !st.open { return None }
     let mut due: Option[f64] = None
     if st.closing { due = Some(st.close_due) }
+    if st.aim_item != NO_ITEM {
+        due = match due {
+            Some(d) => Some(if float.lt(st.aim_until, d) { st.aim_until } else { d }),
+            None => Some(st.aim_until),
+        }
+    }
     if st.open_item != NO_ITEM {
         due = match due {
             Some(d) => Some(if float.lt(st.open_due, d) { st.open_due } else { d }),
@@ -445,11 +549,97 @@ pub fn hovered_item[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64, m: MenuMode
     NO_ITEM
 }
 
-// Reads the hovered row from the root and takes it in. Call once per frame after layout.
-pub fn sync[Msg](m: MenuModel, mut st: MenuState, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
-    if !st.open { return false }
+// Key of the box a dropdown hangs from (`dropdown_view`).
+pub fn anchor_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("menu_anchor", key)
+}
+
+// Key of the scrolling body of the panel under `parent` (NO_ITEM for the top panel), which
+// is there only while the panel is taller than its room.
+pub fn scroll_key(key: u64, parent: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("menu_scroll", (key % 0xFFFFFFFFFFFFu64) * 65536u64 + parent % 65536u64)
+}
+
+// Height of the panel under `parent` with every row showing.
+pub fn panel_height(m: MenuModel, parent: u64) -> f32 noalloc {
+    let mut h = 2.0f32 * PANEL_PAD
+    for k in 0u64 .. level_len(m, parent) {
+        h += if m.items[level_at(m, parent, k)].kind == RowSeparator { SEPARATOR_H } else { ROW_H }
+    }
+    h
+}
+
+// The tallest the panel at `level` may be; 0 while the window is not yet measured.
+fn panel_room(st: MenuState, level: u64) -> f32 noalloc {
+    if level == 0u64 && float.gt(st.top_room, 0.0f32) { return st.top_room }
+    if float.gt(st.view_h, 0.0f32) { std.float.max_f32(st.view_h - 2.0f32 * ui_core.placement.MARGIN, ROW_H + 2.0f32 * PANEL_PAD) } else { 0.0f32 }
+}
+
+// The panel at `level` under `parent` is taller than its room, so it scrolls.
+fn panel_scrolls(m: MenuModel, st: MenuState, parent: u64, level: u64) -> bool noalloc {
+    let room = panel_room(st, level)
+    float.gt(room, 0.0f32) && float.gt(panel_height(m, parent), room + 0.5f32)
+}
+
+// Brings the menu in step with the layout and the pointer. Call once per frame after layout,
+// open or not: it measures the room the menu will have, takes in the row under the pointer,
+// scrolls the keyboard's highlight into view, reads the panels' scroll offsets back and
+// steps the fade. True when the view must be rebuilt.
+pub fn sync[Msg](m: MenuModel, mut st: MenuState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+    let mut changed = false
+    st.view_w = rr.viewport.w
+    st.view_h = rr.viewport.h
+    // A dropdown has the room below or above its trigger, whichever is more; a menu at a
+    // point has the window.
+    let room = match ui_core.root.rect_of_key(rr, anchor_key(key)) {
+        Some(r) => {
+            let below = rr.viewport.h - (r.y + r.h) - DROP_GAP - ui_core.placement.MARGIN
+            let above = r.y - DROP_GAP - ui_core.placement.MARGIN
+            std.float.max_f32(std.float.max_f32(below, above), ROW_H + 2.0f32 * PANEL_PAD)
+        },
+        None => 0.0f32,
+    }
+    if float.gt(float.abs(room - st.top_room), 0.5f32) {
+        st.top_room = room
+        if st.open { changed = true }
+    }
+    if fade.fade_step(mut st.fade, st.open, now) { changed = true }
+    if !st.open { return changed }
+
     let item = hovered_item(rr, key, m, st)
-    pointer_over(m, mut st, item, now)
+    let mut sub: Option[ui_core.geom.Rect] = None
+    if item != NO_ITEM {
+        let lv = level_of(m, item)
+        if lv < list.len(st.path) && st.path[lv] != item {
+            sub = ui_core.root.rect_of_key(rr, panel_key(key, st.path[lv]))
+        }
+    }
+    if pointer_moved(m, mut st, item, rr.mouse_pos.x, rr.mouse_pos.y, sub, now) { changed = true }
+
+    let depth = list.len(st.path)
+    if st.reveal {
+        st.reveal = false
+        let parent = if depth == 0u64 { NO_ITEM } else { st.path[depth - 1u64] }
+        let at = st.at[depth]
+        if at != NO_ITEM {
+            let _ = ui_core.root.scroll_into_view(mut rr, scroll_key(key, parent), item_key(key, at))
+        }
+    }
+    for lv in 0u64 .. depth + 1u64 {
+        let parent = if lv == 0u64 { NO_ITEM } else { st.path[lv - 1u64] }
+        let node = ui_core.root.node_of_key(rr, scroll_key(key, parent))
+        let off = if node == ui_core.arena.NONE_NODE { 0.0f32 } else { rr.tree.scrolls[int.widen(node)].offset_y }
+        if lv < list.len(st.scroll) && float.gt(float.abs(off - st.scroll[lv]), 0.01f32) {
+            st.scroll[lv] = off
+            changed = true
+        }
+    }
+    changed
+}
+
+// The menu is fading in or out: keep frames coming.
+pub fn moving(st: MenuState) -> bool noalloc {
+    fade.fade_moving(st.fade, st.open)
 }
 
 fn row_view[Msg](
@@ -495,10 +685,13 @@ fn row_view[Msg](
     if showing {
         // The submenu hangs beside its row, level with it, and goes to the other side when
         // the window's edge is in the way.
+        // Measured from the row's left edge, so that a submenu with room on neither side is
+        // slid back inside the window, over its parent, rather than left hanging off it.
         let depth: i32 = int.narrow(level)
-        let spec = ui_core.vnode.spec_popup(AnchorTopRight, AnchorTopLeft, PANEL_PAD + 2.0f32, 0.0f32 - PANEL_PAD - 1.0f32, 91 + depth, DismissNone)
+        let reach = width - 2.0f32 * PANEL_PAD + PANEL_PAD + 2.0f32
+        let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopLeft, reach, 0.0f32 - PANEL_PAD - 1.0f32, 91 + depth, DismissNone)
         list.push(mut kids, ui_core.vnode.overlay(
-            panel_key(key, item), spec, [],
+            panel_key(key, item), spec, fade.fade_layer_ops(st.open),
             panel_view(th, key, m, st, item, level + 1u64, width, on_item),
         ))
     }
@@ -514,7 +707,7 @@ fn row_view[Msg](
         Bg(if lit || showing { th.surface_raised } else { ui_core.geom.transparent() }),
         Cursor(if off { CursorDefault } else { CursorPointer }),
     ]
-    if off {
+    if off || !st.open {
         return ui_core.vnode.keyed_box(item_key(key, item), base, take kids)
     }
     ui_core.vnode.clickable(item_key(key, item), base, [], on_item(item), take kids)
@@ -536,38 +729,61 @@ pub fn panel_view[Msg](
     for k in 0u64 .. level_len(m, parent) {
         list.push(mut rows, row_view(th, key, m, st, level_at(m, parent, k), level, width, on_item))
     }
-    ui_core.vnode.col(
-        [
-            W(width),
-            Pad(PANEL_PAD),
-            Radius(th.radius_md),
-            Bg(th.surface),
-            Border(width: 1.0, color: th.border),
-            Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
-            BlockMouse,
-        ],
-        take rows,
-    )
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Col,
+        W(width),
+        Pad(PANEL_PAD),
+        Radius(th.radius_md),
+        Bg(th.surface),
+        Border(width: 1.0, color: th.border),
+        Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+        BlockMouse,
+    ]
+    for op in fade.fade_ops(st.fade) { list.push(mut ops, op) }
+    if !panel_scrolls(m, st, parent, level) {
+        return ui_core.vnode.box_v(take ops, take rows)
+    }
+    // Taller than its room: the rows scroll inside a panel as tall as the room.
+    let room = panel_room(st, level)
+    list.push(mut ops, H(room))
+    let inner_w = width - 2.0f32 * PANEL_PAD
+    let offset = if level < list.len(st.scroll) { st.scroll[level] } else { 0.0f32 }
+    let body = ui_core.vnode.col([W(inner_w)], take rows)
+    let scroller = ui_core.vnode.scroll(scroll_key(key, parent), [W(inner_w), H(room - 2.0f32 * PANEL_PAD)], 0.0f32, offset, take body)
+    ui_core.vnode.box_v(take ops, [take scroller])
 }
 
-// The open menu as a popup against its parent's box, below its left edge. Empty when closed.
-// `on_dismiss` is sent by a press outside every panel.
-pub fn popup_view[Msg](
+// Key of the layer the menu with `key` is drawn on while it fades out.
+pub fn leaving_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("menu_leaving", key)
+}
+
+// Adds the menu's top layer to `kids`: a popup that takes presses outside it while open, or
+// a plain overlay that lets the pointer through while it fades out.
+fn push_layer[Msg](
+    mut kids: List[ui_core.vnode.View[Msg]],
     th: theme.Theme,
     key: u64,
     m: MenuModel,
     st: MenuState,
+    spec_open: ui_core.vnode.OverlaySpec,
     width: f32,
     on_item: fn(u64) -> Msg,
     take on_dismiss: Msg,
-) -> ui_core.vnode.View[Msg] {
-    if !st.open { return ui_core.vnode.empty() }
-    let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 90, DismissOutside)
-    ui_core.vnode.popup(key, spec, [], take on_dismiss, panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item))
+) {
+    let panel = panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item)
+    if st.open {
+        list.push(mut kids, ui_core.vnode.popup(key, spec_open, [], take on_dismiss, take panel))
+        return
+    }
+    let mut spec = spec_open
+    spec.dismiss = DismissNone
+    list.push(mut kids, fade.fade_gap(key))
+    list.push(mut kids, ui_core.vnode.overlay(leaving_key(key), spec, fade.fade_layer_ops(false), take panel))
 }
 
 // A trigger with the menu hanging under it. The app opens the menu from the trigger's own
-// click message.
+// click message. `on_dismiss` is sent by a press outside every panel.
 pub fn dropdown_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -580,10 +796,11 @@ pub fn dropdown_view[Msg](
 ) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take trigger)
-    if st.open {
-        list.push(mut kids, popup_view(th, key, m, st, width, on_item, take on_dismiss))
+    if fade.fade_visible(st.fade, st.open) {
+        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, DROP_GAP, 90, DismissOutside)
+        push_layer(mut kids, th, key, m, st, spec, width, on_item, take on_dismiss)
     }
-    ui_core.vnode.box_v([], take kids)
+    ui_core.vnode.keyed_box(anchor_key(key), [], take kids)
 }
 
 // The menu at the point (`x`, `y`) of its parent's box, opening down and to the right of it
@@ -599,14 +816,15 @@ pub fn context_view[Msg](
     on_item: fn(u64) -> Msg,
     take on_dismiss: Msg,
 ) -> ui_core.vnode.View[Msg] {
-    if !st.open { return ui_core.vnode.empty() }
+    if !fade.fade_visible(st.fade, st.open) { return ui_core.vnode.empty() }
     let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopLeft, 0.0f32, 0.0f32, 90, DismissOutside)
-    let panel = ui_core.vnode.popup(key, spec, [], take on_dismiss, panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item))
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    push_layer(mut kids, th, key, m, st, spec, width, on_item, take on_dismiss)
     // A zero-size box at the point is what the menu flips around at the window's edge.
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("menu_origin", key),
         ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, x, y),
         [W(0.0), H(0.0)],
-        take panel,
+        ui_core.vnode.box_v([W(0.0), H(0.0)], take kids),
     )
 }
