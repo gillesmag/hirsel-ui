@@ -27,8 +27,9 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "Upstream Hirsel HEAD: $SHA"
 
-      - name: Cache installed Hirsel toolchain and naga-cli
-        uses: actions/cache@v4
+      - name: Restore cached Hirsel toolchain and naga-cli
+        id: cache-hirsel
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.local/share/hirsel-cargo
@@ -64,6 +65,17 @@ jobs:
           echo "$HOME/.local/share/hirsel-cargo" >> "$GITHUB_PATH"
           "$HOME/.local/share/hirsel-cargo/hirsel" --version
 
+      - name: Save Hirsel toolchain and naga-cli to cache
+        if: steps.cache-hirsel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/share/hirsel-cargo
+            ~/.cargo/bin/naga
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ runner.os }}-hirsel-toolchain-${{ steps.hirsel-rev.outputs.sha }}-v1
+
       - name: Verify SPIR-V shaders compile cleanly
         run: ./shaders/build.sh
 
@@ -80,8 +92,16 @@ jobs:
       - name: Run differential Vulkan (lavapipe) vs CPU golden test
         run: |
           mkdir -p out
+          ls -la /usr/share/vulkan/icd.d/ || true
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          echo "Detected lavapipe ICD: ${LVP_ICD:-none}"
+          vulkaninfo --summary || true
           hirsel build --release -o out/gpu_diff examples/gpu_diff
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json ./out/gpu_diff
+          if [ -n "$LVP_ICD" ]; then
+            VK_LOADER_DEBUG=error,warn VK_DRIVER_FILES="$LVP_ICD" VK_ICD_FILENAMES="$LVP_ICD" ./out/gpu_diff
+          else
+            VK_LOADER_DEBUG=error,warn ./out/gpu_diff
+          fi
           cat out/gpu_diff_status.txt
           test -s out/gpu_diff_gpu.png
 

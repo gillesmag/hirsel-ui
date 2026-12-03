@@ -183,7 +183,7 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_ACCESS_2_TRANSFER_WRITE_BIT                    0x00001000ULL
 #define VK_ACCESS_2_SHADER_SAMPLED_READ_BIT               0x100000000ULL
 
-#define KIND_BACKDROP_BLUR 6u
+#define KIND_BACKDROP_BLUR 11u
 #define KIND_LAYER         8u
 #define KIND_LAYER_END     9u
 #define MAX_LAYER_DEPTH    4u

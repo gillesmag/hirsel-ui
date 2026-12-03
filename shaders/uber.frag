@@ -8,11 +8,12 @@ const uint KIND_GLYPH        = 2u;
 const uint KIND_INSET_SHADOW = 3u;
 const uint KIND_GRADIENT     = 4u;
 const uint KIND_SEGMENT      = 5u;
-const uint KIND_BACKDROP_BLUR = 6u;
+const uint KIND_TRIANGLE     = 6u;
 const uint KIND_IMAGE        = 7u;
 const uint KIND_LAYER        = 8u;
 const uint KIND_LAYER_END    = 9u;
 const uint KIND_DASHED       = 10u;
+const uint KIND_BACKDROP_BLUR = 11u;
 
 layout(push_constant) uniform Globals {
     vec2  viewport_size;
@@ -226,7 +227,8 @@ void main() {
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
-        out_color = tex * inst.fill * cov;
+        vec4 premul = vec4(tex.rgb * tex.a, tex.a);
+        out_color = premul * inst.fill * cov;
         return;
     } else if (kind == KIND_BACKDROP_BLUR) {
         // Frosted-glass single-pass fallback tint (multi-pass render targets handle full Gaussian blur).
