@@ -1,0 +1,1158 @@
+// The editing engine: one text buffer with its selection, its marks and line blocks, its
+// undo history and its IME composition. Every text input, text area and editor in the
+// toolkit edits through this type. Nothing here knows about widgets; the one use of a
+// text layout is `move_visual`, for callers that wrap their lines.
+//
+// Offsets are bytes of the UTF-8 text. The caret stops only between grapheme clusters and
+// never inside a pill. A column counts characters from the start of its line.
+//
+// Ported from Rune (MIT): crates/rune-edit/src/lib.rs (the TextEdit state),
+// replace.rs (the one place text changes, and what happens to marks and blocks around
+// it), history.rs (undo steps and how typing and deleting coalesce), caret_motion.rs
+// (grapheme, word and line movement), ime.rs (composition) and pills.rs (atomic tokens).
+
+// Undo steps kept.
+pub const UNDO_DEPTH: u64 = 200
+
+// Text an input method is composing: shown at the selection, not yet part of the text.
+// The cursor offsets are bytes inside `text`.
+pub type Composition {
+    text: String,
+    cursor_start: u64,
+    cursor_end: u64,
+}
+
+// One replacement: `removed` stood at `at` and `inserted` stands there now.
+pub type Change {
+    at: u64,
+    removed: String,
+    inserted: String,
+}
+
+// One undo step: the replacements in the order they were made, with the marks, blocks and
+// selection on both sides of them.
+pub type Step {
+    changes: List[Change],
+    marks_before: List[model.MarkRange],
+    lines_before: List[model.LineAttr],
+    marks_after: List[model.MarkRange],
+    lines_after: List[model.LineAttr],
+    anchor_before: u64,
+    focus_before: u64,
+    anchor_after: u64,
+    focus_after: u64,
+}
+
+// What kind of edit a change is, for undo grouping. Typed text and line breaks join the
+// typing run before them; single deletions join the deleting run; a word or line deletion
+// starts a run of its own; anything else stands alone.
+pub type EditKind: key =
+    EkText
+    | EkLineBreak
+    | EkDelete
+    | EkDeleteRun
+    | EkOther
+
+pub type Run: key =
+    RunClosed
+    | RunInserting
+    | RunDeleting
+
+// The last change to the text: `removed` bytes at `at` gave way to `inserted` bytes, which
+// made the text revision `revision`.
+pub type EditNote {
+    revision: u64,
+    at: u64,
+    removed: u64,
+    inserted: u64,
+}
+
+// What changed in the text since a revision the caller last saw.
+pub type Since: key =
+    SinceSame
+    | SinceEdit(at: u64, removed: u64, inserted: u64)
+    | SinceUnknown
+
+pub type TextEdit {
+    text: String,
+    // The fixed end of the selection, and the end that moves: the caret.
+    anchor: u64,
+    focus: u64,
+    // The byte each line starts at; never empty.
+    line_starts: List[u64],
+    // Ordered by start.
+    marks: List[model.MarkRange],
+    // One per line, or empty while every line is a plain paragraph.
+    lines: List[model.LineAttr],
+    // Marks the next typed text takes, armed by a toggle with nothing selected.
+    typing: Option[List[model.Mark]],
+    composition: Option[Composition],
+    undo: List[Step],
+    redo: List[Step],
+    run: Run,
+    // Depth of open `group_begin` calls, and whether the group has made its step.
+    group: u64,
+    group_step: bool,
+    // The column Up and Down aim for across shorter lines.
+    goal_col: Option[u64],
+    // The same aim as a distance from the left edge, for callers that measure.
+    goal_x: Option[f32],
+    // One line only: line breaks in typed or pasted text become spaces.
+    single_line: bool,
+    // Marks and blocks can be set. Pills work either way.
+    rich: bool,
+    // Nothing changes the text; the caret, the selection and copying still work.
+    read_only: bool,
+    // Enter submits and Shift+Enter breaks the line, as a chat composer does.
+    enter_submits: bool,
+    // macOS key bindings: Cmd for commands and line ends, Alt for words, Emacs Ctrl keys.
+    mac_keys: bool,
+    // The most characters the text may hold.
+    max_len: Option[u64],
+    // Counts changes to the text, for callers that keep something derived from it.
+    revision: u64,
+    note: EditNote,
+}
+
+fn scan_line_starts(text: String) -> List[u64] {
+    let raw = string.as_bytes(text)
+    let mut out: List[u64] = list.new()
+    list.push(mut out, 0u64)
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 10 { list.push(mut out, i + 1) }
+    }
+    out
+}
+
+// A plain multi-line buffer holding `text`, the caret at its end.
+pub fn new(take text: String) -> TextEdit {
+    let end = string.byte_len(text)
+    let starts = scan_line_starts(text)
+    TextEdit(
+        text: take text,
+        anchor: end,
+        focus: end,
+        line_starts: take starts,
+        marks: list.new(),
+        lines: list.new(),
+        typing: None,
+        composition: None,
+        undo: list.new(),
+        redo: list.new(),
+        run: RunClosed,
+        group: 0,
+        group_step: false,
+        goal_col: None,
+        goal_x: None,
+        single_line: false,
+        rich: false,
+        read_only: false,
+        enter_submits: false,
+        mac_keys: false,
+        max_len: None,
+        revision: 0,
+        note: EditNote(revision: 0, at: 0, removed: 0, inserted: 0),
+    )
+}
+
+// A one-line buffer: line breaks in `text` and in anything typed later become spaces.
+pub fn new_single_line(text: String) -> TextEdit {
+    let mut ed = new(clean_text(text, true))
+    ed.single_line = true
+    ed
+}
+
+// A buffer that takes marks and blocks.
+pub fn new_rich(take text: String) -> TextEdit {
+    let mut ed = new(take text)
+    ed.rich = true
+    ed
+}
+
+// ---------------------------------------------------------------------------
+// Lines and columns
+// ---------------------------------------------------------------------------
+
+pub fn line_count(ed: TextEdit) -> u64 noalloc {
+    list.len(ed.line_starts)
+}
+
+// The line that holds byte `pos`; a line break belongs to the line it ends.
+pub fn line_of(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(ed.line_starts)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if ed.line_starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn line_start(ed: TextEdit, line: u64) -> u64 noalloc {
+    let n = list.len(ed.line_starts)
+    if line >= n { return string.byte_len(ed.text) }
+    ed.line_starts[line]
+}
+
+// Where line `line` ends, before its line break.
+pub fn line_end(ed: TextEdit, line: u64) -> u64 noalloc {
+    let n = list.len(ed.line_starts)
+    if line + 1 < n { ed.line_starts[line + 1] - 1 } else { string.byte_len(ed.text) }
+}
+
+pub fn line_text(ed: TextEdit, line: u64) -> String {
+    model.sub(ed.text, line_start(ed, line), line_end(ed, line))
+}
+
+// The column of byte `pos` in its line.
+pub fn column_of(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let start = line_start(ed, line_of(ed, pos))
+    model.char_count(ed.text, start, pos)
+}
+
+// The byte of column `col` of line `line`; the line's end when the column is past it.
+pub fn byte_of(ed: TextEdit, line: u64, col: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let end = line_end(ed, line)
+    let mut seen: u64 = 0
+    let mut i = line_start(ed, line)
+    while i < end {
+        if raw[i] < 0x80 || raw[i] >= 0xC0 {
+            if seen == col { return i }
+            seen += 1
+        }
+        i += 1
+    }
+    end
+}
+
+// The lines `first..last` that hold bytes `a..b`, last included.
+pub fn lines_of_range(ed: TextEdit, a: u64, b: u64) -> (u64, u64) noalloc {
+    (line_of(ed, a), line_of(ed, b))
+}
+
+pub fn block_of(ed: TextEdit, line: u64) -> model.Block noalloc {
+    if line < list.len(ed.lines) { ed.lines[line].block } else { BlkParagraph }
+}
+
+pub fn line_is_soft(ed: TextEdit, line: u64) -> bool noalloc {
+    line < list.len(ed.lines) && ed.lines[line].soft
+}
+
+// ---------------------------------------------------------------------------
+// Change notification
+// ---------------------------------------------------------------------------
+
+// What happened to the text since revision `seen` (a value of `ed.revision` read
+// earlier). One change is reported exactly, so a highlighter can redo only the lines it
+// touched; after several, everything has to be looked at again.
+pub fn changes_since(ed: TextEdit, seen: u64) -> Since noalloc {
+    if seen == ed.revision { return SinceSame }
+    if seen + 1 == ed.revision && ed.note.revision == ed.revision {
+        return SinceEdit(at: ed.note.at, removed: ed.note.removed, inserted: ed.note.inserted)
+    }
+    SinceUnknown
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+fn forget_transient(mut ed: TextEdit) noalloc {
+    ed.typing = None
+    ed.goal_col = None
+    ed.goal_x = None
+}
+
+// Ends the typing or deleting run: the next edit starts a new undo step.
+pub fn close_run(mut ed: TextEdit) noalloc {
+    ed.run = RunClosed
+}
+
+// Everything until the matching `group_end` is one undo step.
+pub fn group_begin(mut ed: TextEdit) noalloc {
+    if ed.group == 0 { ed.group_step = false }
+    ed.group += 1
+}
+
+pub fn group_end(mut ed: TextEdit) noalloc {
+    if ed.group > 0 { ed.group -= 1 }
+    if ed.group == 0 {
+        ed.group_step = false
+        ed.run = RunClosed
+    }
+}
+
+fn push_step(mut ed: TextEdit) {
+    let step = Step(
+        changes: list.new(),
+        marks_before: model.marks_copy(ed.marks),
+        lines_before: model.lines_copy(ed.lines),
+        marks_after: list.new(),
+        lines_after: list.new(),
+        anchor_before: ed.anchor,
+        focus_before: ed.focus,
+        anchor_after: ed.anchor,
+        focus_after: ed.focus,
+    )
+    list.push(mut ed.undo, take step)
+    if list.len(ed.undo) > UNDO_DEPTH {
+        let _ = std.list.remove(mut ed.undo, 0)
+    }
+}
+
+// Call before a change of kind `kind`: starts its undo step or joins the one before.
+pub fn open_step(mut ed: TextEdit, kind: EditKind) {
+    list.clear(mut ed.redo)
+    if ed.group > 0 {
+        if !ed.group_step || list.len(ed.undo) == 0 { push_step(mut ed) }
+        ed.group_step = true
+        return
+    }
+    let none = list.len(ed.undo) == 0
+    if kind == EkOther {
+        push_step(mut ed)
+        ed.run = RunClosed
+    } else if kind == EkDeleteRun {
+        push_step(mut ed)
+        ed.run = RunDeleting
+    } else if kind == EkDelete {
+        if ed.run != RunDeleting || none { push_step(mut ed) }
+        ed.run = RunDeleting
+    } else {
+        if ed.run == RunClosed || none { push_step(mut ed) }
+        ed.run = RunInserting
+    }
+}
+
+// Call after the change: the step now ends at the present marks, blocks and selection.
+pub fn close_step(mut ed: TextEdit) {
+    let n = list.len(ed.undo)
+    if n == 0 { return }
+    let marks = model.marks_copy(ed.marks)
+    let lines = model.lines_copy(ed.lines)
+    let a = ed.anchor
+    let f = ed.focus
+    ed.undo[n - 1].marks_after = take marks
+    ed.undo[n - 1].lines_after = take lines
+    ed.undo[n - 1].anchor_after = a
+    ed.undo[n - 1].focus_after = f
+}
+
+fn record_change(mut ed: TextEdit, at: u64, take removed: String, take inserted: String) {
+    let step_opt = list.pop(mut ed.undo)
+    match take step_opt {
+        Some(take step) => {
+            let mut st = take step
+            let k = list.len(st.changes)
+            let mut joined = false
+            if k > 0 {
+                let last_at = st.changes[k - 1].at
+                let last_ins = string.byte_len(st.changes[k - 1].inserted)
+                let rem = string.byte_len(removed)
+                let ins = string.byte_len(inserted)
+                if rem == 0 && at == last_at + last_ins {
+                    // Typing on from where the last change ended.
+                    string.push(mut st.changes[k - 1].inserted, inserted)
+                    joined = true
+                } else if ins == 0 && last_ins == 0 && at + rem == last_at {
+                    // Backspacing on.
+                    let mut both = string.from(removed)
+                    string.push(mut both, st.changes[k - 1].removed)
+                    st.changes[k - 1].removed = take both
+                    st.changes[k - 1].at = at
+                    joined = true
+                } else if ins == 0 && last_ins == 0 && at == last_at {
+                    // Deleting forward on.
+                    string.push(mut st.changes[k - 1].removed, removed)
+                    joined = true
+                }
+            }
+            if !joined {
+                list.push(mut st.changes, Change(at: at, removed: take removed, inserted: take inserted))
+            }
+            list.push(mut ed.undo, take st)
+        },
+        None => {},
+    }
+}
+
+fn bump(mut ed: TextEdit, at: u64, removed: u64, inserted: u64) noalloc {
+    ed.revision += 1
+    ed.note = EditNote(revision: ed.revision, at: at, removed: removed, inserted: inserted)
+}
+
+// Puts a step's text back, or on again, and reports the change as one span.
+fn replay(mut ed: TextEdit, step: Step, forward: bool) {
+    let old_len = string.byte_len(ed.text)
+    let k = list.len(step.changes)
+    let mut low = old_len
+    for i in 0u64 .. k {
+        let idx = if forward { i } else { k - 1 - i }
+        let at = step.changes[idx].at
+        if at < low { low = at }
+        if forward {
+            let next = model.splice(ed.text, at, at + string.byte_len(step.changes[idx].removed), step.changes[idx].inserted)
+            ed.text = take next
+        } else {
+            let next = model.splice(ed.text, at, at + string.byte_len(step.changes[idx].inserted), step.changes[idx].removed)
+            ed.text = take next
+        }
+    }
+    if k > 0 {
+        let new_len = string.byte_len(ed.text)
+        if k == 1 {
+            let rem = string.byte_len(step.changes[0].removed)
+            let ins = string.byte_len(step.changes[0].inserted)
+            if forward { bump(mut ed, low, rem, ins) } else { bump(mut ed, low, ins, rem) }
+        } else {
+            bump(mut ed, low, old_len - low, new_len - low)
+        }
+        ed.line_starts = scan_line_starts(ed.text)
+    }
+    if forward {
+        ed.marks = model.marks_copy(step.marks_after)
+        ed.lines = model.lines_copy(step.lines_after)
+        ed.anchor = step.anchor_after
+        ed.focus = step.focus_after
+    } else {
+        ed.marks = model.marks_copy(step.marks_before)
+        ed.lines = model.lines_copy(step.lines_before)
+        ed.anchor = step.anchor_before
+        ed.focus = step.focus_before
+    }
+    ed.run = RunClosed
+    ed.composition = None
+    forget_transient(mut ed)
+}
+
+// Takes back the last step. False when there is none.
+pub fn undo(mut ed: TextEdit) -> bool {
+    if ed.read_only { return false }
+    let step_opt = list.pop(mut ed.undo)
+    match take step_opt {
+        Some(take step) => {
+            replay(mut ed, step, false)
+            list.push(mut ed.redo, take step)
+            true
+        },
+        None => false,
+    }
+}
+
+pub fn redo(mut ed: TextEdit) -> bool {
+    if ed.read_only { return false }
+    let step_opt = list.pop(mut ed.redo)
+    match take step_opt {
+        Some(take step) => {
+            replay(mut ed, step, true)
+            list.push(mut ed.undo, take step)
+            true
+        },
+        None => false,
+    }
+}
+
+pub fn can_undo(ed: TextEdit) -> bool noalloc {
+    !ed.read_only && list.len(ed.undo) > 0
+}
+
+pub fn can_redo(ed: TextEdit) -> bool noalloc {
+    !ed.read_only && list.len(ed.redo) > 0
+}
+
+// ---------------------------------------------------------------------------
+// The one place text changes
+// ---------------------------------------------------------------------------
+
+fn count_breaks(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let mut n: u64 = 0
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 10 { n += 1 }
+    }
+    n
+}
+
+// Marks, blocks and line starts follow bytes `a..b` giving way to `ins`.
+fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[model.Mark]) {
+    let n_ins = string.byte_len(ins)
+    let first = line_of(ed, a)
+    let gone = line_of(ed, b) - first
+    let added = count_breaks(ins)
+
+    // Blocks: lines swallowed by the removal go, lines the insertion adds are paragraphs,
+    // or code when they split a code line.
+    if list.len(ed.lines) > 0 {
+        let old_n = list.len(ed.lines)
+        // Removing whole lines from a line's start keeps the block of the line that
+        // moves up, not of the one that went.
+        let whole = n_ins == 0 && gone > 0 && a == line_start(ed, first) && b == line_start(ed, first + gone)
+        let fresh = model.block_after_break(ed.lines[first].block)
+        let mut next: List[model.LineAttr] = list.with_capacity(old_n + added)
+        for i in 0u64 .. old_n {
+            if whole {
+                if i >= first && i < first + gone { continue }
+            } else if i > first && i <= first + gone {
+                continue
+            }
+            list.push(mut next, model.LineAttr(block: ed.lines[i].block, soft: ed.lines[i].soft))
+            if i == first && !whole {
+                for _j in 0u64 .. added {
+                    list.push(mut next, model.LineAttr(block: fresh, soft: false))
+                }
+            }
+        }
+        ed.lines = take next
+    }
+
+    // Line starts.
+    let old_starts = list.len(ed.line_starts)
+    let mut starts: List[u64] = list.with_capacity(old_starts + added)
+    for i in 0u64 .. first + 1 {
+        list.push(mut starts, ed.line_starts[i])
+    }
+    let raw = string.as_bytes(ins)
+    for i in 0u64 .. n_ins {
+        if raw[i] == 10 { list.push(mut starts, a + i + 1) }
+    }
+    for i in first + gone + 1 .. old_starts {
+        list.push(mut starts, ed.line_starts[i] + n_ins - (b - a))
+    }
+    ed.line_starts = take starts
+
+    // Marks: those before stay, those after shift, those the change cuts into are split
+    // around it. A pill cut into is no longer a pill.
+    if list.len(ed.marks) > 0 || list.len(ins_marks) > 0 {
+        let old = replace(mut ed.marks, list.new())
+        let mut next: List[model.MarkRange] = list.with_capacity(list.len(old) + list.len(ins_marks) + 1)
+        for m in old {
+            if m.end <= a {
+                list.push(mut next, model.MarkRange(mark: model.mark_copy(m.mark), start: m.start, end: m.end))
+            } else if m.start >= b {
+                list.push(mut next, model.MarkRange(mark: model.mark_copy(m.mark), start: m.start + n_ins - (b - a), end: m.end + n_ins - (b - a)))
+            } else if !model.is_pill(m.mark) {
+                if m.start < a {
+                    list.push(mut next, model.MarkRange(mark: model.mark_copy(m.mark), start: m.start, end: a))
+                }
+                if m.end > b {
+                    list.push(mut next, model.MarkRange(mark: model.mark_copy(m.mark), start: a + n_ins, end: m.end + n_ins - (b - a)))
+                }
+            }
+        }
+        if n_ins > 0 {
+            for m in ins_marks {
+                list.push(mut next, model.MarkRange(mark: model.mark_copy(m), start: a, end: a + n_ins))
+            }
+        }
+        ed.marks = model.normalise(take next)
+    }
+
+    let removed = model.sub(ed.text, a, b)
+    let next_text = model.splice(ed.text, a, b, ins)
+    ed.text = take next_text
+    bump(mut ed, a, b - a, n_ins)
+    record_change(mut ed, a, take removed, string.from(ins))
+}
+
+// The marks text typed at `a` takes, or text that replaces `a..b`: the armed typing
+// style, else what covers the first replaced character, else what the character before
+// the caret has. Never a pill, and nothing inside a code block or a rule.
+pub fn insert_marks(ed: TextEdit, a: u64, b: u64) -> List[model.Mark] {
+    match ed.typing {
+        Some(armed) => { return model.mark_list_copy(armed) },
+        None => {},
+    }
+    let mut out: List[model.Mark] = list.new()
+    if list.len(ed.marks) == 0 { return out }
+    let line = line_of(ed, a)
+    let block = block_of(ed, line)
+    if model.is_verbatim(block) { return out }
+    let at_line_start = a == line_start(ed, line)
+    for m in ed.marks {
+        if model.is_pill(m.mark) { continue }
+        let covers = if a < b { m.start <= a && a < m.end } else { !at_line_start && m.start < a && a <= m.end }
+        if covers && !model.mark_list_has(out, m.mark) {
+            list.push(mut out, model.mark_copy(m.mark))
+        }
+    }
+    out
+}
+
+// `s` as it may enter the text: CR LF and CR become one line break, other control
+// characters but the tab are left out, and in a one-line field a line break is a space.
+pub fn clean_text(s: String, single_line: bool) -> String {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut dirty = false
+    for i in 0u64 .. n {
+        if raw[i] < 32 || raw[i] == 127 {
+            if raw[i] == 9 || (raw[i] == 10 && !single_line) { continue }
+            dirty = true
+            break
+        }
+    }
+    if !dirty { return string.from(s) }
+    let mut out: List[u8] = list.with_capacity(n)
+    let mut i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == 13 || b == 10 {
+            if b == 13 && i + 1 < n && raw[i + 1] == 10 { i += 1 }
+            list.push(mut out, if single_line { 32u8 } else { 10u8 })
+        } else if b == 9 || (b >= 32 && b != 127) {
+            list.push(mut out, b)
+        }
+        i += 1
+    }
+    match string.from_utf8(take out) {
+        Ok(take res) => take res,
+        Error(_) => string.new(),
+    }
+}
+
+// `s` cut to the characters that still fit when it replaces `a..b`, at a cluster's edge.
+fn fit(ed: TextEdit, a: u64, b: u64, s: String) -> String {
+    match ed.max_len {
+        None => string.from(s),
+        Some(max) => {
+            let have = model.char_count(ed.text, 0, string.byte_len(ed.text)) - model.char_count(ed.text, a, b)
+            let room = if max > have { max - have } else { 0u64 }
+            let n = string.byte_len(s)
+            if model.char_count(s, 0, n) <= room { return string.from(s) }
+            let mut end: u64 = 0
+            while end < n {
+                let next = ui_text.grapheme.next_boundary(s, end)
+                if next <= end || model.char_count(s, 0, next) > room { break }
+                end = next
+            }
+            model.sub(s, 0, end)
+        },
+    }
+}
+
+// Replaces bytes `a..b` with `text`, which takes `marks`, as an edit of kind `kind`, and
+// leaves the caret after it. The text is used as given: callers clean what a person
+// typed or pasted. False when nothing changed.
+pub fn replace_marked(mut ed: TextEdit, a: u64, b: u64, text: String, take marks: List[model.Mark], kind: EditKind) -> bool {
+    if ed.read_only { return false }
+    let n = string.byte_len(ed.text)
+    let lo = model.floor_char(ed.text, if a < n { a } else { n })
+    let hi_raw = model.ceil_char(ed.text, if b < n { b } else { n })
+    let hi = if hi_raw < lo { lo } else { hi_raw }
+    let ins = fit(ed, lo, hi, text)
+    if lo == hi && string.byte_len(ins) == 0 { return false }
+    ed.composition = None
+    open_step(mut ed, kind)
+    apply(mut ed, lo, hi, ins, take marks)
+    let at = lo + string.byte_len(ins)
+    ed.anchor = at
+    ed.focus = at
+    forget_transient(mut ed)
+    close_step(mut ed)
+    true
+}
+
+// Replaces bytes `a..b` with `text`, which takes the marks of the text around it.
+pub fn replace_range(mut ed: TextEdit, a: u64, b: u64, text: String, kind: EditKind) -> bool {
+    let marks = insert_marks(ed, a, b)
+    replace_marked(mut ed, a, b, text, take marks, kind)
+}
+
+// Replaces the whole document, history included: what an app does when it loads text.
+pub fn set_text(mut ed: TextEdit, text: String) {
+    let cleaned = clean_text(text, ed.single_line)
+    let removed = string.byte_len(ed.text)
+    let end = string.byte_len(cleaned)
+    ed.line_starts = scan_line_starts(cleaned)
+    ed.text = take cleaned
+    ed.anchor = end
+    ed.focus = end
+    ed.marks = list.new()
+    ed.lines = list.new()
+    ed.undo = list.new()
+    ed.redo = list.new()
+    ed.run = RunClosed
+    ed.composition = None
+    forget_transient(mut ed)
+    bump(mut ed, 0, removed, end)
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+// The selection as (start, end), start first.
+pub fn selection(ed: TextEdit) -> (u64, u64) noalloc {
+    if ed.anchor <= ed.focus { (ed.anchor, ed.focus) } else { (ed.focus, ed.anchor) }
+}
+
+pub fn has_selection(ed: TextEdit) -> bool noalloc {
+    ed.anchor != ed.focus
+}
+
+pub fn selected_text(ed: TextEdit) -> String {
+    let (lo, hi) = selection(ed)
+    model.sub(ed.text, lo, hi)
+}
+
+// The pill whose inside holds `pos`, as (start, end).
+fn pill_around(ed: TextEdit, pos: u64) -> Option[(u64, u64)] noalloc {
+    for m in ed.marks {
+        if m.start < pos && pos < m.end && model.is_pill(m.mark) {
+            return Some((m.start, m.end))
+        }
+    }
+    None
+}
+
+// Cluster edges of the line `start..end`, as offsets into the whole text.
+fn cluster_floor(ed: TextEdit, start: u64, end: u64, pos: u64) -> u64 noalloc {
+    let text = string.slice(ed.text, start, end)
+    start + ui_text.grapheme.floor_boundary(text, pos - start)
+}
+
+fn cluster_next(ed: TextEdit, start: u64, end: u64, pos: u64) -> u64 noalloc {
+    let text = string.slice(ed.text, start, end)
+    start + ui_text.grapheme.next_boundary(text, pos - start)
+}
+
+fn cluster_prev(ed: TextEdit, start: u64, end: u64, pos: u64) -> u64 noalloc {
+    let text = string.slice(ed.text, start, end)
+    start + ui_text.grapheme.prev_boundary(text, pos - start)
+}
+
+// The nearest place at or before `pos` where the caret may stand: on a character, on a
+// cluster's edge, and outside any pill (at whichever of its edges is nearer).
+pub fn snap(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let n = string.byte_len(ed.text)
+    let mut p = model.floor_char(ed.text, if pos < n { pos } else { n })
+    let line = line_of(ed, p)
+    let start = line_start(ed, line)
+    if p > start {
+        p = cluster_floor(ed, start, line_end(ed, line), p)
+    }
+    match pill_around(ed, p) {
+        Some((a, b)) => if p - a < b - p { a } else { b },
+        None => p,
+    }
+}
+
+// Puts the caret at `pos`; with `extend` the selection runs to it from the anchor.
+pub fn set_cursor(mut ed: TextEdit, pos: u64, extend: bool) noalloc {
+    let p = snap(ed, pos)
+    ed.focus = p
+    if !extend { ed.anchor = p }
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+// Selects from `anchor` to `focus`, the caret at `focus`.
+pub fn set_selection(mut ed: TextEdit, anchor: u64, focus: u64) noalloc {
+    ed.anchor = snap(ed, anchor)
+    ed.focus = snap(ed, focus)
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+pub fn select_all(mut ed: TextEdit) noalloc {
+    ed.anchor = 0
+    ed.focus = string.byte_len(ed.text)
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+// The word, or the run of other characters, around `pos`; a pill there whole.
+pub fn word_range_at(ed: TextEdit, pos: u64) -> (u64, u64) noalloc {
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    if n == 0 { return (0u64, 0u64) }
+    let mut at = model.floor_char(ed.text, if pos >= n { n - 1 } else { pos })
+    if raw[at] == 10 && at > 0 {
+        at = model.floor_char(ed.text, at - 1)
+    }
+    for m in ed.marks {
+        if m.start <= at && at < m.end && model.is_pill(m.mark) {
+            return (m.start, m.end)
+        }
+    }
+    let want = model.is_word_byte(raw[at])
+    let mut lo = at
+    while lo > 0 && raw[lo - 1] != 10 && model.is_word_byte(raw[lo - 1]) == want {
+        lo -= 1
+    }
+    let mut hi = at + 1
+    while hi < n && raw[hi] != 10 && model.is_word_byte(raw[hi]) == want {
+        hi += 1
+    }
+    (model.floor_char(ed.text, lo), model.ceil_char(ed.text, hi))
+}
+
+// Selects the word around `pos`, as a double click does.
+pub fn select_word_at(mut ed: TextEdit, pos: u64) noalloc {
+    let (lo, hi) = word_range_at(ed, pos)
+    ed.anchor = lo
+    ed.focus = hi
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+// Selects the line that holds `pos`, without its line break.
+pub fn select_line_at(mut ed: TextEdit, pos: u64) noalloc {
+    let n = string.byte_len(ed.text)
+    let line = line_of(ed, if pos < n { pos } else { n })
+    ed.anchor = line_start(ed, line)
+    ed.focus = line_end(ed, line)
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+// ---------------------------------------------------------------------------
+// Movement
+// ---------------------------------------------------------------------------
+
+// The caret stop after `pos`: past one cluster, one line break or one whole pill.
+pub fn next_stop(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    if pos >= n { return n }
+    for m in ed.marks {
+        if m.start <= pos && pos < m.end && model.is_pill(m.mark) { return m.end }
+    }
+    if raw[pos] == 10 { return pos + 1 }
+    let line = line_of(ed, pos)
+    let start = line_start(ed, line)
+    let to = cluster_next(ed, start, line_end(ed, line), pos)
+    if to > pos { to } else { model.ceil_char(ed.text, pos + 1) }
+}
+
+// The caret stop before `pos`.
+pub fn prev_stop(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    let at = if pos < n { pos } else { n }
+    if at == 0 { return 0 }
+    for m in ed.marks {
+        if m.start < at && at <= m.end && model.is_pill(m.mark) { return m.start }
+    }
+    if raw[at - 1] == 10 { return at - 1 }
+    let line = line_of(ed, at)
+    let start = line_start(ed, line)
+    let to = cluster_prev(ed, start, line_end(ed, line), at)
+    if to < at { to } else { model.floor_char(ed.text, at - 1) }
+}
+
+// The start of the word before `pos`. At a line's start it is the end of the line above.
+pub fn prev_word(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let line = line_of(ed, pos)
+    let start = line_start(ed, line)
+    if pos <= start { return prev_stop(ed, pos) }
+    let mut p = pos
+    while p > start && !model.is_word_byte(raw[p - 1]) { p -= 1 }
+    while p > start && model.is_word_byte(raw[p - 1]) { p -= 1 }
+    let at = snap(ed, p)
+    if at < pos { at } else { prev_stop(ed, pos) }
+}
+
+// The end of the word after `pos`. At a line's end it is the start of the line below.
+pub fn next_word(ed: TextEdit, pos: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let line = line_of(ed, pos)
+    let end = line_end(ed, line)
+    if pos >= end { return next_stop(ed, pos) }
+    let mut p = pos
+    while p < end && !model.is_word_byte(raw[p]) { p += 1 }
+    while p < end && model.is_word_byte(raw[p]) { p += 1 }
+    // Not into the middle of a cluster or a pill: on to its end.
+    let at = snap(ed, p)
+    if at >= p && at > pos {
+        at
+    } else {
+        let after = next_stop(ed, at)
+        if after > pos { after } else { next_stop(ed, pos) }
+    }
+}
+
+fn place(mut ed: TextEdit, pos: u64, extend: bool) noalloc {
+    ed.focus = pos
+    if !extend { ed.anchor = pos }
+    ed.run = RunClosed
+    forget_transient(mut ed)
+}
+
+// Left by one stop. Without `extend` a selection first collapses to its start.
+pub fn move_left(mut ed: TextEdit, extend: bool) noalloc {
+    let (lo, hi) = selection(ed)
+    if !extend && lo < hi {
+        place(mut ed, lo, false)
+        return
+    }
+    place(mut ed, prev_stop(ed, ed.focus), extend)
+}
+
+pub fn move_right(mut ed: TextEdit, extend: bool) noalloc {
+    let (lo, hi) = selection(ed)
+    if !extend && lo < hi {
+        place(mut ed, hi, false)
+        return
+    }
+    place(mut ed, next_stop(ed, ed.focus), extend)
+}
+
+pub fn move_word_left(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, prev_word(ed, ed.focus), extend)
+}
+
+pub fn move_word_right(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, next_word(ed, ed.focus), extend)
+}
+
+pub fn move_line_start(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, line_start(ed, line_of(ed, ed.focus)), extend)
+}
+
+pub fn move_line_end(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, line_end(ed, line_of(ed, ed.focus)), extend)
+}
+
+pub fn move_doc_start(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, 0, extend)
+}
+
+pub fn move_doc_end(mut ed: TextEdit, extend: bool) noalloc {
+    place(mut ed, string.byte_len(ed.text), extend)
+}
+
+// Up (`up`) or down by `by` lines of the text, keeping to the column the run of such
+// moves started from. Past the first line the caret goes to the text's start and past the
+// last to its end. A widget that wraps or measures its lines places the caret itself with
+// `set_cursor` and keeps the goal with `keep_goal`.
+pub fn move_lines(mut ed: TextEdit, by: u64, up: bool, extend: bool) noalloc {
+    let line = line_of(ed, ed.focus)
+    let want = match ed.goal_col {
+        Some(c) => c,
+        None => column_of(ed, ed.focus),
+    }
+    let pos = if up {
+        if by > line { 0u64 } else { snap(ed, byte_of(ed, line - by, want)) }
+    } else if line + by >= line_count(ed) {
+        string.byte_len(ed.text)
+    } else {
+        snap(ed, byte_of(ed, line + by, want))
+    }
+    place(mut ed, pos, extend)
+    ed.goal_col = Some(want)
+}
+
+// Up or down by one line of `lay`, the layout of the display text as it is shown (wrapped
+// lines count), keeping to the horizontal place the run of such moves started from. Above
+// the first line the caret goes to the text's start, below the last to its end.
+pub fn move_visual(mut ed: TextEdit, lay: ui_text.text.TextLayout, up: bool, extend: bool) noalloc {
+    let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+    let x = match ed.goal_x {
+        Some(kept) => kept,
+        None => cp.x,
+    }
+    let pos = if up {
+        if cp.line_index == 0 {
+            0u64
+        } else {
+            ui_text.text.hit_test_point(lay, ed.text, x, std.float.max_f32(0.0f32, cp.y - cp.height * 0.5))
+        }
+    } else if cp.line_index + 1 >= list.len(lay.lines) {
+        string.byte_len(ed.text)
+    } else {
+        ui_text.text.hit_test_point(lay, ed.text, x, cp.y + cp.height * 1.5)
+    }
+    place(mut ed, snap(ed, pos), extend)
+    ed.goal_x = Some(x)
+}
+
+// Sets the column later Up and Down moves aim for.
+pub fn keep_goal(mut ed: TextEdit, col: u64) noalloc {
+    ed.goal_col = Some(col)
+}
+
+// ---------------------------------------------------------------------------
+// Typing and deleting
+// ---------------------------------------------------------------------------
+
+fn has_break(s: String) -> bool noalloc {
+    count_breaks(s) > 0
+}
+
+// Types `text` over the selection. Typed text joins the typing run before it.
+pub fn insert_text(mut ed: TextEdit, text: String) -> bool {
+    let cleaned = clean_text(text, ed.single_line)
+    if string.byte_len(cleaned) == 0 { return false }
+    let (lo, hi) = selection(ed)
+    let kind = if has_break(cleaned) { EkLineBreak } else { EkText }
+    replace_range(mut ed, lo, hi, cleaned, kind)
+}
+
+// Types the character `codepoint`. False when it is not one that can be typed.
+pub fn insert_codepoint(mut ed: TextEdit, codepoint: u32) -> bool {
+    if codepoint < 32 || codepoint == 127 { return false }
+    match char.from_u32(codepoint) {
+        Some(ch) => {
+            let mut s = string.new()
+            string.push_char(mut s, ch)
+            insert_text(mut ed, s)
+        },
+        None => false,
+    }
+}
+
+// Puts `text` over the selection as one undo step of its own.
+pub fn paste(mut ed: TextEdit, text: String) -> bool {
+    let cleaned = clean_text(text, ed.single_line)
+    if string.byte_len(cleaned) == 0 { return false }
+    let (lo, hi) = selection(ed)
+    replace_range(mut ed, lo, hi, cleaned, EkOther)
+}
+
+// Breaks the line at the caret.
+pub fn insert_newline(mut ed: TextEdit) -> bool {
+    if ed.single_line { return false }
+    let (lo, hi) = selection(ed)
+    replace_range(mut ed, lo, hi, "\n", EkLineBreak)
+}
+
+// Removes the selection. False when nothing is selected.
+pub fn delete_selection(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo == hi { return false }
+    replace_range(mut ed, lo, hi, "", EkDelete)
+}
+
+// Removes the selection and returns what it held.
+pub fn cut(mut ed: TextEdit) -> String {
+    if ed.read_only || !has_selection(ed) { return string.new() }
+    let out = selected_text(ed)
+    let (lo, hi) = selection(ed)
+    let _ = replace_range(mut ed, lo, hi, "", EkOther)
+    out
+}
+
+// Backspace: the selection, else the cluster or pill before the caret.
+pub fn backspace(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDelete) }
+    if lo == 0 { return false }
+    replace_range(mut ed, prev_stop(ed, lo), lo, "", EkDelete)
+}
+
+// Delete: the selection, else the cluster or pill after the caret.
+pub fn delete_forward(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDelete) }
+    let to = next_stop(ed, lo)
+    if to == lo { return false }
+    replace_range(mut ed, lo, to, "", EkDelete)
+}
+
+pub fn delete_word_back(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDeleteRun) }
+    let from = prev_word(ed, lo)
+    if from == lo { return false }
+    replace_range(mut ed, from, lo, "", EkDeleteRun)
+}
+
+pub fn delete_word_forward(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDeleteRun) }
+    let to = next_word(ed, lo)
+    if to == lo { return false }
+    replace_range(mut ed, lo, to, "", EkDeleteRun)
+}
+
+// From the caret back to its line's start; at the start, the line break before it.
+pub fn delete_to_line_start(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDeleteRun) }
+    let start = line_start(ed, line_of(ed, lo))
+    let from = if start < lo { start } else { prev_stop(ed, lo) }
+    if from == lo { return false }
+    replace_range(mut ed, from, lo, "", EkDeleteRun)
+}
+
+// From the caret to its line's end; at the end, the line break after it.
+pub fn delete_to_line_end(mut ed: TextEdit) -> bool {
+    let (lo, hi) = selection(ed)
+    if lo < hi { return replace_range(mut ed, lo, hi, "", EkDeleteRun) }
+    let end = line_end(ed, line_of(ed, lo))
+    let to = if end > lo { end } else { next_stop(ed, lo) }
+    if to == lo { return false }
+    replace_range(mut ed, lo, to, "", EkDeleteRun)
+}
+
+// ---------------------------------------------------------------------------
+// IME composition
+// ---------------------------------------------------------------------------
+
+// Feeds one input-method event. Composing text shows at the selection without entering
+// the text; a commit types it. Always true: the display changed or may have.
+pub fn ime_step(mut ed: TextEdit, take ev: ui_text.text.ImeEvent) -> bool {
+    match take ev {
+        ImePreedit(text: take s, cursor_start, cursor_end) => {
+            if string.byte_len(s) == 0 || ed.read_only {
+                ed.composition = None
+            } else {
+                ed.composition = Some(Composition(text: take s, cursor_start: cursor_start, cursor_end: cursor_end))
+            }
+            true
+        },
+        ImeCommit(text: take s) => {
+            ed.composition = None
+            let _ = insert_text(mut ed, s)
+            true
+        },
+        ImeDisable => {
+            ed.composition = None
+            true
+        },
+    }
+}
+
+pub fn is_composing(ed: TextEdit) -> bool noalloc {
+    match ed.composition {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The text as it shows: the composing text stands in place of the selection.
+pub fn display_text(ed: TextEdit) -> String {
+    match ed.composition {
+        None => string.from(ed.text),
+        Some(c) => {
+            let (lo, hi) = selection(ed)
+            model.splice(ed.text, lo, hi, c.text)
+        },
+    }
+}
+
+// Bytes `start..end` of the display text that are being composed.
+pub fn composition_span(ed: TextEdit) -> Option[(u64, u64)] noalloc {
+    match ed.composition {
+        None => None,
+        Some(c) => {
+            let (lo, _hi) = selection(ed)
+            Some((lo, lo + string.byte_len(c.text)))
+        },
+    }
+}
+
+// Where the caret shows in the display text.
+pub fn display_caret(ed: TextEdit) -> u64 noalloc {
+    match ed.composition {
+        None => ed.focus,
+        Some(c) => {
+            let (lo, _hi) = selection(ed)
+            let n = string.byte_len(c.text)
+            lo + (if c.cursor_end < n { c.cursor_end } else { n })
+        },
+    }
+}

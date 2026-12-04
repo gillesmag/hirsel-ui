@@ -1,0 +1,229 @@
+// The document an editor holds besides its text: inline marks over byte ranges and one
+// block kind per line.
+//
+// Ported from Rune (MIT): crates/rune-edit/src/model.rs (Mark, MarkRange, Block) and the
+// mark bookkeeping of crates/rune-edit/src/replace.rs and marks.rs.
+
+// An inline format over a range of the text. A pill is an atomic token: the caret steps
+// over it, a deletion takes it whole and typing never extends it.
+pub type Mark: key =
+    MkBold
+    | MkItalic
+    | MkUnderline
+    | MkStrike
+    | MkCode
+    | MkLink(url: String)
+    | MkPill(id: String)
+    | MkColor(hex: String)
+
+// `mark` over bytes `start..end` of the text.
+pub type MarkRange {
+    mark: Mark,
+    start: u64,
+    end: u64,
+}
+
+// What a line is. Lists and headings carry their level: a list's nesting from 0, a
+// heading's size from 1.
+pub type Block: key =
+    BlkParagraph
+    | BlkBullet(level: u8)
+    | BlkNumbered(level: u8)
+    | BlkQuote
+    | BlkCode
+    | BlkHeading(level: u8)
+    | BlkRule
+
+// One line's block, and whether the line continues the block of the line above it after a
+// soft break (Shift+Enter) rather than starting a new one.
+pub type LineAttr {
+    block: Block,
+    soft: bool,
+}
+
+pub fn code_block() -> Block noalloc {
+    BlkCode
+}
+
+// A code block or a rule: text there takes no marks.
+pub fn is_verbatim(b: Block) -> bool noalloc {
+    b == BlkCode || b == BlkRule
+}
+
+// The block of a line that a line break splits off a line of block `b`: code stays code,
+// anything else starts a paragraph.
+pub fn block_after_break(b: Block) -> Block noalloc {
+    if b == BlkCode { BlkCode } else { BlkParagraph }
+}
+
+pub const MAX_LIST_LEVEL: u8 = 4
+pub const MAX_HEADING_LEVEL: u8 = 6
+
+pub fn mark_copy(m: Mark) -> Mark {
+    match m {
+        MkBold => MkBold,
+        MkItalic => MkItalic,
+        MkUnderline => MkUnderline,
+        MkStrike => MkStrike,
+        MkCode => MkCode,
+        MkLink(url) => MkLink(url: string.from(url)),
+        MkPill(id) => MkPill(id: string.from(id)),
+        MkColor(hex) => MkColor(hex: string.from(hex)),
+    }
+}
+
+pub fn is_pill(m: Mark) -> bool noalloc {
+    match m {
+        MkPill(..) => true,
+        _ => false,
+    }
+}
+
+// Marks of one kind exclude each other over the same text: a link replaces a link and a
+// colour a colour. The simple marks are their own kind.
+pub fn same_kind(a: Mark, b: Mark) -> bool noalloc {
+    match a {
+        MkLink(..) => match b {
+            MkLink(..) => true,
+            _ => false,
+        },
+        MkColor(..) => match b {
+            MkColor(..) => true,
+            _ => false,
+        },
+        MkPill(..) => match b {
+            MkPill(..) => true,
+            _ => false,
+        },
+        _ => a == b,
+    }
+}
+
+pub fn marks_copy(ms: List[MarkRange]) -> List[MarkRange] {
+    let mut out: List[MarkRange] = list.with_capacity(list.len(ms))
+    for m in ms {
+        list.push(mut out, MarkRange(mark: mark_copy(m.mark), start: m.start, end: m.end))
+    }
+    out
+}
+
+pub fn lines_copy(ls: List[LineAttr]) -> List[LineAttr] {
+    let mut out: List[LineAttr] = list.with_capacity(list.len(ls))
+    for l in ls {
+        list.push(mut out, LineAttr(block: l.block, soft: l.soft))
+    }
+    out
+}
+
+pub fn mark_list_copy(ms: List[Mark]) -> List[Mark] {
+    let mut out: List[Mark] = list.with_capacity(list.len(ms))
+    for m in ms {
+        list.push(mut out, mark_copy(m))
+    }
+    out
+}
+
+pub fn mark_list_has(ms: List[Mark], m: Mark) -> bool noalloc {
+    for x in ms {
+        if x == m { return true }
+    }
+    false
+}
+
+// Orders the ranges by start, joins ranges of an equal mark that touch or overlap, and
+// drops empty ones. Pills never join: two neighbouring pills stay two tokens.
+pub fn normalise(take ms: List[MarkRange]) -> List[MarkRange] {
+    let n = list.len(ms)
+    // Insertion sort by start; the lists are short and nearly ordered.
+    let mut order: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut order, i)
+        let mut j = i
+        while j > 0 && ms[order[j - 1]].start > ms[order[j]].start {
+            let a = order[j - 1]
+            order[j - 1] = order[j]
+            order[j] = a
+            j -= 1
+        }
+    }
+    let mut out: List[MarkRange] = list.with_capacity(n)
+    for k in 0u64 .. n {
+        let idx = order[k]
+        let start = ms[idx].start
+        let end = ms[idx].end
+        if start >= end { continue }
+        let mut joined = false
+        if !is_pill(ms[idx].mark) {
+            for j in 0u64 .. list.len(out) {
+                if out[j].end >= start && out[j].mark == ms[idx].mark {
+                    if end > out[j].end { out[j].end = end }
+                    joined = true
+                    break
+                }
+            }
+        }
+        if !joined {
+            list.push(mut out, MarkRange(mark: mark_copy(ms[idx].mark), start: start, end: end))
+        }
+    }
+    out
+}
+
+// `s` with bytes `a..b` replaced by `ins`. Both offsets are character boundaries.
+pub fn splice(s: String, a: u64, b: u64, ins: String) -> String {
+    let n = string.byte_len(s)
+    let mut out = string.new()
+    if a > 0 {
+        string.push(mut out, string.slice(s, 0, a))
+    }
+    string.push(mut out, ins)
+    if b < n {
+        string.push(mut out, string.slice(s, b, n))
+    }
+    out
+}
+
+// Bytes `a..b` of `s` as a string of its own.
+pub fn sub(s: String, a: u64, b: u64) -> String {
+    let n = string.byte_len(s)
+    let hi = if b < n { b } else { n }
+    if a >= hi { return string.new() }
+    string.from(string.slice(s, a, hi))
+}
+
+// The nearest character boundary at or before `p`.
+pub fn floor_char(s: String, p: u64) -> u64 noalloc {
+    let n = string.byte_len(s)
+    let mut at = if p < n { p } else { n }
+    while at > 0 && !std.string.is_boundary(s, at) {
+        at -= 1
+    }
+    at
+}
+
+// The nearest character boundary at or after `p`.
+pub fn ceil_char(s: String, p: u64) -> u64 noalloc {
+    let n = string.byte_len(s)
+    let mut at = if p < n { p } else { n }
+    while at < n && !std.string.is_boundary(s, at) {
+        at += 1
+    }
+    at
+}
+
+// Characters (Unicode scalar values) in bytes `a..b` of `s`.
+pub fn char_count(s: String, a: u64, b: u64) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let hi = if b < n { b } else { n }
+    let mut count: u64 = 0
+    for i in a .. hi {
+        if raw[i] < 0x80 || raw[i] >= 0xC0 { count += 1 }
+    }
+    count
+}
+
+// A letter, digit or underscore, or anything outside ASCII: what a word is made of.
+pub fn is_word_byte(b: u8) -> bool noalloc {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
