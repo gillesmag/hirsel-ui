@@ -1,0 +1,460 @@
+// The chat window driven the way a person drives it: presses and keys go into a render root,
+// and what comes out is read from the state, the tree and the accessibility tree.
+
+type App {
+    rr: ui_core.root.RenderRoot[chat.Msg],
+    st: chat.State,
+    now: f64,
+}
+
+const W: f32 = 1180.0
+const H: f32 = 820.0
+
+fn fonts() -> content.Fonts noalloc {
+    content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
+}
+
+// Runs frames until nothing asks for another one. The clock stands still.
+fn settle(mut a: App) {
+    for _ in 0u64 .. 8 {
+        let sigs = ui_core.root.drain_signals(mut a.rr)
+        for take s in take sigs {
+            let _ = chat.on_signal(mut a.st, mut a.rr, take s, a.now)
+        }
+        let _ = chat.sync(mut a.st, mut a.rr, a.now)
+        ui_core.root.set_view(mut a.rr, chat.render(a.st, W, H))
+        ui_core.root.redraw(mut a.rr)
+        let _ = chat.sync(mut a.st, mut a.rr, a.now)
+    }
+}
+
+// Lets a second pass, enough for anything in motion to arrive.
+fn wait(mut a: App) {
+    a.now += 1.0
+    settle(mut a)
+}
+
+fn app_from(take st: chat.State) -> App {
+    let mut a = App(rr: ui_core.root.root_new(W, H, 1.0), st: take st, now: 1.0f64)
+    settle(mut a)
+    a
+}
+
+fn app_new(turns: u64) -> App {
+    app_from(chat.init(turns, fonts()))
+}
+
+fn click_at(mut a: App, x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut a.rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut a.rr, PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut a.rr, PointerUp(x: x, y: y, button: 0, mods: 0u32))
+    settle(mut a)
+}
+
+// Presses the middle of the node with `key`. False when it is not in the view.
+fn click_key(mut a: App, key: u64) -> bool {
+    match ui_core.root.rect_of_key(a.rr, key) {
+        Some(r) => {
+            click_at(mut a, r.x + r.w * 0.5, r.y + r.h * 0.5)
+            true
+        },
+        None => false,
+    }
+}
+
+fn press(mut a: App, key_code: u32) {
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: 0u32))
+    settle(mut a)
+}
+
+fn type_text(mut a: App, s: String) {
+    let mut at: u64 = 0
+    while let Some((ch, next_at)) = string.next_scalar(s, at) {
+        let cp: u32 = char.to_u32(ch)
+        ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: cp, key_code: cp, mods: 0u32))
+        at = next_at
+    }
+    settle(mut a)
+}
+
+fn in_view(a: App, key: u64) -> bool {
+    ui_core.root.node_of_key(a.rr, key) != ui_core.arena.NONE_NODE
+}
+
+fn contains(hay: String, needle: String) -> bool {
+    let h = string.as_bytes(hay)
+    let n = string.as_bytes(needle)
+    if list.len(n) > list.len(h) { return false }
+    for start in 0 .. list.len(h) - list.len(n) + 1 {
+        let mut same = true
+        for j in 0 .. list.len(n) {
+            if h[start + j] != n[j] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// Whether something on screen reads `s`, as assistive technology is told it.
+fn shows(mut a: App, s: String) -> bool {
+    let _ = ui_core.root.sync_a11y(mut a.rr)
+    for n in a.rr.a11y.nodes {
+        if contains(n.label, s) || contains(n.value, s) { return true }
+    }
+    false
+}
+
+fn audit_clean(mut a: App) -> bool {
+    let _ = ui_core.root.sync_a11y(mut a.rr)
+    list.len(ui_core.a11y.audit(a.rr.a11y)) == 0
+}
+
+// How many turns of the open thread have a node in the tree.
+fn mounted_turns(a: App) -> u64 {
+    let mut n: u64 = 0
+    for i in 0 .. chat.turn_count(a.st) {
+        if in_view(a, chat.turn_key(chat.turn_uid(a.st, i))) { n += 1 }
+    }
+    n
+}
+
+// Nodes the tree holds: its slots less the free ones.
+fn live_nodes(a: App) -> u64 {
+    list.len(a.rr.tree.local_rects) - list.len(a.rr.tree.free_list)
+}
+
+fn transcript_offset(a: App) -> f32 {
+    let node = ui_core.root.node_of_key(a.rr, chat.transcript_key(a.st.active))
+    if node == ui_core.arena.NONE_NODE { return -1.0 }
+    a.rr.tree.scrolls[int.widen(node)].offset_y
+}
+
+fn wheel(mut a: App, dy: f32) {
+    ui_core.root.handle_pointer_event(mut a.rr, PointerWheel(x: 700.0f32, y: 400.0f32, dx: 0.0f32, dy: dy))
+    settle(mut a)
+}
+
+@test
+fn the_window_shows_sidebar_transcript_and_composer() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(shows(mut a, "New Task"))
+    assert(shows(mut a, "Search"))
+    assert(shows(mut a, "Yesterday"))
+    assert(shows(mut a, "This Month"))
+    assert(shows(mut a, "Native SDK vs GPUI comparison"))
+    assert(shows(mut a, "Worked for 10 seconds"))
+    assert(shows(mut a, "React renderer for GPUI"))
+    assert(shows(mut a, "DeepSeek V4 Flash"))
+    assert(shows(mut a, "Full access"))
+    assert(shows(mut a, "Build"))
+    assert(in_view(a, chat.composer_key()))
+    // The keyboard starts in the composer.
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    Ok(())
+}
+
+@test
+fn the_wheel_scrolls_past_the_first_turn() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(float.lt(transcript_offset(a), 0.5f32))
+    wheel(mut a, -900.0)
+    assert(float.gt(transcript_offset(a), 300.0f32))
+    Ok(())
+}
+
+@test
+fn the_model_picker_opens_and_changes_the_model() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(!in_view(a, chat.option_key(chat.PICK_MODEL, 2)))
+    assert(click_key(mut a, chat.picker_key(chat.PICK_MODEL)))
+    wait(mut a)
+    assert(shows(mut a, "Claude Opus 4.6"))
+    assert(click_key(mut a, chat.option_key(chat.PICK_MODEL, 2)))
+    wait(mut a)
+    assert(chat.picked_label(a.st, chat.PICK_MODEL) == "Claude Opus 4.6")
+    assert(!in_view(a, chat.option_key(chat.PICK_MODEL, 2)))
+    assert(!shows(mut a, "DeepSeek V4 Flash"))
+    Ok(())
+}
+
+@test
+fn a_picker_follows_the_keyboard() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(ui_core.root.focus_key(mut a.rr, chat.picker_key(chat.PICK_REASONING)))
+    settle(mut a)
+    press(mut a, ui_core.root.KEY_DOWN)
+    wait(mut a)
+    assert(in_view(a, chat.option_key(chat.PICK_REASONING, 1)))
+    press(mut a, ui_core.root.KEY_DOWN)
+    press(mut a, ui_core.root.KEY_ENTER)
+    wait(mut a)
+    assert(chat.picked_label(a.st, chat.PICK_REASONING) == "Medium")
+    // Escape closes an open list and chooses nothing.
+    assert(click_key(mut a, chat.picker_key(chat.PICK_ACCESS)))
+    wait(mut a)
+    assert(in_view(a, chat.option_key(chat.PICK_ACCESS, 0)))
+    press(mut a, ui_core.root.KEY_ESCAPE)
+    wait(mut a)
+    assert(!in_view(a, chat.option_key(chat.PICK_ACCESS, 0)))
+    assert(chat.picked_label(a.st, chat.PICK_ACCESS) == "Full access")
+    Ok(())
+}
+
+@test
+fn enter_sends_the_draft_and_the_demo_replies() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.composer_key()))
+    type_text(mut a, "hello")
+    assert(chat.draft(a.st) == "hello")
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.draft(a.st) == "")
+    assert(chat.turn_count(a.st) == chat.SEED_TURNS + 3)
+    // The transcript went to its end, where the reply is.
+    assert(shows(mut a, "You wrote \"hello\""))
+    assert(shows(mut a, "Worked for 2 seconds"))
+    assert(in_view(a, chat.turn_key(chat.turn_uid(a.st, chat.SEED_TURNS + 2))))
+    assert(!in_view(a, chat.turn_key(chat.turn_uid(a.st, 0))))
+    Ok(())
+}
+
+@test
+fn an_empty_draft_sends_nothing() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.composer_key()))
+    type_text(mut a, "   ")
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.turn_count(a.st) == chat.SEED_TURNS)
+    Ok(())
+}
+
+@test
+fn a_press_in_the_sidebar_switches_the_thread() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.thread_key(chat.thread_uid(a.st, 1))))
+    assert(chat.active_title(a.st) == "Native SDK vs GPUI comparison")
+    assert(chat.turn_count(a.st) == 3)
+    assert(shows(mut a, "Worked for 9 seconds"))
+    assert(!shows(mut a, "Worked for 10 seconds"))
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    Ok(())
+}
+
+@test
+fn a_new_task_is_blank_and_takes_its_title_from_the_first_message() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.new_task_key()))
+    assert(chat.active_title(a.st) == "New task")
+    assert(chat.turn_count(a.st) == 0)
+    assert(shows(mut a, "Today"))
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    type_text(mut a, "ping")
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.active_title(a.st) == "ping")
+    assert(chat.turn_count(a.st) == 3)
+    assert(shows(mut a, "You wrote \"ping\""))
+    Ok(())
+}
+
+@test
+fn the_inspector_opens_and_closes() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(!shows(mut a, "Turns"))
+    assert(click_key(mut a, chat.inspector_key()))
+    assert(shows(mut a, "Inspector"))
+    assert(shows(mut a, "Turns"))
+    assert(click_key(mut a, chat.inspector_key()))
+    assert(!shows(mut a, "Turns"))
+    Ok(())
+}
+
+@test
+fn search_filters_by_title_and_closes_on_escape_and_on_a_press_outside() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    let first = chat.thread_uid(a.st, 0)
+    let second = chat.thread_uid(a.st, 1)
+    assert(click_key(mut a, chat.search_key()))
+    assert(shows(mut a, "Search threads"))
+    assert(ui_core.root.focused_key(a.rr) == chat.search_input_key())
+    assert(in_view(a, chat.hit_key(first)) && in_view(a, chat.hit_key(second)))
+    type_text(mut a, "NATIVE")
+    assert(!in_view(a, chat.hit_key(first)) && in_view(a, chat.hit_key(second)))
+    press(mut a, ui_core.root.KEY_ESCAPE)
+    assert(a.st.dialog == DialogNone)
+    assert(!in_view(a, chat.search_input_key()))
+
+    // Open again: the last filter is gone, a press outside the card closes it.
+    assert(click_key(mut a, chat.search_key()))
+    assert(in_view(a, chat.hit_key(first)))
+    click_at(mut a, 20.0, 700.0)
+    assert(a.st.dialog == DialogNone)
+
+    // A press on a result opens that thread.
+    assert(click_key(mut a, chat.search_key()))
+    assert(click_key(mut a, chat.hit_key(second)))
+    assert(a.st.dialog == DialogNone)
+    assert(chat.active_title(a.st) == "Native SDK vs GPUI comparison")
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    Ok(())
+}
+
+@test
+fn settings_opens_as_a_dialog() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.settings_key()))
+    assert(shows(mut a, "Threads, drafts, and replies stay in this window."))
+    assert(shows(mut a, "Cycle frame overlay"))
+    assert(audit_clean(mut a))
+    assert(click_key(mut a, chat.dialog_close_key()))
+    assert(a.st.dialog == DialogNone)
+    Ok(())
+}
+
+@test
+fn back_and_forward_walk_the_threads_visited() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.thread_key(chat.thread_uid(a.st, 1))))
+    assert(click_key(mut a, chat.thread_key(chat.thread_uid(a.st, 2))))
+    assert(chat.active_title(a.st) == "Vercel Labs scriptc implementat...")
+    assert(click_key(mut a, chat.back_key()))
+    assert(chat.active_title(a.st) == "Native SDK vs GPUI comparison")
+    assert(click_key(mut a, chat.back_key()))
+    assert(chat.active_title(a.st) == "give me a quick overview")
+    assert(click_key(mut a, chat.forward_key()))
+    assert(chat.active_title(a.st) == "Native SDK vs GPUI comparison")
+    // A thread opened from the middle of the history drops what was ahead.
+    assert(click_key(mut a, chat.thread_key(chat.thread_uid(a.st, 3))))
+    assert(click_key(mut a, chat.forward_key()))
+    assert(chat.active_title(a.st) == "check if any memory optimizatio...")
+    Ok(())
+}
+
+@test
+fn a_turn_count_below_the_seed_cuts_the_thread() -> Result[(), ()] {
+    let mut a = app_new(6)
+    assert(chat.turn_count(a.st) == 6)
+    assert(mounted_turns(a) == 6)
+    assert(shows(mut a, "Worked for 6 seconds"))
+    assert(!shows(mut a, "Worked for 14 seconds"))
+    Ok(())
+}
+
+@test
+fn turns_keep_their_nodes_while_the_sidebar_folds_away() -> Result[(), ()] {
+    let mut a = app_new(80)
+    let key = chat.turn_key(chat.turn_uid(a.st, 1))
+    let before = ui_core.root.node_of_key(a.rr, key)
+    assert(before != ui_core.arena.NONE_NODE)
+    assert(click_key(mut a, chat.collapse_key()))
+
+    // Half way: the pane starts between the two ends.
+    a.now += 0.1
+    settle(mut a)
+    let mid = match ui_core.root.rect_of_key(a.rr, chat.transcript_key(a.st.active)) {
+        Some(r) => r.x,
+        None => -1.0f32,
+    }
+    assert(float.gt(mid, 1.0f32) && float.lt(mid, chat.SIDEBAR_W))
+    assert(ui_core.root.node_of_key(a.rr, key) == before)
+
+    wait(mut a)
+    let end = match ui_core.root.rect_of_key(a.rr, chat.transcript_key(a.st.active)) {
+        Some(r) => r.x,
+        None => -1.0f32,
+    }
+    assert(float.lt(float.abs(end), 0.01f32))
+    assert(ui_core.root.node_of_key(a.rr, key) == before)
+    assert(!in_view(a, chat.collapse_key()))
+    assert(audit_clean(mut a))
+
+    assert(click_key(mut a, chat.expand_key()))
+    wait(mut a)
+    assert(in_view(a, chat.collapse_key()))
+    assert(ui_core.root.node_of_key(a.rr, key) == before)
+    Ok(())
+}
+
+@test
+fn a_fold_opens_and_retry_answers_again() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(!shows(mut a, "Demo reasoning."))
+    assert(click_key(mut a, chat.fold_key(chat.turn_uid(a.st, 1))))
+    assert(shows(mut a, "Demo reasoning."))
+
+    chat.update(mut a.st, Retry, a.now)
+    settle(mut a)
+    // The last message keeps its place; a fold and a reply follow it.
+    assert(chat.turn_count(a.st) == chat.SEED_TURNS)
+    assert(shows(mut a, "Ran the demo reply again."))
+    assert(shows(mut a, "You wrote \"Which models should I wire up?\""))
+    assert(click_key(mut a, chat.retry_key()))
+    assert(chat.turn_count(a.st) == chat.SEED_TURNS)
+    Ok(())
+}
+
+@test
+fn plan_mode_and_the_project_filter_toggle() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.mode_key()))
+    assert(a.st.plan)
+    assert(shows(mut a, "Plan"))
+    assert(click_key(mut a, chat.filter_key()))
+    // Only the threads of the chosen project, gpuix, are listed.
+    assert(in_view(a, chat.thread_key(chat.thread_uid(a.st, 0))))
+    assert(!in_view(a, chat.thread_key(chat.thread_uid(a.st, 1))))
+    assert(in_view(a, chat.thread_key(chat.thread_uid(a.st, 3))))
+    Ok(())
+}
+
+@test
+fn the_window_passes_the_accessibility_audit() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(audit_clean(mut a))
+    assert(click_key(mut a, chat.picker_key(chat.PICK_ACCESS)))
+    wait(mut a)
+    assert(audit_clean(mut a))
+    press(mut a, ui_core.root.KEY_ESCAPE)
+    wait(mut a)
+    assert(click_key(mut a, chat.inspector_key()))
+    assert(audit_clean(mut a))
+    assert(click_key(mut a, chat.search_key()))
+    assert(audit_clean(mut a))
+    Ok(())
+}
+
+@test
+fn a_thousand_turns_mount_only_the_ones_on_screen() -> Result[(), ()] {
+    let mut a = app_new(1000)
+    // The stress thread opens with the Markdown stress turn and its question.
+    assert(chat.turn_count(a.st) == 1002)
+    assert(shows(mut a, "1,002 messages"))
+    let at_top = mounted_turns(a)
+    assert(at_top > 0 && at_top < 40)
+    let nodes_at_top = live_nodes(a)
+
+    for _ in 0u64 .. 5 {
+        wheel(mut a, -7000.0)
+    }
+    assert(float.gt(transcript_offset(a), 20000.0f32))
+    let deep = mounted_turns(a)
+    assert(deep > 0 && deep < 40)
+    assert(!in_view(a, chat.turn_key(chat.turn_uid(a.st, 0))))
+    // The tree is no larger for being deep in the thread.
+    assert(live_nodes(a) < nodes_at_top + 400)
+
+    // A frame with nothing changed rebuilds no turn: every one is kept by its memo.
+    let skips = a.rr.tree.memo_skips
+    ui_core.root.set_view(mut a.rr, chat.render(a.st, W, H))
+    assert(a.rr.tree.memo_skips >= skips + deep)
+
+    // Sending goes to the end of all of it.
+    assert(click_key(mut a, chat.composer_key()))
+    type_text(mut a, "still fast?")
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.turn_count(a.st) == 1005)
+    assert(in_view(a, chat.turn_key(chat.turn_uid(a.st, 1004))))
+    assert(mounted_turns(a) < 40)
+    Ok(())
+}

@@ -1,0 +1,198 @@
+// The chat examples on Linux: a Wayland + Vulkan window, or with no compositor running the
+// same views drawn off screen at 2x into PNG files under `out/`.
+//
+// The window shows `chat_app.chat`. `chat_app.infinite` plugs in beside it: a `shots_` function
+// like `shots_chat` for its pictures, called from `render_headless`.
+
+const WIN_W: f32 = 1180.0
+const WIN_H: f32 = 820.0
+// The pictures: the window at 2x.
+const SHOT_W: u32 = 2360
+const SHOT_H: u32 = 1640
+
+fn load_font_or_zero[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir, path: String) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(fonts_root, mut raw, path) {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => 0,
+        },
+        Error(_) => 0,
+    }
+}
+
+// The faces the turn bodies are set in. A face that is not installed falls back to the regular one.
+fn load_fonts[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir) -> chat_app.content.Fonts waits {
+    let regular = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Regular.ttf")
+    let bold = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Bold.ttf")
+    let italic = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Italic.ttf")
+    let mut mono = load_font_or_zero(mut rr, fonts_root, "noto/NotoSansMono-Regular.ttf")
+    if mono == 0 {
+        mono = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationMono-Regular.ttf")
+    }
+    if mono != 0 {
+        ui_text.text.register_fallback(mut rr.fonts, mono)
+    }
+    chat_app.content.Fonts(
+        regular: regular,
+        bold: if bold != 0 { bold } else { regular },
+        italic: if italic != 0 { italic } else { regular },
+        mono: if mono != 0 { mono } else { regular },
+    )
+}
+
+fn write_png[Msg](rr: ui_core.root.RenderRoot[Msg], out_dir: Dir, name: String) -> Result[(), ui_host_linux.host.HostError] waits {
+    let scale = rr.scale_factor
+    let fb = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, SHOT_W, SHOT_H, scale, ui_core.geom.hex(0x1A1A1A))
+    match std.file.write(out_dir, name, ui_test.png.encode_rgba(fb)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(FrameSubmitFailed(-10i32)),
+    }
+}
+
+// ---- chat, off screen ---------------------------------------------------------
+
+// Runs frames until the chat window is at rest, the clock moving on a tenth of a second each.
+fn settle_chat(mut rr: ui_core.root.RenderRoot[chat_app.chat.Msg], mut st: chat_app.chat.State, mut now: f64) {
+    for _ in 0u64 .. 12 {
+        now += 0.1
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            let _ = chat_app.chat.on_signal(mut st, mut rr, take s, now)
+        }
+        // Before the view is built: a wheel turn since the last frame moved the transcript.
+        let _ = chat_app.chat.sync(mut st, mut rr, now)
+        let w = rr.viewport.w
+        let h = rr.viewport.h
+        ui_core.root.set_view(mut rr, chat_app.chat.render(st, w, h))
+        ui_core.root.redraw(mut rr)
+        let _ = chat_app.chat.sync(mut st, mut rr, now)
+    }
+}
+
+fn shots_chat(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_host_linux.host.HostError] waits {
+    let mut rr: ui_core.root.RenderRoot[chat_app.chat.Msg] = ui_core.root.root_new(WIN_W, WIN_H, 2.0f32)
+    let fonts = load_fonts(mut rr, fonts_root)
+    let mut now: f64 = 1.0
+
+    let mut st = chat_app.chat.init(chat_app.chat.SEED_TURNS, fonts)
+    settle_chat(mut rr, mut st, mut now)
+    write_png(rr, out_dir, "chat_main.png")?
+
+    chat_app.chat.update(mut st, TogglePicker(chat_app.chat.PICK_MODEL), now)
+    settle_chat(mut rr, mut st, mut now)
+    write_png(rr, out_dir, "chat_picker_open.png")?
+    chat_app.chat.update(mut st, ClosePicker(chat_app.chat.PICK_MODEL), now)
+
+    chat_app.chat.update(mut st, Collapse, now)
+    settle_chat(mut rr, mut st, mut now)
+    write_png(rr, out_dir, "chat_sidebar_collapsed.png")?
+
+    // The stress thread, wheeled a long way down.
+    let mut big = chat_app.chat.init(1000, fonts)
+    settle_chat(mut rr, mut big, mut now)
+    for _ in 0u64 .. 6 {
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: WIN_W * 0.6, y: WIN_H * 0.5, dx: 0.0f32, dy: -6000.0f32))
+        settle_chat(mut rr, mut big, mut now)
+    }
+    write_png(rr, out_dir, "chat_1000_turns_scrolled.png")
+}
+
+fn render_headless(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_host_linux.host.HostError] waits {
+    shots_chat(out_dir, fonts_root)
+}
+
+// ---- the window ---------------------------------------------------------------
+
+pub fn main(
+    win_cap: Foreign[ui_host_linux.host.LinuxWin],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
+    out_dir: Dir,
+    fonts_root: Dir,
+    shaders_dir: Dir,
+) -> Result[(), ui_host_linux.host.HostError] waits {
+    let mut vert_spv: Bytes = list.new()
+    let mut frag_spv: Bytes = list.new()
+    let _ = std.file.read(shaders_dir, mut vert_spv, "uber.vert.spv")
+    let _ = std.file.read(shaders_dir, mut frag_spv, "uber.frag.spv")
+    let win_res = ui_host_linux.host.open_window(win_cap, gpu_cap, "Hirsel Chat", 1180u32, 820u32, vert_spv, frag_spv)
+    let mut win = match win_res {
+        Ok(take w) => take w,
+        Error(WindowOpenFailed) => { return render_headless(out_dir, fonts_root) },
+        Error(e) => return Error(e),
+    }
+
+    let mut sess: ui_core.app.AppSession[chat_app.chat.Msg] = ui_core.app.session_new(WIN_W, WIN_H, ui_host_linux.host.scale_factor(win))
+    let fonts = load_fonts(mut sess.root, fonts_root)
+    let mut st = chat_app.chat.init(chat_app.chat.SEED_TURNS, fonts)
+    let bg = ui_core.geom.hex(0x1A1A1A)
+    let mut dirty = true
+    let mut animating = false
+    let mut seen_w = 0.0f32
+    let mut seen_h = 0.0f32
+
+    while !ui_host_linux.host.should_close(win) {
+        let input = ui_host_linux.host.pump_into_root(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
+        let now_ns = std.clock.boot_ns(clock)
+        let now_ns_f: f64 = float.from_int(now_ns)
+        let now = now_ns_f / 1000000000.0
+
+        let mut changed = dirty
+        dirty = false
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        for take s in take sigs {
+            changed = true
+            match chat_app.chat.on_signal(mut st, mut sess.root, take s, now) {
+                None => {},
+                Some(SigKeyAction(aid)) => {
+                    let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
+                },
+                Some(SigRequestAnimFrame) => { dirty = true },
+                Some(other) => { ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other) },
+            }
+        }
+        if ui_core.app.take_meter_dirty(mut sess) { changed = true }
+        // Before the view is built: scrolling since the last frame moved the transcript.
+        if chat_app.chat.sync(mut st, mut sess.root, now) { changed = true }
+        let w = sess.root.viewport.w
+        let h = sess.root.viewport.h
+        if float.gt(float.abs(w - seen_w), 0.0f32) || float.gt(float.abs(h - seen_h), 0.0f32) {
+            seen_w = w
+            seen_h = h
+            changed = true
+        }
+        if changed {
+            ui_core.app.set_view(mut sess, fonts.mono, chat_app.chat.render(st, w, h))
+        }
+        if input || changed {
+            ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
+            let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
+        }
+        // What the frame measured, scrolled and focused decides whether another one follows.
+        animating = chat_app.chat.sync(mut st, mut sess.root, now) || sess.meter.visible
+        if animating { dirty = true }
+    }
+
+    ui_host_linux.host.close_window(take win)
+    Ok(())
+}
+
+// The loop the pictures are made with reaches a frame with something drawn in it, and a
+// message sent through it lands in the thread.
+@test
+fn the_headless_loop_draws_the_chat_window() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[chat_app.chat.Msg] = ui_core.root.root_new(WIN_W, WIN_H, 1.0f32)
+    let fonts = chat_app.content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
+    let mut st = chat_app.chat.init(chat_app.chat.SEED_TURNS, fonts)
+    let mut now: f64 = 1.0
+    settle_chat(mut rr, mut st, mut now)
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 40)
+    assert(ui_core.root.focused_key(rr) == chat_app.chat.composer_key())
+
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 104u32, key_code: 104u32, mods: 0u32))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ENTER, mods: 0u32))
+    settle_chat(mut rr, mut st, mut now)
+    assert(chat_app.chat.turn_count(st) == chat_app.chat.SEED_TURNS + 3)
+    Ok(())
+}
