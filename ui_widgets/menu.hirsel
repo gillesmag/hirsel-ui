@@ -247,6 +247,18 @@ pub fn highlighted(st: MenuState) -> u64 noalloc {
     if !st.open || n == 0u64 { NO_ITEM } else { st.at[n - 1u64] }
 }
 
+// The level of the innermost open menu that has a highlighted row; the number of open menus
+// when none has.
+fn active_level(st: MenuState) -> u64 noalloc {
+    let n = list.len(st.at)
+    let mut k = n
+    while k > 0u64 {
+        if st.at[k - 1u64] != NO_ITEM { return k - 1u64 }
+        k -= 1u64
+    }
+    n
+}
+
 // The submenu of `item` is showing.
 pub fn submenu_open(st: MenuState, item: u64) -> bool noalloc {
     if !st.open { return false }
@@ -658,7 +670,7 @@ fn row_view[Msg](
         let line = ui_core.vnode.box_v([W(width - 2.0f32 * PANEL_PAD - 12.0f32), H(1.0), Bg(th.border)], take none)
         return ui_core.vnode.keyed_box(
             item_key(key, item),
-            [W(width - 2.0f32 * PANEL_PAD), H(SEPARATOR_H), AlignItems(AlignCenter), JustifyContent(JustifyCenter)],
+            [W(width - 2.0f32 * PANEL_PAD), H(SEPARATOR_H), AlignItems(AlignCenter), JustifyContent(JustifyCenter), SemRole(RoleSeparator)],
             [take line],
         )
     }
@@ -690,12 +702,14 @@ fn row_view[Msg](
         let depth: i32 = int.narrow(level)
         let reach = width - 2.0f32 * PANEL_PAD + PANEL_PAD + 2.0f32
         let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopLeft, reach, 0.0f32 - PANEL_PAD - 1.0f32, 91 + depth, DismissNone)
+        let mut layer_ops = fade.fade_layer_ops(st.open)
+        list.push(mut layer_ops, SemRole(RoleGroup))
         list.push(mut kids, ui_core.vnode.overlay(
-            panel_key(key, item), spec, fade.fade_layer_ops(st.open),
+            panel_key(key, item), spec, layer_ops,
             panel_view(th, key, m, st, item, level + 1u64, width, on_item),
         ))
     }
-    let base: List[ui_core.style.StyleOp] = [
+    let mut base: List[ui_core.style.StyleOp] = [
         Row,
         JustifyContent(JustifyBetween),
         AlignItems(AlignCenter),
@@ -706,11 +720,24 @@ fn row_view[Msg](
         Opacity(if off { 0.55 } else { 1.0 }),
         Bg(if lit || showing { th.surface_raised } else { ui_core.geom.transparent() }),
         Cursor(if off { CursorDefault } else { CursorPointer }),
+        // A ticked row is a check box in the menu; the model has no unticked check rows.
+        SemRole(if m.items[item].checked { RoleMenuItemCheckbox } else { RoleMenuItem }),
     ]
-    if off || !st.open {
-        return ui_core.vnode.keyed_box(item_key(key, item), base, take kids)
+    if m.items[item].checked { list.push(mut base, SemChecked(true)) }
+    if off { list.push(mut base, SemDisabled) }
+    if it_kind == RowSubmenu {
+        list.push(mut base, SemPopup)
+        list.push(mut base, SemExpanded(showing))
     }
-    ui_core.vnode.clickable(item_key(key, item), base, [], on_item(item), take kids)
+    // The keyboard is on the highlighted row of the innermost open menu.
+    if lit && st.open && level == active_level(st) { list.push(mut base, SemActive) }
+    // Named by its label alone: an open submenu's rows are inside this node too.
+    let title = string.from(m.items[item].label)
+    let keys = string.from(m.items[item].shortcut)
+    if off || !st.open {
+        return ui_core.vnode.described(ui_core.vnode.keyed_box(item_key(key, item), base, take kids), take title, take keys)
+    }
+    ui_core.vnode.described(ui_core.vnode.clickable(item_key(key, item), base, [], on_item(item), take kids), take title, take keys)
 }
 
 // One menu's panel: the rows under `parent` (NO_ITEM for the top level), with any open
@@ -738,6 +765,8 @@ pub fn panel_view[Msg](
         Border(width: 1.0, color: th.border),
         Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
         BlockMouse,
+        SemRole(RoleMenu),
+        SemVertical,
     ]
     for op in fade.fade_ops(st.fade) { list.push(mut ops, op) }
     if !panel_scrolls(m, st, parent, level) {
@@ -749,7 +778,7 @@ pub fn panel_view[Msg](
     let inner_w = width - 2.0f32 * PANEL_PAD
     let offset = if level < list.len(st.scroll) { st.scroll[level] } else { 0.0f32 }
     let body = ui_core.vnode.col([W(inner_w)], take rows)
-    let scroller = ui_core.vnode.scroll(scroll_key(key, parent), [W(inner_w), H(room - 2.0f32 * PANEL_PAD)], 0.0f32, offset, take body)
+    let scroller = ui_core.vnode.scroll(scroll_key(key, parent), [W(inner_w), H(room - 2.0f32 * PANEL_PAD), SemRole(RoleGroup)], 0.0f32, offset, take body)
     ui_core.vnode.box_v(take ops, [take scroller])
 }
 
@@ -773,17 +802,18 @@ fn push_layer[Msg](
 ) {
     let panel = panel_view(th, key, m, st, NO_ITEM, 0u64, width, on_item)
     if st.open {
-        list.push(mut kids, ui_core.vnode.popup(key, spec_open, [], take on_dismiss, take panel))
+        list.push(mut kids, ui_core.vnode.popup(key, spec_open, [SemRole(RoleGroup)], take on_dismiss, take panel))
         return
     }
     let mut spec = spec_open
     spec.dismiss = DismissNone
     list.push(mut kids, fade.fade_gap(key))
-    list.push(mut kids, ui_core.vnode.overlay(leaving_key(key), spec, fade.fade_layer_ops(false), take panel))
+    // A menu that is fading out is no longer there for assistive technology.
+    list.push(mut kids, ui_core.vnode.overlay(leaving_key(key), spec, [NoPointer, SemHidden], take panel))
 }
 
 // A trigger with the menu hanging under it. The app opens the menu from the trigger's own
-// click message. `on_dismiss` is sent by a press outside every panel.
+// click message, and marks the trigger `SemPopup` and `SemExpanded(st.open)`. `on_dismiss` is sent by a press outside every panel.
 pub fn dropdown_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -824,7 +854,7 @@ pub fn context_view[Msg](
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("menu_origin", key),
         ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, x, y),
-        [W(0.0), H(0.0)],
+        [W(0.0), H(0.0), SemRole(RoleGroup)],
         ui_core.vnode.box_v([W(0.0), H(0.0)], take kids),
     )
 }
