@@ -43,6 +43,33 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, words `5`..`7` are zero. Pos
 - **Key codes** (`ui_core.root.KEY_*`): a key that types a printable ASCII character has that character's code, letters in upper case (`KEY_A` = 65). Backspace 8, Tab 9, Enter 13, Escape 27, Space 32, Delete 127. Page Up `0x121`, Page Down `0x122`, End `0x123`, Home `0x124`, Left `0x125`, Up `0x126`, Right `0x127`, Down `0x128`. Any other key is `0x1000` plus the platform's own code for it.
 - **WindowState bits** (`ui_core.window.STATE_*`): `1` maximized (zoomed on macOS), `2` fullscreen, `4` the system draws the title bar. The insets and height describe the room the system's window buttons take inside an app-drawn title bar (the macOS traffic lights); they are zero elsewhere.
 
+## Accessibility tree (`ui_core.a11y.pack_wire`)
+
+Each frame a host calls `ui_core.root.sync_a11y`; when `update_count` changed it packs the tree and hands it to the platform. The wire is `root_id`, `focused_id`, a list of `u32` words and a UTF-8 buffer. Nodes are in pre-order, 20 words each (`A11Y_NODE_WORDS`):
+
+| Word | Meaning |
+|---|---|
+| `0` | Node id (stable for as long as the node lives) |
+| `1` | Role number (below) |
+| `2` | Flags (below) |
+| `3`..`6` | Bounds `x`, `y`, `w`, `h` as `f32` bits, in window points |
+| `7`, `8` | Name: offset and length in the UTF-8 buffer |
+| `9`, `10` | Value text: offset and length |
+| `11` | Number of children; they follow the node, each with its own subtree |
+| `12`..`14` | Range value, minimum, maximum as `f32` bits (with the range flag) |
+| `15` | Level of a tree row or heading, from 1; `0` when not given |
+| `16`, `17` | Position (from 1) and count: a row's row number and the table's row count, a cell's column and the column count, otherwise the item's place in its set. `0` when not given |
+| `18`, `19` | Selection anchor and focus of a text input, as byte offsets into its value |
+
+Flags (`A11Y_FLAG_*`): `1` focused, `2` disabled, `4` has a checked state, `8` checked, `16` partly checked, `32` can be selected, `64` selected, `128` can be opened, `256` open, `512` toggle button, `1024` pressed, `2048` opens a popup, `4096` modal, `8192` read only, `16384` multi-line text, `32768` has a range, `65536` vertical, `131072` answers a press.
+
+Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text input, `5` scroll view, `6` image, `7` dialog, `8` check box, `9` switch, `10` radio button, `11` radio group, `12` slider, `13` spin button, `14` progress bar, `15` combo box, `16` list box, `17` option, `18` menu, `19` menu bar, `20` menu item, `21` checkable menu item, `22` radio menu item, `23` tab list, `24` tab, `25` tab panel, `26` tree, `27` tree row, `28` table, `29` row, `30` cell, `31` column header, `32` list, `33` list item, `34` toolbar, `35` separator, `36` tooltip, `37` alert, `38` status, `39` heading, `40` link.
+
+- **What is left out**: the core lists only what says something. Hidden subtrees (`SemHidden`), boxes with neither a role nor a name (their children take their place), images and icons without a name, empty text, and the text and pictures inside a control that is read as one thing (`role_is_leaf`: its name is that text). A host adds no pruning of its own; the root is always node 0 with role `0`.
+- **Focus**: `focused_id` is the node assistive technology should treat as focused, and it is the only node with the focused flag. It is the item marked `SemActive` when there is one (the highlighted option of an open list), else the node holding keyboard focus, or the first listed node inside it when that node is itself left out. `0xffffffff` means none.
+- **Press**: a host performs a press on a node as a primary click at the centre of its bounds.
+- **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. Linux stores the wire and nothing reads it (no AT-SPI bridge). The Fuchsia host does not take it.
+
 ## Window commands (`ui_core.window.CMD_*`)
 
 | Command | Meaning |

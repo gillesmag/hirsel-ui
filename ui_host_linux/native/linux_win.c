@@ -467,7 +467,7 @@ typedef struct {
     SublayerSlot sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
 
-    // Retained AccessKit-style A11yWire snapshot (FFI-3 compliant; no raw sockets).
+    // Latest packed accessibility tree (hlinw_sync_a11y).
     uint32_t *a11y_words;
     uint64_t a11y_word_count;
     uint8_t *a11y_utf8;
@@ -1602,6 +1602,9 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
     return st->sublayer_count;
 }
 
+// Keeps the latest packed accessibility tree (ui_core.a11y.pack_wire: A11Y_WORDS words per
+// node) for the window. Nothing reads it yet: there is no AT-SPI bridge. Returns the node count.
+#define A11Y_WORDS 20u
 uint32_t hlinw_sync_a11y(
     void *win,
     uint32_t root_id,
@@ -1613,7 +1616,7 @@ uint32_t hlinw_sync_a11y(
 {
     LinuxWinState *st = (LinuxWinState *)win;
     if (!st) return 0u;
-    uint32_t node_count = (uint32_t)(nodes_len / 12u);
+    uint32_t node_count = (uint32_t)(nodes_len / A11Y_WORDS);
 
     if (nodes_len > 0u && nodes_ptr) {
         size_t wbytes = (size_t)nodes_len * sizeof(uint32_t);

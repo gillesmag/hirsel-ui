@@ -1,15 +1,14 @@
 // Reusable browser host shell for Hirsel UI WASM (Compute ABI v2) apps.
 // Connects a Hirsel WASM machine to WebGPU (with WebGL2 fallback), DOM input/IME/clipboard,
-// ResizeObserver HiDPI scaling, on-demand requestAnimationFrame, and an A11yWire DOM mirror.
+// ResizeObserver HiDPI scaling, on-demand requestAnimationFrame, and the accessibility DOM mirror (a11y_dom.js).
 
 import { createWebGpuRenderer } from './renderer_webgpu.js';
 import { createWebGl2Renderer } from './renderer_webgl2.js';
+import { syncA11yDom } from './a11y_dom.js';
 
 const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
 const FONT_CHUNK_BYTES = 262_144;
 const CURSORS = ['default', 'pointer', 'text', 'col-resize', 'row-resize', 'grab'];
-const A11Y_ROLES = ['region', 'group', 'button', 'note', 'textbox', 'region', 'img', 'dialog'];
-const utf8Dec = new TextDecoder('utf-8');
 
 function mapMods(e) {
   let m = 0;
@@ -61,57 +60,6 @@ function mapButton(domBtn) {
 function unwrapOutcome(label, out) {
   if (out && out.tag === 'Returned') return out.value;
   throw new Error(`${label} failed: ${JSON.stringify(out)}`);
-}
-
-function syncA11yDom(rootEl, frame, onActivateNode) {
-  if (!rootEl || !frame.a11y_dirty) return;
-  const bytes = frame.a11y_nodes_le;
-  const utf8 = frame.a11y_utf8;
-  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-  const fwords = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-  const count = (words.length / 12) | 0;
-
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < count; i++) {
-    const b = i * 12;
-    const roleId = words[b + 1];
-    const flags = words[b + 2];
-    const x = fwords[b + 3];
-    const y = fwords[b + 4];
-    const w = fwords[b + 5];
-    const h = fwords[b + 6];
-    const lblOff = words[b + 7];
-    const lblLen = words[b + 8];
-    const valOff = words[b + 9];
-    const valLen = words[b + 10];
-    if (w <= 0 || h <= 0) continue;
-
-    // Mirror interactive controls and labeled elements (matches macOS c712a9d pruning).
-    const isInteractive = roleId === 2 || roleId === 4;
-    if (!isInteractive && lblLen === 0 && valLen === 0) continue;
-
-    const label = lblLen > 0 ? utf8Dec.decode(utf8.subarray(lblOff, lblOff + lblLen)) : '';
-    const value = valLen > 0 ? utf8Dec.decode(utf8.subarray(valOff, valOff + valLen)) : '';
-
-    const el = document.createElement(roleId === 2 ? 'button' : 'div');
-    if (roleId !== 2) el.setAttribute('role', A11Y_ROLES[roleId] || 'group');
-    if (label) el.setAttribute('aria-label', label);
-    if (value && roleId === 4) el.setAttribute('aria-valuetext', value);
-    if (flags & 2) el.setAttribute('aria-disabled', 'true');
-    el.style.position = 'absolute';
-    el.style.left = `${x}px`;
-    el.style.top = `${y}px`;
-    el.style.width = `${w}px`;
-    el.style.height = `${h}px`;
-    if (isInteractive) {
-      el.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        onActivateNode(x + w * 0.5, y + h * 0.5);
-      });
-    }
-    frag.appendChild(el);
-  }
-  rootEl.replaceChildren(frag);
 }
 
 export async function mountHirselApp({
@@ -236,9 +184,9 @@ export async function mountHirselApp({
     if (frame.a11y_dirty) {
       syncA11yDom(a11yRoot, frame, (cx, cy) => {
         pushEvent({ tag: 'EvPointerMove', values: [cx, cy] });
-        pushEvent({ tag: 'EvPointerDown', values: [cx, cy, 0] });
-        pushEvent({ tag: 'EvPointerUp', values: [cx, cy, 0] });
-      });
+        pushEvent({ tag: 'EvPointerDown', values: [cx, cy, 0, 0, 1] });
+        pushEvent({ tag: 'EvPointerUp', values: [cx, cy, 0, 0] });
+      }, [canvas, imeInput]);
     }
 
     canvas.style.cursor = CURSORS[frame.cursor] || 'default';
