@@ -41,6 +41,37 @@ fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
     }
 }
 
+// The text layout node `idx` holds was made in this pass and is what wrapping to `wrap_w`
+// would give again: the same constraint, or one between the widest line and the width it
+// was wrapped to, where no line breaks elsewhere. The measure and the layout of one pass
+// then shape a text once.
+fn text_fits[Msg](t: arena.RetainedTree[Msg], idx: u64, wrap_w: Option[f32]) -> bool noalloc {
+    let was = t.text_wraps[idx]
+    if was.pass != t.layout_pass || t.layout_pass == 0 { return false }
+    match t.text_layouts[idx] {
+        Some(lay) => match wrap_w {
+            Some(w) => float.le(lay.width, w) && (!was.wrapped || float.le(w, was.w)),
+            None => !was.wrapped,
+        },
+        None => false,
+    }
+}
+
+fn text_made[Msg](mut t: arena.RetainedTree[Msg], idx: u64, wrap_w: Option[f32]) noalloc {
+    t.text_shapes += 1
+    t.text_wraps[idx] = match wrap_w {
+        Some(w) => arena.TextWrap(pass: t.layout_pass, wrapped: true, w: w),
+        None => arena.TextWrap(pass: t.layout_pass, wrapped: false, w: 0.0),
+    }
+}
+
+fn text_size[Msg](t: arena.RetainedTree[Msg], idx: u64) -> geom.Size noalloc {
+    match t.text_layouts[idx] {
+        Some(lay) => geom.size(lay.width, lay.height),
+        None => geom.size(0.0, 0.0),
+    }
+}
+
 fn rich_line_height(vis: style.VisualStyle) -> Option[f32] noalloc {
     if float.gt(vis.line_height, 0.0f32) { Some(vis.line_height) } else { None }
 }
@@ -135,13 +166,16 @@ fn measure_node_uncached[Msg](
         } else {
             None
         }
-        let mut lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, wrap_w)
-        if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
+        if !text_fits(t, idx, wrap_w) {
+            let mut lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, wrap_w)
+            if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
+            t.text_layouts[idx] = Some(take lay)
+            text_made(mut t, idx, wrap_w)
+        }
         // Ceil intrinsic text width/height so physical-pixel snapping never shrinks a box below its text.
-        let cw = float.ceil(lay.width) + pad_h
-        let ch = float.ceil(lay.height) + pad_v
-        t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
+        let made = text_size(t, idx)
+        let cw = float.ceil(made.w) + pad_h
+        let ch = float.ceil(made.h) + pad_v
         return geom.size(
             resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
             resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
@@ -154,12 +188,15 @@ fn measure_node_uncached[Msg](
         } else {
             None
         }
-        let styled = build_styled_spans(t.rich_spans[idx])
-        let lay = ui_text.text.layout_rich_text(mut fonts, styled, wrap_w, rich_line_height(t.visuals[idx]))
-        let cw = float.ceil(lay.width) + pad_h
-        let ch = float.ceil(lay.height) + pad_v
-        t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
+        if !text_fits(t, idx, wrap_w) {
+            let styled = build_styled_spans(t.rich_spans[idx])
+            let lay = ui_text.text.layout_rich_text(mut fonts, styled, wrap_w, rich_line_height(t.visuals[idx]))
+            t.text_layouts[idx] = Some(take lay)
+            text_made(mut t, idx, wrap_w)
+        }
+        let made = text_size(t, idx)
+        let cw = float.ceil(made.w) + pad_h
+        let ch = float.ceil(made.h) + pad_v
         return geom.size(
             resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
             resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
@@ -380,19 +417,21 @@ pub fn layout_node[Msg](
     if kind == KindText {
         let vis = t.visuals[idx]
         let wrap_w: Option[f32] = if vis.no_wrap { None } else { Some(inner_w) }
+        if text_fits(t, idx, wrap_w) { return laid_out }
         let mut lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, wrap_w)
         if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
         t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
+        text_made(mut t, idx, wrap_w)
         return laid_out
     }
 
     if kind == KindRichText {
-        let styled = build_styled_spans(t.rich_spans[idx])
         let wrap_w: Option[f32] = if t.visuals[idx].no_wrap { None } else { Some(inner_w) }
+        if text_fits(t, idx, wrap_w) { return laid_out }
+        let styled = build_styled_spans(t.rich_spans[idx])
         let lay = ui_text.text.layout_rich_text(mut fonts, styled, wrap_w, rich_line_height(t.visuals[idx]))
         t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
+        text_made(mut t, idx, wrap_w)
         return laid_out
     }
 
