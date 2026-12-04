@@ -223,7 +223,7 @@ pub fn moving(st: SelectState) -> bool noalloc {
 }
 
 // One row of a dropped list. `lit`: the keyboard highlight is on it; `ticked`: it is the
-// current choice.
+// current choice. Row `pos` (from 1) of `count`.
 pub fn option_row[Msg](
     th: theme.Theme,
     key: u64,
@@ -232,15 +232,22 @@ pub fn option_row[Msg](
     lit: bool,
     ticked: bool,
     disabled: bool,
+    pos: u64,
+    count: u64,
     take on_pick: Msg,
 ) -> ui_core.vnode.View[Msg] {
+    let pos32: u32 = int.narrow(pos)
+    let count32: u32 = int.narrow(count)
     let fg = if disabled { th.text_muted } else { th.text }
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.text_v(take label, [FontSize(12.5), FontId(th.font_ui), TextColor(fg)]))
     if ticked {
         list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 11.0f32, th.accent))
     }
-    let base: List[ui_core.style.StyleOp] = [
+    let mut base: List[ui_core.style.StyleOp] = [
+        SemRole(RoleOption),
+        SemSelected(ticked),
+        SemPos(pos: pos32, count: count32),
         Row,
         JustifyContent(JustifyBetween),
         AlignItems(AlignCenter),
@@ -252,14 +259,16 @@ pub fn option_row[Msg](
         Bg(if lit { th.surface_raised } else { ui_core.geom.transparent() }),
         Cursor(if disabled { CursorDefault } else { CursorPointer }),
     ]
+    if lit { list.push(mut base, SemActive) }
     if disabled {
+        list.push(mut base, SemDisabled)
         return ui_core.vnode.keyed_box(key, base, take kids)
     }
     ui_core.vnode.clickable(key, base, [Bg(th.surface_alt)], take on_pick, take kids)
 }
 
 // The panel a dropped list sits in: `rows` scroll inside a box `height` tall. `f` is the
-// list's fade.
+// list's fade; `name` says what the list is a list of.
 pub fn list_panel[Msg](
     th: theme.Theme,
     scroll_key: u64,
@@ -267,10 +276,14 @@ pub fn list_panel[Msg](
     height: f32,
     scroll: f32,
     f: fade.Fade,
+    take name: String,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
     let body = ui_core.vnode.col([W(width - 2.0f32 * PANEL_PAD)], take rows)
-    let inner = ui_core.vnode.scroll(scroll_key, [W(width - 2.0f32 * PANEL_PAD), H(height - 2.0f32 * PANEL_PAD)], 0.0f32, scroll, take body)
+    let inner = ui_core.vnode.named(
+        ui_core.vnode.scroll(scroll_key, [W(width - 2.0f32 * PANEL_PAD), H(height - 2.0f32 * PANEL_PAD), SemRole(RoleListBox)], 0.0f32, scroll, take body),
+        take name,
+    )
     let mut ops: List[ui_core.style.StyleOp] = [
         Col,
         W(width),
@@ -298,20 +311,24 @@ pub fn push_list_layer[Msg](
 ) {
     if open {
         let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, GAP, 60, dismiss)
-        list.push(mut kids, ui_core.vnode.popup(key, spec, [], take on_dismiss, take panel))
+        // The layer only places the list: the list box is the scroller inside the panel.
+        list.push(mut kids, ui_core.vnode.popup(key, spec, [SemRole(RoleGroup)], take on_dismiss, take panel))
         return
     }
     let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, GAP, 60, DismissNone)
     list.push(mut kids, fade.fade_gap(key))
-    list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("list_leaving", key), spec, fade.fade_layer_ops(false), take panel))
+    // A list that is fading out is no longer there for assistive technology.
+    list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("list_leaving", key), spec, [NoPointer, SemHidden], take panel))
 }
 
 // The trigger (the node with `key`), `width` wide, and its list while open. `focused`: the
-// trigger has the keyboard. `placeholder` shows while nothing is chosen.
+// trigger has the keyboard. `placeholder` shows while nothing is chosen. `name` is what the
+// choice is of ("Language"): the trigger and the list are read out under it.
 pub fn select_view[Msg](
     th: theme.Theme,
     key: u64,
     width: f32,
+    take name: String,
     labels: List[String],
     disabled: List[bool],
     selected: Option[u64],
@@ -327,12 +344,16 @@ pub fn select_view[Msg](
         Some(i) => if i < len { (string.from(labels[i]), true) } else { (take placeholder, false) },
         None => (take placeholder, false),
     }
+    let current = if has_value { string.from(shown) } else { string.new() }
     let mut trig: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut trig, ui_core.vnode.text_v(take shown, [FontSize(13.0), FontId(th.font_ui), TextColor(if has_value { th.text } else { th.text_muted })]))
     list.push(mut trig, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted))
     let trigger = ui_core.vnode.clickable(
         key,
         [
+            SemRole(RoleComboBox),
+            SemPopup,
+            SemExpanded(st.open),
             W(width),
             Row,
             JustifyContent(JustifyBetween),
@@ -348,7 +369,7 @@ pub fn select_view[Msg](
         take trig,
     )
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    list.push(mut kids, take trigger)
+    list.push(mut kids, ui_core.vnode.described(take trigger, string.from(name), take current))
     if fade.fade_visible(st.fade, st.open) {
         let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
         for i in 0u64 .. len {
@@ -360,9 +381,9 @@ pub fn select_view[Msg](
                 Some(s) => s == i,
                 None => false,
             }
-            list.push(mut rows, option_row(th, option_key(key, i), string.from(labels[i]), width - 2.0f32 * PANEL_PAD, lit, ticked, off(disabled, i), on_pick(i)))
+            list.push(mut rows, option_row(th, option_key(key, i), string.from(labels[i]), width - 2.0f32 * PANEL_PAD, lit, ticked, off(disabled, i), i + 1u64, len, on_pick(i)))
         }
-        let panel = list_panel(th, list_key(key), width, list_height(len, st.room), st.scroll, st.fade, take rows)
+        let panel = list_panel(th, list_key(key), width, list_height(len, st.room), st.scroll, st.fade, take name, take rows)
         push_list_layer(mut kids, ui_core.vnode.key_indexed("select_popup", key), st.open, DismissLight, take on_dismiss, take panel)
     }
     ui_core.vnode.box_v([], take kids)

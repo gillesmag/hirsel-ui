@@ -550,7 +550,8 @@ fn title_spans(th: theme.Theme, title: String, hits: List[u64], enabled: bool) -
     spans
 }
 
-fn row_view[Msg](th: theme.Theme, key: u64, p: Palette, cmds: List[Command], i: u64, on_pick: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
+// Row `i` of the list. A command row is command `pos` (from 1) of `count` listed.
+fn row_view[Msg](th: theme.Theme, key: u64, p: Palette, cmds: List[Command], i: u64, pos: u32, count: u32, on_pick: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
     let r = p.rows[i]
     let c = cmds[r.cmd]
     if r.heading {
@@ -561,7 +562,7 @@ fn row_view[Msg](th: theme.Theme, key: u64, p: Palette, cmds: List[Command], i: 
         ))
         return ui_core.vnode.keyed_box(
             ui_core.vnode.key_indexed("palette_heading", mix(key, i)),
-            [Row, H(ROW_H), AlignItems(AlignEnd), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 10.0f32, bottom: 5.0f32, left: 10.0f32))],
+            [Row, H(ROW_H), AlignItems(AlignEnd), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 10.0f32, bottom: 5.0f32, left: 10.0f32)), SemRole(RoleHeading)],
             take one,
         )
     }
@@ -584,7 +585,10 @@ fn row_view[Msg](th: theme.Theme, key: u64, p: Palette, cmds: List[Command], i: 
     list.push(mut kids, ui_core.vnode.row([AlignItems(AlignCenter), Clip], take left))
     list.push(mut kids, ui_core.vnode.row([AlignItems(AlignCenter), Gap(8.0)], take right))
     let lit = p.at == Some(i)
-    let ops: List[ui_core.style.StyleOp] = [
+    let mut ops: List[ui_core.style.StyleOp] = [
+        SemRole(RoleOption),
+        SemSelected(lit),
+        SemPos(pos: pos, count: count),
         Row,
         H(ROW_H),
         AlignItems(AlignCenter),
@@ -595,6 +599,9 @@ fn row_view[Msg](th: theme.Theme, key: u64, p: Palette, cmds: List[Command], i: 
         Bg(if lit { th.surface_raised } else { ui_core.geom.transparent() }),
         Cursor(if c.enabled { CursorPointer } else { CursorDefault }),
     ]
+    // The keyboard stays in the input; the highlighted command is what it acts on.
+    if lit { list.push(mut ops, SemActive) }
+    if !c.enabled { list.push(mut ops, SemDisabled) }
     if c.enabled {
         // No hover look of its own: the pointer moves the one highlight (`sync`).
         ui_core.vnode.clickable(row_key(key, r.cmd, r.recent), ops, [], on_pick(c.id), take kids)
@@ -617,14 +624,14 @@ pub fn palette_view[Msg](
 ) -> ui_core.vnode.View[Msg] {
     if !p.open { return ui_core.vnode.empty() }
     let no_submit: Option[Msg] = None
-    let field = ui_core.vnode.text_input(
+    let field = ui_core.vnode.named(ui_core.vnode.text_input(
         input_key(key, p),
         string.from(p.query),
         string.from("Type a command"),
-        [H(36.0), PadXY(x: 10.0, y: 8.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border), FontSize(13.5), FontId(th.font_ui), TextColor(th.text)],
+        [SemRole(RoleComboBox), SemPopup, SemExpanded(true), H(36.0), PadXY(x: 10.0, y: 8.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border), FontSize(13.5), FontId(th.font_ui), TextColor(th.text)],
         [Border(width: 1.0, color: th.border_focus)],
         take no_submit,
-    )
+    ), string.from("Command"))
     let n = list.len(p.rows)
     let list_h = list_height(p)
     let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
@@ -632,7 +639,7 @@ pub fn palette_view[Msg](
     if n == 0u64 {
         let mut one: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut one, ui_core.vnode.text_v(string.from("No matching commands"), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text_muted)]))
-        list.push(mut rows, ui_core.vnode.box_v([Row, H(ROW_H), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0)], take one))
+        list.push(mut rows, ui_core.vnode.box_v([Row, H(ROW_H), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), SemRole(RoleStatus)], take one))
     } else {
         let vr = vlist.visible_range(n, ROW_H, list_h, p.scroll_y, 2u64)
         shown_scroll = std.float.clamp_f32(p.scroll_y, 0.0f32, std.float.max_f32(0.0f32, vr.total_height - list_h))
@@ -640,21 +647,31 @@ pub fn palette_view[Msg](
             let none: List[ui_core.vnode.View[Msg]] = list.new()
             list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("palette_top", key), [H(vr.top_spacer)], take none))
         }
+        // Only the rows in view are in the tree: each says where it stands among all commands.
+        let mut total: u32 = 0u32
+        let mut before: u32 = 0u32
+        for i in 0u64 .. n {
+            if !p.rows[i].heading {
+                total += 1u32
+                if i < vr.start { before += 1u32 }
+            }
+        }
         for i in vr.start .. vr.end {
-            list.push(mut rows, row_view(th, key, p, cmds, i, on_pick))
+            if !p.rows[i].heading { before += 1u32 }
+            list.push(mut rows, row_view(th, key, p, cmds, i, before, total, on_pick))
         }
         if float.gt(vr.bottom_spacer, 0.0f32) {
             let none: List[ui_core.vnode.View[Msg]] = list.new()
             list.push(mut rows, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("palette_bot", key), [H(vr.bottom_spacer)], take none))
         }
     }
-    let scroller = ui_core.vnode.scroll(
+    let scroller = ui_core.vnode.named(ui_core.vnode.scroll(
         list_key(key),
-        [H(list_h)],
+        [H(list_h), SemRole(RoleListBox)],
         0.0f32,
         shown_scroll,
         ui_core.vnode.col([AlignItems(AlignStretch)], take rows),
-    )
+    ), string.from("Commands"))
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, take field)
     list.push(mut kids, take scroller)
@@ -674,5 +691,5 @@ pub fn palette_view[Msg](
         take kids,
     )
     let spec = ui_core.vnode.spec_popup(AnchorTopCenter, AnchorTopCenter, 0.0f32, 72.0f32, 120, DismissModal)
-    ui_core.vnode.popup(key, spec, [], take on_dismiss, take card)
+    ui_core.vnode.named(ui_core.vnode.popup(key, spec, [SemRole(RoleDialog), SemModal], take on_dismiss, take card), string.from("Command palette"))
 }

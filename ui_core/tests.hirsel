@@ -1824,3 +1824,44 @@ fn a11y_focus_lands_on_the_listed_node_and_follows_the_active_item() -> Result[(
     assert(flagged == 1u64 && rr.a11y.nodes[green].focused)
     Ok(())
 }
+
+fn moved_view(gap: f32, wrap: bool) -> vnode.View[TestMsg] {
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.box_v([W(10.0), H(gap)], take none))
+    list.push(mut kids, vnode.button(vnode.key_str("go"), string.from("Go"), [W(60.0), H(20.0)], [], Clicked(1u32)))
+    // A placement-only layer: an overlay that would be a dialog, marked as a plain group.
+    let inner: vnode.View[TestMsg] = vnode.text_v(string.from("note"), [])
+    let layer_ops: List[style.StyleOp] = if wrap { [SemRole(RoleGroup)] } else { [] }
+    list.push(mut kids, vnode.overlay(vnode.key_str("layer"), vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0f32, 0.0f32), layer_ops, take inner))
+    vnode.col([W(200.0), H(200.0), AlignItems(AlignStart)], take kids)
+}
+
+@test
+fn a11y_tree_follows_nodes_that_only_moved_and_drops_unnamed_group_layers() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    root.set_view(mut rr, moved_view(10.0f32, false))
+    root.redraw(mut rr)
+    assert(root.sync_a11y(mut rr))
+    let before = option.unwrap(a11y_find(rr, RoleButton, string.from("Go")))
+    let y0 = rr.a11y.nodes[before].bounds.y
+    // An overlay is a dialog unless the view says otherwise.
+    assert(a11y_count(rr, RoleDialog) == 1u64)
+    assert(!root.sync_a11y(mut rr))
+
+    // Only the spacer above the button grew: the button's bounds follow it.
+    root.set_view(mut rr, moved_view(50.0f32, false))
+    root.redraw(mut rr)
+    assert(root.sync_a11y(mut rr))
+    let after = option.unwrap(a11y_find(rr, RoleButton, string.from("Go")))
+    assert(float.gt(rr.a11y.nodes[after].bounds.y, y0 + 30.0f32))
+    assert(!root.sync_a11y(mut rr))
+
+    // Marked as a group and unnamed, the layer is not listed and its text hangs off the window.
+    root.set_view(mut rr, moved_view(50.0f32, true))
+    root.redraw(mut rr)
+    assert(root.sync_a11y(mut rr))
+    assert(a11y_count(rr, RoleDialog) == 0u64 && a11y_count(rr, RoleGroup) == 0u64)
+    assert(a11y_has(rr, RoleLabel, string.from("note")))
+    Ok(())
+}

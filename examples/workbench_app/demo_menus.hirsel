@@ -320,7 +320,7 @@ fn card(
     take status: String,
 ) -> ui_core.vnode.View[DemoMsg] {
     let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
-    list.push(mut kids, text(th, take title, 13.5f32, th.text))
+    list.push(mut kids, ui_core.vnode.text_v(take title, [FontSize(13.5), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)]))
     list.push(mut kids, text(th, take hint, 11.5f32, th.text_muted))
     list.push(mut kids, ui_core.vnode.col([W(w - 28.0f32), HGrow(1.0)], [take body]))
     list.push(mut kids, text(th, take status, 12.0f32, th.accent))
@@ -345,7 +345,7 @@ fn file_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     list.push(mut trig, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted))
     let trigger = ui_core.vnode.clickable(
         file_trigger_key(),
-        [Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(th.surface_alt), Border(width: 1.0, color: if d.file_state.open { th.border_focus } else { th.border }), Cursor(CursorPointer)],
+        [Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(th.surface_alt), Border(width: 1.0, color: if d.file_state.open { th.border_focus } else { th.border }), Cursor(CursorPointer), SemPopup, SemExpanded(d.file_state.open)],
         [Bg(th.surface_raised)],
         MnFileToggle,
         take trig,
@@ -369,7 +369,7 @@ fn ctx_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
 
 fn lang_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     let sel = ui_widgets.select.select_view(
-        th, lang_key(), std.float.min_f32(220.0f32, w - 28.0f32), d.langs, d.langs_off, d.lang, "Choose a language",
+        th, lang_key(), std.float.min_f32(220.0f32, w - 28.0f32), "Language", d.langs, d.langs_off, d.lang, "Choose a language",
         d.lang_state, d.focus == lang_key(), MnSelToggle, MnSelDismiss, sel_pick,
     )
     let status = match d.lang {
@@ -381,7 +381,7 @@ fn lang_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
 
 fn city_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     let none: List[bool] = list.new()
-    let cb = ui_widgets.combobox.combo_view(th, city_key(), std.float.min_f32(240.0f32, w - 28.0f32), d.cities, none, "Type a city", d.city, combo_pick, MnComboDismiss)
+    let cb = ui_widgets.combobox.combo_view(th, city_key(), std.float.min_f32(240.0f32, w - 28.0f32), "City", d.cities, none, "Type a city", d.city, combo_pick, MnComboDismiss)
     let status = if d.city_note == COMBO_PICKED {
         "Picked: \(d.city.query)"
     } else if d.city_note == COMBO_TYPED {
@@ -651,5 +651,66 @@ fn menus_page_combobox_filters_picks_and_fits_a_small_window() -> Result[(), ()]
     key_down(mut rr, 0u32, ui_core.root.KEY_ENTER)
     route(mut rr, mut d, 0.0f64)
     assert(!d.city.open && d.city.query == "xy" && d.city_note == COMBO_TYPED)
+    Ok(())
+}
+
+// Nothing for the accessibility audit to report in the page as it stands now.
+fn audit_clean(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0u64
+}
+
+fn role_count(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role { n += 1 }
+    }
+    n
+}
+
+@test
+fn menus_page_passes_the_accessibility_audit_closed_and_with_each_popup_open() -> Result[(), ()] {
+    let mut d = demo_new()
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    mount(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+    assert(audit_clean(mut rr))
+    assert(role_count(rr, RoleHeading) == 4u64 && role_count(rr, RoleComboBox) == 2u64)
+    assert(role_count(rr, RoleMenu) == 0u64 && role_count(rr, RoleListBox) == 0u64)
+
+    // The dropdown, with a submenu open from the keyboard.
+    let trigger = rect_of(rr, file_trigger_key())
+    press(mut rr, trigger)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.file_state.open && audit_clean(mut rr) && role_count(rr, RoleMenu) == 1u64)
+    press(mut rr, trigger)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.file_state.open)
+
+    // The context menu.
+    let area = rect_of(rr, ctx_area_key())
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: area.x + 60.0f32, y: area.y + 40.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: area.x + 60.0f32, y: area.y + 40.0f32, button: 1u32, mods: 0u32, clicks: 1u32))
+    route(mut rr, mut d, 0.0f64)
+    assert(d.ctx_state.open && audit_clean(mut rr) && role_count(rr, RoleMenu) >= 1u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.ctx_state.open)
+
+    // The select's list.
+    let lang = rect_of(rr, lang_key())
+    press(mut rr, lang)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.lang_state.open && audit_clean(mut rr) && role_count(rr, RoleListBox) == 1u64)
+    key_down(mut rr, 0u32, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 0.0f64)
+    assert(!d.lang_state.open)
+
+    // The combobox's list.
+    let city = rect_of(rr, city_key())
+    press(mut rr, city)
+    route(mut rr, mut d, 0.0f64)
+    key_down(mut rr, 98u32, 66u32)
+    route(mut rr, mut d, 0.0f64)
+    assert(d.city.open && audit_clean(mut rr) && role_count(rr, RoleListBox) == 1u64 && role_count(rr, RoleOption) > 0u64)
     Ok(())
 }

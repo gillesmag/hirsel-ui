@@ -1,5 +1,6 @@
 // The accessibility tree: what assistive technology is told the window holds. Rebuilt from the
-// retained tree whenever a node's `dirty_a11y` bit is set or focus moved, and handed to the
+// retained tree whenever a node's `dirty_a11y` bit is set, focus moved or a listed node is no
+// longer where the tree says it is, and handed to the
 // hosts as a flat wire (pack_wire). Views say what their nodes are with the `Sem*` style ops
 // and `vnode.named` / `vnode.described`; anything unmarked is worked out from the node.
 
@@ -208,7 +209,8 @@ type Build {
 // Lists `id` and what is inside it, in pre-order, adding the ids listed directly under the
 // nearest listed ancestor to `siblings`. Left out: hidden subtrees, text and pictures inside a
 // leaf control (they are its name), pictures and empty text with nothing to say, and groups
-// without a role or a name, whose children are listed in their place.
+// without a name, whose children are listed in their place. `SemRole(RoleGroup)` on a node
+// that would otherwise be something (an overlay used only for placement) makes it such a group.
 fn build_subtree[Msg](
     t: arena.RetainedTree[Msg],
     id: u32,
@@ -259,7 +261,7 @@ fn build_subtree[Msg](
         return
     }
 
-    if role == RoleGroup && !sem.has_role && !named && !is_root {
+    if role == RoleGroup && !named && !is_root {
         // Not listed: its children stand in its place.
         let had_pending = b.pending_focus
         let holds_focus = id == b.source_focused
@@ -325,6 +327,11 @@ fn build_subtree[Msg](
     b.nodes[at].children = take kids
 }
 
+fn rect_same(a: geom.Rect, b: geom.Rect) -> bool noalloc {
+    float.to_bits32(a.x) == float.to_bits32(b.x) && float.to_bits32(a.y) == float.to_bits32(b.y)
+        && float.to_bits32(a.w) == float.to_bits32(b.w) && float.to_bits32(a.h) == float.to_bits32(b.h)
+}
+
 pub fn sync_from_tree[Msg](
     mut t: arena.RetainedTree[Msg],
     focused_id: u32,
@@ -338,6 +345,16 @@ pub fn sync_from_tree[Msg](
     if !any_dirty {
         for i in 0u64 .. n {
             if t.links[i].alive && std.bitset.get(t.dirty_a11y, i) {
+                any_dirty = true
+                break
+            }
+        }
+    }
+    if !any_dirty {
+        // Layout or scrolling moved a listed node: nothing about it changed but where it is.
+        for node in a11y.nodes {
+            let at: u64 = int.widen(node.node_id)
+            if at >= n || !rect_same(t.window_rects[at], node.bounds) {
                 any_dirty = true
                 break
             }
