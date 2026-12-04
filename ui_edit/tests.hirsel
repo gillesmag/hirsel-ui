@@ -1,0 +1,582 @@
+// The engine's text, selection, movement, deletion, history and IME. Mirrors Rune's
+// crates/rune-edit/src/tests.rs, history_tests.rs, caret_motion_tests.rs, input_tests.rs
+// and keys_tests.rs.
+
+// Types `s` one character at a time, as a keyboard does.
+fn type_str(mut ed: edit.TextEdit, s: String) {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i: u64 = 0
+    while i < n {
+        let next = model.ceil_char(s, i + 1)
+        let _ = edit.insert_text(mut ed, model.sub(s, i, next))
+        i = next
+    }
+}
+
+fn key(mut ed: edit.TextEdit, code: u32, mods: u32) -> keys.KeyOutcome {
+    keys.handle_key(mut ed, 0, code, mods)
+}
+
+@test
+fn marks_normalise_joins_touching_equal_marks() -> Result[(), ()] {
+    let xs: List[model.MarkRange] = [
+        model.MarkRange(mark: MkBold, start: 4, end: 6),
+        model.MarkRange(mark: MkBold, start: 0, end: 4),
+        model.MarkRange(mark: MkLink(url: "a"), start: 1, end: 2),
+        model.MarkRange(mark: MkPill(id: "p"), start: 6, end: 8),
+        model.MarkRange(mark: MkPill(id: "p"), start: 8, end: 9),
+        model.MarkRange(mark: MkItalic, start: 3, end: 3),
+    ]
+    let ys = model.normalise(take xs)
+    assert(list.len(ys) == 4)
+    assert(ys[0].mark == MkBold && ys[0].start == 0 && ys[0].end == 6)
+    assert(ys[1].mark == MkLink(url: "a"))
+    assert(model.is_pill(ys[2].mark) && ys[2].end == 8 && ys[3].start == 8)
+    assert(model.same_kind(MkLink(url: "a"), MkLink(url: "b")) && !model.same_kind(MkBold, MkItalic))
+    assert(model.splice("hello", 1, 3, "EY") == "hEYlo" && model.sub("hello", 1, 3) == "el")
+    assert(model.floor_char("aé", 2) == 1 && model.ceil_char("aé", 2) == 3 && model.char_count("aé日", 0, 6) == 3)
+    Ok(())
+}
+
+@test
+fn a_new_buffer_has_its_caret_at_the_end_and_knows_its_lines() -> Result[(), ()] {
+    let ed = edit.new("ab\ncé\n")
+    assert(ed.anchor == 7 && ed.focus == 7 && !edit.has_selection(ed))
+    assert(edit.line_count(ed) == 3)
+    assert(edit.line_start(ed, 1) == 3 && edit.line_end(ed, 1) == 6 && edit.line_text(ed, 1) == "cé")
+    assert(edit.line_of(ed, 2) == 0 && edit.line_of(ed, 3) == 1 && edit.line_of(ed, 7) == 2)
+    assert(edit.column_of(ed, 6) == 2 && edit.byte_of(ed, 1, 1) == 4 && edit.byte_of(ed, 1, 9) == 6)
+    let (first, last) = edit.lines_of_range(ed, 1, 4)
+    assert(first == 0 && last == 1)
+    assert(edit.line_text(ed, 2) == "" && edit.line_start(ed, 9) == 7)
+    Ok(())
+}
+
+@test
+fn typing_replaces_the_selection_and_keeps_the_line_index() -> Result[(), ()] {
+    let mut ed = edit.new("hello world")
+    edit.set_selection(mut ed, 0, 5)
+    assert(edit.selected_text(ed) == "hello")
+    assert(edit.insert_text(mut ed, "a\nb"))
+    assert(ed.text == "a\nb world" && ed.focus == 3 && ed.anchor == 3)
+    assert(edit.line_count(ed) == 2 && edit.line_start(ed, 1) == 2)
+    assert(edit.insert_codepoint(mut ed, 0x1F600) && !edit.insert_codepoint(mut ed, 7))
+    assert(ed.text == "a\nb😀 world" && ed.focus == 7)
+    Ok(())
+}
+
+@test
+fn the_caret_steps_over_whole_clusters_and_line_breaks() -> Result[(), ()] {
+    // e + combining acute, a flag, a line break, a letter.
+    let mut ed = edit.new("e\u{301}🇫🇷\nz")
+    edit.set_cursor(mut ed, 0, false)
+    edit.move_right(mut ed, false)
+    assert(ed.focus == 3)
+    edit.move_right(mut ed, false)
+    assert(ed.focus == 11)
+    edit.move_right(mut ed, false)
+    assert(ed.focus == 12)
+    edit.move_left(mut ed, false)
+    edit.move_left(mut ed, false)
+    assert(ed.focus == 3)
+    // A place inside a cluster is not a stop.
+    edit.set_cursor(mut ed, 6, false)
+    assert(ed.focus == 3)
+    assert(edit.next_stop(ed, 13) == 13 && edit.prev_stop(ed, 0) == 0)
+    Ok(())
+}
+
+@test
+fn left_and_right_collapse_a_selection_to_its_ends() -> Result[(), ()] {
+    let mut ed = edit.new("abcdef")
+    edit.set_selection(mut ed, 4, 1)
+    let (lo, hi) = edit.selection(ed)
+    assert(lo == 1 && hi == 4 && ed.focus == 1)
+    edit.move_right(mut ed, false)
+    assert(ed.focus == 4 && ed.anchor == 4)
+    edit.set_selection(mut ed, 1, 4)
+    edit.move_left(mut ed, false)
+    assert(ed.focus == 1 && ed.anchor == 1)
+    edit.move_right(mut ed, true)
+    edit.move_right(mut ed, true)
+    assert(ed.anchor == 1 && ed.focus == 3 && edit.selected_text(ed) == "bc")
+    Ok(())
+}
+
+@test
+fn word_moves_stop_at_word_edges_and_cross_lines_at_their_ends() -> Result[(), ()] {
+    let mut ed = edit.new("foo  bar_1, baz\nqux")
+    edit.set_cursor(mut ed, 0, false)
+    edit.move_word_right(mut ed, false)
+    assert(ed.focus == 3)
+    edit.move_word_right(mut ed, false)
+    assert(ed.focus == 10)
+    edit.move_word_right(mut ed, false)
+    assert(ed.focus == 15)
+    // At a line's end the next word move is the line break.
+    edit.move_word_right(mut ed, false)
+    assert(ed.focus == 16)
+    edit.move_word_left(mut ed, false)
+    assert(ed.focus == 15)
+    edit.move_word_left(mut ed, true)
+    assert(ed.focus == 12 && ed.anchor == 15)
+    edit.move_word_left(mut ed, false)
+    assert(ed.focus == 5)
+    Ok(())
+}
+
+@test
+fn line_and_document_moves() -> Result[(), ()] {
+    let mut ed = edit.new("one\ntwo three\nfour")
+    edit.set_cursor(mut ed, 7, false)
+    edit.move_line_start(mut ed, false)
+    assert(ed.focus == 4)
+    edit.move_line_end(mut ed, true)
+    assert(ed.focus == 13 && ed.anchor == 4)
+    edit.move_doc_start(mut ed, false)
+    assert(ed.focus == 0)
+    edit.move_doc_end(mut ed, false)
+    assert(ed.focus == 18)
+    Ok(())
+}
+
+@test
+fn up_and_down_keep_their_column_across_short_lines() -> Result[(), ()] {
+    let mut ed = edit.new("abcdef\nab\nabcdefgh")
+    edit.set_cursor(mut ed, 5, false)
+    edit.move_lines(mut ed, 1, false, false)
+    assert(ed.focus == 9)
+    edit.move_lines(mut ed, 1, false, false)
+    assert(ed.focus == 15)
+    edit.move_lines(mut ed, 2, true, true)
+    assert(ed.focus == 5 && ed.anchor == 15)
+    // Past the ends: the text's start and end.
+    edit.move_lines(mut ed, 1, true, false)
+    assert(ed.focus == 0)
+    edit.move_lines(mut ed, 9, false, false)
+    assert(ed.focus == 18)
+    // Another kind of move forgets the column.
+    edit.move_left(mut ed, false)
+    edit.keep_goal(mut ed, 1)
+    edit.move_lines(mut ed, 1, true, false)
+    assert(ed.focus == 8)
+    Ok(())
+}
+
+@test
+fn double_click_selects_a_word_and_triple_a_line() -> Result[(), ()] {
+    let mut ed = edit.new("let aé = 12;\nnext")
+    edit.select_word_at(mut ed, 5)
+    assert(edit.selected_text(ed) == "aé")
+    edit.select_word_at(mut ed, 7)
+    assert(edit.selected_text(ed) == " = ")
+    edit.select_word_at(mut ed, 99)
+    assert(edit.selected_text(ed) == "next")
+    edit.select_line_at(mut ed, 3)
+    assert(edit.selected_text(ed) == "let aé = 12;")
+    edit.select_all(mut ed)
+    let (lo, hi) = edit.selection(ed)
+    assert(lo == 0 && hi == 18)
+    let (a, b) = edit.word_range_at(edit.new(""), 0)
+    assert(a == 0 && b == 0)
+    Ok(())
+}
+
+@test
+fn backspace_and_delete_take_clusters_and_join_lines() -> Result[(), ()] {
+    let mut ed = edit.new("a👍🏽\nb")
+    edit.set_cursor(mut ed, 9, false)
+    assert(edit.backspace(mut ed))
+    assert(ed.text == "a\nb" && ed.focus == 1)
+    assert(edit.delete_forward(mut ed))
+    assert(ed.text == "ab" && edit.line_count(ed) == 1)
+    assert(edit.backspace(mut ed) && ed.text == "b")
+    assert(!edit.backspace(mut ed))
+    edit.move_doc_end(mut ed, false)
+    assert(!edit.delete_forward(mut ed))
+    edit.select_all(mut ed)
+    assert(edit.delete_selection(mut ed) && ed.text == "" && !edit.delete_selection(mut ed))
+    Ok(())
+}
+
+@test
+fn deleting_by_word_and_by_line() -> Result[(), ()] {
+    let mut ed = edit.new("one two three\nfour five")
+    edit.set_cursor(mut ed, 7, false)
+    assert(edit.delete_word_back(mut ed) && ed.text == "one  three\nfour five" && ed.focus == 4)
+    assert(edit.delete_word_forward(mut ed) && ed.text == "one \nfour five")
+    assert(edit.delete_to_line_start(mut ed) && ed.text == "\nfour five" && ed.focus == 0)
+    assert(!edit.delete_word_back(mut ed) && !edit.delete_to_line_start(mut ed))
+    // At a line's end the rest of the line is its line break.
+    assert(edit.delete_to_line_end(mut ed) && ed.text == "four five")
+    edit.set_cursor(mut ed, 4, false)
+    assert(edit.delete_to_line_end(mut ed) && ed.text == "four")
+    assert(!edit.delete_to_line_end(mut ed) && !edit.delete_word_forward(mut ed))
+    Ok(())
+}
+
+@test
+fn typed_characters_are_one_undo_step_and_a_move_ends_it() -> Result[(), ()] {
+    let mut ed = edit.new("")
+    type_str(mut ed, "hello world")
+    assert(list.len(ed.undo) == 1 && edit.can_undo(ed) && !edit.can_redo(ed))
+    edit.move_left(mut ed, false)
+    type_str(mut ed, "!!")
+    assert(ed.text == "hello worl!!d" && list.len(ed.undo) == 2)
+    assert(edit.undo(mut ed))
+    assert(ed.text == "hello world" && ed.focus == 10)
+    assert(edit.undo(mut ed))
+    assert(ed.text == "" && !edit.undo(mut ed))
+    assert(edit.redo(mut ed) && ed.text == "hello world" && ed.focus == 11)
+    assert(edit.redo(mut ed) && ed.text == "hello worl!!d" && !edit.redo(mut ed))
+    // A new edit drops what could be redone.
+    assert(edit.undo(mut ed))
+    type_str(mut ed, "x")
+    assert(!edit.can_redo(ed))
+    Ok(())
+}
+
+@test
+fn deletions_group_and_word_deletions_stand_alone() -> Result[(), ()] {
+    let mut ed = edit.new("one two three")
+    assert(edit.backspace(mut ed) && edit.backspace(mut ed) && edit.backspace(mut ed))
+    assert(ed.text == "one two th" && list.len(ed.undo) == 1)
+    assert(edit.delete_word_back(mut ed))
+    assert(list.len(ed.undo) == 2)
+    // A deletion after a word deletion joins its run; typing after deleting joins too.
+    assert(edit.backspace(mut ed))
+    type_str(mut ed, "X")
+    assert(ed.text == "one twoX" && list.len(ed.undo) == 2)
+    assert(edit.undo(mut ed) && ed.text == "one two th" && ed.focus == 10)
+    assert(edit.undo(mut ed) && ed.text == "one two three" && ed.focus == 13)
+    // Forward deletions join as well.
+    edit.set_cursor(mut ed, 0, false)
+    assert(edit.delete_forward(mut ed) && edit.delete_forward(mut ed))
+    assert(ed.text == "e two three" && list.len(ed.undo) == 1)
+    assert(edit.undo(mut ed) && ed.text == "one two three")
+    Ok(())
+}
+
+@test
+fn undo_restores_the_selection_an_edit_replaced() -> Result[(), ()] {
+    let mut ed = edit.new("héllo wörld")
+    edit.set_selection(mut ed, 7, 13)
+    assert(edit.paste(mut ed, "x\r\ny"))
+    assert(ed.text == "héllo x\ny" && edit.line_count(ed) == 2)
+    assert(edit.undo(mut ed))
+    assert(ed.text == "héllo wörld" && ed.anchor == 7 && ed.focus == 13 && edit.line_count(ed) == 1)
+    assert(edit.cut(mut ed) == "wörld" && ed.text == "héllo ")
+    assert(edit.cut(mut ed) == "")
+    assert(edit.undo(mut ed) && edit.selected_text(ed) == "wörld")
+    Ok(())
+}
+
+@test
+fn a_group_is_one_undo_step_and_nests() -> Result[(), ()] {
+    let mut ed = edit.new("abc")
+    edit.group_begin(mut ed)
+    let _ = edit.insert_text(mut ed, "1")
+    edit.group_begin(mut ed)
+    edit.set_cursor(mut ed, 0, false)
+    let _ = edit.insert_text(mut ed, "0")
+    edit.group_end(mut ed)
+    let _ = edit.delete_forward(mut ed)
+    edit.group_end(mut ed)
+    assert(ed.text == "0bc1" && list.len(ed.undo) == 1)
+    type_str(mut ed, "z")
+    assert(list.len(ed.undo) == 2)
+    assert(edit.undo(mut ed) && edit.undo(mut ed))
+    assert(ed.text == "abc" && ed.focus == 3)
+    assert(edit.redo(mut ed) && ed.text == "0bc1")
+    Ok(())
+}
+
+@test
+fn history_is_bounded() -> Result[(), ()] {
+    let mut ed = edit.new("")
+    for _i in 0u64 .. edit.UNDO_DEPTH + 20 {
+        let _ = edit.paste(mut ed, "x")
+    }
+    assert(list.len(ed.undo) == edit.UNDO_DEPTH)
+    edit.close_run(mut ed)
+    Ok(())
+}
+
+@test
+fn a_single_line_field_keeps_pasted_text_on_one_line() -> Result[(), ()] {
+    let mut ed = edit.new_single_line("a\nb")
+    assert(ed.text == "a b")
+    assert(edit.paste(mut ed, "\r\nc\td\u{7}\ne"))
+    assert(ed.text == "a b c\td e" && edit.line_count(ed) == 1)
+    assert(!edit.insert_newline(mut ed))
+    assert(edit.clean_text("a\rb\r\nc", false) == "a\nb\nc")
+    Ok(())
+}
+
+@test
+fn max_len_cuts_what_is_typed_at_a_cluster_edge() -> Result[(), ()] {
+    let mut ed = edit.new("abc")
+    ed.max_len = Some(5)
+    assert(edit.insert_text(mut ed, "de🇫🇷f"))
+    assert(ed.text == "abcde")
+    assert(!edit.insert_text(mut ed, "x"))
+    // Replacing a selection frees its room.
+    edit.set_selection(mut ed, 0, 3)
+    assert(edit.insert_text(mut ed, "wxyz") && ed.text == "wxyde")
+    // A cluster that does not fit whole is left out.
+    edit.set_selection(mut ed, 4, 5)
+    assert(!edit.insert_text(mut ed, "🇫🇷") || ed.text == "wxyd")
+    Ok(())
+}
+
+@test
+fn read_only_moves_selects_and_copies_but_changes_nothing() -> Result[(), ()] {
+    let mut ed = edit.new("fixed text")
+    ed.read_only = true
+    assert(!edit.insert_text(mut ed, "x") && !edit.backspace(mut ed) && !edit.paste(mut ed, "y"))
+    assert(!edit.undo(mut ed) && !edit.redo(mut ed) && !edit.can_undo(ed))
+    edit.select_all(mut ed)
+    assert(edit.cut(mut ed) == "" && ed.text == "fixed text")
+    let out = key(mut ed, 67, keys.MOD_CTRL)
+    assert(out.handled && !out.edited && out.clipboard == Some("fixed text"))
+    let pasted = key(mut ed, 86, keys.MOD_CTRL)
+    assert(pasted.handled && !pasted.wants_paste)
+    let cut = key(mut ed, 88, keys.MOD_CTRL)
+    assert(cut.handled && !cut.edited && cut.clipboard == None)
+    let typed = keys.handle_key(mut ed, 97, 65, 0)
+    assert(!typed.handled && ed.text == "fixed text")
+    let moved = key(mut ed, keys.KEY_HOME, 0)
+    assert(moved.handled && ed.focus == 0)
+    Ok(())
+}
+
+@test
+fn composition_shows_without_entering_the_text_until_committed() -> Result[(), ()] {
+    let mut ed = edit.new("ab")
+    edit.set_cursor(mut ed, 1, false)
+    assert(edit.ime_step(mut ed, ImePreedit(text: "にほ", cursor_start: 6, cursor_end: 6)))
+    assert(edit.is_composing(ed) && ed.text == "ab" && edit.display_text(ed) == "aにほb")
+    assert(edit.display_caret(ed) == 7 && edit.composition_span(ed) == Some((1u64, 7u64)))
+    assert(list.len(ed.undo) == 0)
+    assert(edit.ime_step(mut ed, ImeCommit(text: "日本")))
+    assert(!edit.is_composing(ed) && ed.text == "a日本b" && ed.focus == 7 && edit.display_caret(ed) == 7)
+    assert(edit.composition_span(ed) == None && list.len(ed.undo) == 1)
+    // An empty preedit and a disabled input method both end the composition.
+    assert(edit.ime_step(mut ed, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1)) && edit.is_composing(ed))
+    assert(edit.ime_step(mut ed, ImePreedit(text: "", cursor_start: 0, cursor_end: 0)) && !edit.is_composing(ed))
+    assert(edit.ime_step(mut ed, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1)))
+    assert(edit.ime_step(mut ed, ImeDisable) && !edit.is_composing(ed) && ed.text == "a日本b")
+    // A composition replaces the selection on commit, and undo brings it back.
+    edit.set_selection(mut ed, 1, 7)
+    let _ = edit.ime_step(mut ed, ImePreedit(text: "ni", cursor_start: 2, cursor_end: 2))
+    assert(edit.display_text(ed) == "anib")
+    let _ = edit.ime_step(mut ed, ImeCommit(text: "に"))
+    assert(ed.text == "aにb")
+    assert(edit.undo(mut ed) && ed.text == "a日本b")
+    Ok(())
+}
+
+@test
+fn edits_are_reported_for_incremental_work() -> Result[(), ()] {
+    let mut ed = edit.new("abc")
+    let seen = ed.revision
+    assert(edit.changes_since(ed, seen) == SinceSame)
+    edit.set_cursor(mut ed, 1, false)
+    let _ = edit.insert_text(mut ed, "XY")
+    assert(edit.changes_since(ed, seen) == SinceEdit(at: 1, removed: 0, inserted: 2))
+    let _ = edit.backspace(mut ed)
+    assert(edit.changes_since(ed, seen) == SinceUnknown)
+    assert(edit.changes_since(ed, ed.revision - 1) == SinceEdit(at: 2, removed: 1, inserted: 0))
+    let before = ed.revision
+    assert(edit.undo(mut ed))
+    assert(ed.text == "aXYbc")
+    assert(edit.changes_since(ed, before) == SinceEdit(at: 2, removed: 0, inserted: 1))
+    assert(edit.undo(mut ed) && ed.text == "abc")
+    edit.set_text(mut ed, "fresh\ntext")
+    assert(ed.text == "fresh\ntext" && edit.line_count(ed) == 2 && !edit.can_undo(ed) && ed.focus == 10)
+    Ok(())
+}
+
+@test
+fn keys_move_select_and_edit() -> Result[(), ()] {
+    let mut ed = edit.new("one two\nthree")
+    let _ = key(mut ed, keys.KEY_HOME, keys.MOD_CTRL)
+    assert(ed.focus == 0)
+    let _ = key(mut ed, keys.KEY_RIGHT, keys.MOD_CTRL | keys.MOD_SHIFT)
+    assert(edit.selected_text(ed) == "one")
+    let _ = key(mut ed, keys.KEY_END, 0)
+    assert(ed.focus == 7 && !edit.has_selection(ed))
+    let down = key(mut ed, keys.KEY_DOWN, keys.MOD_SHIFT)
+    assert(down.handled && down.vertical == VertDown && down.extend && ed.focus == 13 && ed.anchor == 7)
+    let page = key(mut ed, keys.KEY_PAGE_UP, 0)
+    assert(page.handled && page.vertical == VertPageUp && ed.focus == 13)
+    let _ = key(mut ed, keys.KEY_END, keys.MOD_CTRL)
+    let bs = key(mut ed, keys.KEY_BACKSPACE, keys.MOD_CTRL)
+    assert(bs.edited && ed.text == "one two\n")
+    let typed = keys.handle_key(mut ed, 0x7A, 90, 0)
+    assert(typed.handled && typed.edited && ed.text == "one two\nz")
+    let enter = key(mut ed, keys.KEY_ENTER, 0)
+    assert(enter.edited && !enter.submit && ed.text == "one two\nz\n")
+    let _ = key(mut ed, keys.KEY_LEFT, 0)
+    let del = key(mut ed, keys.KEY_DELETE, 0)
+    assert(del.edited && ed.text == "one two\nz")
+    let wdel = key(mut ed, keys.KEY_DELETE, keys.MOD_CTRL)
+    assert(wdel.handled && !wdel.edited)
+    let all = key(mut ed, 97, keys.MOD_CTRL)
+    assert(all.handled && edit.selected_text(ed) == "one two\nz")
+    let cut = key(mut ed, 88, keys.MOD_CTRL)
+    assert(cut.edited && cut.clipboard == Some("one two\nz") && ed.text == "")
+    let undo = key(mut ed, 90, keys.MOD_CTRL)
+    assert(undo.edited && ed.text == "one two\nz")
+    let redo = key(mut ed, 90, keys.MOD_CTRL | keys.MOD_SHIFT)
+    assert(redo.edited && ed.text == "")
+    let redo2 = key(mut ed, 89, keys.MOD_CTRL)
+    assert(redo2.handled && !redo2.edited)
+    let paste = key(mut ed, 86, keys.MOD_META)
+    assert(paste.wants_paste)
+    let esc = key(mut ed, keys.KEY_ESCAPE, 0)
+    assert(esc.blur && !esc.handled)
+    let tab = key(mut ed, keys.KEY_TAB, 0)
+    assert(!tab.handled)
+    // Command chords type nothing; Alt chords neither, off macOS.
+    let chord = keys.handle_key(mut ed, 0x6B, 75, keys.MOD_CTRL)
+    assert(!chord.handled && ed.text == "")
+    let alt = keys.handle_key(mut ed, 0x6B, 75, keys.MOD_ALT)
+    assert(!alt.handled && ed.text == "")
+    Ok(())
+}
+
+@test
+fn enter_submits_a_single_line_field_and_a_composer() -> Result[(), ()] {
+    let mut one = edit.new_single_line("hi")
+    let out = key(mut one, keys.KEY_ENTER, keys.MOD_SHIFT)
+    assert(out.handled && out.submit && one.text == "hi")
+    let up = key(mut one, keys.KEY_UP, 0)
+    assert(!up.handled && up.vertical == VertUp)
+    let mut composer = edit.new("hi")
+    composer.enter_submits = true
+    let sent = key(mut composer, keys.KEY_ENTER, 0)
+    assert(sent.submit && composer.text == "hi")
+    let broke = key(mut composer, keys.KEY_ENTER, keys.MOD_SHIFT)
+    assert(!broke.submit && broke.edited && composer.text == "hi\n")
+    let mut area = edit.new("hi")
+    let forced = key(mut area, keys.KEY_ENTER, keys.MOD_CTRL)
+    assert(forced.submit && area.text == "hi")
+    Ok(())
+}
+
+@test
+fn mac_keys_use_cmd_alt_and_the_emacs_control_letters() -> Result[(), ()] {
+    let mut ed = edit.new("one two\nthree four")
+    ed.mac_keys = true
+    let _ = key(mut ed, keys.KEY_LEFT, keys.MOD_META)
+    assert(ed.focus == 8)
+    let _ = key(mut ed, keys.KEY_RIGHT, keys.MOD_ALT)
+    assert(ed.focus == 13)
+    let _ = key(mut ed, keys.KEY_RIGHT, keys.MOD_META | keys.MOD_SHIFT)
+    assert(edit.selected_text(ed) == " four")
+    let _ = key(mut ed, keys.KEY_UP, keys.MOD_META)
+    assert(ed.focus == 0)
+    let _ = key(mut ed, keys.KEY_DOWN, keys.MOD_META)
+    assert(ed.focus == 18)
+    // Ctrl is not the command key there: Ctrl+A is the line's start, not Select All.
+    let _ = key(mut ed, 65, keys.MOD_CTRL)
+    assert(ed.focus == 8 && !edit.has_selection(ed))
+    let _ = key(mut ed, 69, keys.MOD_CTRL)
+    assert(ed.focus == 18)
+    let _ = key(mut ed, 66, keys.MOD_CTRL)
+    let _ = key(mut ed, 66, keys.MOD_CTRL)
+    let _ = key(mut ed, 70, keys.MOD_CTRL)
+    assert(ed.focus == 17)
+    let up = key(mut ed, 80, keys.MOD_CTRL)
+    assert(up.vertical == VertUp && ed.focus == 7)
+    let down = key(mut ed, 78, keys.MOD_CTRL)
+    assert(down.vertical == VertDown && ed.focus == 17)
+    let h = key(mut ed, 72, keys.MOD_CTRL)
+    assert(h.edited && ed.text == "one two\nthree for")
+    let d = key(mut ed, 68, keys.MOD_CTRL)
+    assert(d.edited && ed.text == "one two\nthree fo")
+    let _ = key(mut ed, keys.KEY_LEFT, keys.MOD_ALT)
+    let k = key(mut ed, 75, keys.MOD_CTRL)
+    assert(k.edited && ed.text == "one two\nthree ")
+    let other = key(mut ed, 81, keys.MOD_CTRL)
+    assert(!other.handled)
+    let wb = key(mut ed, keys.KEY_BACKSPACE, keys.MOD_ALT)
+    assert(wb.edited && ed.text == "one two\n")
+    let _ = key(mut ed, keys.KEY_UP, 0)
+    let _ = key(mut ed, keys.KEY_END, 0)
+    let lb = key(mut ed, keys.KEY_BACKSPACE, keys.MOD_META)
+    assert(lb.edited && ed.text == "\n")
+    let ld = key(mut ed, keys.KEY_DELETE, keys.MOD_META)
+    assert(ld.edited && ed.text == "")
+    // Option types the key's other symbol; Cmd+A selects all.
+    let opt = keys.handle_key(mut ed, 0xE5, 65, keys.MOD_ALT)
+    assert(opt.edited && ed.text == "å")
+    let all = key(mut ed, 65, keys.MOD_META)
+    assert(all.handled && edit.selected_text(ed) == "å")
+    let wd = key(mut ed, keys.KEY_DELETE, keys.MOD_ALT)
+    assert(wd.edited && ed.text == "")
+    Ok(())
+}
+
+@test
+fn up_and_down_by_layout_keep_their_place_across_short_lines() -> Result[(), ()] {
+    let mut reg = ui_text.text.registry_new()
+    let mut ed = edit.new("abcdef\nhi\n012345")
+    let lay = ui_text.text.layout_text(mut reg, ed.text, 0, 16.0, 0, None)
+    assert(list.len(lay.lines) == 3)
+    edit.set_cursor(mut ed, 4, false)
+    edit.move_visual(mut ed, lay, false, false)
+    assert(ed.focus == 9)
+    edit.move_visual(mut ed, lay, false, false)
+    assert(ed.focus == 14)
+    edit.move_visual(mut ed, lay, true, true)
+    assert(ed.focus == 9 && ed.anchor == 14)
+    edit.move_visual(mut ed, lay, true, false)
+    edit.move_visual(mut ed, lay, true, false)
+    assert(ed.focus == 0)
+    edit.move_visual(mut ed, lay, false, false)
+    edit.move_visual(mut ed, lay, false, false)
+    edit.move_visual(mut ed, lay, false, false)
+    assert(ed.focus == 16)
+    Ok(())
+}
+
+// The scenarios `ui_text` tested on the buffer this engine replaced.
+@test
+fn the_old_text_buffer_scenarios_still_hold() -> Result[(), ()] {
+    let mut ed = edit.new("hi")
+    assert(edit.insert_text(mut ed, "!") && ed.text == "hi!")
+    let _ = edit.ime_step(mut ed, ImePreedit(text: "ni", cursor_start: 0, cursor_end: 2))
+    let _ = edit.ime_step(mut ed, ImeCommit(text: " ok"))
+    assert(ed.text == "hi! ok")
+    assert(edit.backspace(mut ed) && ed.text == "hi! o")
+    assert(edit.undo(mut ed) && ed.text == "hi! ok")
+    edit.select_all(mut ed)
+    assert(edit.selected_text(ed) == "hi! ok")
+    edit.move_left(mut ed, false)
+    assert(ed.focus == 0)
+    edit.move_right(mut ed, true)
+    assert(edit.selected_text(ed) == "h")
+
+    let mut words = edit.new("hello world test")
+    edit.move_word_left(mut words, false)
+    assert(words.focus == 12)
+    edit.move_word_left(mut words, true)
+    assert(edit.selected_text(words) == "world ")
+    edit.move_line_start(mut words, false)
+    assert(edit.delete_forward(mut words) && words.text == "ello world test")
+    edit.move_line_end(mut words, false)
+    assert(words.focus == string.byte_len(words.text))
+
+    let mut doc = edit.new("alpha beta_two\ngamma delta")
+    edit.select_word_at(mut doc, 8)
+    assert(edit.selected_text(doc) == "beta_two")
+    assert(edit.cut(mut doc) == "beta_two" && doc.text == "alpha \ngamma delta")
+    assert(edit.undo(mut doc) && doc.text == "alpha beta_two\ngamma delta")
+    assert(edit.redo(mut doc) && doc.text == "alpha \ngamma delta" && !edit.redo(mut doc))
+    edit.select_line_at(mut doc, 9)
+    assert(edit.selected_text(doc) == "gamma delta")
+    Ok(())
+}

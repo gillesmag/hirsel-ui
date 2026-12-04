@@ -197,6 +197,8 @@ pub type RenderRoot[Msg] {
     last_ime_rect: Option[geom.Rect],
     // The app takes typed text itself (`set_text_entry`).
     text_entry: bool,
+    // Text inputs answer to the macOS key bindings; see `set_mac_keys`.
+    mac_keys: bool,
     verify_cache_purity: bool,
     panic_on_saturation: bool,
     needs_redraw: bool,
@@ -242,6 +244,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
         text_entry: false,
+        mac_keys: false,
         verify_cache_purity: true,
         panic_on_saturation: true,
         needs_redraw: true,
@@ -957,7 +960,7 @@ fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
         sc.content_h = lay.height
         if let Some(ed) = rr.tree.edits[idx] {
             if st.multiline {
-                let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+                let cp = ui_text.text.caret_pos_for_byte(lay, ui_edit.edit.display_text(ed), ui_edit.edit.display_caret(ed))
                 if float.lt(cp.y, sc.offset_y) {
                     sc.offset_y = cp.y
                 } else if float.gt(cp.y + cp.height, sc.offset_y + inner_h) {
@@ -967,7 +970,7 @@ fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
                 sc.offset_y = std.float.clamp_f32(sc.offset_y, 0.0f32, max_y)
                 sc.offset_x = 0.0
             } else {
-                let cx = ui_text.text.caret_x_for_byte(lay, ed.focus)
+                let cx = ui_text.text.caret_x_for_byte(lay, ui_edit.edit.display_caret(ed))
                 let pad_margin = 4.0f32
                 if float.lt(cx, sc.offset_x) {
                     sc.offset_x = cx
@@ -998,7 +1001,7 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
         let (cx, cy, ch) = match rr.tree.edits[idx] {
             Some(ed) => match rr.tree.text_layouts[idx] {
                 Some(lay) => {
-                    let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+                    let cp = ui_text.text.caret_pos_for_byte(lay, ui_edit.edit.display_text(ed), ui_edit.edit.display_caret(ed))
                     (cp.x, cp.y, cp.height)
                 },
                 None => (0.0f32, 0.0f32, lh),
@@ -1011,7 +1014,7 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
         let caret_y = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5)
         let caret_x_rel = match rr.tree.edits[idx] {
             Some(ed) => match rr.tree.text_layouts[idx] {
-                Some(lay) => ui_text.text.caret_x_for_byte(lay, ed.focus),
+                Some(lay) => ui_text.text.caret_x_for_byte(lay, ui_edit.edit.display_caret(ed)),
                 None => 0.0f32,
             },
             None => 0.0f32,
@@ -1098,6 +1101,58 @@ pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect]
     let r = rr.tree.window_rects[idx]
     let st = rr.tree.styles[idx]
     Some(geom.rect(r.x - st.offset_x, r.y - st.offset_y, r.w, r.h))
+}
+
+// The text a rich text node shows: its spans one after the other.
+fn rich_text_of(spans: List[vnode.RichSpan]) -> String {
+    let mut out = string.new()
+    for sp in spans {
+        string.push(mut out, sp.text)
+    }
+    out
+}
+
+// The rich text node that the node with `key` is, or has as its first child.
+fn rich_text_under[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE { return id }
+    let idx: u64 = int.widen(id)
+    if rr.tree.links[idx].kind == KindRichText { return id }
+    let child = rr.tree.links[idx].first_child
+    if child != arena.NONE_NODE && rr.tree.links[int.widen(child)].kind == KindRichText { return child }
+    arena.NONE_NODE
+}
+
+// The byte of the rich text under the node with `key` nearest the window point (`x`, `y`),
+// as the text was last laid out: where a press puts a caret. A point above the text is on
+// its first line and one below on its last. None when there is no such text.
+pub fn rich_text_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u64] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let idx: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    match rr.tree.text_layouts[idx] {
+        Some(lay) => Some(ui_text.text.hit_test_point(lay, rich_text_of(rr.tree.rich_spans[idx]), x - wr.x - st.pad.left, y - wr.y - st.pad.top)),
+        None => None,
+    }
+}
+
+// Where a caret before byte `byte` of the rich text under the node with `key` stands in
+// the window, as the text was last laid out. None when there is no such text.
+pub fn rich_text_caret[Msg](rr: RenderRoot[Msg], key: u64, byte: u64) -> Option[geom.Rect] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let idx: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    match rr.tree.text_layouts[idx] {
+        Some(lay) => {
+            let cp = ui_text.text.caret_pos_for_byte(lay, rich_text_of(rr.tree.rich_spans[idx]), byte)
+            Some(geom.rect(wr.x + st.pad.left + cp.x, wr.y + st.pad.top + cp.y, 2.0, cp.height))
+        },
+        None => None,
+    }
 }
 
 // The MOD_* bits held at the last pointer press: for a click whose meaning they change
@@ -1214,7 +1269,7 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let wr = rr.tree.window_rects[idx]
     let disp = match rr.tree.edits[idx] {
         Some(ed) => {
-            let s = ui_text.text.edit_display_text(ed)
+            let s = ui_edit.edit.display_text(ed)
             if string.byte_len(s) > 0 { take s } else { string.from(rr.tree.placeholders[idx]) }
         },
         None => string.from(rr.tree.placeholders[idx]),
@@ -1252,6 +1307,13 @@ pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
     list.push(mut rr.signals, if on { SigStartIme } else { SigEndIme })
 }
 
+// Says whether text inputs take the macOS key bindings: Cmd for the clipboard, undo and
+// line ends, Alt for words, and the Emacs Ctrl letters. A host on macOS turns it on; off,
+// Ctrl (or Cmd) is the command key and Ctrl or Alt moves by words.
+pub fn set_mac_keys[Msg](mut rr: RenderRoot[Msg], on: bool) noalloc {
+    rr.mac_keys = on
+}
+
 fn focused_is_text_input[Msg](rr: RenderRoot[Msg]) -> bool {
     if rr.focused_node == arena.NONE_NODE { return false }
     let idx: u64 = int.widen(rr.focused_node)
@@ -1280,7 +1342,7 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
     let idx: u64 = int.widen(fid)
     if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {
         let mut ed = take ed0
-        let changed = ui_text.text.edit_step_ime(mut ed, take ev)
+        let changed = ui_edit.edit.ime_step(mut ed, take ev)
         let next_val = string.from(ed.text)
         rr.tree.edits[idx] = Some(take ed)
         if changed {
@@ -1307,7 +1369,8 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
     }
     if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {
         let mut ed = take ed0
-        ui_text.text.edit_insert(mut ed, text)
+        ed.single_line = !rr.tree.styles[idx].multiline
+        let _ = ui_edit.edit.paste(mut ed, text)
         let next_val = string.from(ed.text)
         rr.tree.edits[idx] = Some(take ed)
         arena.mark_dirty_a11y(mut rr.tree, fid)
@@ -1475,7 +1538,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                             None => 0u64,
                         }
                         if ed.focus != byte_pos {
-                            ui_text.text.edit_set_cursor(mut ed, byte_pos, true)
+                            ui_edit.edit.set_cursor(mut ed, byte_pos, true)
                             rr.tree.edits[cidx] = Some(take ed)
                             ensure_text_input_caret_visible(mut rr, rr.captured_node)
                             arena.mark_dirty_paint_only(mut rr.tree, rr.captured_node)
@@ -1610,11 +1673,11 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                             None => 0u64,
                         }
                         if streak == 2 {
-                            ui_text.text.edit_select_word_at(mut ed, byte_pos)
+                            ui_edit.edit.select_word_at(mut ed, byte_pos)
                         } else if streak == 3 {
-                            ui_text.text.edit_select_line_at(mut ed, byte_pos)
+                            ui_edit.edit.select_line_at(mut ed, byte_pos)
                         } else {
-                            ui_text.text.edit_set_cursor(mut ed, byte_pos, extend)
+                            ui_edit.edit.set_cursor(mut ed, byte_pos, extend)
                         }
                         rr.tree.edits[fidx] = Some(take ed)
                         ensure_text_input_caret_visible(mut rr, clicked_focus)
@@ -1708,134 +1771,55 @@ fn handle_text_input_key[Msg: plain](
 ) -> bool {
     let fidx: u64 = int.widen(fid)
     let is_multiline = rr.tree.styles[fidx].multiline
-    let has_ctrl = (mods & (MOD_CTRL | MOD_META)) != 0
+    let chord = (mods & (MOD_CTRL | MOD_META | MOD_ALT)) != 0
     let has_shift = (mods & MOD_SHIFT) != 0
-    let has_alt = (mods & MOD_ALT) != 0
-
-    let enter_submits = rr.tree.styles[fidx].enter_submits && !has_shift
-    if key_code == KEY_ENTER && (!is_multiline || has_ctrl || enter_submits) {
-        if let Some(msg) = rr.tree.submits[fidx] {
-            list.push(mut rr.signals, SigAction(msg))
-            return true
-        }
-        return false
-    }
 
     let Some(take ed0) = replace(mut rr.tree.edits[fidx], None) else {
         return false
     }
     let mut ed = take ed0
-    let mut consumed = false
-    let mut text_mutated = false
-    let mut cursor_mutated = false
+    // The node's style says what kind of field this is; the engine does the rest.
+    ed.single_line = !is_multiline
+    ed.enter_submits = rr.tree.styles[fidx].enter_submits
+    ed.mac_keys = rr.mac_keys
     // Home and End have nowhere to go in an empty single-line field, so they pass on to
-    // whatever the field searches (a list under it).
-    let nowhere = !is_multiline && string.byte_len(ed.text) == 0
-
-    if has_ctrl && !has_alt {
-        if key_code == KEY_A || key_code == 97 {
-            ui_text.text.edit_select_all(mut ed)
-            cursor_mutated = true
-            consumed = true
-        } else if key_code == KEY_C || key_code == 99 {
-            let sel = ui_text.text.edit_selected_text(ed)
-            if string.byte_len(sel) > 0 {
-                list.push(mut rr.signals, SigClipboardStore(take sel))
-            }
-            consumed = true
-        } else if key_code == KEY_X || key_code == 120 {
-            let cut = ui_text.text.edit_cut(mut ed)
-            if string.byte_len(cut) > 0 {
-                list.push(mut rr.signals, SigClipboardStore(take cut))
-                text_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_V || key_code == 118 {
-            list.push(mut rr.signals, SigClipboardRequest)
-            consumed = true
-        } else if (key_code == KEY_Z || key_code == 122) && has_shift {
-            if ui_text.text.edit_redo(mut ed) {
-                text_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_Y || key_code == 121 {
-            if ui_text.text.edit_redo(mut ed) {
-                text_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_Z || key_code == 122 {
-            if ui_text.text.edit_undo(mut ed) {
-                text_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_LEFT {
-            ui_text.text.edit_move_word_left(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        } else if key_code == KEY_RIGHT {
-            ui_text.text.edit_move_word_right(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        }
-    } else if !has_ctrl && !has_alt {
-        if key_code == KEY_ENTER && is_multiline {
-            ui_text.text.edit_insert_newline(mut ed)
-            text_mutated = true
-            consumed = true
-        } else if key_code == KEY_UP && is_multiline {
-            if let Some(lay) = rr.tree.text_layouts[fidx] {
-                ui_text.text.edit_move_up(mut ed, lay, has_shift)
-                cursor_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_DOWN && is_multiline {
-            if let Some(lay) = rr.tree.text_layouts[fidx] {
-                ui_text.text.edit_move_down(mut ed, lay, has_shift)
-                cursor_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_BACKSPACE {
-            let before = string.byte_len(ed.text)
-            ui_text.text.edit_backspace(mut ed)
-            if string.byte_len(ed.text) != before {
-                text_mutated = true
-            } else {
-                cursor_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_DELETE {
-            let before = string.byte_len(ed.text)
-            ui_text.text.edit_delete_forward(mut ed)
-            if string.byte_len(ed.text) != before {
-                text_mutated = true
-            } else {
-                cursor_mutated = true
-            }
-            consumed = true
-        } else if key_code == KEY_LEFT {
-            ui_text.text.edit_move_left(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        } else if key_code == KEY_RIGHT {
-            ui_text.text.edit_move_right(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        } else if key_code == KEY_HOME && !nowhere {
-            ui_text.text.edit_move_home(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        } else if key_code == KEY_END && !nowhere {
-            ui_text.text.edit_move_end(mut ed, has_shift)
-            cursor_mutated = true
-            consumed = true
-        } else if codepoint >= 32 && codepoint != 127 {
-            if ui_text.text.edit_insert_codepoint(mut ed, codepoint) {
-                text_mutated = true
-                consumed = true
-            }
-        }
+    // whatever the field searches (a list under it). With a modifier they are the app's in
+    // any single-line field: a number field takes Ctrl+End for its upper bound.
+    let nowhere = !is_multiline && (chord || string.byte_len(ed.text) == 0)
+    if nowhere && (key_code == KEY_HOME || key_code == KEY_END) {
+        rr.tree.edits[fidx] = Some(take ed)
+        return false
     }
-
+    let revision = ed.revision
+    let anchor = ed.anchor
+    let focus = ed.focus
+    let mut consumed = false
+    if is_multiline && !chord && (key_code == KEY_UP || key_code == KEY_DOWN) {
+        // The text wraps: Up and Down go by the lines as laid out.
+        if let Some(lay) = rr.tree.text_layouts[fidx] {
+            ui_edit.edit.move_visual(mut ed, lay, key_code == KEY_UP, has_shift)
+        }
+        consumed = true
+    } else {
+        let out = ui_edit.keys.handle_key(mut ed, codepoint, key_code, mods)
+        let ui_edit.keys.KeyOutcome(handled, submit, clipboard: take copied, wants_paste, ..) = take out
+        if submit {
+            rr.tree.edits[fidx] = Some(take ed)
+            if let Some(msg) = rr.tree.submits[fidx] {
+                list.push(mut rr.signals, SigAction(msg))
+                return true
+            }
+            return false
+        }
+        match take copied {
+            Some(take text) => { list.push(mut rr.signals, SigClipboardStore(take text)) },
+            None => {},
+        }
+        if wants_paste { list.push(mut rr.signals, SigClipboardRequest) }
+        consumed = handled
+    }
+    let text_mutated = ed.revision != revision
+    let cursor_mutated = ed.anchor != anchor || ed.focus != focus
     let next_val = if text_mutated { string.from(ed.text) } else { string.new() }
     rr.tree.edits[fidx] = Some(take ed)
 
@@ -2217,6 +2201,19 @@ fn paint_node_into_fragment[Msg](
                     id,
                 )
             }
+            if vis.caret {
+                let cp = ui_text.text.caret_pos_for_byte(lay, rich_text_of(t.rich_spans[idx]), vis.caret_at)
+                scene.scene_push_rect(
+                    mut scratch,
+                    geom.rect(ox + cp.x - 0.75, oy + cp.y + 1.0, 1.5, std.float.max_f32(cp.height - 2.0, 8.0f32)),
+                    geom.corners_all(0.75),
+                    false,
+                    geom.color_scale_alpha(vis.caret_color, eff_opacity),
+                    geom.transparent(),
+                    0.0,
+                    id,
+                )
+            }
         }
     } else if kind == KindTextInput {
         let st = t.styles[idx]
@@ -2231,14 +2228,15 @@ fn paint_node_into_fragment[Msg](
         }
         let focused = t.flags[idx].focused
 
+        // What shows is the display text: while an input method composes, its text stands
+        // in place of the selection and the caret is inside it.
         let (is_empty, sel_lo, sel_hi, focus_pos, ed_text) = match t.edits[idx] {
             Some(ed) => {
-                let (lo, hi) = ui_text.text.edit_selection_range(ed)
-                let disp_empty = string.byte_len(ed.text) == 0 && match ed.ime {
-                    ImeIdle => true,
-                    ImeComposing(..) => false,
-                }
-                (disp_empty, lo, hi, ed.focus, string.from(ed.text))
+                let composing = ui_edit.edit.is_composing(ed)
+                let (lo, hi) = ui_edit.edit.selection(ed)
+                let shown = ui_edit.edit.display_text(ed)
+                let caret = ui_edit.edit.display_caret(ed)
+                (string.byte_len(shown) == 0, lo, if composing { lo } else { hi }, caret, take shown)
             },
             None => (true, 0u64, 0u64, 0u64, string.new()),
         }
@@ -2424,7 +2422,10 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
 
     // Post-paint (unclipped overlays / keyboard-only focus rings).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
-    if rr.focused_via_keyboard && id == rr.focused_node && rr.tree.links[idx].kind != KindTextInput {
+    // A text input shows its focus itself (its caret, its border), the root's own node and
+    // one an app draws and steps alike.
+    let edits_text = rr.tree.links[idx].kind == KindTextInput || (rr.tree.sems[idx].has_role && rr.tree.sems[idx].role == RoleTextInput)
+    if rr.focused_via_keyboard && id == rr.focused_node && !edits_text {
         let ring_r = geom.rect(wr.x - 2.0, wr.y - 2.0, wr.w + 4.0, wr.h + 4.0)
         let ring_rad = geom.Corners(
             tl: vis.radii.tl + 2.0,

@@ -1,0 +1,220 @@
+// Key presses as editing commands, per platform.
+//
+// Ported from Rune (MIT): crates/rune-edit/src/input.rs (what each key does),
+// caret_motion.rs `classify_caret_key` (the caret keys and the macOS Emacs bindings) and
+// keys.rs (the command shortcuts).
+//
+// Key codes and modifier bits are the toolkit's own, the same numbers `ui_core.root`
+// names: a key that types a printable ASCII character has that character's code, letters
+// in upper case.
+
+pub const KEY_BACKSPACE: u32 = 8
+pub const KEY_TAB: u32 = 9
+pub const KEY_ENTER: u32 = 13
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_PAGE_UP: u32 = 0x121
+pub const KEY_PAGE_DOWN: u32 = 0x122
+pub const KEY_END: u32 = 0x123
+pub const KEY_HOME: u32 = 0x124
+pub const KEY_LEFT: u32 = 0x125
+pub const KEY_UP: u32 = 0x126
+pub const KEY_RIGHT: u32 = 0x127
+pub const KEY_DOWN: u32 = 0x128
+pub const KEY_DELETE: u32 = 127
+
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 2
+pub const MOD_ALT: u32 = 4
+pub const MOD_META: u32 = 8
+
+// A move up or down the key asked for. The engine has already made it by lines of the
+// text and by column; a widget that wraps or measures its lines redoes it by layout, and
+// one that scrolls turns a page into its own number of lines.
+pub type Vertical: key =
+    VertNone
+    | VertUp
+    | VertDown
+    | VertPageUp
+    | VertPageDown
+
+// What a key press did, and what it asks of the widget or app.
+pub type KeyOutcome {
+    // The key was the editor's.
+    handled: bool,
+    // The text, its marks or its blocks changed.
+    edited: bool,
+    // Enter in a one-line field or a composer: the text is to be sent.
+    submit: bool,
+    // Escape: the field gives up the focus.
+    blur: bool,
+    // Copy or cut: put this on the system clipboard.
+    clipboard: Option[String],
+    // Paste: fetch the clipboard and hand it to `edit.paste`.
+    wants_paste: bool,
+    vertical: Vertical,
+    // The vertical move extends the selection.
+    extend: bool,
+}
+
+fn outcome(handled: bool, edited: bool) -> KeyOutcome {
+    KeyOutcome(handled: handled, edited: edited, submit: false, blur: false, clipboard: None, wants_paste: false, vertical: VertNone, extend: false)
+}
+
+// A one-line field has no line to go to: the key is not its own, and passes on to
+// whatever the field drives (a list under it).
+fn vertical(mut ed: edit.TextEdit, way: Vertical, extend: bool) -> KeyOutcome {
+    if !ed.single_line {
+        if way == VertUp { edit.move_lines(mut ed, 1, true, extend) }
+        if way == VertDown { edit.move_lines(mut ed, 1, false, extend) }
+    }
+    let mut out = outcome(!ed.single_line, false)
+    out.vertical = way
+    out.extend = extend
+    out
+}
+
+fn enter(mut ed: edit.TextEdit, shift: bool, cmd: bool) -> KeyOutcome {
+    let submits = ed.single_line || cmd || (ed.enter_submits && !shift)
+    if submits {
+        let mut out = outcome(true, false)
+        out.submit = true
+        return out
+    }
+    // In a composer Shift+Enter is the plain line break; elsewhere it is the soft one.
+    outcome(true, rich.enter(mut ed, shift && !ed.enter_submits))
+}
+
+// A key press: `codepoint` is the character it types (0 for none), `key_code` the key
+// and `mods` the modifier bits held. Up and Down are reported in `vertical`; everything
+// else is done here.
+pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u32) -> KeyOutcome {
+    let shift = (mods & MOD_SHIFT) != 0
+    let ctrl = (mods & MOD_CTRL) != 0
+    let alt = (mods & MOD_ALT) != 0
+    let meta = (mods & MOD_META) != 0
+    let mac = ed.mac_keys
+    // The command modifier, and the one that makes a move or a deletion take a word.
+    let cmd = if mac { meta } else { ctrl || meta }
+    let word = if mac { alt && !meta } else { (ctrl || alt) && !meta }
+    let code = if key_code >= 97 && key_code <= 122 { key_code - 32 } else { key_code }
+
+    // macOS: the Emacs keys every text field there answers to.
+    if mac && ctrl && !meta && !alt {
+        if code == 65 { edit.move_line_start(mut ed, shift); return outcome(true, false) }
+        if code == 69 { edit.move_line_end(mut ed, shift); return outcome(true, false) }
+        if code == 66 { edit.move_left(mut ed, shift); return outcome(true, false) }
+        if code == 70 { edit.move_right(mut ed, shift); return outcome(true, false) }
+        if code == 80 { return vertical(mut ed, VertUp, shift) }
+        if code == 78 { return vertical(mut ed, VertDown, shift) }
+        if code == 68 { return outcome(true, edit.delete_forward(mut ed)) }
+        if code == 72 { return outcome(true, edit.backspace(mut ed)) }
+        if code == 75 { return outcome(true, edit.delete_to_line_end(mut ed)) }
+        return outcome(false, false)
+    }
+
+    if code == KEY_LEFT || code == KEY_RIGHT {
+        let left = code == KEY_LEFT
+        if mac && meta {
+            if left { edit.move_line_start(mut ed, shift) } else { edit.move_line_end(mut ed, shift) }
+        } else if word {
+            if left { edit.move_word_left(mut ed, shift) } else { edit.move_word_right(mut ed, shift) }
+        } else if left {
+            edit.move_left(mut ed, shift)
+        } else {
+            edit.move_right(mut ed, shift)
+        }
+        return outcome(true, false)
+    }
+    if code == KEY_UP || code == KEY_DOWN {
+        if mac && meta {
+            if code == KEY_UP { edit.move_doc_start(mut ed, shift) } else { edit.move_doc_end(mut ed, shift) }
+            return outcome(true, false)
+        }
+        return vertical(mut ed, if code == KEY_UP { VertUp } else { VertDown }, shift)
+    }
+    if code == KEY_PAGE_UP || code == KEY_PAGE_DOWN {
+        return vertical(mut ed, if code == KEY_PAGE_UP { VertPageUp } else { VertPageDown }, shift)
+    }
+    if code == KEY_HOME || code == KEY_END {
+        let home = code == KEY_HOME
+        if cmd {
+            if home { edit.move_doc_start(mut ed, shift) } else { edit.move_doc_end(mut ed, shift) }
+        } else if home {
+            edit.move_line_start(mut ed, shift)
+        } else {
+            edit.move_line_end(mut ed, shift)
+        }
+        return outcome(true, false)
+    }
+
+    if code == KEY_BACKSPACE {
+        if mac && meta { return outcome(true, edit.delete_to_line_start(mut ed)) }
+        if word { return outcome(true, edit.delete_word_back(mut ed)) }
+        if rich.backspace_block(mut ed) { return outcome(true, true) }
+        return outcome(true, edit.backspace(mut ed))
+    }
+    if code == KEY_DELETE {
+        if mac && meta { return outcome(true, edit.delete_to_line_end(mut ed)) }
+        if word { return outcome(true, edit.delete_word_forward(mut ed)) }
+        return outcome(true, edit.delete_forward(mut ed))
+    }
+    if code == KEY_ENTER {
+        return enter(mut ed, shift, cmd)
+    }
+    if code == KEY_ESCAPE {
+        let mut out = outcome(false, false)
+        out.blur = true
+        return out
+    }
+    if code == KEY_TAB {
+        if cmd || alt { return outcome(false, false) }
+        if rich.in_list(ed) {
+            let changed = if shift { rich.outdent(mut ed) } else { rich.indent(mut ed) }
+            return outcome(true, changed)
+        }
+        if !shift && edit.block_of(ed, edit.line_of(ed, ed.focus)) == model.code_block() {
+            return outcome(true, edit.insert_text(mut ed, "\t"))
+        }
+        return outcome(false, false)
+    }
+
+    if cmd {
+        if alt { return outcome(false, false) }
+        if code == 65 {
+            edit.select_all(mut ed)
+            return outcome(true, false)
+        }
+        if code == 67 {
+            let mut out = outcome(true, false)
+            if edit.has_selection(ed) { out.clipboard = Some(edit.selected_text(ed)) }
+            return out
+        }
+        if code == 88 {
+            if !edit.has_selection(ed) || ed.read_only { return outcome(true, false) }
+            let mut out = outcome(true, true)
+            out.clipboard = Some(edit.cut(mut ed))
+            return out
+        }
+        if code == 86 {
+            let mut out = outcome(true, false)
+            out.wants_paste = !ed.read_only
+            return out
+        }
+        if code == 90 && !shift { return outcome(true, edit.undo(mut ed)) }
+        if code == 89 || (code == 90 && shift) { return outcome(true, edit.redo(mut ed)) }
+        if ed.rich {
+            if code == 66 { return outcome(true, rich.toggle_mark(mut ed, MkBold)) }
+            if code == 73 { return outcome(true, rich.toggle_mark(mut ed, MkItalic)) }
+            if code == 85 { return outcome(true, rich.toggle_mark(mut ed, MkUnderline)) }
+        }
+        return outcome(false, false)
+    }
+    // Alt with a letter is a menu's elsewhere; on macOS it types the key's other symbol.
+    if alt && !mac { return outcome(false, false) }
+    // A code that is no character (half of a surrogate pair) is not a key of the editor's.
+    if codepoint >= 32 && codepoint != 127 && char.from_u32(codepoint) != None {
+        if ed.read_only { return outcome(false, false) }
+        return outcome(true, edit.insert_codepoint(mut ed, codepoint))
+    }
+    outcome(false, false)
+}

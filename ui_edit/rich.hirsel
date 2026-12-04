@@ -1,0 +1,380 @@
+// Formatting on top of the engine: inline marks, line blocks and pills.
+//
+// Ported from Rune (MIT): crates/rune-edit/src/marks.rs (toggling and setting marks, the
+// typing style armed at an empty selection, blocks and list levels), pills.rs (atomic
+// tokens), and the Enter, Tab and Backspace block rules of input.rs.
+
+// The marks in force at the selection: with text selected, those that cover all of it;
+// at a caret, the armed typing style or what the next typed character would take.
+pub fn active_marks(ed: edit.TextEdit) -> List[model.Mark] {
+    let (lo, hi) = edit.selection(ed)
+    if lo == hi { return edit.insert_marks(ed, lo, lo) }
+    let mut out: List[model.Mark] = list.new()
+    for m in ed.marks {
+        if !model.is_pill(m.mark) && m.start <= lo && m.end >= hi {
+            list.push(mut out, model.mark_copy(m.mark))
+        }
+    }
+    out
+}
+
+pub fn mark_active(ed: edit.TextEdit, mark: model.Mark) -> bool {
+    model.mark_list_has(active_marks(ed), mark)
+}
+
+// The address of the link at the caret or over the selection.
+pub fn link_at_selection(ed: edit.TextEdit) -> Option[String] {
+    let (lo, hi) = edit.selection(ed)
+    for m in ed.marks {
+        let over = if lo == hi { m.start <= lo && lo <= m.end } else { m.start <= lo && m.end >= hi }
+        if over {
+            match m.mark {
+                MkLink(url) => { return Some(string.from(url)) },
+                _ => {},
+            }
+        }
+    }
+    None
+}
+
+// The marks without any of `mark`'s kind over bytes `a..b`.
+fn without_kind(marks: List[model.MarkRange], a: u64, b: u64, mark: model.Mark) -> List[model.MarkRange] {
+    let mut out: List[model.MarkRange] = list.with_capacity(list.len(marks) + 1)
+    for m in marks {
+        if !model.same_kind(m.mark, mark) || m.end <= a || m.start >= b {
+            list.push(mut out, model.MarkRange(mark: model.mark_copy(m.mark), start: m.start, end: m.end))
+            continue
+        }
+        if m.start < a {
+            list.push(mut out, model.MarkRange(mark: model.mark_copy(m.mark), start: m.start, end: a))
+        }
+        if m.end > b {
+            list.push(mut out, model.MarkRange(mark: model.mark_copy(m.mark), start: b, end: m.end))
+        }
+    }
+    out
+}
+
+fn clamp_range(ed: edit.TextEdit, a: u64, b: u64) -> (u64, u64) noalloc {
+    let lo = edit.snap(ed, a)
+    let hi = edit.snap(ed, b)
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+// Puts `mark` over bytes `a..b`, in place of any mark of its kind there. One undo step.
+// Pills are not set this way: see `insert_pill`.
+pub fn set_mark(mut ed: edit.TextEdit, a: u64, b: u64, mark: model.Mark) -> bool {
+    if !ed.rich || ed.read_only || model.is_pill(mark) { return false }
+    let (lo, hi) = clamp_range(ed, a, b)
+    if lo >= hi { return false }
+    edit.open_step(mut ed, EkOther)
+    let mut next = without_kind(ed.marks, lo, hi, mark)
+    list.push(mut next, model.MarkRange(mark: model.mark_copy(mark), start: lo, end: hi))
+    ed.marks = model.normalise(take next)
+    edit.close_step(mut ed)
+    true
+}
+
+// Takes every mark of `mark`'s kind off bytes `a..b`. False when there was none.
+pub fn remove_mark(mut ed: edit.TextEdit, a: u64, b: u64, mark: model.Mark) -> bool {
+    if !ed.rich || ed.read_only || model.is_pill(mark) { return false }
+    let (lo, hi) = clamp_range(ed, a, b)
+    let mut any = false
+    for m in ed.marks {
+        if model.same_kind(m.mark, mark) && m.start < hi && m.end > lo { any = true }
+    }
+    if !any { return false }
+    edit.open_step(mut ed, EkOther)
+    let next = without_kind(ed.marks, lo, hi, mark)
+    ed.marks = model.normalise(take next)
+    edit.close_step(mut ed)
+    true
+}
+
+// Turns `mark` on over the selection, or off when it covers all of it. With nothing
+// selected it arms the typing style instead: the next typed text takes it, or leaves it.
+pub fn toggle_mark(mut ed: edit.TextEdit, mark: model.Mark) -> bool {
+    if !ed.rich || ed.read_only || model.is_pill(mark) { return false }
+    let (lo, hi) = edit.selection(ed)
+    let current = active_marks(ed)
+    let on = model.mark_list_has(current, mark)
+    if lo == hi {
+        let mut armed: List[model.Mark] = list.with_capacity(list.len(current) + 1)
+        for m in current {
+            if !model.same_kind(m, mark) { list.push(mut armed, model.mark_copy(m)) }
+        }
+        if !on { list.push(mut armed, model.mark_copy(mark)) }
+        ed.typing = Some(take armed)
+        return true
+    }
+    if on { remove_mark(mut ed, lo, hi, mark) } else { set_mark(mut ed, lo, hi, mark) }
+}
+
+// Links the selection to `url`; an empty address takes the link off.
+pub fn set_link(mut ed: edit.TextEdit, url: String) -> bool {
+    let (lo, hi) = edit.selection(ed)
+    if string.byte_len(url) == 0 {
+        return remove_mark(mut ed, lo, hi, MkLink(url: string.new()))
+    }
+    set_mark(mut ed, lo, hi, MkLink(url: string.from(url)))
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+fn ensure_lines(mut ed: edit.TextEdit) {
+    let n = edit.line_count(ed)
+    while list.len(ed.lines) < n {
+        list.push(mut ed.lines, model.LineAttr(block: BlkParagraph, soft: false))
+    }
+}
+
+// A document of plain paragraphs keeps no line list at all.
+fn compact_lines(mut ed: edit.TextEdit) {
+    for l in ed.lines {
+        if l.block != BlkParagraph || l.soft { return }
+    }
+    ed.lines = list.new()
+}
+
+fn set_line(mut ed: edit.TextEdit, line: u64, block: model.Block, soft: bool) {
+    ensure_lines(mut ed)
+    if line < list.len(ed.lines) {
+        ed.lines[line] = model.LineAttr(block: block, soft: soft)
+    }
+}
+
+// The lines the selection touches, first and last.
+fn selected_lines(ed: edit.TextEdit) -> (u64, u64) noalloc {
+    let (lo, hi) = edit.selection(ed)
+    edit.lines_of_range(ed, lo, hi)
+}
+
+// Bullet and numbered lists are each one kind whatever their level, headings likewise.
+fn same_block_kind(a: model.Block, b: model.Block) -> bool noalloc {
+    match a {
+        BlkBullet(..) => match b {
+            BlkBullet(..) => true,
+            _ => false,
+        },
+        BlkNumbered(..) => match b {
+            BlkNumbered(..) => true,
+            _ => false,
+        },
+        _ => a == b,
+    }
+}
+
+fn list_level(b: model.Block) -> Option[u8] noalloc {
+    match b {
+        BlkBullet(level) => Some(level),
+        BlkNumbered(level) => Some(level),
+        _ => None,
+    }
+}
+
+// Makes every line the selection touches a `block`. A list keeps the level a line
+// already had in another list. One undo step; false when nothing changed.
+pub fn set_block(mut ed: edit.TextEdit, block: model.Block) -> bool {
+    if !ed.rich || ed.read_only || ed.single_line || block == BlkRule { return false }
+    let (first, last) = selected_lines(ed)
+    let mut changes = false
+    for i in first .. last + 1 {
+        if edit.block_of(ed, i) != block && edit.block_of(ed, i) != BlkRule { changes = true }
+    }
+    if !changes { return false }
+    edit.open_step(mut ed, EkOther)
+    for i in first .. last + 1 {
+        let was = edit.block_of(ed, i)
+        if was == BlkRule { continue }
+        let next: model.Block = match list_level(was) {
+            Some(level) => match block {
+                BlkBullet(..) => BlkBullet(level: level),
+                BlkNumbered(..) => BlkNumbered(level: level),
+                _ => block,
+            },
+            None => block,
+        }
+        set_line(mut ed, i, next, edit.line_is_soft(ed, i) && same_block_kind(was, next))
+    }
+    compact_lines(mut ed)
+    edit.close_step(mut ed)
+    true
+}
+
+// `block` on the selected lines, or back to paragraphs when they all are of its kind.
+pub fn toggle_block(mut ed: edit.TextEdit, block: model.Block) -> bool {
+    let (first, last) = selected_lines(ed)
+    let mut all = true
+    for i in first .. last + 1 {
+        if !same_block_kind(edit.block_of(ed, i), block) { all = false }
+    }
+    if all { set_block(mut ed, BlkParagraph) } else { set_block(mut ed, block) }
+}
+
+fn shift_lists(mut ed: edit.TextEdit, deeper: bool) -> bool {
+    if !ed.rich || ed.read_only { return false }
+    let (first, last) = selected_lines(ed)
+    let mut changes = false
+    for i in first .. last + 1 {
+        match list_level(edit.block_of(ed, i)) {
+            Some(level) => { if (deeper && level < model.MAX_LIST_LEVEL) || (!deeper && level > 0) { changes = true } },
+            None => {},
+        }
+    }
+    if !changes { return false }
+    edit.open_step(mut ed, EkOther)
+    for i in first .. last + 1 {
+        let was = edit.block_of(ed, i)
+        let soft = edit.line_is_soft(ed, i)
+        match was {
+            BlkBullet(level) => {
+                if deeper && level < model.MAX_LIST_LEVEL { set_line(mut ed, i, BlkBullet(level: level + 1), soft) }
+                if !deeper && level > 0 { set_line(mut ed, i, BlkBullet(level: level - 1), soft) }
+            },
+            BlkNumbered(level) => {
+                if deeper && level < model.MAX_LIST_LEVEL { set_line(mut ed, i, BlkNumbered(level: level + 1), soft) }
+                if !deeper && level > 0 { set_line(mut ed, i, BlkNumbered(level: level - 1), soft) }
+            },
+            _ => {},
+        }
+    }
+    edit.close_step(mut ed)
+    true
+}
+
+// Nests the selected list items one level deeper. False when none can go deeper.
+pub fn indent(mut ed: edit.TextEdit) -> bool {
+    shift_lists(mut ed, true)
+}
+
+pub fn outdent(mut ed: edit.TextEdit) -> bool {
+    shift_lists(mut ed, false)
+}
+
+// Whether the caret's line is a list item: where Tab nests instead of leaving the field.
+pub fn in_list(ed: edit.TextEdit) -> bool noalloc {
+    match list_level(edit.block_of(ed, edit.line_of(ed, ed.focus))) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Puts a horizontal rule on a line of its own below the caret's line, and the caret on a
+// new paragraph under it.
+pub fn insert_rule(mut ed: edit.TextEdit) -> bool {
+    if !ed.rich || ed.read_only || ed.single_line { return false }
+    let line = edit.line_of(ed, ed.focus)
+    let end = edit.line_end(ed, line)
+    edit.group_begin(mut ed)
+    let _ = edit.replace_marked(mut ed, end, end, "\n\n", list.new(), EkOther)
+    set_line(mut ed, line + 1, BlkRule, false)
+    set_line(mut ed, line + 2, BlkParagraph, false)
+    edit.close_step(mut ed)
+    edit.group_end(mut ed)
+    true
+}
+
+// Enter in a rich document. A list item, a quote or a code block goes on to a new line
+// of its kind, and an empty one ends it instead; a heading is followed by a paragraph,
+// and broken at its start it moves down whole. `soft` (Shift+Enter) breaks the line
+// without starting a new block.
+pub fn enter(mut ed: edit.TextEdit, soft: bool) -> bool {
+    if ed.single_line || ed.read_only { return false }
+    let (lo, hi) = edit.selection(ed)
+    let line = edit.line_of(ed, lo)
+    let block = edit.block_of(ed, line)
+    if !ed.rich { return edit.insert_newline(mut ed) }
+    if soft {
+        if !edit.insert_newline(mut ed) { return false }
+        if block != BlkParagraph || list.len(ed.lines) > 0 {
+            set_line(mut ed, line + 1, block, true)
+            edit.close_step(mut ed)
+        }
+        return true
+    }
+    let empty = lo == hi && edit.line_start(ed, line) == edit.line_end(ed, line)
+    match block {
+        BlkParagraph => edit.insert_newline(mut ed),
+        BlkRule => edit.insert_newline(mut ed),
+        BlkHeading(..) => {
+            let at_start = lo == hi && lo == edit.line_start(ed, line) && !empty
+            if !edit.insert_newline(mut ed) { return false }
+            if at_start {
+                set_line(mut ed, line, BlkParagraph, false)
+                set_line(mut ed, line + 1, block, false)
+                edit.close_step(mut ed)
+            }
+            true
+        },
+        BlkCode => {
+            let last_of_block = edit.block_of(ed, line + 1) != BlkCode || line + 1 >= edit.line_count(ed)
+            if empty && last_of_block && line > 0 && edit.block_of(ed, line - 1) == BlkCode {
+                return set_block(mut ed, BlkParagraph)
+            }
+            edit.insert_newline(mut ed)
+        },
+        _ => {
+            if empty {
+                // An empty nested item steps out one level; at the top it ends the list.
+                if outdent(mut ed) { return true }
+                return set_block(mut ed, BlkParagraph)
+            }
+            if !edit.insert_newline(mut ed) { return false }
+            set_line(mut ed, line + 1, block, false)
+            edit.close_step(mut ed)
+            true
+        },
+    }
+}
+
+// Backspace at the very start of a line that is not a paragraph lowers the block instead
+// of joining lines: a nested item steps out, anything else becomes a paragraph. False
+// when the caret is elsewhere and Backspace should delete as usual.
+pub fn backspace_block(mut ed: edit.TextEdit) -> bool {
+    if !ed.rich || ed.read_only || edit.has_selection(ed) { return false }
+    let line = edit.line_of(ed, ed.focus)
+    if ed.focus != edit.line_start(ed, line) { return false }
+    let block = edit.block_of(ed, line)
+    if block == BlkParagraph || block == BlkRule { return false }
+    if outdent(mut ed) { return true }
+    set_block(mut ed, BlkParagraph)
+}
+
+// ---------------------------------------------------------------------------
+// Pills
+// ---------------------------------------------------------------------------
+
+// A pill in the text: bytes `start..end` show its label, `id` names what it stands for.
+pub type Pill {
+    start: u64,
+    end: u64,
+    id: String,
+}
+
+pub fn pills(ed: edit.TextEdit) -> List[Pill] {
+    let mut out: List[Pill] = list.new()
+    for m in ed.marks {
+        match m.mark {
+            MkPill(id) => { list.push(mut out, Pill(start: m.start, end: m.end, id: string.from(id))) },
+            _ => {},
+        }
+    }
+    out
+}
+
+// Puts a pill labelled `label` in place of bytes `a..b`: a mention, a file, a token. The
+// caret lands after it. One undo step.
+pub fn replace_with_pill(mut ed: edit.TextEdit, a: u64, b: u64, id: String, label: String) -> bool {
+    let shown = edit.clean_text(label, true)
+    if string.byte_len(shown) == 0 { return false }
+    let marks: List[model.Mark] = [MkPill(id: string.from(id))]
+    edit.replace_marked(mut ed, a, b, shown, take marks, EkOther)
+}
+
+// Puts a pill over the selection, or at the caret.
+pub fn insert_pill(mut ed: edit.TextEdit, id: String, label: String) -> bool {
+    let (lo, hi) = edit.selection(ed)
+    replace_with_pill(mut ed, lo, hi, id, label)
+}

@@ -130,6 +130,10 @@ pub type Msg =
     // The row at this index of the open thread.
     | ToggleFold(u64)
     | Send
+    // A press on the composer: the caret itself is placed by the drag.
+    | PressComposer
+    // Puts a file pill at the composer's caret.
+    | AttachFile
     | Retry
     | Copy
     | ThumbUp
@@ -163,7 +167,10 @@ pub type State {
     query: String,
     hits_scroll: f32,
     project_only: bool,
-    draft: String,
+    // The composer's text: a plain buffer where Enter sends, with pills for attached files.
+    composer: ui_widgets.textarea.TextAreaState,
+    // The composer is being dragged across: each step stretches the selection.
+    composer_dragging: bool,
     plan: bool,
     // The chosen option of each picker, and its dropped list.
     picks: List[u64],
@@ -369,7 +376,8 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
         query: string.new(),
         hits_scroll: 0.0f32,
         project_only: false,
-        draft: string.new(),
+        composer: empty_composer(),
+        composer_dragging: false,
         plan: false,
         picks: [0u64, 0u64, 3u64, 0u64, 0u64, 0u64],
         sels: list.new(),
@@ -463,9 +471,16 @@ pub fn active_title(st: State) -> String {
     string.from(st.threads[active_index(st)].title)
 }
 
-// What the composer holds.
+// A composer with nothing in it.
+fn empty_composer() -> ui_widgets.textarea.TextAreaState {
+    let mut ed = ui_edit.edit.new(string.new())
+    ed.enter_submits = true
+    ui_widgets.textarea.textarea_of(take ed)
+}
+
+// What the composer holds, pills as their labels.
 pub fn draft(st: State) -> String {
-    string.from(st.draft)
+    ui_edit.html.to_plain(st.composer.edit)
 }
 
 // The chosen option of picker `p`, as its label reads.
@@ -797,6 +812,7 @@ pub fn forward_key() -> u64 noalloc { ui_core.vnode.key_str("chat_history_forwar
 pub fn inspector_key() -> u64 noalloc { ui_core.vnode.key_str("chat_inspector_toggle") }
 pub fn filter_key() -> u64 noalloc { ui_core.vnode.key_str("chat_thread_filter") }
 pub fn send_key() -> u64 noalloc { ui_core.vnode.key_str("chat_send") }
+pub fn attach_key() -> u64 noalloc { ui_core.vnode.key_str("chat_attach") }
 pub fn retry_key() -> u64 noalloc { ui_core.vnode.key_str("chat_retry") }
 pub fn mode_key() -> u64 noalloc { ui_core.vnode.key_str("chat_mode") }
 pub fn dialog_close_key() -> u64 noalloc { ui_core.vnode.key_str("chat_dialog_close") }
@@ -1131,7 +1147,29 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.View[Msg] {
 
 // Whether the composer has something to send.
 fn ready(st: State) -> bool {
-    string.byte_len(trimmed(st.draft)) > 0
+    string.byte_len(trimmed(draft(st))) > 0
+}
+
+// How the composer's text is drawn: one line high, up to three before it scrolls.
+fn composer_look(st: State) -> ui_widgets.textarea.AreaLook noalloc {
+    let mut look = ui_widgets.textarea.composer_look(chat_theme(st.fonts), st.fonts.bold, st.fonts.italic, 66.0)
+    look.pill_bg = c_overlay_strong()
+    look.pill_text = c_text()
+    look
+}
+
+// The chip that attaches a file: a pill goes in at the caret.
+fn attach_button(st: State) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            attach_key(),
+            [Row, AlignItems(AlignCenter), H(26.0), PadXY(x: 7.0, y: 0.0), Radius(6.0), Cursor(CursorPointer)],
+            [Bg(c_overlay())],
+            AttachFile,
+            [ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 12.0f32, c_tertiary())],
+        ),
+        "Attach a file",
+    )
 }
 
 fn mode_toggle(st: State) -> ui_core.vnode.View[Msg] {
@@ -1179,17 +1217,11 @@ fn send_button(st: State) -> ui_core.vnode.View[Msg] {
 
 fn composer(st: State, pane_w: f32) -> ui_core.vnode.View[Msg] {
     let width = content_width(pane_w)
-    let field = ui_core.vnode.named(
-        ui_core.vnode.text_area(
-            composer_key(),
-            string.from(st.draft),
-            "Do anything...",
-            // One line high, up to three before the text scrolls inside it.
-            [W(width - 2.0), MaxH(64.0), PadXY(x: 10.0, y: 0.0), FontSize(14.0), FontId(st.fonts.regular), TextColor(c_text()), EnterSubmits],
-            [],
-            Some(Send),
-        ),
-        "Message",
+    let mut extras = ui_widgets.textarea.no_extras()
+    extras.placeholder = "Do anything..."
+    let field = ui_widgets.textarea.area_view(
+        composer_key(), "Message", st.composer, st.focus_key == composer_key(), composer_look(st),
+        [W(width - 2.0), PadXY(x: 4.0, y: 0.0)], extras, PressComposer,
     )
     let chips = ui_core.vnode.row(
         [AlignItems(AlignCenter), Gap(4.0), W(width - 2.0), PadEdges(ui_core.geom.Edges(top: 8.0, right: 10.0, bottom: 0.0, left: 10.0))],
@@ -1198,6 +1230,7 @@ fn composer(st: State, pane_w: f32) -> ui_core.vnode.View[Msg] {
             chip_select(st, PICK_REASONING, false),
             chip_select(st, PICK_ACCESS, false),
             mode_toggle(st),
+            attach_button(st),
             spacer(),
             send_button(st),
         ],
@@ -1528,7 +1561,7 @@ fn rows_changed(mut st: State, ti: u64) {
 }
 
 fn send(mut st: State) {
-    let said = trimmed(st.draft)
+    let said = trimmed(draft(st))
     if string.byte_len(said) == 0 { return }
     let ti = active_index(st)
     if list.len(st.threads[ti].rows) == 0 {
@@ -1539,7 +1572,7 @@ fn send(mut st: State) {
     list.push(mut st.threads[ti].rows, Row(uid: uid, turn: TurnUser(string.from(said)), open: false))
     push_reply(mut st, ti, said)
     rows_changed(mut st, ti)
-    st.draft = string.new()
+    st.composer = empty_composer()
 }
 
 // Answers the last message again: what followed it goes, and a new reply comes.
@@ -1619,7 +1652,7 @@ fn new_task(mut st: State) {
         feedback: FEEDBACK_NONE,
         note: string.new(),
     ))
-    st.draft = string.new()
+    st.composer = empty_composer()
     go_to(mut st, uid)
 }
 
@@ -1678,6 +1711,13 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             }
         },
         Send => { send(mut st) },
+        PressComposer => {},
+        AttachFile => {
+            let n = list.len(ui_edit.rich.pills(st.composer.edit)) + 1
+            let _ = ui_edit.rich.insert_pill(mut st.composer.edit, "file:\(n)", "notes-\(n).md")
+            let _ = ui_edit.edit.insert_text(mut st.composer.edit, " ")
+            focus_composer(mut st)
+        },
         Retry => { retry(mut st) },
         Copy => {
             let ti = active_index(st)
@@ -1752,6 +1792,18 @@ fn handle_key(mut st: State, codepoint: u32, key_code: u32, mods: u32) -> bool {
     }
 }
 
+// A key for the composer: the engine edits, Enter sends, and the clipboard commands go to
+// the root.
+fn composer_key_pressed(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], codepoint: u32, key_code: u32, mods: u32) {
+    let out = ui_widgets.textarea.textarea_key(mut st.composer, codepoint, key_code, mods)
+    let ui_edit.keys.KeyOutcome(submit: submit, clipboard: take copied, wants_paste: wants_paste, ..) = take out
+    if let Some(take cut) = take copied {
+        ui_core.root.clipboard_store(mut rr, take cut)
+    }
+    if wants_paste { ui_core.root.clipboard_request(mut rr) }
+    if submit { send(mut st) }
+}
+
 // Takes one signal the root handed out at `now`. None when the app took it; a signal that
 // comes back is the host's to carry out (the cursor, the clipboard, the input method).
 pub fn on_signal(
@@ -1771,15 +1823,39 @@ pub fn on_signal(
         SigKey(codepoint: cp, key_code: kc, mods: m) => {
             if kc != ui_core.root.KEY_ESCAPE {
                 st.focus_key = ui_core.root.focused_key(rr)
-                let _ = handle_key(mut st, cp, kc, m)
+                if st.focus_key == composer_key() && st.open_picker == NO_PICKER {
+                    composer_key_pressed(mut st, mut rr, cp, kc, m)
+                } else {
+                    let _ = handle_key(mut st, cp, kc, m)
+                }
             }
             None
         },
         SigTextChanged(key: k, value: take v) => {
-            if k == composer_key() {
-                st.draft = take v
-            } else if k == search_input_key() {
+            if k == search_input_key() {
                 st.query = take v
+            }
+            None
+        },
+        // A press on the composer puts the caret down (Shift held extends from where it
+        // was); each move after it stretches the selection.
+        SigPointerDrag(d) => {
+            if d.key != composer_key() { return Some(SigPointerDrag(d)) }
+            let extend = st.composer_dragging || (d.mods & ui_core.root.MOD_SHIFT) != 0
+            let look = composer_look(st)
+            ui_widgets.textarea.area_press(mut rr, mut st.composer, composer_key(), look, d.x, d.y, extend)
+            st.composer_dragging = true
+            None
+        },
+        SigPointerDragEnd(key: k, cancelled: c) => {
+            if k != composer_key() { return Some(SigPointerDragEnd(key: k, cancelled: c)) }
+            st.composer_dragging = false
+            None
+        },
+        // Clipboard text for the composer: the answer to its paste request.
+        SigPaste(take t) => {
+            if ui_core.root.focused_key(rr) == composer_key() {
+                ui_widgets.textarea.textarea_paste(mut st.composer, t)
             }
             None
         },
@@ -1847,6 +1923,17 @@ pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bo
     if focus != st.focus_key {
         st.focus_key = focus
         again = true
+    }
+    // The composer takes its text from keys, so the input method is on while it has the
+    // keyboard; Up and Down in it go by the lines as laid out.
+    let composing = focus == composer_key()
+    ui_core.root.set_text_entry(mut rr, composing)
+    if composing {
+        let look = composer_look(st)
+        if ui_widgets.textarea.area_sync(mut st.composer, mut rr, composer_key(), look) { again = true }
+        if let Some(at) = ui_widgets.textarea.area_caret_rect(mut rr, st.composer, composer_key(), look) {
+            ui_core.root.set_ime_rect(mut rr, at)
+        }
     }
     again
 }

@@ -1060,10 +1060,8 @@ fn code_panel_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 {
     h = hash_mix(h, split_u)
     h = hash_mix(h, if st.native_textarea_mode { 1 } else { 0 })
     h = hash_mix(h, if st.editor_focused { 1 } else { 0 })
-    h = hash_mix(h, st.editor.cursor_line)
-    h = hash_mix(h, st.editor.cursor_col)
-    h = hash_mix(h, st.editor.anchor_line)
-    h = hash_mix(h, st.editor.anchor_col)
+    h = hash_mix(h, st.editor.edit.focus)
+    h = hash_mix(h, st.editor.edit.anchor)
     h = hash_mix(h, st.editor_gen)
     h = hash_mix(h, f0)
     h = hash_mix(h, f1)
@@ -3700,10 +3698,8 @@ pub fn take_window_request(mut st: WorkbenchState) -> u32 {
 pub fn initial_state() -> WorkbenchState {
     let code = "// 128 B Instance + 8-lane Simd BoundsTree\npub const INSTANCE_WORDS: u64 = 32\npub fn bounds_insert(mut t: Tree, r: Rect) -> u32 {\n    let v_rx0 = simd.splat(r.x)\n    let v_ry0 = simd.splat(r.y)\n    // Early-Z opaque interior split\n    if can_split_opaque(r, radii, fill) {\n        push_raw(mut sc, inner, FLAG_OPAQUE)\n    } else {\n        push_sdf_quad(mut sc, r)\n    }\n    max_order\n}"
     let mut editor = ui_widgets.textarea.textarea_from_string(string.from(code))
-    editor.cursor_line = 3
-    editor.cursor_col = ui_widgets.textarea.textarea_char_len(editor.lines[3])
-    editor.anchor_line = editor.cursor_line
-    editor.anchor_col = editor.cursor_col
+    let end_of_fourth = ui_widgets.textarea.textarea_char_len(ui_widgets.textarea.textarea_line(editor, 3))
+    ui_widgets.textarea.textarea_place(mut editor, 3, end_of_fourth, false)
     // The file tree of the Lists tab; a node's number is its place in `file_names`.
     let mut files = ui_widgets.tree.tree_new(true)
     let mut file_names: List[String] = list.new()
@@ -4348,7 +4344,7 @@ fn editor_selects_by_drag_copies_pastes_and_undoes() -> Result[(), ()] {
 
     // A drag along the second line selects part of it.
     let well = rect_of(rr, ui_core.vnode.key_str("editor"))
-    let second = string.from(st.editor.lines[1])
+    let second = string.from(ui_widgets.textarea.textarea_line(st.editor, 1))
     let x0 = well.x + EDITOR_PAD + EDITOR_GUTTER + editor_col_x(mut rr, second, 4) + 0.5
     let x1 = well.x + EDITOR_PAD + EDITOR_GUTTER + editor_col_x(mut rr, second, 9) + 0.5
     let y0 = well.y + EDITOR_PAD + (EDITOR_LINE_H + 1.0) * 1.5
@@ -4360,7 +4356,7 @@ fn editor_selects_by_drag_copies_pastes_and_undoes() -> Result[(), ()] {
     release(mut rr, x1, y0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(st.editor_focused && !st.editor_dragging)
-    assert(st.editor.cursor_line == 1 && ui_widgets.textarea.textarea_has_selection(st.editor))
+    assert(ui_widgets.textarea.textarea_cursor_line(st.editor) == 1 && ui_widgets.textarea.textarea_has_selection(st.editor))
     let picked = ui_widgets.textarea.textarea_selected_text(st.editor)
     assert(string.byte_len(picked) == 5)
 
@@ -4431,7 +4427,7 @@ fn editor_takes_accented_keys_dead_key_pairs_and_input_method_commits() -> Resul
     assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé")
     ui_core.root.handle_ime_event(mut rr, ImeCommit(text: "日本 😀"))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé日本 😀" && st.editor.cursor_col == 6)
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "éé日本 😀" && ui_widgets.textarea.textarea_cursor_col(st.editor) == 6)
     // Backspace takes the emoji whole.
     key_down(mut rr, 0, ui_core.root.KEY_BACKSPACE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
@@ -4506,7 +4502,7 @@ fn editor_types_pastes_selects_and_deletes_characters_outside_ascii() -> Result[
     key_down(mut rr, 0, ui_core.root.KEY_V, ui_core.root.MOD_CTRL)
     route(mut rr, mut st, fonts, live, mut clip, "aé日😀z\nxy")
     assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aé日😀z\nxy")
-    assert(st.editor.cursor_line == 1 && st.editor.cursor_col == 2)
+    assert(ui_widgets.textarea.textarea_cursor_line(st.editor) == 1 && ui_widgets.textarea.textarea_cursor_col(st.editor) == 2)
 
     // A press between the third and fourth characters puts the caret at column 3, and a drag
     // to the next boundary selects the one character between them.
@@ -4515,7 +4511,7 @@ fn editor_types_pastes_selects_and_deletes_characters_outside_ascii() -> Result[
     assert(float.gt(x4, x3 + 2.0))
     press(mut rr, x3, y0, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.editor.cursor_line == 0 && st.editor.cursor_col == 3)
+    assert(ui_widgets.textarea.textarea_cursor_line(st.editor) == 0 && ui_widgets.textarea.textarea_cursor_col(st.editor) == 3)
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x4, y: y0))
     route(mut rr, mut st, fonts, live, mut clip, "")
     release(mut rr, x4, y0)
@@ -4533,10 +4529,8 @@ fn editor_types_pastes_selects_and_deletes_characters_outside_ascii() -> Result[
     route(mut rr, mut st, fonts, live, mut clip, "")
     key_down(mut rr, 0, ui_core.root.KEY_BACKSPACE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aéz\nxy" && st.editor.cursor_col == 2)
-    // Each undo brings one back; the view still draws.
-    key_down(mut rr, 0, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
-    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aéz\nxy" && ui_widgets.textarea.textarea_cursor_col(st.editor) == 2)
+    // The two deletions are one undo step; the view still draws.
     key_down(mut rr, 0, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(ui_widgets.textarea.textarea_to_string(st.editor) == "aé日ñz\nxy")

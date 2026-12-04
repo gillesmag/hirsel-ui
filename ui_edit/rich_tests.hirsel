@@ -1,0 +1,432 @@
+// Marks, blocks, pills and HTML. Mirrors Rune's crates/rune-edit/src/rich_tests.rs,
+// heading_rule_tests.rs, pill_copy_tests.rs and the pill and HTML cases of tests.rs.
+
+fn type_str(mut ed: edit.TextEdit, s: String) {
+    let n = string.byte_len(s)
+    let mut i: u64 = 0
+    while i < n {
+        let next = model.ceil_char(s, i + 1)
+        let _ = edit.insert_text(mut ed, model.sub(s, i, next))
+        i = next
+    }
+}
+
+fn key(mut ed: edit.TextEdit, code: u32, mods: u32) -> keys.KeyOutcome {
+    keys.handle_key(mut ed, 0, code, mods)
+}
+
+// The range `mark` covers, when exactly one range of it exists.
+fn range_of(ed: edit.TextEdit, mark: model.Mark) -> Option[(u64, u64)] {
+    let mut found: Option[(u64, u64)] = None
+    for m in ed.marks {
+        if m.mark == mark {
+            match found {
+                Some(_) => { return None },
+                None => { found = Some((m.start, m.end)) },
+            }
+        }
+    }
+    found
+}
+
+@test
+fn marks_shift_split_and_inherit() -> Result[(), ()] {
+    let mut ed = edit.new_rich("plain bold tail")
+    assert(rich.set_mark(mut ed, 6, 10, MkBold))
+    assert(range_of(ed, MkBold) == Some((6u64, 10u64)))
+    // Text before shifts the mark; text typed inside or at its end takes it.
+    edit.set_cursor(mut ed, 0, false)
+    type_str(mut ed, ">> ")
+    assert(range_of(ed, MkBold) == Some((9u64, 13u64)))
+    edit.set_cursor(mut ed, 11, false)
+    type_str(mut ed, "XX")
+    assert(range_of(ed, MkBold) == Some((9u64, 15u64)))
+    edit.set_cursor(mut ed, 15, false)
+    type_str(mut ed, "er")
+    assert(range_of(ed, MkBold) == Some((9u64, 17u64)) && ed.text == ">> plain boXXlder tail")
+    // Typed at the mark's start it stays plain.
+    edit.set_cursor(mut ed, 9, false)
+    type_str(mut ed, "a ")
+    assert(range_of(ed, MkBold) == Some((11u64, 19u64)))
+    // A deletion across the mark's start keeps what is left of it.
+    edit.set_selection(mut ed, 9, 13)
+    assert(edit.delete_selection(mut ed))
+    assert(range_of(ed, MkBold) == Some((9u64, 15u64)))
+    // Replacing a selection takes the marks of its first character.
+    edit.set_selection(mut ed, 9, 15)
+    type_str(mut ed, "new")
+    assert(range_of(ed, MkBold) == Some((9u64, 12u64)))
+    // Deleting all of it drops the mark.
+    edit.set_selection(mut ed, 8, 13)
+    assert(edit.delete_selection(mut ed) && list.len(ed.marks) == 0)
+    Ok(())
+}
+
+@test
+fn toggling_marks_on_a_selection_and_as_a_typing_style() -> Result[(), ()] {
+    let mut ed = edit.new_rich("one two three")
+    edit.set_selection(mut ed, 4, 7)
+    assert(rich.toggle_mark(mut ed, MkBold) && rich.mark_active(ed, MkBold))
+    assert(rich.toggle_mark(mut ed, MkItalic))
+    let active = rich.active_marks(ed)
+    assert(list.len(active) == 2)
+    assert(rich.toggle_mark(mut ed, MkBold) && !rich.mark_active(ed, MkBold) && rich.mark_active(ed, MkItalic))
+    // Part of a marked range: the selection is not all bold, so the toggle sets it.
+    assert(rich.set_mark(mut ed, 0, 5, MkBold))
+    edit.set_selection(mut ed, 2, 9)
+    assert(!rich.mark_active(ed, MkBold))
+    assert(rich.toggle_mark(mut ed, MkBold) && range_of(ed, MkBold) == Some((0u64, 9u64)))
+    // With nothing selected a toggle arms the next typed text and records no undo step.
+    let steps = list.len(ed.undo)
+    edit.move_doc_end(mut ed, false)
+    assert(!rich.mark_active(ed, MkStrike))
+    assert(rich.toggle_mark(mut ed, MkStrike) && rich.mark_active(ed, MkStrike) && list.len(ed.undo) == steps)
+    type_str(mut ed, "!!")
+    assert(range_of(ed, MkStrike) == Some((13u64, 15u64)))
+    // Armed off, the next text leaves the mark.
+    assert(rich.toggle_mark(mut ed, MkStrike) && !rich.mark_active(ed, MkStrike))
+    type_str(mut ed, "?")
+    assert(range_of(ed, MkStrike) == Some((13u64, 15u64)))
+    // A caret move disarms.
+    assert(rich.toggle_mark(mut ed, MkCode))
+    edit.move_left(mut ed, false)
+    edit.move_right(mut ed, false)
+    assert(!rich.mark_active(ed, MkCode))
+    // Undo takes the formatting back with the text.
+    assert(rich.remove_mark(mut ed, 0, 16, MkBold) && range_of(ed, MkBold) == None)
+    assert(!rich.remove_mark(mut ed, 0, 16, MkBold))
+    assert(edit.undo(mut ed) && range_of(ed, MkBold) == Some((0u64, 9u64)))
+    assert(edit.redo(mut ed) && range_of(ed, MkBold) == None)
+    Ok(())
+}
+
+@test
+fn links_replace_links_and_a_plain_field_takes_no_marks() -> Result[(), ()] {
+    let mut ed = edit.new_rich("see the docs here")
+    edit.set_selection(mut ed, 8, 12)
+    assert(rich.set_link(mut ed, "https://a.example"))
+    assert(rich.link_at_selection(ed) == Some("https://a.example"))
+    edit.set_selection(mut ed, 4, 12)
+    assert(rich.set_link(mut ed, "https://b.example"))
+    assert(list.len(ed.marks) == 1 && range_of(ed, MkLink(url: "https://b.example")) == Some((4u64, 12u64)))
+    edit.set_cursor(mut ed, 6, false)
+    assert(rich.link_at_selection(ed) == Some("https://b.example"))
+    edit.set_selection(mut ed, 4, 8)
+    assert(rich.set_link(mut ed, ""))
+    assert(range_of(ed, MkLink(url: "https://b.example")) == Some((8u64, 12u64)))
+    edit.set_cursor(mut ed, 0, false)
+    assert(rich.link_at_selection(ed) == None)
+
+    let mut plain = edit.new("no marks here")
+    edit.select_all(mut plain)
+    assert(!rich.toggle_mark(mut plain, MkBold) && !rich.set_mark(mut plain, 0, 2, MkBold) && !rich.set_block(mut plain, BlkQuote))
+    let b = key(mut plain, 66, keys.MOD_CTRL)
+    assert(!b.handled && list.len(plain.marks) == 0)
+    Ok(())
+}
+
+@test
+fn command_shortcuts_toggle_marks() -> Result[(), ()] {
+    let mut ed = edit.new_rich("word")
+    edit.select_all(mut ed)
+    let b = key(mut ed, 66, keys.MOD_CTRL)
+    let i = key(mut ed, 73, keys.MOD_CTRL)
+    let u = key(mut ed, 85, keys.MOD_CTRL)
+    assert(b.edited && i.edited && u.edited)
+    assert(rich.mark_active(ed, MkBold) && rich.mark_active(ed, MkItalic) && rich.mark_active(ed, MkUnderline))
+    let off = key(mut ed, 66, keys.MOD_CTRL)
+    assert(off.edited && !rich.mark_active(ed, MkBold))
+    Ok(())
+}
+
+@test
+fn blocks_follow_their_lines_through_edits() -> Result[(), ()] {
+    let mut ed = edit.new_rich("title\nbody\nitem")
+    edit.set_cursor(mut ed, 2, false)
+    assert(rich.set_block(mut ed, BlkHeading(level: 1)))
+    edit.set_cursor(mut ed, 12, false)
+    assert(rich.toggle_block(mut ed, BlkBullet(level: 0)))
+    assert(edit.block_of(ed, 0) == BlkHeading(level: 1) && edit.block_of(ed, 1) == BlkParagraph && edit.block_of(ed, 2) == BlkBullet(level: 0))
+    assert(!rich.set_block(mut ed, BlkBullet(level: 0)))
+    // A new line in the body pushes the item down with its block.
+    edit.set_cursor(mut ed, 10, false)
+    assert(edit.insert_newline(mut ed))
+    assert(edit.block_of(ed, 2) == BlkParagraph && edit.block_of(ed, 3) == BlkBullet(level: 0))
+    // Joining lines drops the swallowed line's block.
+    assert(edit.backspace(mut ed))
+    assert(edit.line_count(ed) == 3 && edit.block_of(ed, 2) == BlkBullet(level: 0))
+    // Removing a whole line from its start keeps the block of the line that moves up.
+    edit.set_selection(mut ed, 0, 6)
+    assert(edit.delete_selection(mut ed))
+    assert(ed.text == "body\nitem" && edit.block_of(ed, 0) == BlkParagraph && edit.block_of(ed, 1) == BlkBullet(level: 0))
+    assert(edit.undo(mut ed))
+    assert(edit.block_of(ed, 0) == BlkHeading(level: 1) && edit.block_of(ed, 2) == BlkBullet(level: 0))
+    // Toggling the kind a line already is makes it a paragraph; a document of plain
+    // paragraphs keeps no line list.
+    edit.set_cursor(mut ed, 0, false)
+    assert(rich.toggle_block(mut ed, BlkHeading(level: 1)))
+    edit.move_doc_end(mut ed, false)
+    assert(rich.toggle_block(mut ed, BlkBullet(level: 0)))
+    assert(list.len(ed.lines) == 0)
+    Ok(())
+}
+
+@test
+fn enter_continues_a_list_and_an_empty_item_ends_it() -> Result[(), ()] {
+    let mut ed = edit.new_rich("first")
+    assert(rich.set_block(mut ed, BlkNumbered(level: 0)))
+    let e1 = key(mut ed, keys.KEY_ENTER, 0)
+    assert(e1.edited && ed.text == "first\n" && edit.block_of(ed, 1) == BlkNumbered(level: 0))
+    type_str(mut ed, "second")
+    // Tab nests the item, Shift+Tab brings it back; levels stop at the deepest.
+    let tab = key(mut ed, keys.KEY_TAB, 0)
+    assert(tab.handled && tab.edited && edit.block_of(ed, 1) == BlkNumbered(level: 1))
+    for _i in 0u64 .. 8 {
+        let _ = rich.indent(mut ed)
+    }
+    assert(edit.block_of(ed, 1) == BlkNumbered(level: model.MAX_LIST_LEVEL) && !rich.indent(mut ed))
+    for _i in 0u64 .. 3 {
+        let _ = key(mut ed, keys.KEY_TAB, keys.MOD_SHIFT)
+    }
+    assert(edit.block_of(ed, 1) == BlkNumbered(level: 1))
+    // Switching list kind keeps the level.
+    assert(rich.set_block(mut ed, BlkBullet(level: 0)) && edit.block_of(ed, 1) == BlkBullet(level: 1))
+    // Enter on an empty nested item steps out; on an empty top item it ends the list.
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.line_count(ed) == 3 && edit.block_of(ed, 2) == BlkBullet(level: 1))
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.line_count(ed) == 3 && edit.block_of(ed, 2) == BlkBullet(level: 0))
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.line_count(ed) == 3 && edit.block_of(ed, 2) == BlkParagraph)
+    assert(!rich.outdent(mut ed) && !rich.in_list(ed))
+    Ok(())
+}
+
+@test
+fn backspace_at_a_block_start_lowers_the_block_first() -> Result[(), ()] {
+    let mut ed = edit.new_rich("a\nb")
+    edit.move_doc_end(mut ed, false)
+    assert(rich.set_block(mut ed, BlkBullet(level: 1)))
+    edit.set_cursor(mut ed, 2, false)
+    let b1 = key(mut ed, keys.KEY_BACKSPACE, 0)
+    assert(b1.edited && ed.text == "a\nb" && edit.block_of(ed, 1) == BlkBullet(level: 0))
+    let b2 = key(mut ed, keys.KEY_BACKSPACE, 0)
+    assert(b2.edited && ed.text == "a\nb" && edit.block_of(ed, 1) == BlkParagraph)
+    let b3 = key(mut ed, keys.KEY_BACKSPACE, 0)
+    assert(b3.edited && ed.text == "ab")
+    Ok(())
+}
+
+@test
+fn headings_quotes_code_and_rules() -> Result[(), ()] {
+    let mut ed = edit.new_rich("Title")
+    assert(rich.set_block(mut ed, BlkHeading(level: 2)))
+    // Enter at a heading's end starts a paragraph.
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.block_of(ed, 0) == BlkHeading(level: 2) && edit.block_of(ed, 1) == BlkParagraph)
+    // Enter at a heading's start moves the heading down whole.
+    edit.set_cursor(mut ed, 0, false)
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(ed.text == "\nTitle\n" && edit.block_of(ed, 0) == BlkParagraph && edit.block_of(ed, 1) == BlkHeading(level: 2))
+    assert(edit.undo(mut ed) && ed.text == "Title\n" && edit.block_of(ed, 0) == BlkHeading(level: 2))
+
+    // Code goes on as code, takes tabs, and an empty last line leaves it.
+    edit.move_doc_end(mut ed, false)
+    assert(rich.set_block(mut ed, BlkCode))
+    type_str(mut ed, "let x")
+    let tab = key(mut ed, keys.KEY_TAB, 0)
+    assert(tab.edited && ed.text == "Title\nlet x\t")
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.block_of(ed, 2) == BlkCode)
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.line_count(ed) == 3 && edit.block_of(ed, 2) == BlkParagraph)
+    // Marks are not inherited inside code.
+    assert(rich.set_mark(mut ed, 6, 11, MkBold))
+    edit.set_cursor(mut ed, 9, false)
+    assert(list.len(rich.active_marks(ed)) == 0)
+
+    // A quote continues, and a soft break keeps the block without starting a new one.
+    edit.move_doc_end(mut ed, false)
+    assert(rich.set_block(mut ed, BlkQuote))
+    type_str(mut ed, "said")
+    let soft = key(mut ed, keys.KEY_ENTER, keys.MOD_SHIFT)
+    assert(soft.edited && edit.block_of(ed, 3) == BlkQuote && edit.line_is_soft(ed, 3) && !edit.line_is_soft(ed, 2))
+    type_str(mut ed, "more")
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.block_of(ed, 4) == BlkQuote && !edit.line_is_soft(ed, 4))
+    let _ = key(mut ed, keys.KEY_ENTER, 0)
+    assert(edit.block_of(ed, 4) == BlkParagraph)
+
+    // A rule sits on its own line with a paragraph under it.
+    assert(rich.insert_rule(mut ed))
+    assert(edit.block_of(ed, 5) == BlkRule && edit.block_of(ed, 6) == BlkParagraph && edit.line_of(ed, ed.focus) == 6)
+    assert(!rich.set_block(mut ed, BlkRule))
+    assert(edit.undo(mut ed) && edit.line_count(ed) == 5)
+    Ok(())
+}
+
+@test
+fn a_pill_is_one_stop_for_the_caret_and_goes_whole() -> Result[(), ()] {
+    let mut ed = edit.new("hi @al")
+    // A typed query gives way to the pill.
+    assert(rich.replace_with_pill(mut ed, 3, 6, "user:42", "@Alice Martin"))
+    assert(ed.text == "hi @Alice Martin" && ed.focus == 16)
+    let found = rich.pills(ed)
+    assert(list.len(found) == 1 && found[0].start == 3 && found[0].end == 16 && found[0].id == "user:42")
+    type_str(mut ed, " ok")
+    // Typed after it, text is not part of it.
+    assert(rich.pills(ed)[0].end == 16)
+    // One step over it, either way, and by word.
+    edit.set_cursor(mut ed, 16, false)
+    edit.move_left(mut ed, false)
+    assert(ed.focus == 3)
+    edit.move_right(mut ed, true)
+    assert(ed.focus == 16 && edit.selected_text(ed) == "@Alice Martin")
+    edit.set_cursor(mut ed, 16, false)
+    edit.move_word_left(mut ed, false)
+    assert(ed.focus == 3)
+    edit.move_word_right(mut ed, false)
+    assert(ed.focus == 16)
+    // A place inside it is not a stop: the nearer edge is.
+    edit.set_cursor(mut ed, 5, false)
+    assert(ed.focus == 3)
+    edit.set_cursor(mut ed, 12, true)
+    assert(ed.focus == 16 && ed.anchor == 3)
+    edit.select_word_at(mut ed, 8)
+    assert(edit.selected_text(ed) == "@Alice Martin")
+    // Backspace takes it whole; undo brings it back with its id.
+    edit.set_cursor(mut ed, 16, false)
+    assert(edit.backspace(mut ed) && ed.text == "hi  ok" && list.len(rich.pills(ed)) == 0)
+    assert(edit.undo(mut ed) && ed.text == "hi @Alice Martin ok")
+    assert(rich.pills(ed)[0].id == "user:42")
+    edit.set_cursor(mut ed, 3, false)
+    assert(edit.delete_forward(mut ed) && ed.text == "hi  ok")
+    Ok(())
+}
+
+@test
+fn pills_sit_next_to_each_other_and_survive_edits_around_them() -> Result[(), ()] {
+    let mut ed = edit.new("")
+    assert(rich.insert_pill(mut ed, "f1", "main.rs"))
+    assert(rich.insert_pill(mut ed, "f2", "lib.rs"))
+    assert(!rich.insert_pill(mut ed, "f3", ""))
+    assert(list.len(rich.pills(ed)) == 2 && ed.text == "main.rslib.rs")
+    edit.set_cursor(mut ed, 7, false)
+    type_str(mut ed, " and ")
+    let found = rich.pills(ed)
+    assert(found[0].start == 0 && found[0].end == 7 && found[1].start == 12 && found[1].end == 18)
+    edit.set_cursor(mut ed, 0, false)
+    type_str(mut ed, "see ")
+    assert(rich.pills(ed)[0].start == 4 && rich.pills(ed)[1].id == "f2")
+    // A pill replaces a selection, and a composition commit lands beside, never inside.
+    edit.set_selection(mut ed, 11, 16)
+    assert(rich.insert_pill(mut ed, "u", "@bo"))
+    assert(ed.text == "see main.rs@bolib.rs" && list.len(rich.pills(ed)) == 3)
+    edit.set_cursor(mut ed, 6, false)
+    let _ = edit.ime_step(mut ed, ImeCommit(text: "日"))
+    assert(list.len(rich.pills(ed)) == 3 && ed.text == "see 日main.rs@bolib.rs")
+    // A replacement that cuts into a pill leaves plain text behind.
+    assert(edit.replace_range(mut ed, 9, 11, "", EkOther))
+    assert(list.len(rich.pills(ed)) == 2)
+    Ok(())
+}
+
+@test
+fn html_export_nests_tags_in_one_order() -> Result[(), ()] {
+    let mut ed = edit.new_rich("a <b> & \"c\"")
+    assert(html.to_html(ed) == "<p>a &lt;b&gt; &amp; &quot;c&quot;</p>")
+    assert(html.to_html(edit.new_rich("")) == "")
+    assert(html.to_plain(ed) == "a <b> & \"c\"")
+
+    let mut doc = edit.new_rich("one two three")
+    assert(rich.set_mark(mut doc, 4, 13, MkItalic))
+    assert(rich.set_mark(mut doc, 0, 7, MkBold))
+    assert(rich.set_mark(mut doc, 8, 13, MkLink(url: "https://x.example/?a=1&b=2")))
+    assert(rich.set_mark(mut doc, 0, 3, MkCode))
+    assert(rich.set_mark(mut doc, 0, 3, MkStrike))
+    assert(rich.set_mark(mut doc, 0, 3, MkUnderline))
+    assert(rich.set_mark(mut doc, 4, 7, MkColor(hex: "#ff0000")))
+    assert(html.to_html(doc) == "<p><strong><u><s><code>one</code></s></u></strong><strong> </strong><span style=\"color:#ff0000\"><strong><em>two</em></strong></span><em> </em><a href=\"https://x.example/?a=1&amp;b=2\"><em>three</em></a></p>")
+    Ok(())
+}
+
+@test
+fn html_export_writes_blocks_lists_and_pills() -> Result[(), ()] {
+    let mut ed = edit.new_rich("Title\nintro\na\nb\nc\nd\nquote\nmore\nx = 1\ny < 2\n\nend")
+    edit.set_cursor(mut ed, 0, false)
+    assert(rich.set_block(mut ed, BlkHeading(level: 3)))
+    edit.set_selection(mut ed, 12, 15)
+    assert(rich.set_block(mut ed, BlkBullet(level: 0)))
+    edit.set_cursor(mut ed, 14, false)
+    assert(rich.indent(mut ed))
+    edit.set_selection(mut ed, 16, 19)
+    assert(rich.set_block(mut ed, BlkNumbered(level: 0)))
+    edit.set_selection(mut ed, 20, 30)
+    assert(rich.set_block(mut ed, BlkQuote))
+    ed.lines[7] = model.LineAttr(block: BlkQuote, soft: true)
+    edit.set_selection(mut ed, 31, 42)
+    assert(rich.set_block(mut ed, BlkCode))
+    edit.set_cursor(mut ed, 43, false)
+    assert(rich.replace_with_pill(mut ed, 44, 47, "id\"1", "end"))
+    edit.set_cursor(mut ed, 42, false)
+    assert(html.to_html(ed) == "<h3>Title</h3><p>intro</p><ul><li>a</li><ul><li>b</li></ul></ul><ol><li>c</li><li>d</li></ol><blockquote>quote<br>more</blockquote><pre><code>x = 1\ny &lt; 2</code></pre><p></p><p><span data-pill=\"id&quot;1\">end</span></p>")
+    assert(rich.insert_rule(mut ed))
+    let out = html.to_html(ed)
+    assert(string.byte_len(out) > 0 && edit.block_of(ed, 10) == BlkRule && edit.block_of(ed, 11) == BlkParagraph && edit.block_of(ed, 9) == BlkCode)
+    Ok(())
+}
+
+// What `load_html` reads, written back out.
+fn round(s: String) -> String {
+    let mut ed = edit.new("")
+    html.load_html(mut ed, s)
+    html.to_html(ed)
+}
+
+@test
+fn html_round_trips() -> Result[(), ()] {
+    let docs: List[String] = [
+        "<p>plain</p>",
+        "<p>a &lt;b&gt; &amp; c</p><p></p><p>d</p>",
+        "<h1>Title</h1><p>some <strong>bold</strong>, <em>italic</em>, <u>under</u>, <s>gone</s> and <code>code</code></p>",
+        "<p><a href=\"https://x.example/\"><strong>link</strong></a> <span style=\"color:#ff0000\">red</span></p>",
+        "<ul><li>a</li><ul><li>b</li><li>c</li></ul><li>d</li></ul><ol><li>one</li></ol>",
+        "<blockquote>line<br>soft</blockquote><blockquote>next</blockquote>",
+        "<pre><code>fn main() {\n    x &lt; y\n}</code></pre><p>after</p>",
+        "<p>before</p><hr><p>after</p>",
+        "<p>hi <span data-pill=\"user:1\">@Ann</span> and <span data-pill=\"f\">a.rs</span></p>",
+        "<h6>small</h6><h2>big</h2>",
+    ]
+    for d in docs {
+        assert(round(d) == d)
+    }
+    Ok(())
+}
+
+@test
+fn html_import_is_tolerant_and_keeps_only_the_safe_subset() -> Result[(), ()] {
+    let mut ed = edit.new("old text")
+    html.load_html(mut ed, "<div>Hello   <b>big</b>\n  <i>world</i></div>\n<!-- note --><script>alert(1)</script><p>two&nbsp;&#x41;&#66;&bogus;</p>")
+    assert(ed.text == "Hello big world\ntwo\u{a0}AB&bogus;" && ed.rich && ed.focus == 0 && !edit.can_undo(ed))
+    assert(range_of(ed, MkBold) == Some((6u64, 9u64)) && range_of(ed, MkItalic) == Some((10u64, 15u64)))
+    assert(list.len(ed.lines) == 0)
+
+    // Unknown tags are skipped and their text kept; unclosed tags end with the document.
+    assert(round("<article>text <custom-tag>kept</custom-tag> <b>open") == "<p>text kept <strong>open</strong></p>")
+    // Bare text is a paragraph, and so is text after a block closes.
+    assert(round("bare<h2>head</h2>tail<br>more") == "<p>bare</p><h2>head</h2><p>tail<br>more</p>")
+    // Links keep only safe addresses.
+    assert(round("<a href=\"javascript:alert(1)\">x</a><a href='/rel'>y</a><a href=mailto:a@b.c>z</a>") == "<p>x<a href=\"/rel\">y</a><a href=\"mailto:a@b.c\">z</a></p>")
+    assert(html.is_safe_href("HTTPS://x") && html.is_safe_href("#top") && !html.is_safe_href(" JavaScript:x") && !html.is_safe_href("data:text/html,x") && !html.is_safe_href(""))
+    // Other tag spellings map onto the same marks; a background colour is not a colour.
+    assert(round("<p><del>a</del><strike>b</strike><ins>c</ins><font style=\"background-color: red; COLOR : blue\">d</font><span style=\"background-color:red\">e</span></p>") == "<p><s>ab</s><u>c</u><span style=\"color:blue\">d</span>e</p>")
+    // Lists nested the way browsers write them, and too deep.
+    assert(round("<ul><li>a<ol><li>b</li></ol></li></ul>") == "<ul><li>a</li><ol><li>b</li></ol></ul>")
+    assert(round("<UL><LI>up</LI></UL>") == "<ul><li>up</li></ul>")
+    // Pills come back as pills.
+    let mut pilled = edit.new("")
+    html.load_html(mut pilled, "<p>to <span data-pill=\"u7\">@Zed</span>!</p>")
+    let found = rich.pills(pilled)
+    assert(list.len(found) == 1 && found[0].id == "u7" && found[0].start == 3 && found[0].end == 7)
+    Ok(())
+}
