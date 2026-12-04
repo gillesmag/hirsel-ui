@@ -582,7 +582,7 @@ fn multiline_text_area_newline_vertical_cursor_and_2d_drag_select() -> Result[()
     root.redraw(mut rr)
     let fidx: u64 = int.widen(rr.focused_node)
     if let Some(ed) = rr.tree.edits[fidx] {
-        let (lo, hi) = ui_text.text.edit_selection_range(ed)
+        let (lo, hi) = ui_edit.edit.selection(ed)
         assert(hi > lo + 5)
     } else {
         assert(false)
@@ -714,13 +714,26 @@ fn text_input_cut_redo_multiclick_scrolling_and_right_click() -> Result[(), ()] 
     assert(saw_cut)
     assert(root.text_input_value(rr, rr.focused_node) == " world\nline2\nline3\nline4\nline5")
 
-    // Ctrl+Z restores "hello", Ctrl+Shift+Z redoes the cut and auto-scrolls caret to end of buffer.
+    // Ctrl+Z restores "hello" and its selection, Ctrl+Shift+Z redoes the cut and leaves the
+    // caret where the cut was.
     root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL))
     assert(root.text_input_value(rr, rr.focused_node) == "hello world\nline2\nline3\nline4\nline5")
+    let fidx: u64 = int.widen(rr.focused_node)
+    if let Some(ed) = rr.tree.edits[fidx] {
+        assert(ui_edit.edit.selected_text(ed) == "hello")
+    } else {
+        assert(false)
+    }
     root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL | root.MOD_SHIFT))
     assert(root.text_input_value(rr, rr.focused_node) == " world\nline2\nline3\nline4\nline5")
+    if let Some(ed) = rr.tree.edits[fidx] {
+        assert(ed.focus == 0 && ed.anchor == 0)
+    } else {
+        assert(false)
+    }
 
-    let fidx: u64 = int.widen(rr.focused_node)
+    // Ctrl+End goes to the end of the buffer, and the box scrolls to keep the caret in view.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_END, mods: root.MOD_CTRL))
     assert(float.gt(rr.tree.scrolls[fidx].offset_y, 0.0f32))
 
     // Mouse wheel up scrolls back to top (offset_y == 0).
@@ -735,7 +748,7 @@ fn text_input_cut_redo_multiclick_scrolling_and_right_click() -> Result[(), ()] 
     root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32, mods: 0u32, clicks: 3u32))
     root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32, mods: 0u32))
     if let Some(ed) = rr.tree.edits[fidx] {
-        assert(ui_text.text.edit_selected_text(ed) == " world")
+        assert(ui_edit.edit.selected_text(ed) == " world")
     } else {
         assert(false)
     }
@@ -776,7 +789,7 @@ fn punctuation_types_text_and_shift_click_extends_the_selection() -> Result[(), 
     root.handle_pointer_event(mut rr, PointerUp(x: 10.0, y: 18.0, button: root.BUTTON_PRIMARY, mods: root.MOD_SHIFT))
     let fidx: u64 = int.widen(rr.focused_node)
     if let Some(ed) = rr.tree.edits[fidx] {
-        assert(ui_text.text.edit_selected_text(ed) == "alpha beta'%#$&(")
+        assert(ui_edit.edit.selected_text(ed) == "alpha beta'%#$&(")
     } else {
         assert(false)
     }
@@ -2031,5 +2044,103 @@ fn text_area_with_enter_submits_sends_on_enter_and_breaks_the_line_on_shift_ente
         }
     }
     assert(sent == 1)
+    Ok(())
+}
+
+// A one-line text input with `value`, focused by a click at its right end.
+fn focused_input(value: String) -> root.RenderRoot[TestMsg] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 80.0f32, 1.0f32)
+    let inp = vnode.text_input(
+        vnode.key_str("field"),
+        string.from(value),
+        "Type",
+        [W(240.0), H(36.0), PadXY(x: 10.0, y: 6.0)],
+        [],
+        Some(Clicked(5u32)),
+    )
+    root.set_view(mut rr, take inp)
+    root.redraw(mut rr)
+    root.handle_pointer_event(mut rr, PointerDown(x: 230.0, y: 18.0, button: 0, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 230.0, y: 18.0, button: 0, mods: 0u32))
+    let _ = root.drain_signals(mut rr)
+    rr
+}
+
+fn caret_of(rr: root.RenderRoot[TestMsg]) -> u64 {
+    let fidx: u64 = int.widen(rr.focused_node)
+    match rr.tree.edits[fidx] {
+        Some(ed) => ed.focus,
+        None => 9999u64,
+    }
+}
+
+@test
+fn text_input_edits_through_the_engine() -> Result[(), ()] {
+    let mut rr = focused_input("one two three")
+    assert(caret_of(rr) == 13)
+    // Ctrl+Backspace takes a word, and what is typed in its place joins the same undo
+    // step: one Ctrl+Z brings the word back.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_BACKSPACE, mods: root.MOD_CTRL))
+    assert(root.text_input_value(rr, rr.focused_node) == "one two ")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 120u32, key_code: 88u32, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 121u32, key_code: 89u32, mods: 0u32))
+    assert(root.text_input_value(rr, rr.focused_node) == "one two xy")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_Z, mods: root.MOD_CTRL))
+    assert(root.text_input_value(rr, rr.focused_node) == "one two three")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_BACKSPACE, mods: root.MOD_CTRL))
+    // A pasted line break is a space in a one-line field.
+    root.handle_paste(mut rr, "a\nb")
+    assert(root.text_input_value(rr, rr.focused_node) == "one two a b")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_LEFT, mods: root.MOD_CTRL))
+    assert(caret_of(rr) == 10)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_HOME, mods: 0u32))
+    assert(caret_of(rr) == 0)
+    // Up and Down are not a one-line field's keys: the caret stays.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_DOWN, mods: 0u32))
+    assert(caret_of(rr) == 0)
+    Ok(())
+}
+
+@test
+fn text_input_takes_the_mac_keys_when_the_host_says_so() -> Result[(), ()] {
+    let mut rr = focused_input("one two")
+    root.set_mac_keys(mut rr, true)
+    // Ctrl+A is the line's start there, Alt+Right a word, Cmd+A Select All.
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_A, mods: root.MOD_CTRL))
+    assert(caret_of(rr) == 0)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_RIGHT, mods: root.MOD_ALT))
+    assert(caret_of(rr) == 3)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_A, mods: root.MOD_META))
+    let fidx: u64 = int.widen(rr.focused_node)
+    if let Some(ed) = rr.tree.edits[fidx] {
+        assert(ui_edit.edit.selected_text(ed) == "one two")
+    } else {
+        assert(false)
+    }
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_BACKSPACE, mods: root.MOD_META))
+    assert(root.text_input_value(rr, rr.focused_node) == "")
+    Ok(())
+}
+
+@test
+fn text_input_shows_a_composition_at_the_caret() -> Result[(), ()] {
+    let mut rr = focused_input("ab")
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_LEFT, mods: 0u32))
+    root.handle_ime_event(mut rr, ImePreedit(text: "にほ", cursor_start: 6u64, cursor_end: 6u64))
+    let fidx: u64 = int.widen(rr.focused_node)
+    // The value is unchanged while composing; what is laid out is the display text.
+    assert(root.text_input_value(rr, rr.focused_node) == "ab")
+    if let Some(ed) = rr.tree.edits[fidx] {
+        assert(ui_edit.edit.display_text(ed) == "aにほb" && ui_edit.edit.display_caret(ed) == 7)
+    } else {
+        assert(false)
+    }
+    if let Some(lay) = rr.tree.text_layouts[fidx] {
+        assert(list.len(lay.glyphs) == 4)
+    } else {
+        assert(false)
+    }
+    root.handle_ime_event(mut rr, ImeCommit(text: "日本"))
+    assert(root.text_input_value(rr, rr.focused_node) == "a日本b" && caret_of(rr) == 7)
     Ok(())
 }

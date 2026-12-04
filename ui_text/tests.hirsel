@@ -66,27 +66,6 @@ fn text_wrapping_and_brush_indirection() -> Result[(), ()] {
     Ok(())
 }
 
-@test
-fn text_edit_and_ime_machine() -> Result[(), ()] {
-    let mut ed = text.edit_new("hi")
-    text.edit_insert(mut ed, "!")
-    assert(ed.text == "hi!")
-    let _ = text.edit_step_ime(mut ed, ImePreedit(text: "ni", cursor_start: 0, cursor_end: 2))
-    let _ = text.edit_step_ime(mut ed, ImeCommit(text: " ok"))
-    assert(ed.text == "hi! ok")
-    text.edit_backspace(mut ed)
-    assert(ed.text == "hi! o")
-    assert(text.edit_undo(mut ed))
-    assert(ed.text == "hi! ok")
-    text.edit_select_all(mut ed)
-    assert(text.edit_selected_text(ed) == "hi! ok")
-    text.edit_move_left(mut ed, false)
-    assert(ed.focus == 0)
-    text.edit_move_right(mut ed, true)
-    assert(text.edit_selected_text(ed) == "h")
-    Ok(())
-}
-
 // Builds a spec-valid OpenType TTF with:
 //   glyph 1 = 'A' (65, adv 600), glyph 2 = 'V' (86, adv 600),
 //   glyph 3 = 'f' (102, adv 400), glyph 4 = 'i' (105, adv 300),
@@ -319,7 +298,7 @@ fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
 }
 
 @test
-fn font_fallback_and_word_navigation() -> Result[(), ()] {
+fn font_fallback() -> Result[(), ()] {
     // Primary TTF only maps 'A', 'V', 'f', 'i'. Register font 0 (builtin geometric) as fallback for 'Z'.
     let raw = build_opentype_gpos_gsub_ttf()
     let mut reg = text.registry_new()
@@ -331,17 +310,6 @@ fn font_fallback_and_word_navigation() -> Result[(), ()] {
     assert(lay.glyphs[0].font_id == fid)
     assert(lay.glyphs[1].font_id == 0)
 
-    // Word jump + forward delete + home/end
-    let mut ed = text.edit_new("hello world test")
-    text.edit_move_word_left(mut ed, false)
-    assert(ed.focus == 12)
-    text.edit_move_word_left(mut ed, true)
-    assert(text.edit_selected_text(ed) == "world ")
-    text.edit_move_home(mut ed, false)
-    text.edit_delete_forward(mut ed)
-    assert(ed.text == "ello world test")
-    text.edit_move_end(mut ed, false)
-    assert(ed.focus == string.byte_len(ed.text))
     Ok(())
 }
 
@@ -374,52 +342,22 @@ fn windfoil_vector_icons_and_rich_text_spans() -> Result[(), ()] {
 }
 
 @test
-fn multiline_hit_test_selection_rects_and_vertical_cursor() -> Result[(), ()] {
+fn multiline_hit_test_and_selection_rects() -> Result[(), ()] {
     let mut reg = text.registry_new()
     let sample = "abcdef\nhi\n012345"
     let lay = text.layout_text(mut reg, sample, 0, 16.0, 0, None)
     assert(list.len(lay.lines) == 3)
 
-    // Caret on line 0 col 4 ('e', byte 4) -> move down to short line 1 (clamps to end of "hi", byte 9)
-    // -> move down again to line 2 preserving preferred_x (lands at col 4, byte 14 = '4')!
-    let mut ed = text.edit_new(string.from(sample))
-    text.edit_set_cursor(mut ed, 4, false)
-    let cp0 = text.caret_pos_for_byte(lay, ed.text, ed.focus)
+    // The caret on line 0 at byte 4, and the place straight below it on the short line 1
+    // (its end, byte 9) and on line 2 (byte 14).
+    let cp0 = text.caret_pos_for_byte(lay, sample, 4)
     assert(cp0.line_index == 0)
+    assert(text.hit_test_point(lay, sample, cp0.x, cp0.y + cp0.height * 1.5) == 9)
+    assert(text.hit_test_point(lay, sample, cp0.x, cp0.y + cp0.height * 2.5) == 14)
 
-    text.edit_move_down(mut ed, lay, false)
-    assert(ed.focus == 9)
-    text.edit_move_down(mut ed, lay, false)
-    assert(ed.focus == 14)
-
-    // Shift+Up extends multi-line selection from line 2 col 4 up to line 1 end -> 2 selection rects.
-    text.edit_move_up(mut ed, lay, true)
-    assert(ed.focus == 9)
-    let rects = text.selection_rects(lay, ed.text, 2, 14)
+    // A selection from line 0 to line 2 is one rect per line.
+    let rects = text.selection_rects(lay, sample, 2, 14)
     assert(list.len(rects) == 3)
-    Ok(())
-}
-
-@test
-fn edit_redo_cut_word_and_line_selection() -> Result[(), ()] {
-    let mut ed = text.edit_new("alpha beta_two\ngamma delta")
-    // Double-click inside "beta_two" (byte 8) selects "beta_two".
-    text.edit_select_word_at(mut ed, 8)
-    assert(text.edit_selected_text(ed) == "beta_two")
-
-    // Cut removes "beta_two", returns it, Undo restores it, Redo cuts it again.
-    let cut = text.edit_cut(mut ed)
-    assert(cut == "beta_two")
-    assert(ed.text == "alpha \ngamma delta")
-    assert(text.edit_undo(mut ed))
-    assert(ed.text == "alpha beta_two\ngamma delta")
-    assert(text.edit_redo(mut ed))
-    assert(ed.text == "alpha \ngamma delta")
-    assert(!text.edit_redo(mut ed))
-
-    // Triple-click on line 1 (byte 9 = 'm' in "gamma") selects "gamma delta".
-    text.edit_select_line_at(mut ed, 9)
-    assert(text.edit_selected_text(ed) == "gamma delta")
     Ok(())
 }
 
