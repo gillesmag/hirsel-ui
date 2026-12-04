@@ -7,3 +7,400 @@ fn event_ring_layout_matches_protocol() -> Result[(), ()] {
     assert(host.EV_WINDOW_STATE == 15)
     Ok(())
 }
+
+// ---- notifications over the session bus -------------------------------------------------
+
+// The unique name the scripted notification service has on the bus.
+const SERVICE: String = ":1.7"
+
+// A message as the bus would send it.
+fn message(kind: u8, serial: u32, reply_to: u32, path: String, iface: String, member: String, sender: String, sig: String, body: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, b'l')
+    list.push(mut out, kind)
+    list.push(mut out, 0u8)
+    list.push(mut out, 1u8)
+    dbus.put_u32(mut out, int.narrow(list.len(body)))
+    dbus.put_u32(mut out, serial)
+    let fields = dbus.begin_array(mut out, 8)
+    if string.byte_len(path) > 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 1u8)
+        dbus.put_sig(mut out, "o")
+        dbus.put_str(mut out, path)
+    }
+    if string.byte_len(iface) > 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 2u8)
+        dbus.put_sig(mut out, "s")
+        dbus.put_str(mut out, iface)
+    }
+    if string.byte_len(member) > 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 3u8)
+        dbus.put_sig(mut out, "s")
+        dbus.put_str(mut out, member)
+    }
+    if reply_to != 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 5u8)
+        dbus.put_sig(mut out, "u")
+        dbus.put_u32(mut out, reply_to)
+    }
+    if string.byte_len(sender) > 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 7u8)
+        dbus.put_sig(mut out, "s")
+        dbus.put_str(mut out, sender)
+    }
+    if string.byte_len(sig) > 0 {
+        dbus.align(mut out, 8)
+        list.push(mut out, 8u8)
+        dbus.put_sig(mut out, "g")
+        dbus.put_sig(mut out, sig)
+    }
+    dbus.end_array(mut out, fields)
+    dbus.align(mut out, 8)
+    for c in body { list.push(mut out, c) }
+    out
+}
+
+fn give(mut s: notify.Session, data: Bytes) {
+    notify.feed(mut s, data, list.len(data))
+}
+
+fn reply(mut s: notify.Session, to: u32, sig: String, body: Bytes) {
+    give(mut s, message(dbus.KIND_RETURN, 900, to, "", "", "", dbus.BUS_NAME, sig, body))
+}
+
+fn refuse(mut s: notify.Session, to: u32) {
+    give(mut s, message(dbus.KIND_ERROR, 901, to, "", "", "", dbus.BUS_NAME, "", list.new()))
+}
+
+fn signal(mut s: notify.Session, sender: String, path: String, iface: String, member: String, sig: String, body: Bytes) {
+    give(mut s, message(dbus.KIND_SIGNAL, 902, 0, path, iface, member, sender, sig, body))
+}
+
+// Everything the client has written since the last call, as messages, marked as sent.
+fn written(mut s: notify.Session) -> List[dbus.Message] {
+    let mut buf = notify.pending_out(s)
+    notify.sent(mut s, list.len(buf))
+    let mut found: List[dbus.Message] = list.new()
+    if list.len(buf) > 0 && buf[0] == 0u8 {
+        let auth = list.len(dbus.auth_request())
+        let mut rest: Bytes = list.new()
+        for i in auth .. list.len(buf) { list.push(mut rest, buf[i]) }
+        buf = take rest
+    }
+    let mut bad = false
+    while true {
+        match dbus.take_message(mut buf, mut bad) {
+            Some(take m) => { list.push(mut found, take m) },
+            None => break,
+        }
+    }
+    found
+}
+
+// The serial of the call to `member` among `msgs`; 0 when it was not made.
+fn serial_of(msgs: List[dbus.Message], member: String) -> u32 noalloc {
+    for m in msgs {
+        if m.member == member { return m.serial }
+    }
+    0
+}
+
+fn str_body(v: String) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_str(mut b, v)
+    b
+}
+
+fn u32_str_body(n: u32, v: String) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_u32(mut b, n)
+    dbus.put_str(mut b, v)
+    b
+}
+
+fn caps_body(caps: List[String]) -> Bytes {
+    let mut b: Bytes = list.new()
+    let arr = dbus.begin_array(mut b, 4)
+    for c in caps { dbus.put_str(mut b, c) }
+    dbus.end_array(mut b, arr)
+    b
+}
+
+// Takes a new session through authentication and the probe of the notification service.
+fn ready_fdo(caps: List[String]) -> notify.Session {
+    let mut s = notify.new("App", "org.example.App", false)
+    notify.start(mut s)
+    give(mut s, string.as_bytes("DATA\r\nOK 0123456789abcdef\r\n"))
+    let first = written(mut s)
+    reply(mut s, serial_of(first, "Hello"), "s", str_body(":1.42"))
+    let probe = written(mut s)
+    reply(mut s, serial_of(probe, "GetCapabilities"), "as", caps_body(caps))
+    let owner = written(mut s)
+    reply(mut s, serial_of(owner, "GetNameOwner"), "s", str_body(SERVICE))
+    s
+}
+
+fn sample() -> ui_core.notify.Notification {
+    let mut n = ui_core.notify.new("build-1", "Build finished")
+    ui_core.notify.set_body(mut n, "2 < 3")
+    ui_core.notify.add_info(mut n, "thread", "t-9")
+    ui_core.notify.add_action(mut n, "open", "Open")
+    n
+}
+
+const FDO: String = "org.freedesktop.Notifications"
+const FDO_OBJECT: String = "/org/freedesktop/Notifications"
+
+@test
+fn notify_probes_the_service_then_is_ready() -> Result[(), ()] {
+    let mut s = notify.new("App", "", false)
+    assert(notify.phase(s) == Idle)
+    notify.start(mut s)
+    assert(notify.phase(s) == Authenticating)
+    let first = written(mut s)
+    assert(serial_of(first, "Hello") != 0)
+    give(mut s, string.as_bytes("OK 0123456789abcdef\r\n"))
+    reply(mut s, serial_of(first, "Hello"), "s", str_body(":1.42"))
+    assert(notify.phase(s) == Probing)
+    let probe = written(mut s)
+    assert(serial_of(probe, "AddMatch") != 0)
+    reply(mut s, serial_of(probe, "GetCapabilities"), "as", caps_body(["actions", "body"]))
+    let owner = written(mut s)
+    reply(mut s, serial_of(owner, "GetNameOwner"), "s", str_body(SERVICE))
+    assert(notify.phase(s) == Ready)
+    assert(notify.settled(s))
+    Ok(())
+}
+
+@test
+fn notify_without_a_service_is_dead_and_unavailable() -> Result[(), ()] {
+    let mut s = notify.new("App", "", false)
+    notify.start(mut s)
+    notify.ask_permission(mut s)
+    notify.post(mut s, sample())
+    give(mut s, string.as_bytes("OK 0123456789abcdef\r\n"))
+    let first = written(mut s)
+    reply(mut s, serial_of(first, "Hello"), "s", str_body(":1.42"))
+    assert(permission_code(notify.take_permission(mut s)) == 99)
+    let probe = written(mut s)
+    refuse(mut s, serial_of(probe, "GetCapabilities"))
+    assert(notify.phase(s) == Dead)
+    assert(permission_code(notify.take_permission(mut s)) == 4)
+    assert(list.len(notify.pending_out(s)) == 0)
+    Ok(())
+}
+
+@test
+fn notify_rejected_authentication_is_dead() -> Result[(), ()] {
+    let mut s = notify.new("App", "", false)
+    notify.start(mut s)
+    give(mut s, string.as_bytes("REJECTED EXTERNAL\r\n"))
+    assert(notify.phase(s) == Dead)
+    Ok(())
+}
+
+@test
+fn notify_posts_wait_for_the_probe_then_go_out() -> Result[(), ()] {
+    let mut s = notify.new("App", "org.example.App", false)
+    notify.start(mut s)
+    notify.ask_permission(mut s)
+    notify.post(mut s, sample())
+    give(mut s, string.as_bytes("OK 0123456789abcdef\r\n"))
+    let first = written(mut s)
+    assert(serial_of(first, "Notify") == 0)
+    reply(mut s, serial_of(first, "Hello"), "s", str_body(":1.42"))
+    let probe = written(mut s)
+    reply(mut s, serial_of(probe, "GetCapabilities"), "as", caps_body(["actions", "body-markup"]))
+    let owner = written(mut s)
+    reply(mut s, serial_of(owner, "GetNameOwner"), "s", str_body(SERVICE))
+    assert(permission_code(notify.take_permission(mut s)) == 0)
+    let posts = written(mut s)
+    assert(serial_of(posts, "Notify") != 0)
+    assert(!notify.settled(s))
+    reply(mut s, serial_of(posts, "Notify"), "u", u32_body(5))
+    assert(notify.settled(s))
+    assert(notify.shown_count(s) == 1)
+    Ok(())
+}
+
+// The wire code of a permission answer; 99 for none yet.
+fn permission_code(p: Option[ui_core.notify.Permission]) -> u32 noalloc {
+    match p {
+        Some(v) => ui_core.notify.permission_code(v),
+        None => 99,
+    }
+}
+
+fn u32_body(n: u32) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_u32(mut b, n)
+    b
+}
+
+fn u32_pair_body(a: u32, b2: u32) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_u32(mut b, a)
+    dbus.put_u32(mut b, b2)
+    b
+}
+
+// A ready session that has posted `sample()` and been told the server calls it 5.
+fn posted() -> notify.Session {
+    let mut s = ready_fdo(["actions", "body-markup"])
+    notify.post(mut s, sample())
+    let posts = written(mut s)
+    reply(mut s, serial_of(posts, "Notify"), "u", u32_body(5))
+    s
+}
+
+@test
+fn notify_click_carries_action_token_and_info() -> Result[(), ()] {
+    let mut s = posted()
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "ActivationToken", "us", u32_str_body(5, "tok-1"))
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "ActionInvoked", "us", u32_str_body(5, "open"))
+    let clicks = notify.take_clicks(mut s)
+    assert(list.len(clicks) == 1)
+    assert(clicks[0].id == "build-1")
+    assert(clicks[0].action == "open")
+    assert(clicks[0].token == "tok-1")
+    assert(ui_core.notify.click_get(clicks[0], "thread") == Some("t-9"))
+    assert(list.len(notify.take_clicks(mut s)) == 0)
+    Ok(())
+}
+
+@test
+fn notify_click_on_the_body_has_no_action() -> Result[(), ()] {
+    let mut s = posted()
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "ActionInvoked", "us", u32_str_body(5, "default"))
+    let clicks = notify.take_clicks(mut s)
+    assert(list.len(clicks) == 1)
+    assert(clicks[0].action == "")
+    assert(clicks[0].token == "")
+    Ok(())
+}
+
+@test
+fn notify_ignores_clicks_from_another_peer_or_for_another_app() -> Result[(), ()] {
+    let mut s = posted()
+    signal(mut s, ":1.99", FDO_OBJECT, FDO, "ActionInvoked", "us", u32_str_body(5, "open"))
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "ActionInvoked", "us", u32_str_body(6, "open"))
+    assert(list.len(notify.take_clicks(mut s)) == 0)
+    Ok(())
+}
+
+@test
+fn notify_closed_notification_is_forgotten() -> Result[(), ()] {
+    let mut s = posted()
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "NotificationClosed", "uu", u32_pair_body(5, 2))
+    assert(notify.shown_count(s) == 0)
+    signal(mut s, SERVICE, FDO_OBJECT, FDO, "ActionInvoked", "us", u32_str_body(5, "open"))
+    assert(list.len(notify.take_clicks(mut s)) == 0)
+    Ok(())
+}
+
+@test
+fn notify_remove_closes_what_is_shown() -> Result[(), ()] {
+    let mut s = posted()
+    notify.remove(mut s, ["build-1", "never-posted"])
+    let calls = written(mut s)
+    assert(list.len(calls) == 1)
+    assert(calls[0].member == "CloseNotification")
+    assert(notify.shown_count(s) == 0)
+    Ok(())
+}
+
+@test
+fn notify_message_split_across_reads_is_whole() -> Result[(), ()] {
+    let mut s = posted()
+    let whole = message(dbus.KIND_SIGNAL, 7, 0, FDO_OBJECT, FDO, "ActionInvoked", SERVICE, "us", u32_str_body(5, "open"))
+    let mut head: Bytes = list.new()
+    let mut tail: Bytes = list.new()
+    for i in 0 .. list.len(whole) {
+        if i < 21 { list.push(mut head, whole[i]) } else { list.push(mut tail, whole[i]) }
+    }
+    give(mut s, head)
+    assert(list.len(notify.take_clicks(mut s)) == 0)
+    give(mut s, tail)
+    assert(list.len(notify.take_clicks(mut s)) == 1)
+    Ok(())
+}
+
+@test
+fn notify_garbage_from_the_bus_ends_the_session() -> Result[(), ()] {
+    let mut s = posted()
+    give(mut s, string.as_bytes("not a message at all, sixteen bytes and more"))
+    assert(notify.phase(s) == Dead)
+    Ok(())
+}
+
+@test
+fn notify_body_is_escaped_only_for_markup_servers() -> Result[(), ()] {
+    assert(notify.body_for("a < b & c > d", true) == "a &lt; b &amp; c &gt; d")
+    assert(notify.body_for("a < b & c > d", false) == "a < b & c > d")
+    Ok(())
+}
+
+@test
+fn notify_actions_lead_with_the_default_and_skip_replies() -> Result[(), ()] {
+    let mut n = sample()
+    ui_core.notify.add_reply(mut n, "reply", "Message", "Reply")
+    let acts = notify.actions_for(n, true)
+    assert(list.len(acts) == 4)
+    assert(acts[0] == "default")
+    assert(acts[2] == "open")
+    assert(acts[3] == "Open")
+    assert(list.len(notify.actions_for(n, false)) == 0)
+    Ok(())
+}
+
+@test
+fn notify_portal_action_names_round_trip() -> Result[(), ()] {
+    assert(notify.portal_action_wire("open") == "open")
+    assert(notify.portal_action_unwire(notify.portal_action_wire("app.open")) == "app.open")
+    assert(notify.portal_action_wire("app.open") != "app.open")
+    Ok(())
+}
+
+@test
+fn notify_sandboxed_session_uses_the_portal() -> Result[(), ()] {
+    let mut s = notify.new("App", "org.example.App", true)
+    notify.start(mut s)
+    give(mut s, string.as_bytes("OK 0123456789abcdef\r\n"))
+    let first = written(mut s)
+    reply(mut s, serial_of(first, "Hello"), "s", str_body(":1.42"))
+    let probe = written(mut s)
+    assert(serial_of(probe, "GetCapabilities") == 0)
+    let mut version: Bytes = list.new()
+    dbus.put_sig(mut version, "u")
+    dbus.put_u32(mut version, 2)
+    reply(mut s, serial_of(probe, "Get"), "v", version)
+    let owner = written(mut s)
+    reply(mut s, serial_of(owner, "GetNameOwner"), "s", str_body(":1.30"))
+    assert(notify.phase(s) == Ready)
+    notify.post(mut s, sample())
+    let posts = written(mut s)
+    assert(serial_of(posts, "AddNotification") != 0)
+    assert(serial_of(posts, "Notify") == 0)
+
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, "build-1")
+    dbus.put_str(mut body, "open")
+    let params = dbus.begin_array(mut body, 1)
+    dbus.put_sig(mut body, "a{sv}")
+    let dict = dbus.begin_array(mut body, 8)
+    dbus.put_entry_str(mut body, "activation-token", "tok-2")
+    dbus.end_array(mut body, dict)
+    dbus.end_array(mut body, params)
+    signal(mut s, ":1.30", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Notification", "ActionInvoked", "ssav", body)
+    let clicks = notify.take_clicks(mut s)
+    assert(list.len(clicks) == 1)
+    assert(clicks[0].id == "build-1")
+    assert(clicks[0].action == "open")
+    assert(clicks[0].token == "tok-2")
+    Ok(())
+}

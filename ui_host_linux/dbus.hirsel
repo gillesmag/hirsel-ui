@@ -1,0 +1,445 @@
+// The part of the D-Bus wire protocol the notification client needs: the EXTERNAL
+// authentication exchange, little-endian message marshalling, and readers for the replies
+// and signals it gets. Pure Hirsel over byte lists; `host` moves the bytes to and from the
+// session bus socket.
+//
+// D-Bus aligns every value to its natural size from the start of the message, and the body
+// starts on an 8-byte boundary, so a body is built on its own from offset 0.
+
+pub const KIND_CALL: u8 = 1
+pub const KIND_RETURN: u8 = 2
+pub const KIND_ERROR: u8 = 3
+pub const KIND_SIGNAL: u8 = 4
+
+pub const BUS_NAME: String = "org.freedesktop.DBus"
+pub const BUS_PATH: String = "/org/freedesktop/DBus"
+
+// ---- writing ------------------------------------------------------------------------------
+
+pub fn align(mut out: Bytes, to: u64) {
+    while list.len(out) % to != 0 { list.push(mut out, 0u8) }
+}
+
+pub fn put_u32(mut out: Bytes, v: u32) {
+    align(mut out, 4)
+    list.push(mut out, int.narrow(v & 0xff))
+    list.push(mut out, int.narrow((v >> 8u32) & 0xff))
+    list.push(mut out, int.narrow((v >> 16u32) & 0xff))
+    list.push(mut out, int.narrow((v >> 24u32) & 0xff))
+}
+
+fn set_u32(mut out: Bytes, at: u64, v: u32) noalloc {
+    out[at] = int.narrow(v & 0xff)
+    out[at + 1] = int.narrow((v >> 8u32) & 0xff)
+    out[at + 2] = int.narrow((v >> 16u32) & 0xff)
+    out[at + 3] = int.narrow((v >> 24u32) & 0xff)
+}
+
+// A string or object path: its length, the bytes, a zero.
+pub fn put_str(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    put_u32(mut out, int.narrow(list.len(b)))
+    for c in b { list.push(mut out, c) }
+    list.push(mut out, 0u8)
+}
+
+// A signature: a one-byte length, the bytes, a zero.
+pub fn put_sig(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    list.push(mut out, int.narrow(list.len(b)))
+    for c in b { list.push(mut out, c) }
+    list.push(mut out, 0u8)
+}
+
+// Starts an array whose elements align to `elem_align`: the place of its length, to hand
+// to `end_array` after the last element.
+pub fn begin_array(mut out: Bytes, elem_align: u64) -> (u64, u64) {
+    put_u32(mut out, 0)
+    let len_at = list.len(out) - 4
+    align(mut out, elem_align)
+    (len_at, list.len(out))
+}
+
+pub fn end_array(mut out: Bytes, mark: (u64, u64)) noalloc {
+    let (len_at, start) = mark
+    set_u32(mut out, len_at, int.narrow(list.len(out) - start))
+}
+
+// An entry of an `a{sv}` dictionary holding a string, and one holding a boolean.
+pub fn put_entry_str(mut out: Bytes, key: String, value: String) {
+    align(mut out, 8)
+    put_str(mut out, key)
+    put_sig(mut out, "s")
+    put_str(mut out, value)
+}
+
+pub fn put_entry_bool(mut out: Bytes, key: String, value: bool) {
+    align(mut out, 8)
+    put_str(mut out, key)
+    put_sig(mut out, "b")
+    put_u32(mut out, if value { 1u32 } else { 0u32 })
+}
+
+fn put_field_str(mut out: Bytes, code: u8, sig: String, value: String) {
+    align(mut out, 8)
+    list.push(mut out, code)
+    put_sig(mut out, sig)
+    put_str(mut out, value)
+}
+
+// A method call with `body` marshalled for `sig` (both empty for a call without arguments).
+pub fn call(serial: u32, dest: String, path: String, iface: String, member: String, sig: String, body: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, b'l')
+    list.push(mut out, KIND_CALL)
+    list.push(mut out, 0u8)
+    list.push(mut out, 1u8)
+    put_u32(mut out, int.narrow(list.len(body)))
+    put_u32(mut out, serial)
+    let fields = begin_array(mut out, 8)
+    put_field_str(mut out, 1, "o", path)
+    put_field_str(mut out, 2, "s", iface)
+    put_field_str(mut out, 3, "s", member)
+    put_field_str(mut out, 6, "s", dest)
+    if string.byte_len(sig) > 0 {
+        align(mut out, 8)
+        list.push(mut out, 8u8)
+        put_sig(mut out, "g")
+        put_sig(mut out, sig)
+    }
+    end_array(mut out, fields)
+    align(mut out, 8)
+    for c in body { list.push(mut out, c) }
+    out
+}
+
+// What a client sends first: the credentials byte, EXTERNAL authentication with the
+// identity the socket itself carries, and the switch to messages.
+pub fn auth_request() -> Bytes {
+    let mut out: Bytes = list.new()
+    list.push(mut out, 0u8)
+    for c in string.as_bytes("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n") { list.push(mut out, c) }
+    out
+}
+
+pub type AuthStep =
+    // More lines are needed.
+    AuthWait
+    // The server accepted; what follows in the buffer are messages.
+    | AuthOk
+    | AuthRejected
+
+fn line_starts(buf: Bytes, from: u64, end: u64, word: String) -> bool noalloc {
+    let w = string.as_bytes(word)
+    let n = list.len(w)
+    if end - from < n { return false }
+    for i in 0 .. n {
+        if buf[from + i] != w[i] { return false }
+    }
+    true
+}
+
+fn drop_front(mut buf: Bytes, n: u64) {
+    let total = list.len(buf)
+    let mut rest: Bytes = list.with_capacity(total - n)
+    for i in n .. total { list.push(mut rest, buf[i]) }
+    buf = take rest
+}
+
+// Reads the server's answer lines off the front of `buf`: `DATA` asks for the identity
+// already given, `OK` accepts, anything else refuses.
+pub fn auth_step(mut buf: Bytes) -> AuthStep {
+    while true {
+        let n = list.len(buf)
+        let mut end: u64 = n
+        let mut i: u64 = 0
+        while i + 1 < n {
+            if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+                end = i
+                break
+            }
+            i += 1
+        }
+        if end == n { return AuthWait }
+        let ok = line_starts(buf, 0, end, "OK")
+        let data = line_starts(buf, 0, end, "DATA")
+        drop_front(mut buf, end + 2)
+        if ok { return AuthOk }
+        if !data { return AuthRejected }
+    }
+    AuthWait
+}
+
+// ---- reading ------------------------------------------------------------------------------
+
+pub type Message {
+    kind: u8,
+    serial: u32,
+    // The serial of the call this answers; 0 for a signal.
+    reply_serial: u32,
+    path: String,
+    iface: String,
+    member: String,
+    error: String,
+    // The unique name of who sent it, as the bus wrote it.
+    sender: String,
+    sig: String,
+    body: Bytes,
+}
+
+pub type Reader {
+    at: u64,
+    ok: bool,
+}
+
+pub fn reader() -> Reader noalloc {
+    Reader(at: 0, ok: true)
+}
+
+fn skip_to(buf: Bytes, mut r: Reader, to: u64) noalloc {
+    let rem = r.at % to
+    if rem != 0 { r.at += to - rem }
+    if r.at > list.len(buf) { r.ok = false }
+}
+
+pub fn get_u32(buf: Bytes, mut r: Reader) -> u32 noalloc {
+    skip_to(buf, mut r, 4)
+    if !r.ok || r.at + 4 > list.len(buf) {
+        r.ok = false
+        return 0
+    }
+    let b0: u32 = int.widen(buf[r.at])
+    let b1: u32 = int.widen(buf[r.at + 1])
+    let b2: u32 = int.widen(buf[r.at + 2])
+    let b3: u32 = int.widen(buf[r.at + 3])
+    r.at += 4
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn text_of(buf: Bytes, from: u64, n: u64, mut r: Reader) -> String {
+    let mut sub: Bytes = list.with_capacity(n)
+    for i in 0 .. n { list.push(mut sub, buf[from + i]) }
+    match string.from_utf8(take sub) {
+        Ok(take s) => take s,
+        Error(_) => {
+            r.ok = false
+            string.new()
+        },
+    }
+}
+
+pub fn get_str(buf: Bytes, mut r: Reader) -> String {
+    let n: u64 = int.widen(get_u32(buf, mut r))
+    if !r.ok || r.at + n + 1 > list.len(buf) {
+        r.ok = false
+        return string.new()
+    }
+    let s = text_of(buf, r.at, n, mut r)
+    r.at += n + 1
+    s
+}
+
+pub fn get_sig(buf: Bytes, mut r: Reader) -> String {
+    if !r.ok || r.at + 1 > list.len(buf) {
+        r.ok = false
+        return string.new()
+    }
+    let n: u64 = int.widen(buf[r.at])
+    if r.at + 1 + n + 1 > list.len(buf) {
+        r.ok = false
+        return string.new()
+    }
+    let s = text_of(buf, r.at + 1, n, mut r)
+    r.at += n + 2
+    s
+}
+
+fn align_of(c: u8) -> u64 noalloc {
+    if c == b'y' || c == b'g' || c == b'v' {
+        1
+    } else if c == b'n' || c == b'q' {
+        2
+    } else if c == b'x' || c == b't' || c == b'd' || c == b'(' || c == b'{' {
+        8
+    } else {
+        4
+    }
+}
+
+// The index after the complete type that starts at `si` in a signature.
+fn type_end(sig: Bytes, si: u64) -> u64 noalloc {
+    let n = list.len(sig)
+    if si >= n { return n }
+    let c = sig[si]
+    if c == b'a' { return type_end(sig, si + 1) }
+    if c == b'(' || c == b'{' {
+        let mut depth: u64 = 1
+        let mut i = si + 1
+        while i < n && depth > 0 {
+            if sig[i] == b'(' || sig[i] == b'{' { depth += 1 }
+            if sig[i] == b')' || sig[i] == b'}' { depth -= 1 }
+            i += 1
+        }
+        return i
+    }
+    si + 1
+}
+
+// Passes over one value of the type at `si` in `sig`; the index after that type. `depth`
+// bounds the nesting a hostile message can ask for.
+fn skip_one(buf: Bytes, mut r: Reader, sig: Bytes, si: u64, depth: u32) -> u64 {
+    let after = type_end(sig, si)
+    if !r.ok || si >= list.len(sig) || depth > 32 {
+        r.ok = false
+        return after
+    }
+    let c = sig[si]
+    if c == b'y' {
+        r.at += 1
+    } else if c == b'n' || c == b'q' {
+        skip_to(buf, mut r, 2)
+        r.at += 2
+    } else if c == b'b' || c == b'i' || c == b'u' || c == b'h' {
+        skip_to(buf, mut r, 4)
+        r.at += 4
+    } else if c == b'x' || c == b't' || c == b'd' {
+        skip_to(buf, mut r, 8)
+        r.at += 8
+    } else if c == b's' || c == b'o' {
+        let n: u64 = int.widen(get_u32(buf, mut r))
+        r.at += n + 1
+    } else if c == b'g' {
+        if r.at < list.len(buf) {
+            let n: u64 = int.widen(buf[r.at])
+            r.at += n + 2
+        } else {
+            r.ok = false
+        }
+    } else if c == b'v' {
+        let inner = get_sig(buf, mut r)
+        let _ = skip_one(buf, mut r, string.as_bytes(inner), 0, depth + 1)
+    } else if c == b'a' {
+        let n: u64 = int.widen(get_u32(buf, mut r))
+        if si + 1 < list.len(sig) { skip_to(buf, mut r, align_of(sig[si + 1])) }
+        r.at += n
+    } else if c == b'(' || c == b'{' {
+        skip_to(buf, mut r, 8)
+        let mut i = si + 1
+        while r.ok && i + 1 < after {
+            i = skip_one(buf, mut r, sig, i, depth + 1)
+        }
+    } else {
+        r.ok = false
+    }
+    if r.at > list.len(buf) { r.ok = false }
+    after
+}
+
+// Passes over one value of the single complete type `sig`.
+pub fn skip(buf: Bytes, mut r: Reader, sig: String) {
+    let _ = skip_one(buf, mut r, string.as_bytes(sig), 0, 0)
+}
+
+// The strings of an `as`.
+pub fn get_strings(buf: Bytes, mut r: Reader) -> List[String] {
+    let mut out: List[String] = list.new()
+    let n: u64 = int.widen(get_u32(buf, mut r))
+    let end = r.at + n
+    if !r.ok || end > list.len(buf) {
+        r.ok = false
+        return out
+    }
+    while r.ok && r.at < end {
+        list.push(mut out, get_str(buf, mut r))
+    }
+    out
+}
+
+// The string under `key` in an `a{sv}` at the reader, which is left after the dictionary.
+// Empty when the key is absent or holds something else.
+pub fn dict_string(buf: Bytes, mut r: Reader, key: String) -> String {
+    let mut found = string.new()
+    let n: u64 = int.widen(get_u32(buf, mut r))
+    skip_to(buf, mut r, 8)
+    let end = r.at + n
+    if !r.ok || end > list.len(buf) {
+        r.ok = false
+        return found
+    }
+    while r.ok && r.at < end {
+        skip_to(buf, mut r, 8)
+        let k = get_str(buf, mut r)
+        let sig = get_sig(buf, mut r)
+        if sig == "s" {
+            let v = get_str(buf, mut r)
+            if k == key { found = take v }
+        } else {
+            skip(buf, mut r, sig)
+        }
+    }
+    found
+}
+
+// Takes one whole message off the front of `buf`. None while it is not all there yet;
+// `bad` is set when what is there cannot be a message, and the connection is then useless.
+pub fn take_message(mut buf: Bytes, mut bad: bool) -> Option[Message] {
+    let have = list.len(buf)
+    if have < 16 { return None }
+    // Only little-endian peers are read: the session bus forwards a message as its sender
+    // wrote it, and every sender here is on this machine.
+    if buf[0] != b'l' || buf[3] != 1 {
+        bad = true
+        return None
+    }
+    let mut r = Reader(at: 4, ok: true)
+    let body_len: u64 = int.widen(get_u32(buf, mut r))
+    let serial = get_u32(buf, mut r)
+    let fields_len: u64 = int.widen(get_u32(buf, mut r))
+    if body_len > 0x4000000 || fields_len > 0x4000000 {
+        bad = true
+        return None
+    }
+    let fields_end = 16 + fields_len
+    let body_at = fields_end + (8 - fields_end % 8) % 8
+    let total = body_at + body_len
+    if have < total { return None }
+
+    let mut m = Message(
+        kind: buf[1],
+        serial: serial,
+        reply_serial: 0,
+        path: string.new(),
+        iface: string.new(),
+        member: string.new(),
+        error: string.new(),
+        sender: string.new(),
+        sig: string.new(),
+        body: list.with_capacity(body_len),
+    )
+    while r.ok && r.at < fields_end {
+        skip_to(buf, mut r, 8)
+        if r.at >= fields_end { break }
+        let code = buf[r.at]
+        r.at += 1
+        let sig = get_sig(buf, mut r)
+        if sig == "s" || sig == "o" {
+            let v = get_str(buf, mut r)
+            if code == 1 { m.path = take v } else if code == 2 { m.iface = take v } else if code == 3 { m.member = take v } else if code == 4 { m.error = take v } else if code == 7 { m.sender = take v }
+        } else if sig == "g" {
+            let v = get_sig(buf, mut r)
+            if code == 8 { m.sig = take v }
+        } else if sig == "u" {
+            let v = get_u32(buf, mut r)
+            if code == 5 { m.reply_serial = v }
+        } else {
+            skip(buf, mut r, sig)
+        }
+    }
+    if !r.ok {
+        bad = true
+        return None
+    }
+    for i in body_at .. total { list.push(mut m.body, buf[i]) }
+    drop_front(mut buf, total)
+    Some(take m)
+}

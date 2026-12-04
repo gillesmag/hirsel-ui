@@ -4,6 +4,7 @@
 
 pub opaque type LinuxWin {}
 pub opaque type LinuxWinHandle {}
+pub opaque type LinuxBusHandle {}
 pub opaque type LinuxGpu {}
 pub opaque type LinuxGpuHandle {}
 
@@ -23,8 +24,12 @@ pub const EV_FOCUS: u32 = 12
 pub const EV_IME_PREEDIT: u32 = 13
 pub const EV_IME_COMMIT: u32 = 14
 pub const EV_WINDOW_STATE: u32 = 15
+// Data is waiting on the descriptor given to `set_wake_source` (the session bus).
+pub const EV_WAKE_SOURCE: u32 = 16
 
 pub const EVENT_WORDS: u64 = 8
+// How much is read from the session bus at a time.
+const BUS_CHUNK: u64 = 8192
 pub const RING_CAP_EVENTS: u64 = 128
 
 pub type HostError =
@@ -51,9 +56,15 @@ pub opaque resource type LinuxWindow {
     uploaded_a11y_update: u64,
     chrome: ui_core.window.WindowChrome,
     should_close: bool,
+    // The session bus socket and the notification client that talks over it; the socket is
+    // connected by the first notification call.
+    bus: foreign.Ptr[LinuxBusHandle],
+    note: notify.Session,
+    bus_buf: Bytes,
 }
     drop(w) {
         gpu_native.destroy(w.gpu_cap, take w.gpu)
+        win_native.bus_close(w.win_cap, take w.bus)
         win_native.close(w.win_cap, take w.win)
     }
 
@@ -107,6 +118,18 @@ pub fn open_window(
         },
     }
 
+    let bus = match win_native.bus_open(win_cap) {
+        Some(b) => b,
+        None => {
+            gpu_native.destroy(gpu_cap, take gpu)
+            win_native.close(win_cap, take win)
+            return Error(WindowOpenFailed)
+        },
+    }
+    let sandboxed = win_native.in_flatpak(win_cap) != 0
+    let mut bus_buf: Bytes = list.with_capacity(BUS_CHUNK)
+    list.fill(mut bus_buf, BUS_CHUNK, 0u8)
+
     let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
     list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
     let sublayer_buf: List[u32] = list.new()
@@ -132,10 +155,14 @@ pub fn open_window(
         uploaded_a11y_update: 0,
         chrome: ui_core.window.chrome_default(),
         should_close: false,
+        bus: take bus,
+        note: notify.new(title, "", sandboxed),
+        bus_buf: take bus_buf,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _))) => {
             gpu_native.destroy(gc, take gh)
+            win_native.bus_close(wc, take bh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
         },
@@ -225,6 +252,123 @@ pub fn clipboard_get(mut w: LinuxWindow) -> String waits {
     bytes_prefix_to_string(w.io_buf, n)
 }
 
+// The session bus socket for a process in or out of a Flatpak sandbox.
+fn bus_path(sandboxed: bool) -> String {
+    if sandboxed { string.from("/run/flatpak/bus") } else { string.new() }
+}
+
+// Connects the notification client on its first use. With no bus it is dead from then on.
+fn bus_begin(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session, path: String) waits {
+    if notify.phase(note) != Idle { return }
+    if win_native.bus_connect(cap, bus, string.as_bytes(path)) == 1 {
+        notify.start(mut note)
+    } else {
+        notify.fail(mut note)
+    }
+}
+
+fn bus_flush(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session) waits {
+    let pending = notify.pending_out(note)
+    if list.len(pending) == 0 { return }
+    let wrote = win_native.bus_send(cap, bus, pending)
+    if wrote < 0 {
+        notify.fail(mut note)
+    } else {
+        notify.sent(mut note, int.widen(int.unsigned_abs(wrote)))
+    }
+}
+
+// Moves bytes between the notification client and the bus: what it has to say, everything
+// the bus has sent, and what that made it say.
+fn bus_pump(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session, mut buf: Bytes) waits {
+    let ph = notify.phase(note)
+    if ph == Idle || ph == Dead { return }
+    bus_flush(cap, bus, mut note)
+    while notify.phase(note) != Dead {
+        let got = win_native.bus_recv(cap, bus, mut buf)
+        if got < 0 {
+            notify.fail(mut note)
+        } else if got == 0 {
+            break
+        } else {
+            notify.feed(mut note, buf, int.widen(int.unsigned_abs(got)))
+        }
+    }
+    bus_flush(cap, bus, mut note)
+}
+
+// How long one wait on the bus lasts while a notification is posted with no window.
+const ALONE_STEP_MS: u32 = 50
+
+// Posts `n` from a program with no window, then waits up to `wait_ms` of quiet for it to
+// be clicked or closed. The clicks it got; `None` when no notification service answered.
+pub fn notify_alone(
+    cap: Foreign[LinuxWin],
+    app_name: String,
+    desktop_entry: String,
+    n: ui_core.notify.Notification,
+    wait_ms: u32,
+) -> Option[List[ui_core.notify.Click]] waits {
+    let Some(bus) = win_native.bus_open(cap) else { return None }
+    let sandboxed = win_native.in_flatpak(cap) != 0
+    let mut note = notify.new(app_name, desktop_entry, sandboxed)
+    let mut buf: Bytes = list.with_capacity(BUS_CHUNK)
+    list.fill(mut buf, BUS_CHUNK, 0u8)
+    bus_begin(cap, bus, mut note, bus_path(sandboxed))
+    notify.post(mut note, n)
+    let mut clicks: List[ui_core.notify.Click] = list.new()
+    let mut quiet: u32 = 0
+    let mut posted = false
+    while notify.phase(note) != Dead {
+        bus_pump(cap, bus, mut note, mut buf)
+        let got = notify.take_clicks(mut note)
+        for take c in take got { list.push(mut clicks, take c) }
+        if notify.settled(note) {
+            posted = true
+            if list.len(clicks) > 0 || notify.shown_count(note) == 0 { break }
+        }
+        if quiet >= wait_ms { break }
+        if win_native.bus_wait(cap, bus, ALONE_STEP_MS) == 0 { quiet += ALONE_STEP_MS }
+    }
+    win_native.bus_close(cap, take bus)
+    if posted { Some(take clicks) } else { None }
+}
+
+// The name notifications carry and the desktop entry (`<id>.desktop`) the notification
+// server finds the app's icon by. Call it before the first notification; the window's
+// title and no entry otherwise.
+// hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
+pub fn set_notify_identity(mut w: LinuxWindow, app_name: String, desktop_entry: String) waits {
+    if notify.phase(w.note) != Idle { return }
+    w.note = notify.new(app_name, desktop_entry, win_native.in_flatpak(w.win_cap) != 0)
+}
+
+fn notify_begin(mut w: LinuxWindow) waits {
+    if notify.phase(w.note) != Idle { return }
+    bus_begin(w.win_cap, w.bus, mut w.note, bus_path(win_native.in_flatpak(w.win_cap) != 0))
+    win_native.set_wake_source(w.win_cap, w.win, win_native.bus_fd(w.win_cap, w.bus))
+}
+
+// Hands the root the clicks and the permission answer the notification client has.
+fn notify_deliver[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg]) -> bool waits {
+    bus_pump(w.win_cap, w.bus, mut w.note, mut w.bus_buf)
+    let mut any = false
+    let clicks = notify.take_clicks(mut w.note)
+    for take c in take clicks {
+        ui_core.root.handle_notify_click(mut rr, take c)
+        any = true
+    }
+    match notify.take_permission(mut w.note) {
+        Some(p) => {
+            ui_core.root.handle_notify_permission(mut rr, p)
+            any = true
+        },
+        None => {},
+    }
+    if notify.phase(w.note) == Dead { win_native.set_wake_source(w.win_cap, w.win, -1) }
+    any
+}
+
 // Applies platform signals (clipboard, IME, cursor, title, window drag) emitted by `RenderRoot`.
 pub fn handle_host_signal[Msg](
     mut w: LinuxWindow,
@@ -241,6 +385,22 @@ pub fn handle_host_signal[Msg](
             let cmd = if double_click { ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK } else { ui_core.window.CMD_BEGIN_MOVE }
             win_native.window_command(w.win_cap, w.win, cmd)
         },
+        SigNotifyPost(n) => {
+            notify_begin(mut w)
+            notify.post(mut w.note, n)
+            let _ = notify_deliver(mut w, mut rr)
+        },
+        SigNotifyRemove(ids) => {
+            notify.remove(mut w.note, ids)
+            let _ = notify_deliver(mut w, mut rr)
+        },
+        // Linux has no question to put to the user: a service that answers may post.
+        SigNotifyPermission(ask: _) => {
+            notify_begin(mut w)
+            notify.ask_permission(mut w.note)
+            let _ = notify_deliver(mut w, mut rr)
+        },
+        SigWindowActivate(token: token) => { win_native.activate(w.win_cap, w.win, string.as_bytes(token)) },
         SigClipboardStore(text) => { clipboard_set(w, text) },
         SigClipboardRequest => {
             let clip = clipboard_get(mut w)
@@ -364,6 +524,8 @@ pub fn pump_into_root[Msg: plain](
             w.should_close = true
         }
     }
+    // The bus is read on every pass: EV_WAKE_SOURCE only ends the wait for it.
+    if notify_deliver(mut w, mut rr) { needs_redraw = true }
     needs_redraw
 }
 

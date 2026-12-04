@@ -1,0 +1,681 @@
+// System notifications on Linux, ported from Rune's rune-notify (MIT): the D-Bus
+// conversation with `org.freedesktop.Notifications`, or inside a Flatpak sandbox with the
+// XDG Notification portal (falling back to the former when the portal does not answer).
+//
+// A `Session` is the whole client as a state machine over bytes: `feed` takes what the
+// session bus sent, `out` is what to send it, and nothing here touches a socket. `host`
+// owns the socket and moves the bytes, so tests drive a session with a scripted server.
+
+const FDO_NAME: String = "org.freedesktop.Notifications"
+const FDO_PATH: String = "/org/freedesktop/Notifications"
+const PORTAL_NAME: String = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: String = "/org/freedesktop/portal/desktop"
+const PORTAL_IFACE: String = "org.freedesktop.portal.Notification"
+const PROPS_IFACE: String = "org.freedesktop.DBus.Properties"
+
+// The action a click on the notification itself invokes.
+const DEFAULT_ACTION: String = "default"
+// The freedesktop sound-naming name played for a notification that asks for sound.
+const FDO_SOUND_NAME: String = "message-new-instant"
+// The portal reads an action id that starts with "app." as an application action; ours
+// are not, so such an id travels with this in front.
+const PORTAL_ACTION_PREFIX: String = "hirsel.action."
+// How many portal notifications are remembered for their info: the portal never says when
+// one is dismissed.
+const PORTAL_KEEP: u64 = 256
+// Posts that wait for the service to answer; more than this and the oldest is dropped.
+const QUEUE_KEEP: u64 = 64
+
+pub type Phase: key =
+    // Not started: nothing was asked of it yet.
+    Idle
+    | Authenticating
+    // Connected; asking which service answers.
+    | Probing
+    | Ready
+    // No bus, no service, or the connection ended.
+    | Dead
+
+type Backend: key =
+    NoBackend
+    | Fdo
+    | Portal
+
+type Wait =
+    WaitHello
+    | WaitPortalVersion
+    | WaitOwner
+    | WaitCaps
+    | WaitNotify
+
+type Pending {
+    serial: u32,
+    what: Wait,
+    // For a `Notify` call: the notification it posts and the info a click returns.
+    id: String,
+    info: List[ui_core.notify.Pair],
+}
+
+type Shown {
+    id: String,
+    // The server's number for it; 0 under the portal, which names it by `id`.
+    server: u32,
+    info: List[ui_core.notify.Pair],
+    // The activation token the server sent just before the click it belongs to.
+    token: String,
+}
+
+pub type Session {
+    phase: Phase,
+    backend: Backend,
+    // Inside a Flatpak sandbox: ask the portal first.
+    sandboxed: bool,
+    // The name notifications carry, and the desktop entry (`<id>.desktop`) the server finds
+    // the app's icon by; empty for none.
+    app_name: String,
+    desktop_entry: String,
+    out: Bytes,
+    inbuf: Bytes,
+    serial: u32,
+    pending: List[Pending],
+    queue: List[ui_core.notify.Notification],
+    shown: List[Shown],
+    clicks: List[ui_core.notify.Click],
+    caps_actions: bool,
+    caps_markup: bool,
+    portal_version: u32,
+    // The unique bus name that owns the notification service: only its signals count.
+    owner: String,
+    // A permission question waits for the probe to end.
+    asked: bool,
+}
+
+pub fn new(app_name: String, desktop_entry: String, sandboxed: bool) -> Session {
+    Session(
+        phase: Idle,
+        backend: NoBackend,
+        sandboxed: sandboxed,
+        app_name: string.from(app_name),
+        desktop_entry: string.from(desktop_entry),
+        out: list.new(),
+        inbuf: list.new(),
+        serial: 0,
+        pending: list.new(),
+        queue: list.new(),
+        shown: list.new(),
+        clicks: list.new(),
+        caps_actions: false,
+        caps_markup: false,
+        portal_version: 0,
+        owner: string.new(),
+        asked: false,
+    )
+}
+
+pub fn phase(s: Session) -> Phase noalloc {
+    s.phase
+}
+
+// The socket is connected: authenticate and say hello.
+pub fn start(mut s: Session) {
+    if s.phase != Idle { return }
+    s.phase = Authenticating
+    for c in dbus.auth_request() { list.push(mut s.out, c) }
+    send(mut s, WaitHello, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "Hello", "", list.new(), string.new(), list.new())
+}
+
+// There is no bus, or the connection ended: nothing can be posted any more.
+pub fn fail(mut s: Session) {
+    s.phase = Dead
+    s.backend = NoBackend
+    s.out = list.new()
+    s.inbuf = list.new()
+    s.pending = list.new()
+    s.queue = list.new()
+    s.shown = list.new()
+}
+
+// The answer to a permission question once there is one: a service that answers may post,
+// and nothing else is asked of the user on Linux.
+pub fn take_permission(mut s: Session) -> Option[ui_core.notify.Permission] noalloc {
+    if !s.asked { return None }
+    if s.phase == Ready {
+        s.asked = false
+        return Some(Allowed)
+    }
+    if s.phase == Dead {
+        s.asked = false
+        return Some(Unavailable)
+    }
+    None
+}
+
+pub fn ask_permission(mut s: Session) noalloc {
+    s.asked = true
+}
+
+pub fn take_clicks(mut s: Session) -> List[ui_core.notify.Click] {
+    let got = replace(mut s.clicks, list.new())
+    got
+}
+
+fn copy_pairs(pairs: List[ui_core.notify.Pair]) -> List[ui_core.notify.Pair] {
+    let mut out: List[ui_core.notify.Pair] = list.with_capacity(list.len(pairs))
+    for p in pairs { list.push(mut out, ui_core.notify.Pair(key: string.from(p.key), value: string.from(p.value))) }
+    out
+}
+
+fn send(
+    mut s: Session,
+    what: Wait,
+    dest: String,
+    path: String,
+    iface: String,
+    member: String,
+    sig: String,
+    body: Bytes,
+    id: String,
+    info: List[ui_core.notify.Pair],
+) {
+    s.serial += 1
+    list.push(mut s.pending, Pending(serial: s.serial, what: what, id: string.from(id), info: copy_pairs(info)))
+    for c in dbus.call(s.serial, dest, path, iface, member, sig, body) { list.push(mut s.out, c) }
+}
+
+// A call whose answer nobody waits for.
+fn send_only(mut s: Session, dest: String, path: String, iface: String, member: String, sig: String, body: Bytes) {
+    s.serial += 1
+    for c in dbus.call(s.serial, dest, path, iface, member, sig, body) { list.push(mut s.out, c) }
+}
+
+fn add_match(mut s: Session, rule: String) {
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, rule)
+    send_only(mut s, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "AddMatch", "s", body)
+}
+
+fn probe_portal(mut s: Session) {
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, PORTAL_IFACE)
+    dbus.put_str(mut body, "version")
+    send(mut s, WaitPortalVersion, PORTAL_NAME, PORTAL_PATH, PROPS_IFACE, "Get", "ss", body, string.new(), list.new())
+}
+
+fn probe_fdo(mut s: Session) {
+    // The service's signals, and the change of who owns its name.
+    add_match(mut s, "type='signal',sender='org.freedesktop.Notifications',interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'")
+    add_match(mut s, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'")
+    // The capabilities first: asking for them starts a service the bus launches on demand,
+    // and only then does its name have an owner.
+    send(mut s, WaitCaps, FDO_NAME, FDO_PATH, FDO_NAME, "GetCapabilities", "", list.new(), string.new(), list.new())
+}
+
+fn ask_owner(mut s: Session, name: String) {
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, name)
+    send(mut s, WaitOwner, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "GetNameOwner", "s", body, string.new(), list.new())
+}
+
+fn became_ready(mut s: Session) {
+    s.phase = Ready
+    let waiting = replace(mut s.queue, list.new())
+    for n in waiting { post_now(mut s, n) }
+}
+
+fn copy_note(n: ui_core.notify.Notification) -> ui_core.notify.Notification {
+    let mut actions: List[ui_core.notify.Action] = list.with_capacity(list.len(n.actions))
+    for a in n.actions {
+        list.push(mut actions, ui_core.notify.Action(id: string.from(a.id), label: string.from(a.label), reply: a.reply, placeholder: string.from(a.placeholder)))
+    }
+    ui_core.notify.Notification(
+        id: string.from(n.id),
+        title: string.from(n.title),
+        body: string.from(n.body),
+        info: copy_pairs(n.info),
+        actions: take actions,
+        sound: n.sound,
+    )
+}
+
+// Shows `n`. Before the service has answered it waits; with none it is dropped.
+pub fn post(mut s: Session, n: ui_core.notify.Notification) {
+    if s.phase == Ready {
+        post_now(mut s, n)
+    } else if s.phase != Dead {
+        if list.len(s.queue) >= QUEUE_KEEP {
+            let mut kept: List[ui_core.notify.Notification] = list.new()
+            let all = replace(mut s.queue, list.new())
+            let mut first = true
+            for take q in take all {
+                if first { first = false } else { list.push(mut kept, take q) }
+            }
+            s.queue = take kept
+        }
+        list.push(mut s.queue, copy_note(n))
+    }
+}
+
+fn shown_index(s: Session, id: String) -> Option[u64] noalloc {
+    for i in 0 .. list.len(s.shown) {
+        if s.shown[i].id == id { return Some(i) }
+    }
+    None
+}
+
+fn forget(mut s: Session, at: u64) {
+    let all = replace(mut s.shown, list.new())
+    let mut kept: List[Shown] = list.new()
+    let mut i: u64 = 0
+    for take e in take all {
+        if i != at { list.push(mut kept, take e) }
+        i += 1
+    }
+    s.shown = take kept
+}
+
+// The body as the server shows it: one that reads markup gets the three characters it
+// would act on escaped, so text is shown as written.
+pub fn body_for(body: String, markup: bool) -> String {
+    if !markup { return string.from(body) }
+    let mut esc: Bytes = list.new()
+    for c in string.as_bytes(body) {
+        if c == b'&' {
+            for e in string.as_bytes("&amp;") { list.push(mut esc, e) }
+        } else if c == b'<' {
+            for e in string.as_bytes("&lt;") { list.push(mut esc, e) }
+        } else if c == b'>' {
+            for e in string.as_bytes("&gt;") { list.push(mut esc, e) }
+        } else {
+            list.push(mut esc, c)
+        }
+    }
+    match string.from_utf8(take esc) {
+        Ok(take t) => take t,
+        Error(_) => string.from(body),
+    }
+}
+
+// The `actions` of a Notify call: the default action with no label, then each button's id
+// and label. A server without actions gets none; a reply box is never sent.
+pub fn actions_for(n: ui_core.notify.Notification, can: bool) -> List[String] {
+    let mut out: List[String] = list.new()
+    if !can { return out }
+    list.push(mut out, string.from(DEFAULT_ACTION))
+    list.push(mut out, string.new())
+    for a in n.actions {
+        if !a.reply {
+            list.push(mut out, string.from(a.id))
+            list.push(mut out, string.from(a.label))
+        }
+    }
+    out
+}
+
+fn starts_with(s: String, prefix: String) -> bool noalloc {
+    let a = string.as_bytes(s)
+    let b = string.as_bytes(prefix)
+    if list.len(a) < list.len(b) { return false }
+    for i in 0 .. list.len(b) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn portal_action_wire(id: String) -> String {
+    if starts_with(id, "app.") {
+        let mut out = string.from(PORTAL_ACTION_PREFIX)
+        string.push(mut out, id)
+        return out
+    }
+    string.from(id)
+}
+
+pub fn portal_action_unwire(wire: String) -> String {
+    if !starts_with(wire, PORTAL_ACTION_PREFIX) { return string.from(wire) }
+    let b = string.as_bytes(wire)
+    let from = string.byte_len(PORTAL_ACTION_PREFIX)
+    let mut sub: Bytes = list.new()
+    for i in from .. list.len(b) { list.push(mut sub, b[i]) }
+    match string.from_utf8(take sub) {
+        Ok(take s) => take s,
+        Error(_) => string.from(wire),
+    }
+}
+
+fn post_now(mut s: Session, n: ui_core.notify.Notification) {
+    if s.backend == Portal {
+        post_portal(mut s, n)
+    } else {
+        post_fdo(mut s, n)
+    }
+}
+
+fn post_fdo(mut s: Session, n: ui_core.notify.Notification) {
+    let replaces = match shown_index(s, n.id) {
+        Some(i) => s.shown[i].server,
+        None => 0u32,
+    }
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, s.app_name)
+    dbus.put_u32(mut body, replaces)
+    dbus.put_str(mut body, "")
+    dbus.put_str(mut body, n.title)
+    dbus.put_str(mut body, body_for(n.body, s.caps_markup))
+    let actions = dbus.begin_array(mut body, 4)
+    for a in actions_for(n, s.caps_actions) { dbus.put_str(mut body, a) }
+    dbus.end_array(mut body, actions)
+    let hints = dbus.begin_array(mut body, 8)
+    if n.sound {
+        dbus.put_entry_str(mut body, "sound-name", FDO_SOUND_NAME)
+    } else {
+        dbus.put_entry_bool(mut body, "suppress-sound", true)
+    }
+    if string.byte_len(s.desktop_entry) > 0 {
+        dbus.put_entry_str(mut body, "desktop-entry", s.desktop_entry)
+    }
+    dbus.end_array(mut body, hints)
+    // -1: the server's own time on screen.
+    dbus.put_u32(mut body, 0xffffffff)
+    send(mut s, WaitNotify, FDO_NAME, FDO_PATH, FDO_NAME, "Notify", "susssasa{sv}i", body, n.id, n.info)
+}
+
+fn post_portal(mut s: Session, n: ui_core.notify.Notification) {
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, n.id)
+    let dict = dbus.begin_array(mut body, 8)
+    dbus.put_entry_str(mut body, "title", n.title)
+    if string.byte_len(n.body) > 0 { dbus.put_entry_str(mut body, "body", n.body) }
+    dbus.put_entry_str(mut body, "default-action", DEFAULT_ACTION)
+    let mut buttons: u64 = 0
+    for a in n.actions {
+        if !a.reply { buttons += 1 }
+    }
+    if buttons > 0 {
+        dbus.align(mut body, 8)
+        dbus.put_str(mut body, "buttons")
+        dbus.put_sig(mut body, "aa{sv}")
+        let outer = dbus.begin_array(mut body, 4)
+        for a in n.actions {
+            if !a.reply {
+                let one = dbus.begin_array(mut body, 8)
+                dbus.put_entry_str(mut body, "label", a.label)
+                dbus.put_entry_str(mut body, "action", portal_action_wire(a.id))
+                dbus.end_array(mut body, one)
+            }
+        }
+        dbus.end_array(mut body, outer)
+    }
+    // Version 2 of the portal takes a sound; before it the key is refused.
+    if s.portal_version >= 2 {
+        dbus.put_entry_str(mut body, "sound", if n.sound { "default" } else { "silent" })
+    }
+    dbus.end_array(mut body, dict)
+    send_only(mut s, PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, "AddNotification", "sa{sv}", body)
+    remember(mut s, n.id, 0, n.info)
+    if list.len(s.shown) > PORTAL_KEEP { forget(mut s, 0) }
+}
+
+fn remember(mut s: Session, id: String, server: u32, info: List[ui_core.notify.Pair]) {
+    match shown_index(s, id) {
+        Some(i) => { forget(mut s, i) },
+        None => {},
+    }
+    list.push(mut s.shown, Shown(id: string.from(id), server: server, info: copy_pairs(info), token: string.new()))
+}
+
+// Takes the notifications with these ids back out of the system's list.
+pub fn remove(mut s: Session, ids: List[String]) {
+    for id in ids {
+        // One still waiting for the service is simply not posted.
+        let waiting = replace(mut s.queue, list.new())
+        let mut kept: List[ui_core.notify.Notification] = list.new()
+        for take q in take waiting {
+            if q.id != id { list.push(mut kept, take q) }
+        }
+        s.queue = take kept
+        match shown_index(s, id) {
+            Some(i) => {
+                let server = s.shown[i].server
+                forget(mut s, i)
+                let mut body: Bytes = list.new()
+                if s.backend == Portal {
+                    dbus.put_str(mut body, id)
+                    send_only(mut s, PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, "RemoveNotification", "s", body)
+                } else {
+                    dbus.put_u32(mut body, server)
+                    send_only(mut s, FDO_NAME, FDO_PATH, FDO_NAME, "CloseNotification", "u", body)
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+fn take_pending(mut s: Session, serial: u32) -> Option[Pending] {
+    let all = replace(mut s.pending, list.new())
+    let mut kept: List[Pending] = list.new()
+    let mut found: Option[Pending] = None
+    for take p in take all {
+        if p.serial == serial { found = Some(take p) } else { list.push(mut kept, take p) }
+    }
+    s.pending = take kept
+    found
+}
+
+fn on_reply(mut s: Session, m: dbus.Message) {
+    let p = match take_pending(mut s, m.reply_serial) {
+        Some(take p) => take p,
+        None => return,
+    }
+    let failed = m.kind == dbus.KIND_ERROR
+    let mut r = dbus.reader()
+    match p.what {
+        WaitHello => {
+            if failed {
+                fail(mut s)
+            } else {
+                s.phase = Probing
+                if s.sandboxed { probe_portal(mut s) } else { probe_fdo(mut s) }
+            }
+        },
+        WaitPortalVersion => {
+            let mut version: u32 = 0
+            if !failed && m.sig == "v" {
+                let inner = dbus.get_sig(m.body, mut r)
+                if inner == "u" { version = dbus.get_u32(m.body, mut r) }
+            }
+            if r.ok && version > 0 {
+                s.portal_version = version
+                s.backend = Portal
+                add_match(mut s, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Notification',member='ActionInvoked',path='/org/freedesktop/portal/desktop'")
+                ask_owner(mut s, PORTAL_NAME)
+            } else {
+                probe_fdo(mut s)
+            }
+        },
+        WaitCaps => {
+            if failed || m.sig != "as" {
+                fail(mut s)
+            } else {
+                let caps = dbus.get_strings(m.body, mut r)
+                for c in caps {
+                    if c == "actions" { s.caps_actions = true }
+                    if c == "body-markup" { s.caps_markup = true }
+                }
+                s.backend = Fdo
+                ask_owner(mut s, FDO_NAME)
+            }
+        },
+        WaitOwner => {
+            if failed || m.sig != "s" {
+                fail(mut s)
+            } else {
+                s.owner = dbus.get_str(m.body, mut r)
+                if s.phase == Probing { became_ready(mut s) }
+            }
+        },
+        WaitNotify => {
+            if !failed && m.sig == "u" {
+                let server = dbus.get_u32(m.body, mut r)
+                if r.ok && server != 0 { remember(mut s, p.id, server, p.info) }
+            }
+        },
+    }
+}
+
+fn server_index(s: Session, server: u32) -> Option[u64] noalloc {
+    for i in 0 .. list.len(s.shown) {
+        if s.shown[i].server == server { return Some(i) }
+    }
+    None
+}
+
+fn click_of(s: Session, at: u64, key: String, token: String) -> ui_core.notify.Click {
+    ui_core.notify.Click(
+        id: string.from(s.shown[at].id),
+        action: if key == DEFAULT_ACTION { string.new() } else { string.from(key) },
+        input: string.new(),
+        token: string.from(token),
+        info: copy_pairs(s.shown[at].info),
+    )
+}
+
+fn on_signal(mut s: Session, m: dbus.Message) {
+    let mut r = dbus.reader()
+    if m.iface == dbus.BUS_NAME && m.member == "NameOwnerChanged" && m.sig == "sss" {
+        let name = dbus.get_str(m.body, mut r)
+        let _ = dbus.get_str(m.body, mut r)
+        let now = dbus.get_str(m.body, mut r)
+        let ours = (s.backend == Fdo && name == FDO_NAME) || (s.backend == Portal && name == PORTAL_NAME)
+        if r.ok && ours {
+            s.owner = take now
+            // A new server shows none of what the old one did.
+            if s.backend == Fdo { s.shown = list.new() }
+        }
+        return
+    }
+    // Only the service's own signals: another peer on the bus cannot fake a click.
+    if string.byte_len(s.owner) == 0 || m.sender != s.owner { return }
+    if s.backend == Fdo && m.iface == FDO_NAME && m.path == FDO_PATH {
+        if m.member == "ActivationToken" && m.sig == "us" {
+            // It comes just before the `ActionInvoked` it belongs to. The server sends
+            // other apps' too, which match none of ours.
+            let server = dbus.get_u32(m.body, mut r)
+            let token = dbus.get_str(m.body, mut r)
+            if r.ok {
+                match server_index(s, server) {
+                    Some(i) => { s.shown[i].token = take token },
+                    None => {},
+                }
+            }
+        } else if m.member == "ActionInvoked" && m.sig == "us" {
+            let server = dbus.get_u32(m.body, mut r)
+            let key = dbus.get_str(m.body, mut r)
+            if r.ok {
+                match server_index(s, server) {
+                    Some(i) => {
+                        let token = string.from(s.shown[i].token)
+                        s.shown[i].token = string.new()
+                        let click = click_of(s, i, key, token)
+                        list.push(mut s.clicks, take click)
+                    },
+                    None => {},
+                }
+            }
+        } else if m.member == "NotificationClosed" && m.sig == "uu" {
+            let server = dbus.get_u32(m.body, mut r)
+            if r.ok {
+                match server_index(s, server) {
+                    Some(i) => { forget(mut s, i) },
+                    None => {},
+                }
+            }
+        }
+    } else if s.backend == Portal && m.iface == PORTAL_IFACE && m.path == PORTAL_PATH && m.member == "ActionInvoked" && m.sig == "ssav" {
+        let id = dbus.get_str(m.body, mut r)
+        let action = dbus.get_str(m.body, mut r)
+        // Version 2 puts `platform-data` among the parameters, with the activation token.
+        let mut token = string.new()
+        let n: u64 = int.widen(dbus.get_u32(m.body, mut r))
+        let end = r.at + n
+        while r.ok && r.at < end && end <= list.len(m.body) {
+            let inner = dbus.get_sig(m.body, mut r)
+            if inner == "a{sv}" {
+                let found = dbus.dict_string(m.body, mut r, "activation-token")
+                if string.byte_len(found) > 0 { token = take found }
+            } else {
+                dbus.skip(m.body, mut r, inner)
+            }
+        }
+        if r.ok {
+            match shown_index(s, id) {
+                Some(i) => {
+                    let click = click_of(s, i, portal_action_unwire(action), token)
+                    list.push(mut s.clicks, take click)
+                },
+                None => {},
+            }
+        }
+    }
+}
+
+// Takes `n` bytes the bus sent and acts on every whole line and message among them.
+pub fn feed(mut s: Session, data: Bytes, n: u64) {
+    if s.phase == Idle || s.phase == Dead { return }
+    let count = if n < list.len(data) { n } else { list.len(data) }
+    for i in 0 .. count { list.push(mut s.inbuf, data[i]) }
+    if s.phase == Authenticating {
+        match dbus.auth_step(mut s.inbuf) {
+            AuthWait => return,
+            AuthRejected => {
+                fail(mut s)
+                return
+            },
+            AuthOk => { s.phase = Probing },
+        }
+    }
+    while s.phase != Dead {
+        let mut bad = false
+        let got = dbus.take_message(mut s.inbuf, mut bad)
+        if bad {
+            fail(mut s)
+            return
+        }
+        match got {
+            Some(m) => {
+                if m.kind == dbus.KIND_SIGNAL {
+                    on_signal(mut s, m)
+                } else if m.kind == dbus.KIND_RETURN || m.kind == dbus.KIND_ERROR {
+                    on_reply(mut s, m)
+                }
+            },
+            None => return,
+        }
+    }
+}
+
+// Whether a service answers and everything asked of it so far was answered: nothing
+// waits to be written, queued or replied to.
+pub fn settled(s: Session) -> bool noalloc {
+    s.phase == Ready && list.len(s.out) == 0 && list.len(s.queue) == 0 && list.len(s.pending) == 0
+}
+
+// How many posted notifications are still up.
+pub fn shown_count(s: Session) -> u64 noalloc {
+    list.len(s.shown)
+}
+
+// What waits to be written to the bus, and that the first `n` bytes of it were.
+pub fn pending_out(s: Session) -> Bytes {
+    let mut dup: Bytes = list.with_capacity(list.len(s.out))
+    for c in s.out { list.push(mut dup, c) }
+    dup
+}
+
+pub fn sent(mut s: Session, n: u64) {
+    let total = list.len(s.out)
+    let from = if n < total { n } else { total }
+    let mut rest: Bytes = list.with_capacity(total - from)
+    for i in from .. total { list.push(mut rest, s.out[i]) }
+    s.out = take rest
+}

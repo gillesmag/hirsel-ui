@@ -15,6 +15,10 @@
 #include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
 #include <time.h>
 
 #include "hlinw_abi.h"
@@ -297,6 +301,35 @@ static const struct wl_interface zwp_text_input_v3_iface = {
     "zwp_text_input_v3", 1, 8, zwp_ti_requests, 6, zwp_ti_events
 };
 
+// xdg_activation_v1: only `activate` is sent, with the token a notification click carried.
+static const struct wl_interface xdg_activation_token_v1_iface;
+static const struct wl_interface *xdg_activation_get_token_types[] = { &xdg_activation_token_v1_iface };
+static const struct wl_interface *xdg_activation_activate_types[] = { NULL, &wl_surface_interface };
+static const struct wl_interface *xdg_activation_token_serial_types[] = { NULL, &wl_seat_interface };
+static const struct wl_interface *xdg_activation_token_surface_types[] = { &wl_surface_interface };
+static const struct wl_message xdg_activation_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "get_activation_token", "n", xdg_activation_get_token_types },
+    { "activate", "so", xdg_activation_activate_types },
+};
+static const struct wl_interface xdg_activation_v1_iface = {
+    "xdg_activation_v1", 1, 3, xdg_activation_requests, 0, NULL
+};
+static const struct wl_message xdg_activation_token_requests[] = {
+    { "set_serial", "uo", xdg_activation_token_serial_types },
+    { "set_app_id", "s", xdg_types_none },
+    { "set_surface", "o", xdg_activation_token_surface_types },
+    { "commit", "", xdg_types_none },
+    { "destroy", "", xdg_types_none },
+};
+static const struct wl_message xdg_activation_token_events[] = {
+    { "done", "s", xdg_types_none },
+};
+static const struct wl_interface xdg_activation_token_v1_iface = {
+    "xdg_activation_token_v1", 1, 5, xdg_activation_token_requests, 1, xdg_activation_token_events
+};
+#define XDG_ACTIVATION_ACTIVATE 2u
+
 // ============================================================================
 // Event ring & Linux window state
 // ============================================================================
@@ -354,6 +387,7 @@ enum {
 #define WHEEL_NOTCH_PX 48.0f
 
 #define RING_CAP 256u
+#define EV_WAKE_SOURCE 16u
 #define EV_WORDS 8u
 #define MAX_SUBLAYERS 32u
 #define CLIP_MAX 65536u
@@ -398,6 +432,8 @@ typedef struct {
     struct xkb_compose_state *compose_st;
 
     int wake_fd;
+    int extra_fd; // a second descriptor to wake on (the session bus), or -1
+    struct wl_proxy *activation;
     uint32_t width;
     uint32_t height;
     uint32_t pending_w;
@@ -1164,6 +1200,8 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
         st->data_mgr = wl_proxy_marshal_flags(reg, 0u, &wl_data_device_manager_interface, v, 0u, name, "wl_data_device_manager", v, NULL);
     } else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0 && !st->deco_mgr) {
         st->deco_mgr = wl_proxy_marshal_flags(reg, 0u, &zxdg_decoration_manager_v1_iface, 1u, 0u, name, "zxdg_decoration_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "xdg_activation_v1") == 0 && !st->activation) {
+        st->activation = wl_proxy_marshal_flags(reg, 0u, &xdg_activation_v1_iface, 1u, 0u, name, "xdg_activation_v1", 1u, NULL);
     } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !st->ti_mgr) {
         st->ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
     }
@@ -1213,6 +1251,7 @@ void *hlinw_open(
     st->repeat_rate = 25;
     st->repeat_delay_ms = 600;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    st->extra_fd = -1;
     if (st->wake_fd < 0) {
         free(st);
         return NULL;
@@ -1366,15 +1405,22 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     if (repeat_in_ms >= 0 && (uint32_t)repeat_in_ms < timeout_ms) timeout_ms = (uint32_t)repeat_in_ms;
 
     if (st->ring_count == 0u) {
-        struct pollfd fds[2];
+        struct pollfd fds[3];
         fds[0].fd = wl_display_get_fd(st->display);
         fds[0].events = POLLIN;
         fds[0].revents = 0;
         fds[1].fd = st->wake_fd;
         fds[1].events = POLLIN;
         fds[1].revents = 0;
+        fds[2].fd = st->extra_fd;
+        fds[2].events = POLLIN;
+        fds[2].revents = 0;
 
-        int rc = poll(fds, 2, (int)timeout_ms);
+        int rc = poll(fds, st->extra_fd >= 0 ? 3 : 2, (int)timeout_ms);
+        // What is on the extra descriptor is its owner's to read: the event only says so.
+        if (rc > 0 && st->extra_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+            push_event(st, EV_WAKE_SOURCE, 0, 0, 0, 0);
+        }
         if (rc > 0 && (fds[0].revents & POLLIN)) {
             wl_display_read_events(st->display);
             wl_display_dispatch_pending(st->display);
@@ -1645,4 +1691,138 @@ uint32_t hlinw_sync_a11y(
     st->a11y_focused_id = focused_id;
     st->a11y_seq += 1u;
     return node_count;
+}
+
+// A descriptor the event pump also waits on (-1 for none): data on it ends the wait with an
+// EV_WAKE_SOURCE event.
+void hlinw_set_wake_source(void *win, int32_t fd) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (st) st->extra_fd = fd;
+}
+
+// Brings the window forward with an xdg-activation token (from a notification click). A
+// compositor without the protocol, or an empty token, leaves the window where it is.
+void hlinw_activate(void *win, const uint8_t *token_ptr, uint64_t token_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->activation || !st->surface || !token_ptr || token_len == 0u || token_len > 1023u) return;
+    char token[1024];
+    memcpy(token, token_ptr, token_len);
+    token[token_len] = 0;
+    wl_proxy_marshal_flags(st->activation, XDG_ACTIVATION_ACTIVATE, NULL, 1u, 0u, token, st->surface);
+    wl_display_flush(st->display);
+}
+
+// ============================================================================
+// A non-blocking unix stream socket to the session bus. The D-Bus protocol on it is spoken in
+// Hirsel (ui_host_linux/dbus.hirsel); this is only the descriptor. glibc's socket calls are
+// not among the admitted imports, so they go through syscall().
+// ============================================================================
+
+typedef struct LinuxBus {
+    int fd;
+} LinuxBus;
+
+// 1 inside a Flatpak sandbox, which always has /.flatpak-info.
+uint32_t hlinw_in_flatpak(void) {
+    return syscall(SYS_access, "/.flatpak-info", F_OK) == 0 ? 1u : 0u;
+}
+
+void *hlinw_bus_open(void) {
+    LinuxBus *bus = (LinuxBus *)calloc(1, sizeof(LinuxBus));
+    if (bus) bus->fd = -1;
+    return bus;
+}
+
+// Connects to the socket at `path` (a leading '@' names an abstract socket), or with no
+// path to the user's session bus at /run/user/<uid>/bus. 1 when connected.
+uint32_t hlinw_bus_connect(void *handle, const uint8_t *path_ptr, uint64_t path_len) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    if (!bus) return 0u;
+    if (bus->fd >= 0) {
+        close(bus->fd);
+        bus->fd = -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t n = 0;
+    if (path_ptr && path_len > 0u) {
+        if (path_len >= sizeof(addr.sun_path)) return 0u;
+        memcpy(addr.sun_path, path_ptr, path_len);
+        n = (size_t)path_len;
+        if (addr.sun_path[0] == '@') addr.sun_path[0] = 0;
+    } else {
+        long uid = syscall(SYS_getuid);
+        int w = snprintf(addr.sun_path, sizeof(addr.sun_path), "/run/user/%ld/bus", uid);
+        if (w <= 0 || (size_t)w >= sizeof(addr.sun_path)) return 0u;
+        n = (size_t)w;
+    }
+    int fd = (int)syscall(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0u;
+    size_t addr_len = offsetof(struct sockaddr_un, sun_path) + n + (addr.sun_path[0] == 0 ? 0u : 1u);
+    if (syscall(SYS_connect, fd, &addr, addr_len) != 0) {
+        close(fd);
+        return 0u;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return 0u;
+    }
+    bus->fd = fd;
+    return 1u;
+}
+
+// The descriptor, for `hlinw_set_wake_source`; -1 when not connected.
+int32_t hlinw_bus_fd(void *handle) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    return bus ? bus->fd : -1;
+}
+
+// Writes what the socket takes now. The count written (0 when it would block), -1 when the
+// connection is gone.
+int32_t hlinw_bus_send(void *handle, const uint8_t *ptr, uint64_t len) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    if (!bus || bus->fd < 0) return -1;
+    if (!ptr || len == 0u) return 0;
+    if (len > 0x7fffffffu) len = 0x7fffffffu;
+    long r = syscall(SYS_sendto, bus->fd, ptr, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT, NULL, 0);
+    if (r >= 0) return (int32_t)r;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    close(bus->fd);
+    bus->fd = -1;
+    return -1;
+}
+
+// Reads what has arrived. The count read (0 when nothing has), -1 when the connection is
+// gone.
+int32_t hlinw_bus_recv(void *handle, uint8_t *out_ptr, uint64_t out_len) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    if (!bus || bus->fd < 0) return -1;
+    if (!out_ptr || out_len == 0u) return 0;
+    if (out_len > 0x7fffffffu) out_len = 0x7fffffffu;
+    long r = syscall(SYS_recvfrom, bus->fd, out_ptr, (size_t)out_len, MSG_DONTWAIT, NULL, NULL);
+    if (r > 0) return (int32_t)r;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    close(bus->fd);
+    bus->fd = -1;
+    return -1;
+}
+
+// Waits up to `ms` for the bus to have something to read: 1 when it has, 0 when the
+// time ran out, -1 when the connection is gone.
+int32_t hlinw_bus_wait(void *handle, uint32_t ms) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    if (!bus || bus->fd < 0) return -1;
+    struct pollfd p = { .fd = bus->fd, .events = POLLIN, .revents = 0 };
+    int r = poll(&p, 1, (int)(ms > 60000u ? 60000u : ms));
+    if (r > 0) return 1;
+    return 0;
+}
+
+void hlinw_bus_close(void *handle) {
+    LinuxBus *bus = (LinuxBus *)handle;
+    if (!bus) return;
+    if (bus->fd >= 0) close(bus->fd);
+    free(bus);
 }
