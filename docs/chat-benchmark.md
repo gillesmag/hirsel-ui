@@ -12,41 +12,48 @@ scale 2, frames built into a scene and not rasterised. Times in milliseconds.
 | Measure | gpuix | hirsel-ui | gpuix / hirsel-ui |
 |---|---|---|---|
 | **1,000 turns** | | | |
-| Mount, in process (see note 1) | 226.8 (bun), 263.5 (node) | 18.3 cold, 7.8 warm | 12x cold |
-| Mount, whole fresh process | 226.8 + runtime start | 41.0 | about 5.5x |
-| Mount, cost of the 1,000 turns over a 1-turn mount | 88.9 | 11.9 | 7.5x |
-| Idle frame p50 / p95 | 7.26 / 7.44 | 0.60 / 0.60 | 12x |
-| Wheel frame, alternating ±160, p50 / p95 | 7.51 / 7.79 | 1.01 / 1.37 | 7.4x / 5.7x |
-| Wheel frame, 200 steps down, p50 / p95 / max | 7.52 / 8.69 / 16.31 | 2.13 / 2.91 / 3.48 | 3.5x / 3.0x / 4.7x |
-| Sidebar click (see note 2) p50 / max | 65.85 / 75.02 | 0.67 / 0.90 | not like for like |
-| Peak memory, mount only | 134.1 MB | 8.1 MB | 16x |
+| Mount, in process (see note 1) | 226.8 (bun), 263.5 (node) | 21.1 cold, 10.7 warm | 11x cold |
+| Mount, whole fresh process | 226.8 + runtime start | 44.3 | about 5x |
+| Mount, cost of the 1,000 turns over a 1-turn mount | 88.9 | 13.7 | 6.5x |
+| Idle frame p50 / p95 | 7.26 / 7.44 | 0.50 / 0.50 | 15x |
+| Wheel frame, alternating ±160, p50 / p95 | 7.51 / 7.79 | 0.78 / 0.94 | 9.6x / 8.3x |
+| Wheel frame, 200 steps down, p50 / p95 / max | 7.52 / 8.69 / 16.31 | 1.79 / 2.45 / 3.54 | 4.2x / 3.5x / 4.6x |
+| Sidebar click (see note 2) p50 / max | 65.85 / 75.02 | 0.78 / 1.00 | not like for like |
+| Peak memory, mount only | 134.1 MB | 10.6 MB | 13x |
 | **10,000 turns** | | | |
-| Mount, in process | 739.1 | 39.4 | 19x |
-| Idle frame p50 / p95 | 12.67 / 13.66 | 0.60 / 0.60 | 21x |
-| Wheel frame, alternating, p50 / p95 | 12.92 / 13.34 | 1.01 / 1.38 | 13x / 9.7x |
-| Wheel frame, 200 steps down, p50 / p95 / max | 12.97 / 14.45 / 22.10 | 2.14 / 2.92 / 3.46 | 6.1x / 4.9x / 6.4x |
-| Peak memory, mount only | 307.9 MB | 17.7 MB | 17x |
+| Mount, in process | 739.1 | 67.3 | 11x |
+| Idle frame p50 / p95 | 12.67 / 13.66 | 0.50 / 0.50 | 25x |
+| Wheel frame, alternating, p50 / p95 | 12.92 / 13.34 | 0.77 / 0.94 | 17x / 14x |
+| Wheel frame, 200 steps down, p50 / p95 / max | 12.97 / 14.45 / 22.10 | 1.71 / 2.33 / 3.55 | 7.6x / 6.2x / 6.2x |
+| Peak memory, mount only | 307.9 MB | 27.1 MB | 11x |
 | **1 turn (the floor)** | | | |
-| Mount, in process | 137.9 | 6.4 | 21x |
-| Peak memory | 105.2 MB | 5.8 MB | 18x |
+| Mount, in process | 137.9 | 7.5 | 18x |
+| Peak memory | 105.2 MB | 7.6 MB | 14x |
 
-hirsel-ui is ahead on every measure taken on both sides. Nothing in hirsel-ui was changed to
-get these numbers.
+hirsel-ui is ahead on every measure taken on both sides.
+
+The hirsel-ui column was measured again later on 2026-12-04, after the transcript gained
+selectable text, a find bar, a streamed reply and the ported Markdown view. Mount and memory
+went up with them (10,000 turns: 39.4 to 67.3 ms and 17.7 to 27.1 MB, most of it the richer
+Markdown model parsed for every turn in `init`). Frame times went down, from two changes in
+`ui_core` made for that run: a text is shaped once per layout pass instead of once per
+measure and again for the layout, and the scene's overlap search starts at its newest page.
+The gpuix column is the earlier run.
 
 Measured on hirsel-ui only (1,000 turns, with the accessibility tree; 10,000 turns is the same
 within 3 %):
 
 | Measure | p50 | p95 | max |
 |---|---|---|---|
-| Wheel by a whole window (800 px), every row on screen new | 3.11 | 3.71 | 4.17 |
-| Sidebar move, each of its 14 frames | 1.40 | 1.47 | 1.54 |
-| Typing one character in the composer | 0.85 | 0.88 | 1.10 |
-| Sending a message (user turn, reply, scroll to the end) | 1.86 | 3.00 | 3.00 |
-| Infinite chat, 1,000 messages: idle frame | 0.18 | 0.19 | 0.20 |
-| Infinite chat: wheel 160 px up, pages landing on the way | 3.6 | 9.1 | 15.2 |
+| Wheel by a whole window (800 px), every row on screen new | 2.27 | 2.96 | 3.59 |
+| Sidebar move, each of its 14 frames | 1.07 | 1.12 | 1.19 |
+| Typing one character in the composer | 0.92 | 0.93 | 0.97 |
+| Sending a message (user turn, then 16 frames of the reply streaming in) | 6.76 | 8.37 | 8.37 |
+| Infinite chat, 1,000 messages: idle frame | 0.19 | 0.20 | 0.21 |
+| Infinite chat: wheel 160 px up, pages landing on the way | 1.6 | 4.6 | 10.2 |
 
-Not compared: gpuix's find-bar highlight (5.6 ms a keystroke there). hirsel-ui has no
-search-highlight feature in the transcript, so there is nothing to time against it.
+Not compared: gpuix's find-bar highlight (5.6 ms a keystroke there). hirsel-ui has a find bar
+in the transcript now, but `chat_bench` does not time it yet.
 
 ### Notes on the table
 
@@ -89,7 +96,7 @@ Not like for like, and which way it cuts:
   (7,750 elements for 1,000 turns) and limits only layout and paint to the rows near the
   window, so its frame grows with the turn count (7.3 ms at 1,000, 12.7 ms at 10,000).
   hirsel-ui's transcript mounts only the rows near the window (228 live nodes at the top of
-  1,000 turns, 351 while scrolling), so its frame does not grow (0.60 ms at both). This is a
+  1,000 turns, 351 while scrolling), so its frame does not grow (0.50 ms at both). This is a
   design difference in the two examples, and it is most of the gap at 10,000 turns. gpuix's
   `<virtual-list>` can also be given an item count and a window; its chat example does not.
 - **A JavaScript runtime.** gpuix's times include React and a bridge to Rust; that is what
