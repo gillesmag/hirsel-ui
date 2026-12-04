@@ -2373,3 +2373,115 @@ fn stroke_draws_a_line_across_the_node_and_moves_with_it() -> Result[(), ()] {
     assert(found == 1)
     Ok(())
 }
+
+// ---- system notifications -----------------------------------------------------------------
+
+@test
+fn notify_click_survives_its_wire_form() -> Result[(), ()] {
+    let c = notify.Click(
+        id: "build-1",
+        action: "open",
+        input: "on my way",
+        token: "tok",
+        info: [notify.Pair(key: "thread", value: "t-9"), notify.Pair(key: "kind", value: "reply")],
+    )
+    let wire = notify.encode_click(c)
+    let Some(back) = notify.decode_click(wire, list.len(wire)) else { return Error(()) }
+    assert(back.id == "build-1")
+    assert(back.action == "open")
+    assert(back.input == "on my way")
+    assert(back.token == "tok")
+    assert(notify.click_get(back, "thread") == Some("t-9"))
+    assert(notify.click_get(back, "kind") == Some("reply"))
+    assert(notify.click_get(back, "absent") == None)
+    Ok(())
+}
+
+fn click_decodes(buf: Bytes, len: u64) -> bool {
+    match notify.decode_click(buf, len) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Which notification signal `s` is, 1 to 6 in the order of their declaration; 0 for another.
+fn notify_signal_code(s: root.RenderRootSignal[TestMsg]) -> u32 noalloc {
+    match s {
+        SigNotifyPost(_) => 1,
+        SigNotifyRemove(_) => 2,
+        SigNotifyPermission(ask: ask) => if ask { 3 } else { 0 },
+        SigWindowActivate(token: _) => 4,
+        SigNotifyClick(_) => 5,
+        SigNotifyPermissionIs(p) => if notify.permission_code(p) == 3 { 6 } else { 0 },
+        _ => 0,
+    }
+}
+
+@test
+fn notify_click_cut_short_or_overlong_is_refused() -> Result[(), ()] {
+    let c = notify.Click(id: "a", action: "", input: "", token: "", info: [notify.Pair(key: "k", value: "v")])
+    let mut wire = notify.encode_click(c)
+    assert(!click_decodes(wire, list.len(wire) - 1))
+    list.push(mut wire, 0u8)
+    assert(!click_decodes(wire, list.len(wire)))
+    assert(click_decodes(wire, list.len(wire) - 1))
+    Ok(())
+}
+
+@test
+fn notify_encodes_sound_texts_info_and_actions_in_order() -> Result[(), ()] {
+    let mut n = notify.new("id", "T")
+    notify.set_body(mut n, "B")
+    notify.set_sound(mut n, true)
+    notify.add_info(mut n, "k", "v")
+    notify.add_action(mut n, "a", "A")
+    notify.add_reply(mut n, "r", "P", "R")
+    let wire = notify.encode(n)
+    let want: Bytes = [
+        1, 0, 0, 0,
+        2, 0, 0, 0, b'i', b'd',
+        1, 0, 0, 0, b'T',
+        1, 0, 0, 0, b'B',
+        1, 0, 0, 0,
+        1, 0, 0, 0, b'k',
+        1, 0, 0, 0, b'v',
+        2, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'A', 0, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, b'r', 1, 0, 0, 0, b'R', 1, 0, 0, 0, b'P',
+    ]
+    assert(wire == want)
+    let ids = notify.encode_ids(["x", "yz"])
+    let want_ids: Bytes = [2, 0, 0, 0, 1, 0, 0, 0, b'x', 2, 0, 0, 0, b'y', b'z']
+    assert(ids == want_ids)
+    Ok(())
+}
+
+@test
+fn notify_permission_codes_round_trip() -> Result[(), ()] {
+    for code in 0u32 .. 5u32 {
+        assert(notify.permission_code(notify.permission_of(code)) == code)
+    }
+    assert(notify.permission_code(notify.permission_of(77)) == 4)
+    Ok(())
+}
+
+@test
+fn root_notification_calls_reach_the_host_as_signals() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0, 100.0, 1.0)
+    let _ = root.drain_signals(mut rr)
+    root.notify_post(mut rr, notify.new("n-1", "Title"))
+    root.notify_remove(mut rr, ["n-1"])
+    root.notify_permission(mut rr, true)
+    root.window_activate(mut rr, "tok")
+    root.handle_notify_click(mut rr, notify.Click(id: "n-1", action: "", input: "", token: "tok", info: list.new()))
+    root.handle_notify_permission(mut rr, Denied)
+    let sigs = root.drain_signals(mut rr)
+    assert(list.len(sigs) == 6)
+    assert(notify_signal_code(sigs[0]) == 1)
+    assert(notify_signal_code(sigs[1]) == 2)
+    assert(notify_signal_code(sigs[2]) == 3)
+    assert(notify_signal_code(sigs[3]) == 4)
+    assert(notify_signal_code(sigs[4]) == 5)
+    assert(notify_signal_code(sigs[5]) == 6)
+    Ok(())
+}
