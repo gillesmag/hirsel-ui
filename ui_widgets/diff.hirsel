@@ -1,29 +1,23 @@
-// The differences between two texts, and views that show them.
+// The differences between two texts or the files of a patch: the model `diff_review` draws.
 //
 // `diff_texts` compares two texts line by line (Myers' algorithm in linear space), lays each
 // run of changes out as its removed lines then its added ones, pairs a removed line with the
 // added line that replaced it, and marks on each pair the stretch that differs, from its first
 // changed word to its last. Unchanged lines further than `context` lines from any change are
-// folded into a gap, which `expand_gap` opens a step at a time from both ends.
+// folded into a gap, which `expand` opens a step at a time from either end.
 //
-// `rows` gives what to draw, one entry per row: in the unified layout every line has a row;
-// in the split layout a paired removed and added line share one. `diff_view` draws either,
-// only the rows in view, with line numbers, tinted backgrounds and word highlights. In the
-// split layout both halves are in one scroll view, so they move together. Lines longer than
-// the view scroll sideways under the line numbers, which stay where they are: both halves
-// of the split layout by the same amount. The app keeps a `DiffScroll` for the position and
-// the bar along the bottom edge, and hands it the layout (`sync`) and the bar's drag
-// (`on_drag`, `on_drag_end`).
+// `parse` reads a whole `git diff`: every file with its names, what happened to it (changed,
+// added, deleted, renamed, copied), its modes, whether it is binary, and its hunks, with the
+// lines paired and marked the same way. `to_patch` writes a file back as a patch.
 //
-// The view cannot measure text, so the width of the longest line is its character count
-// times `DiffScroll.cell_w`, the advance of one monospace character. Set it from the font
-// in use when that is not 0.6 of the font size.
+// `rows` gives what to draw for one file, one entry per row: in the unified layout every line
+// has a row; in the split layout a paired removed and added line share one.
 //
 // Lines and words are cut on Unicode scalars: a word is a run of letters, digits and `_`.
 //
-// The algorithm, pairing and word marking are ported from anomalyco/rune (MIT, Copyright (c)
-// 2026 Anomaly): crates/rune-kit/src/diff/myers.rs, pairs.rs, words.rs and model.rs. Word
-// changes here come from the same Myers search as lines, not jsdiff's variant.
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/diff/
+// myers.rs, pairs.rs, words.rs, model.rs and model/parse.rs. Word changes here come from the
+// same Myers search as lines, not jsdiff's variant.
 
 // One run of an edit script, in order: `OpEqual` advances both sides, `OpDelete` the old side
 // and `OpInsert` the new side.
@@ -340,6 +334,8 @@ pub type DiffLine {
     // The index of the line this changed line pairs with: the added line that replaced a
     // removed one, or the removed line an added one replaced.
     pair: Option[u64],
+    // The text ends with this line and has no line break after it.
+    no_newline: bool,
 }
 
 // A run of unchanged lines folded away: lines `start..end`, less `open_top` shown again at
@@ -351,9 +347,18 @@ pub type Gap {
     open_bottom: u64,
 }
 
+// Where a hunk of the patch a file was read from starts: the index of its first line, and
+// its header as the patch wrote it (`@@ -1,4 +1,5 @@ fn main()`).
+pub type Section {
+    line: u64,
+    header: String,
+}
+
 pub type FileDiff {
     lines: List[DiffLine],
     gaps: List[Gap],
+    // Empty unless the lines were read from a patch.
+    sections: List[Section],
     additions: u64,
     deletions: u64,
     // Characters in the longest line.
@@ -450,11 +455,11 @@ fn pair_offset(removed: List[String], added: List[String]) -> u64 {
 }
 
 fn push_removed(mut lines: List[DiffLine], old_no: u64, text: String) {
-    list.push(mut lines, DiffLine(kind: LineRemoved, old_no: old_no, new_no: 0u64, text: string.from(text), change: None, pair: None))
+    list.push(mut lines, DiffLine(kind: LineRemoved, old_no: old_no, new_no: 0u64, text: string.from(text), change: None, pair: None, no_newline: false))
 }
 
 fn push_added(mut lines: List[DiffLine], new_no: u64, text: String) {
-    list.push(mut lines, DiffLine(kind: LineAdded, old_no: 0u64, new_no: new_no, text: string.from(text), change: None, pair: None))
+    list.push(mut lines, DiffLine(kind: LineAdded, old_no: 0u64, new_no: new_no, text: string.from(text), change: None, pair: None, no_newline: false))
 }
 
 // Lays out one run of changes: lines `old_at..old_at + d` of `old` removed, lines
@@ -517,7 +522,7 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
             OpEqual(old: o, new: n, len) => {
                 for i in 0 .. len {
                     list.push(mut lines, DiffLine(
-                        kind: LineContext, old_no: o + i + 1, new_no: n + i + 1, text: string.from(old_lines[o + i]), change: None, pair: None,
+                        kind: LineContext, old_no: o + i + 1, new_no: n + i + 1, text: string.from(old_lines[o + i]), change: None, pair: None, no_newline: false,
                     ))
                 }
                 k += 1
@@ -562,8 +567,20 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
             }
         }
     }
+    let mut bare_old: List[u64] = list.new()
+    if ends_bare(old) { list.push(mut bare_old, list.len(old_lines)) }
+    let mut bare_new: List[u64] = list.new()
+    if ends_bare(new) { list.push(mut bare_new, list.len(new_lines)) }
+    mark_bare(mut lines, bare_old, bare_new)
     let widest = widest_line(lines)
-    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions, widest: widest)
+    FileDiff(lines: take lines, gaps: take gaps, sections: [], additions: additions, deletions: deletions, widest: widest)
+}
+
+// The text has a last line with no line break after it.
+fn ends_bare(text: String) -> bool noalloc {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    n > 0 && raw[n - 1] != 0x0A
 }
 
 // Characters in the longest of `lines`.
@@ -585,27 +602,97 @@ fn widest_line(lines: List[DiffLine]) -> u64 noalloc {
 // Patches
 // ============================================================================
 
-// One file's changes as a patch states them. Lines the patch leaves out are not known, so
-// there are no gaps to open: every line it has is shown.
-pub type Patch {
-    // The file's name before and after; equal unless it was renamed, empty for a file that
-    // was added or deleted.
+pub type FileStatus: key = FileModified | FileAdded | FileDeleted | FileRenamed | FileCopied
+
+// One file of a change: what happened to it and its lines. From a patch, the lines the patch
+// leaves out are not known, so there are no gaps to open: `diff.sections` says where each of
+// its hunks starts instead.
+pub type DiffFile {
+    // The file's name before and after; equal unless it was renamed or copied, empty on the
+    // side a file that was added or deleted is not on.
     old_path: String,
     new_path: String,
+    status: FileStatus,
+    // How alike the two files of a rename or copy are, in percent, when the patch says.
+    similarity: Option[u64],
+    // The file's mode on each side ("100644"); empty where the patch does not say.
+    old_mode: String,
+    new_mode: String,
+    // The file is not text: there are no lines.
+    binary: bool,
     diff: FileDiff,
 }
 
-// The name on a `--- ` or `+++ ` line: without the `a/` or `b/` git puts before it and
-// without a date after a tab; empty for `/dev/null`.
-fn patch_path(line: String) -> String {
-    let raw = string.as_bytes(line)
-    let n = list.len(raw)
-    let mut end: u64 = 4
-    while end < n && raw[end] != 0x09 { end += 1 }
-    let mut from: u64 = 4
-    if end >= from + 2 && (raw[from] == b'a' || raw[from] == b'b') && raw[from + 1] == b'/' { from += 2 }
-    let name = string.from(string.slice(line, from, end))
-    if name == "/dev/null" { string.new() } else { name }
+// A file being read from a patch.
+type Building {
+    open: bool,
+    old_path: String,
+    new_path: String,
+    status: FileStatus,
+    similarity: Option[u64],
+    old_mode: String,
+    new_mode: String,
+    binary: bool,
+    lines: List[DiffLine],
+    sections: List[Section],
+    additions: u64,
+    deletions: u64,
+    // Numbers of the lines, on each side, that a "\ No newline at end of file" note follows.
+    bare_old: List[u64],
+    bare_new: List[u64],
+}
+
+fn building_new() -> Building {
+    Building(
+        open: false, old_path: string.new(), new_path: string.new(), status: FileModified, similarity: None,
+        old_mode: string.new(), new_mode: string.new(), binary: false, lines: list.new(), sections: list.new(),
+        additions: 0u64, deletions: 0u64, bare_old: list.new(), bare_new: list.new(),
+    )
+}
+
+// Marks the lines numbered in `bare_old` (removed lines) and `bare_new` (added and unchanged
+// ones) as having no line break after them.
+fn mark_bare(mut lines: List[DiffLine], bare_old: List[u64], bare_new: List[u64]) noalloc {
+    if list.len(bare_old) == 0 && list.len(bare_new) == 0 { return }
+    for i in 0u64 .. list.len(lines) {
+        let removed = lines[i].kind == LineRemoved
+        let no = if removed { lines[i].old_no } else { lines[i].new_no }
+        if removed {
+            for b in bare_old { if b == no { lines[i].no_newline = true } }
+        } else {
+            for b in bare_new { if b == no { lines[i].no_newline = true } }
+        }
+    }
+}
+
+fn status_of_paths(old_path: String, new_path: String) -> FileStatus noalloc {
+    if string.byte_len(old_path) == 0 { FileAdded }
+    else if string.byte_len(new_path) == 0 { FileDeleted }
+    else if old_path != new_path { FileRenamed }
+    else { FileModified }
+}
+
+// Ends the file being read and adds it to `out`.
+fn finish(mut out: List[DiffFile], take b: Building) {
+    if !b.open { return }
+    let Building(
+        open: _, old_path: take old_was, new_path: take new_was, status: said, similarity: alike, old_mode: take old_mode,
+        new_mode: take new_mode, binary, lines: take read, sections: take sections, additions, deletions,
+        bare_old: take bare_old, bare_new: take bare_new,
+    ) = take b
+    let mut lines = take read
+    let mut old_path = take old_was
+    let mut new_path = take new_was
+    mark_bare(mut lines, bare_old, bare_new)
+    let status = if said == FileModified { status_of_paths(old_path, new_path) } else { said }
+    if status == FileAdded { old_path = string.new() }
+    if status == FileDeleted { new_path = string.new() }
+    let widest = widest_line(lines)
+    list.push(mut out, DiffFile(
+        old_path: take old_path, new_path: take new_path, status: status, similarity: alike,
+        old_mode: take old_mode, new_mode: take new_mode, binary: binary,
+        diff: FileDiff(lines: take lines, gaps: [], sections: take sections, additions: additions, deletions: deletions, widest: widest),
+    ))
 }
 
 fn has_prefix(line: String, word: String) -> bool noalloc {
@@ -616,6 +703,119 @@ fn has_prefix(line: String, word: String) -> bool noalloc {
         if raw[i] != w[i] { return false }
     }
     true
+}
+
+// `line` from byte `from` on.
+fn tail(line: String, from: u64) -> String {
+    let n = string.byte_len(line)
+    if from >= n { string.new() } else { string.from(string.slice(line, from, n)) }
+}
+
+// The name git wrote in double quotes from the quote at byte `from`: `\"`, `\\`, `\n`, `\t`
+// and the like, and any other byte as three octal digits. Returns it with the byte after the
+// closing quote.
+fn unquoted(line: String, from: u64) -> (String, u64) {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut out: List[u8] = list.new()
+    let mut i = from + 1
+    while i < n && raw[i] != b'"' {
+        if raw[i] != 0x5C || i + 1 >= n {
+            list.push(mut out, raw[i])
+            i += 1
+            continue
+        }
+        let c = raw[i + 1]
+        if c >= b'0' && c <= b'7' {
+            let mut v: u32 = 0
+            let mut k = i + 1
+            while k < n && k < i + 4 && raw[k] >= b'0' && raw[k] <= b'7' {
+                v = v * 8 + int.widen(raw[k] - b'0')
+                k += 1
+            }
+            list.push(mut out, int.truncate(v))
+            i = k
+            continue
+        }
+        let plain: u8 = if c == b'n' { 0x0A } else if c == b't' { 0x09 } else if c == b'r' { 0x0D } else if c == b'a' { 0x07 }
+            else if c == b'b' { 0x08 } else if c == b'f' { 0x0C } else if c == b'v' { 0x0B } else { c }
+        list.push(mut out, plain)
+        i += 2
+    }
+    let name = match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+    (take name, if i < n { i + 1 } else { n })
+}
+
+// A name without the `a/` or `b/` git puts before it; empty for `/dev/null`.
+fn bare_path(take name: String) -> String {
+    if name == "/dev/null" { return string.new() }
+    let sided = {
+        let raw = string.as_bytes(name)
+        list.len(raw) >= 2 && (raw[0] == b'a' || raw[0] == b'b') && raw[1] == b'/'
+    }
+    if sided { tail(name, 2) } else { take name }
+}
+
+// The name on a `--- ` or `+++ ` line, without a date after a tab.
+fn patch_path(line: String) -> String {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    if n > 4 && raw[4] == b'"' {
+        let (name, _) = unquoted(line, 4)
+        return bare_path(take name)
+    }
+    let mut end: u64 = 4
+    while end < n && raw[end] != 0x09 { end += 1 }
+    bare_path(string.from(string.slice(line, 4u64, end)))
+}
+
+// A name as a header line gives it after its words (`rename from `): the rest of the line,
+// out of its quotes when it has them.
+fn header_path(line: String, from: u64) -> String {
+    let raw = string.as_bytes(line)
+    if from < list.len(raw) && raw[from] == b'"' {
+        let (name, _) = unquoted(line, from)
+        return take name
+    }
+    tail(line, from)
+}
+
+// Both names from a `diff --git a/old b/new` line. A name with a space in it makes the line
+// ambiguous: an unrenamed file is told by its two halves being equal, and otherwise the names
+// part at the first ` b/`.
+fn git_paths(line: String) -> (String, String) {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let at: u64 = 11
+    if at >= n { return (string.new(), string.new()) }
+    if raw[at] == b'"' {
+        let (first, next) = unquoted(line, at)
+        return (bare_path(take first), bare_path(header_path(line, next + 1)))
+    }
+    let rest = n - at
+    if rest % 2 == 1 && rest >= 5 {
+        let mid = at + rest / 2
+        let mut same = raw[mid] == b' '
+        let mut k: u64 = 0
+        while same && at + 2 + k < mid {
+            if raw[at + 2 + k] != raw[mid + 3 + k] { same = false }
+            k += 1
+        }
+        if same {
+            return (bare_path(string.from(string.slice(line, at, mid))), bare_path(tail(line, mid + 1)))
+        }
+    }
+    let mut k = at
+    while k + 2 < n {
+        if raw[k] == b' ' && (raw[k + 1] == b'"' || (raw[k + 1] == b'b' && raw[k + 2] == b'/')) {
+            return (bare_path(string.from(string.slice(line, at, k))), bare_path(header_path(line, k + 1)))
+        }
+        k += 1
+    }
+    (bare_path(tail(line, at)), bare_path(tail(line, at)))
 }
 
 // The number that starts at byte `at`, and the byte after it.
@@ -629,19 +829,47 @@ fn read_number(raw: Bytes, at: u64) -> (u64, u64) noalloc {
     (value, i)
 }
 
-// The first line of each side from a hunk header, `@@ -old[,count] +new[,count] @@`.
-fn hunk_starts(line: String) -> Option[(u64, u64)] noalloc {
+// A `start[,count]` range from byte `at`: the start, the count (1 when it is left out) and
+// the byte after it. None when there is no number.
+fn read_range(raw: Bytes, at: u64) -> Option[(u64, u64, u64)] noalloc {
+    let (start, after) = read_number(raw, at)
+    if after == at { return None }
+    if after < list.len(raw) && raw[after] == b',' {
+        let (count, end) = read_number(raw, after + 1)
+        if end == after + 1 { return None }
+        return Some((start, count, end))
+    }
+    Some((start, 1u64, after))
+}
+
+// The ranges of a hunk header, `@@ -old[,count] +new[,count] @@`.
+fn read_hunk_header(line: String) -> Option[Hunk] noalloc {
     let raw = string.as_bytes(line)
     let n = list.len(raw)
     if n < 7 || raw[3] != b'-' { return None }
-    let (old_start, after_old) = read_number(raw, 4)
-    if after_old == 4 { return None }
-    let mut i = after_old
-    while i < n && raw[i] != b'+' { i += 1 }
-    if i >= n { return None }
-    let (new_start, after_new) = read_number(raw, i + 1)
-    if after_new == i + 1 { return None }
-    Some((old_start, new_start))
+    match read_range(raw, 4) {
+        Some((old_start, old_count, after_old)) => {
+            let mut i = after_old
+            while i < n && raw[i] != b'+' { i += 1 }
+            if i >= n { return None }
+            match read_range(raw, i + 1) {
+                Some((new_start, new_count, _)) => Some(Hunk(old_start: old_start, old_count: old_count, new_start: new_start, new_count: new_count)),
+                None => None,
+            }
+        },
+        None => None,
+    }
+}
+
+// What a hunk header says after its second `@@`: the function or heading the hunk is in.
+pub fn section_text(header: String) -> String {
+    let raw = string.as_bytes(header)
+    let n = list.len(raw)
+    let mut i: u64 = 3
+    while i + 1 < n && !(raw[i] == b'@' && raw[i + 1] == b'@') { i += 1 }
+    let mut from = i + 2
+    while from < n && raw[from] == b' ' { from += 1 }
+    tail(header, from)
 }
 
 // Lays out the removed and added lines gathered so far, which begin at lines `old_no` and
@@ -655,84 +883,359 @@ fn flush_run(mut lines: List[DiffLine], mut removed: List[String], mut added: Li
     list.clear(mut added)
 }
 
-// The changes to one file from a unified diff (`git diff`, `diff -u`): the first file of a
-// patch that has several. None when the text has no hunk. Removed and added lines are paired
-// and their changed words marked, as `diff_texts` does.
-pub fn parse_patch(patch: String) -> Option[Patch] {
-    let all = split_lines(patch)
-    let mut old_path = string.new()
-    let mut new_path = string.new()
-    let mut lines: List[DiffLine] = list.new()
+// Reads the lines of a hunk from line `from` of the patch, as many as its header counts on
+// each side, and returns the line after them. Removed and added lines are paired and their
+// changed words marked, as `diff_texts` does.
+fn read_hunk(mut b: Building, all: List[String], from: u64, h: Hunk) -> u64 {
+    let n = list.len(all)
+    let mut i = from
+    // A side with no lines names the line before where they would be.
+    let mut old_no = if h.old_count == 0 { h.old_start + 1 } else { h.old_start }
+    let mut new_no = if h.new_count == 0 { h.new_start + 1 } else { h.new_start }
+    let mut old_left = h.old_count
+    let mut new_left = h.new_count
     let mut removed: List[String] = list.new()
     let mut added: List[String] = list.new()
-    let mut additions: u64 = 0
-    let mut deletions: u64 = 0
-    // The numbers the next line of each side has, once a hunk has started.
-    let mut old_no: u64 = 0
-    let mut new_no: u64 = 0
-    let mut in_hunk = false
-    let mut files: u64 = 0
-    for l in all {
-        if has_prefix(l, "diff --git ") {
-            files += 1
-            if files > 1 { break }
-            in_hunk = false
+    // What the last line read was: 1 removed, 2 added, 3 unchanged.
+    let mut last: u32 = 0
+    while i < n {
+        let raw = string.as_bytes(all[i])
+        let len = list.len(raw)
+        // Git may cut the trailing space off an empty unchanged line.
+        let sign: u8 = if len == 0 { b' ' } else { raw[0] }
+        if sign == 0x5C {
+            if last == 1 { list.push(mut b.bare_old, old_no + list.len(removed) - 1) }
+            else if last == 2 { list.push(mut b.bare_new, new_no + list.len(added) - 1) }
+            else if last == 3 { list.push(mut b.bare_new, new_no - 1) }
+            last = 0
+            i += 1
             continue
         }
-        if has_prefix(l, "@@ ") {
-            match hunk_starts(l) {
-                Some((o, n)) => {
-                    flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
-                    // A side with no lines is numbered 0; its first line would be 1.
-                    old_no = if o == 0 { 1 } else { o }
-                    new_no = if n == 0 { 1 } else { n }
-                    in_hunk = true
-                },
-                None => {},
-            }
-            continue
-        }
-        if !in_hunk {
-            if has_prefix(l, "--- ") { old_path = patch_path(l) }
-            if has_prefix(l, "+++ ") { new_path = patch_path(l) }
-            continue
-        }
-        let raw = string.as_bytes(l)
-        let n = list.len(raw)
-        let sign: u8 = if n == 0 { b' ' } else { raw[0] }
-        let text = if n == 0 { string.new() } else { string.from(string.slice(l, 1u64, n)) }
-        if sign == b'-' {
+        if old_left == 0 && new_left == 0 { break }
+        let text = tail(all[i], 1)
+        if sign == b'-' && old_left > 0 {
             // Removed lines after added ones begin a new run.
-            if list.len(added) > 0 {
-                flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
-            }
+            if list.len(added) > 0 { flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no) }
             list.push(mut removed, take text)
-            deletions += 1
-        } else if sign == b'+' {
+            b.deletions += 1
+            old_left -= 1
+            last = 1
+        } else if sign == b'+' && new_left > 0 {
             list.push(mut added, take text)
-            additions += 1
-        } else if sign == b' ' {
-            flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
-            list.push(mut lines, DiffLine(kind: LineContext, old_no: old_no, new_no: new_no, text: take text, change: None, pair: None))
+            b.additions += 1
+            new_left -= 1
+            last = 2
+        } else if sign == b' ' && old_left > 0 && new_left > 0 {
+            flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no)
+            list.push(mut b.lines, DiffLine(kind: LineContext, old_no: old_no, new_no: new_no, text: take text, change: None, pair: None, no_newline: false))
             old_no += 1
             new_no += 1
+            old_left -= 1
+            new_left -= 1
+            last = 3
+        } else {
+            break
         }
-        // Anything else is a note such as "\ No newline at end of file".
+        i += 1
     }
-    flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
-    if list.len(lines) == 0 { return None }
-    let widest = widest_line(lines)
-    Some(Patch(
-        old_path: take old_path,
-        new_path: take new_path,
-        diff: FileDiff(lines: take lines, gaps: [], additions: additions, deletions: deletions, widest: widest),
-    ))
+    flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no)
+    i
 }
 
-// The name to show for a patch's file: its new name, or the old one of a deleted file.
-pub fn patch_name(p: Patch) -> String {
-    if string.byte_len(p.new_path) > 0 { string.from(p.new_path) } else { string.from(p.old_path) }
+// Takes in one of the lines git writes between a file's `diff --git` line and its hunks.
+fn read_header(mut b: Building, l: String) {
+    if has_prefix(l, "old mode ") { b.old_mode = tail(l, 9) }
+    else if has_prefix(l, "new mode ") { b.new_mode = tail(l, 9) }
+    else if has_prefix(l, "new file mode ") { b.status = FileAdded; b.new_mode = tail(l, 14) }
+    else if has_prefix(l, "deleted file mode ") { b.status = FileDeleted; b.old_mode = tail(l, 18) }
+    else if has_prefix(l, "rename from ") { b.status = FileRenamed; b.old_path = header_path(l, 12) }
+    else if has_prefix(l, "rename to ") { b.status = FileRenamed; b.new_path = header_path(l, 10) }
+    else if has_prefix(l, "copy from ") { b.status = FileCopied; b.old_path = header_path(l, 10) }
+    else if has_prefix(l, "copy to ") { b.status = FileCopied; b.new_path = header_path(l, 8) }
+    else if has_prefix(l, "similarity index ") {
+        let (v, after) = read_number(string.as_bytes(l), 17)
+        if after > 17 { b.similarity = Some(v) }
+    } else if has_prefix(l, "index ") {
+        // `index 1a2b3c..4d5e6f 100644`: the mode both sides have, when it did not change.
+        let raw = string.as_bytes(l)
+        let mut k: u64 = 6
+        while k < list.len(raw) && raw[k] != b' ' { k += 1 }
+        if k + 1 < list.len(raw) && string.byte_len(b.old_mode) == 0 && string.byte_len(b.new_mode) == 0 {
+            b.old_mode = tail(l, k + 1)
+            b.new_mode = tail(l, k + 1)
+        }
+    } else if has_prefix(l, "Binary files ") || has_prefix(l, "GIT binary patch") {
+        b.binary = true
+    }
 }
+
+// Every file of a unified diff (`git diff`, `git show`, `diff -u`), in order: files that
+// were changed, added, deleted, renamed or copied, with their modes, and binary files, which
+// have no lines. Text before the first file (a commit message) is passed over. An empty list
+// when the text is no patch.
+pub fn parse(patch: String) -> List[DiffFile] {
+    let all = split_lines(patch)
+    let n = list.len(all)
+    let mut out: List[DiffFile] = list.new()
+    let mut b = building_new()
+    let mut i: u64 = 0
+    while i < n {
+        if has_prefix(all[i], "diff --git ") {
+            finish(mut out, take b)
+            b = building_new()
+            b.open = true
+            let (old_path, new_path) = git_paths(all[i])
+            b.old_path = take old_path
+            b.new_path = take new_path
+            i += 1
+        } else if has_prefix(all[i], "--- ") && i + 1 < n && has_prefix(all[i + 1], "+++ ") {
+            // `diff -u` has no line that starts a file: names after a hunk begin the next one.
+            if !b.open || list.len(b.sections) > 0 {
+                finish(mut out, take b)
+                b = building_new()
+                b.open = true
+            }
+            b.old_path = patch_path(all[i])
+            b.new_path = patch_path(all[i + 1])
+            i += 2
+        } else if has_prefix(all[i], "@@ -") {
+            match read_hunk_header(all[i]) {
+                Some(h) => {
+                    b.open = true
+                    list.push(mut b.sections, Section(line: list.len(b.lines), header: string.from(all[i])))
+                    i = read_hunk(mut b, all, i + 1, h)
+                },
+                None => { i += 1 },
+            }
+        } else {
+            if b.open { read_header(mut b, all[i]) }
+            i += 1
+        }
+    }
+    finish(mut out, take b)
+    out
+}
+
+// The first file of a patch that has lines to show. None when there is none.
+pub fn parse_patch(patch: String) -> Option[DiffFile] {
+    for take f in parse(patch) {
+        if list.len(f.diff.lines) > 0 { return Some(take f) }
+    }
+    None
+}
+
+fn has_nul(text: String) -> bool noalloc {
+    let raw = string.as_bytes(text)
+    match std.list.find_byte(raw, 0u64, list.len(raw), 0u8) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The change from the text `old` at `old_path` to `new` at `new_path`, with unchanged lines
+// more than `context` away from any change folded into gaps. An empty path says the file is
+// not there on that side: it was added or deleted. Two different paths are a rename. A text
+// with a NUL in it makes the file binary.
+pub fn file_from_texts(old_path: String, new_path: String, old: String, new: String, context: u64) -> DiffFile {
+    let binary = has_nul(old) || has_nul(new)
+    let diff = if binary {
+        FileDiff(lines: [], gaps: [], sections: [], additions: 0u64, deletions: 0u64, widest: 0u64)
+    } else {
+        diff_texts(old, new, context)
+    }
+    DiffFile(
+        old_path: string.from(old_path), new_path: string.from(new_path), status: status_of_paths(old_path, new_path),
+        similarity: None, old_mode: string.new(), new_mode: string.new(), binary: binary, diff: take diff,
+    )
+}
+
+// The name to show for a file: its new name, or the old one of a deleted file.
+pub fn file_name(f: DiffFile) -> String {
+    if string.byte_len(f.new_path) > 0 { string.from(f.new_path) } else { string.from(f.old_path) }
+}
+
+// The language to colour a file's lines as, for `code.highlight`: what follows the last dot
+// of its name, empty when it has none.
+pub fn lang_of_path(path: String) -> String {
+    let raw = string.as_bytes(path)
+    let n = list.len(raw)
+    let mut i = n
+    while i > 0 && raw[i - 1] != b'.' && raw[i - 1] != b'/' { i -= 1 }
+    if i == 0 || raw[i - 1] != b'.' { return string.new() }
+    let ext = tail(path, i)
+    if ext == "mjs" || ext == "cjs" { return "js" }
+    if ext == "pyi" { return "py" }
+    take ext
+}
+
+fn needs_quotes(path: String) -> bool noalloc {
+    for c in string.as_bytes(path) {
+        if c < 0x20 || c >= 0x7F || c == b'"' || c == 0x5C { return true }
+    }
+    false
+}
+
+// `prefix` and `path` as git writes a name: in double quotes, with its odd bytes escaped,
+// when it has any.
+fn push_path(mut s: String, prefix: String, path: String) {
+    if !needs_quotes(path) {
+        string.push(mut s, prefix)
+        string.push(mut s, path)
+        return
+    }
+    string.push(mut s, "\"")
+    string.push(mut s, prefix)
+    let raw = string.as_bytes(path)
+    let n = list.len(raw)
+    let mut i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == b'"' { string.push(mut s, "\\\"") }
+        else if c == 0x5C { string.push(mut s, "\\\\") }
+        else if c == 0x0A { string.push(mut s, "\\n") }
+        else if c == 0x09 { string.push(mut s, "\\t") }
+        else if c < 0x20 || c >= 0x7F {
+            let v: u64 = int.widen(c)
+            string.push(mut s, "\\")
+            string.push_u64(mut s, v / 64)
+            string.push_u64(mut s, (v / 8) % 8)
+            string.push_u64(mut s, v % 8)
+        } else {
+            string.push(mut s, string.slice(path, i, i + 1))
+        }
+        i += 1
+    }
+    string.push(mut s, "\"")
+}
+
+fn push_mode(mut s: String, words: String, mode: String) {
+    string.push(mut s, words)
+    if string.byte_len(mode) > 0 { string.push(mut s, mode) } else { string.push(mut s, "100644") }
+    string.push(mut s, "\n")
+}
+
+// The hunks of `d` as a patch writes them: the stretches of lines in view, cut where lines
+// are folded away and where a hunk of the patch it was read from starts.
+fn push_hunks(mut s: String, d: FileDiff) {
+    let total = list.len(d.lines)
+    let mut hid: List[bool] = list.new()
+    list.fill(mut hid, total, false)
+    let mut cut: List[bool] = list.new()
+    list.fill(mut cut, total + 1, false)
+    for g in d.gaps {
+        let hidden = gap_hidden(g)
+        for k in 0 .. hidden { hid[g.start + g.open_top + k] = true }
+    }
+    for sec in d.sections { cut[sec.line] = true }
+    let from_patch = list.len(d.sections) > 0
+    let mut sec_at: u64 = 0
+    // The last line number passed on each side: where a hunk with no lines on a side starts.
+    let mut old_seen: u64 = 0
+    let mut new_seen: u64 = 0
+    let mut i: u64 = 0
+    while i < total {
+        if hid[i] {
+            if d.lines[i].old_no != 0 { old_seen = d.lines[i].old_no }
+            if d.lines[i].new_no != 0 { new_seen = d.lines[i].new_no }
+            i += 1
+            continue
+        }
+        let start = i
+        let mut h = Hunk(old_start: old_seen, old_count: 0u64, new_start: new_seen, new_count: 0u64)
+        let mut changed = false
+        while i < total && !hid[i] && (i == start || !cut[i]) {
+            let l = d.lines[i]
+            if l.old_no != 0 {
+                if h.old_count == 0 { h.old_start = l.old_no }
+                h.old_count += 1
+                old_seen = l.old_no
+            }
+            if l.new_no != 0 {
+                if h.new_count == 0 { h.new_start = l.new_no }
+                h.new_count += 1
+                new_seen = l.new_no
+            }
+            if l.kind != LineContext { changed = true }
+            i += 1
+        }
+        if !changed && !from_patch { continue }
+        string.push(mut s, hunk_header(h))
+        while sec_at < list.len(d.sections) && d.sections[sec_at].line < start { sec_at += 1 }
+        if sec_at < list.len(d.sections) && d.sections[sec_at].line == start {
+            let said = section_text(d.sections[sec_at].header)
+            if string.byte_len(said) > 0 {
+                string.push(mut s, " ")
+                string.push(mut s, said)
+            }
+        }
+        string.push(mut s, "\n")
+        for k in start .. i {
+            let l = d.lines[k]
+            string.push(mut s, if l.kind == LineAdded { "+" } else if l.kind == LineRemoved { "-" } else { " " })
+            string.push(mut s, l.text)
+            string.push(mut s, "\n")
+            if l.no_newline { string.push(mut s, "\\ No newline at end of file\n") }
+        }
+    }
+}
+
+// The file as `git diff` writes it, which `parse` reads back: its header lines, then the
+// lines in view as hunks. Lines folded into a gap are left out, as a patch leaves out the
+// lines far from a change.
+pub fn to_patch(f: DiffFile) -> String {
+    let old = if string.byte_len(f.old_path) > 0 { string.from(f.old_path) } else { string.from(f.new_path) }
+    let new = if string.byte_len(f.new_path) > 0 { string.from(f.new_path) } else { string.from(f.old_path) }
+    let mut s = "diff --git "
+    push_path(mut s, "a/", old)
+    string.push(mut s, " ")
+    push_path(mut s, "b/", new)
+    string.push(mut s, "\n")
+    if f.status == FileAdded {
+        push_mode(mut s, "new file mode ", f.new_mode)
+    } else if f.status == FileDeleted {
+        push_mode(mut s, "deleted file mode ", f.old_mode)
+    } else if f.old_mode != f.new_mode && string.byte_len(f.old_mode) > 0 && string.byte_len(f.new_mode) > 0 {
+        push_mode(mut s, "old mode ", f.old_mode)
+        push_mode(mut s, "new mode ", f.new_mode)
+    }
+    if f.status == FileRenamed || f.status == FileCopied {
+        match f.similarity {
+            Some(v) => {
+                string.push(mut s, "similarity index ")
+                string.push_u64(mut s, v)
+                string.push(mut s, "%\n")
+            },
+            None => {},
+        }
+        let word = if f.status == FileRenamed { "rename" } else { "copy" }
+        string.push(mut s, word)
+        push_path(mut s, " from ", old)
+        string.push(mut s, "\n")
+        string.push(mut s, word)
+        push_path(mut s, " to ", new)
+        string.push(mut s, "\n")
+    }
+    if f.binary {
+        string.push(mut s, "Binary files ")
+        if f.status == FileAdded { string.push(mut s, "/dev/null") } else { push_path(mut s, "a/", old) }
+        string.push(mut s, " and ")
+        if f.status == FileDeleted { string.push(mut s, "/dev/null") } else { push_path(mut s, "b/", new) }
+        string.push(mut s, " differ\n")
+        return s
+    }
+    if list.len(f.diff.lines) == 0 { return s }
+    string.push(mut s, "--- ")
+    if f.status == FileAdded { string.push(mut s, "/dev/null") } else { push_path(mut s, "a/", old) }
+    string.push(mut s, "\n+++ ")
+    if f.status == FileDeleted { string.push(mut s, "/dev/null") } else { push_path(mut s, "b/", new) }
+    string.push(mut s, "\n")
+    push_hunks(mut s, f.diff)
+    s
+}
+
+// ============================================================================
+// Folds
+// ============================================================================
 
 // Lines of gap `g` still folded away.
 pub fn gap_hidden(g: Gap) -> u64 noalloc {
@@ -752,6 +1255,27 @@ pub fn expand_gap(mut d: FileDiff, gap: u64) -> bool noalloc {
         d.gaps[gap].open_bottom = 0
     } else {
         d.gaps[gap].open_top += EXPAND_STEP
+        d.gaps[gap].open_bottom += EXPAND_STEP
+    }
+    true
+}
+
+// Which way a gap opens: `ExpandDown` shows the lines that follow the ones above it,
+// `ExpandUp` the lines that lead up to the ones below it, `ExpandAll` every line it has.
+pub type Expand: key = ExpandDown | ExpandUp | ExpandAll
+
+// Opens gap `gap` by `EXPAND_STEP` lines at one end, or wholly. Returns true when lines came
+// into view.
+pub fn expand(mut d: FileDiff, gap: u64, how: Expand) -> bool noalloc {
+    if gap >= list.len(d.gaps) { return false }
+    let hidden = gap_hidden(d.gaps[gap])
+    if hidden == 0 { return false }
+    if how == ExpandAll || hidden <= EXPAND_STEP {
+        d.gaps[gap].open_top = d.gaps[gap].end - d.gaps[gap].start
+        d.gaps[gap].open_bottom = 0
+    } else if how == ExpandDown {
+        d.gaps[gap].open_top += EXPAND_STEP
+    } else {
         d.gaps[gap].open_bottom += EXPAND_STEP
     }
     true
@@ -876,397 +1400,4 @@ pub fn hunk_header(h: Hunk) -> String {
     push_range(mut s, h.new_start, h.new_count)
     string.push(mut s, " @@")
     s
-}
-
-// ============================================================================
-// View
-// ============================================================================
-
-pub const ROW_H: f32 = 20.0
-const NUM_W: f32 = 40.0
-const SIGN_W: f32 = 16.0
-const FONT: f32 = 12.0
-
-// Height of all rows, which is what the scroll view holds.
-pub fn content_height(row_count: u64) -> f32 noalloc {
-    let n: f32 = float.from_int(row_count)
-    n * ROW_H
-}
-
-type Look {
-    added_bg: ui_core.geom.Color,
-    added_mark: ui_core.geom.Color,
-    removed_bg: ui_core.geom.Color,
-    removed_mark: ui_core.geom.Color,
-    gutter: ui_core.geom.Color,
-    blank: ui_core.geom.Color,
-}
-
-fn look_of(th: theme.Theme) -> Look noalloc {
-    Look(
-        added_bg: palette.mix_oklab(th.surface, th.success, 0.16),
-        added_mark: palette.mix_oklab(th.surface, th.success, 0.40),
-        removed_bg: palette.mix_oklab(th.surface, th.danger, 0.16),
-        removed_mark: palette.mix_oklab(th.surface, th.danger, 0.40),
-        gutter: palette.mix_oklab(th.surface, th.surface_alt, 0.6),
-        blank: palette.mix_oklab(th.surface, th.surface_alt, 0.35),
-    )
-}
-
-// Where a diff view is scrolled to, and the bar along its bottom edge.
-pub type DiffScroll {
-    x: f32,
-    y: f32,
-    // The offsets last read from the scroll view, to tell the user's scrolling from the app's.
-    seen_x: f32,
-    seen_y: f32,
-    // Advance of one character of the monospace font at the view's size.
-    cell_w: f32,
-    bar: scrollbar.Bar,
-}
-
-pub fn scroll_new() -> DiffScroll noalloc {
-    DiffScroll(x: 0.0f32, y: 0.0f32, seen_x: 0.0f32, seen_y: 0.0f32, cell_w: FONT * 0.6, bar: scrollbar.bar_new(true, 0.0))
-}
-
-// Width a line's text has to itself in a view `w` wide: what the line numbers leave, halved
-// in the split layout.
-pub fn text_room(w: f32, split: bool) -> f32 noalloc {
-    let room = std.float.max_f32(w - 2.0 * NUM_W, 0.0f32)
-    if split { room / 2.0 } else { room }
-}
-
-// Width of the longest line with its sign and a little room after it.
-pub fn text_width(d: FileDiff, cell_w: f32) -> f32 noalloc {
-    let n: f32 = float.from_int(d.widest)
-    SIGN_W + n * cell_w + TEXT_END
-}
-
-// How far the text can scroll sideways in a view `w` wide.
-pub fn max_scroll_x(d: FileDiff, split: bool, w: f32, cell_w: f32) -> f32 noalloc {
-    std.float.max_f32(text_width(d, cell_w) - text_room(w, split), 0.0f32)
-}
-
-// Key of the bar's node: its drags go to `on_drag` and `on_drag_end`.
-pub fn bar_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("diff_hbar", key)
-}
-
-fn bar_pos(s: DiffScroll, d: FileDiff, split: bool, w: f32) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos(w, w + max_scroll_x(d, split, w, s.cell_w), s.x)
-}
-
-pub fn animating(s: DiffScroll, now: f64) -> bool noalloc {
-    scrollbar.animating(s.bar, now)
-}
-
-// Takes in the last layout of the diff view with `key`, `w` wide: any scrolling the user did
-// and where the pointer is against the bar. Call it after every layout and on every frame
-// while `animating`. True when the view must be rebuilt.
-pub fn sync[Msg](mut s: DiffScroll, rr: ui_core.root.RenderRoot[Msg], key: u64, d: FileDiff, split: bool, w: f32, now: f64) -> bool {
-    let sid = ui_core.root.node_of_key(rr, key)
-    if sid == ui_core.arena.NONE_NODE { return false }
-    let sc = rr.tree.scrolls[int.widen(sid)]
-    let before_x = s.x
-    let before_y = s.y
-    if float.gt(float.abs(sc.offset_x - s.seen_x), 0.01f32) { s.x = sc.offset_x }
-    if float.gt(float.abs(sc.offset_y - s.seen_y), 0.01f32) { s.y = sc.offset_y }
-    s.seen_x = sc.offset_x
-    s.seen_y = sc.offset_y
-    // A wider pane or the other layout can leave the offset past the new end.
-    s.x = std.float.clamp_f32(s.x, 0.0f32, max_scroll_x(d, split, w, s.cell_w))
-    let pos = bar_pos(s, d, split, w)
-    let bs = scrollbar.sync_h(mut s.bar, rr, bar_key(key), pos, now)
-    match bs.scroll_to {
-        Some(x) => { s.x = x },
-        None => {},
-    }
-    bs.changed || float.gt(float.abs(s.x - before_x), 0.01f32) || float.gt(float.abs(s.y - before_y), 0.01f32)
-        || float.gt(float.abs(sc.offset_x - s.x), 0.01f32)
-}
-
-// A drag step on the bar of the diff view with `key`: the thumb follows from where it was
-// taken, a press on the track pages, and with Alt held the thumb jumps to the press. True
-// when the drag was the bar's.
-pub fn on_drag(mut s: DiffScroll, key: u64, d: FileDiff, split: bool, w: f32, drag: ui_core.root.PointerDrag, now: f64) -> bool noalloc {
-    if drag.key != bar_key(key) { return false }
-    let pos = bar_pos(s, d, split, w)
-    let jump = (drag.mods & ui_core.root.MOD_ALT) != 0
-    match scrollbar.dragged(mut s.bar, pos, w, drag.rel_x * w, jump, now) {
-        Some(x) => { s.x = x },
-        None => {},
-    }
-    true
-}
-
-// The drag on the node with `drag_key` ended. True when it was the bar's.
-pub fn on_drag_end(mut s: DiffScroll, key: u64, drag_key: u64) -> bool noalloc {
-    if drag_key != bar_key(key) { return false }
-    scrollbar.released(mut s.bar)
-    true
-}
-
-// Room after the end of the longest line when scrolled all the way.
-const TEXT_END: f32 = 12.0
-// Width of the strip a line's text is laid out on, so it is never wrapped.
-const LINE_STRIP_W: f32 = 16000.0
-
-fn mono[Msg](th: theme.Theme, take text: String, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
-    ui_core.vnode.text_v(take text, [FontSize(FONT), FontId(th.font_mono), TextColor(color)])
-}
-
-fn number_cell[Msg](th: theme.Theme, look: Look, n: u64) -> ui_core.vnode.View[Msg] {
-    let mut s = string.new()
-    if n != 0 { string.push_u64(mut s, n) }
-    ui_core.vnode.row(
-        [W(NUM_W), H(ROW_H), JustifyContent(JustifyEnd), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0), Bg(look.gutter)],
-        [mono(th, take s, th.text_muted)],
-    )
-}
-
-// The text of a line with the stretch that changed on a stronger background.
-fn text_cells[Msg](th: theme.Theme, look: Look, l: DiffLine, mut out: List[ui_core.vnode.View[Msg]]) {
-    let n = string.byte_len(l.text)
-    let mark = if l.kind == LineAdded { look.added_mark } else { look.removed_mark }
-    match l.change {
-        Some(r) => {
-            if r.start > 0 { list.push(mut out, mono(th, string.from(string.slice(l.text, 0u64, r.start)), th.text)) }
-            list.push(mut out, ui_core.vnode.row(
-                [H(ROW_H - 4.0), AlignItems(AlignCenter), Radius(3.0), Bg(mark)],
-                [mono(th, string.from(string.slice(l.text, r.start, r.end)), th.text)],
-            ))
-            if r.end < n { list.push(mut out, mono(th, string.from(string.slice(l.text, r.end, n)), th.text)) }
-        },
-        None => { list.push(mut out, mono(th, string.from(l.text), th.text)) },
-    }
-}
-
-// One side of a row: its number, its sign and its text. `side`: 0 the old side, 1 the new.
-fn half[Msg](th: theme.Theme, look: Look, line: Option[DiffLine], side: u32, shift: f32, mut out: List[ui_core.vnode.View[Msg]]) {
-    match line {
-        Some(l) => {
-            let bg = if l.kind == LineAdded { look.added_bg } else if l.kind == LineRemoved { look.removed_bg } else { ui_core.geom.transparent() }
-            let sign = if l.kind == LineAdded { "+" } else if l.kind == LineRemoved { "-" } else { " " }
-            let sign_col = if l.kind == LineAdded { th.success } else { th.danger }
-            list.push(mut out, number_cell(th, look, if side == 0 { l.old_no } else { l.new_no }))
-            let mut cells: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([W(SIGN_W), H(ROW_H), JustifyContent(JustifyCenter), AlignItems(AlignCenter)], [mono(th, string.from(sign), sign_col)])]
-            text_cells(th, look, l, mut cells)
-            // Lines never wrap: the cells sit on a strip wider than any pane, slid left by
-            // the sideways scroll, and the row clips what does not fit.
-            let strip: ui_core.vnode.View[Msg] = ui_core.vnode.row([W(LINE_STRIP_W), H(ROW_H), Shrink(0.0), AlignItems(AlignCenter), Offset(x: 0.0 - shift, y: 0.0f32)], take cells)
-            list.push(mut out, ui_core.vnode.row([WGrow(1.0), H(ROW_H), AlignItems(AlignCenter), Clip, Bg(bg)], [take strip]))
-        },
-        None => {
-            let none: List[ui_core.vnode.View[Msg]] = list.new()
-            list.push(mut out, number_cell(th, look, 0u64))
-            list.push(mut out, ui_core.vnode.row([WGrow(1.0), H(ROW_H), Bg(look.blank)], take none))
-        },
-    }
-}
-
-// How a line is read out: what happened to it, its number on the side it is on, its text.
-fn push_spoken(mut s: String, l: DiffLine) {
-    if string.byte_len(s) > 0 { string.push(mut s, "; ") }
-    if l.kind == LineAdded {
-        string.push(mut s, "added line ")
-        string.push_u64(mut s, l.new_no)
-    } else if l.kind == LineRemoved {
-        string.push(mut s, "removed line ")
-        string.push_u64(mut s, l.old_no)
-    } else {
-        string.push(mut s, "line ")
-        string.push_u64(mut s, l.new_no)
-    }
-    string.push(mut s, ": ")
-    string.push(mut s, l.text)
-}
-
-fn line_row[Msg](key: u64, i: u64, total: u64, w: f32, shift: f32, take spoken: String, take cells: List[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
-    let pos: u32 = if i >= 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(i + 1) }
-    let count: u32 = if total > 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(total) }
-    ui_core.vnode.named(
-        ui_core.vnode.keyed_box(
-            ui_core.vnode.key_indexed("diff_row", key ^ int.wrapping_mul(i + 1, 0xBF58476D1CE4E5B9u64)),
-            [Row, W(w), H(ROW_H), Offset(x: shift, y: 0.0f32), SemRole(RoleListItem), SemPos(pos: pos, count: count)],
-            take cells,
-        ),
-        take spoken,
-    )
-}
-
-fn line_copy(l: DiffLine) -> DiffLine {
-    DiffLine(kind: l.kind, old_no: l.old_no, new_no: l.new_no, text: string.from(l.text), change: l.change, pair: l.pair)
-}
-
-// Key of the row that stands for gap `gap` of the diff view with `key`: the node a press on
-// it lands on.
-pub fn gap_key(key: u64, gap: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("diff_gap", key ^ int.wrapping_mul(gap + 1, 0x9E3779B97F4A7C15u64))
-}
-
-fn gap_row[Msg](th: theme.Theme, look: Look, key: u64, gap: u64, hidden: u64, w: f32, shift: f32, take on_expand: Msg) -> ui_core.vnode.View[Msg] {
-    let mut s = string.new()
-    string.push_u64(mut s, hidden)
-    string.push(mut s, if hidden == 1 { " unchanged line" } else { " unchanged lines" })
-    ui_core.vnode.clickable(
-        gap_key(key, gap),
-        [Row, W(w), H(ROW_H), Offset(x: shift, y: 0.0f32), AlignItems(AlignCenter), Gap(8.0), PadXY(x: 10.0, y: 0.0), Bg(look.gutter), Cursor(CursorPointer)],
-        [Bg(th.surface_raised)],
-        take on_expand,
-        [
-            ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 10.0f32, th.text_muted),
-            ui_core.vnode.text_v(take s, [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted)]),
-        ],
-    )
-}
-
-// The diff, `w` by `h` points, drawing only the rows in view at `at`. The node with `key` is
-// its scroll view. `split`: old on the left, new on the right; otherwise one column with
-// both line numbers. A press on a gap's row sends `on_expand(gap)`. Assistive technology is
-// told a list called `name` whose items read "added line 12: ..." and the like.
-//
-// The scroll view's content is wider than the view by what the text can scroll, so a
-// sideways wheel moves it; each row is slid back by the same amount to stay in place, and
-// only the text inside it moves.
-pub fn diff_view[Msg](
-    th: theme.Theme,
-    key: u64,
-    d: FileDiff,
-    split: bool,
-    w: f32,
-    h: f32,
-    at: DiffScroll,
-    take name: String,
-    on_expand: fn(u64) -> Msg,
-) -> ui_core.vnode.View[Msg] {
-    let max_x = max_scroll_x(d, split, w, at.cell_w)
-    let shift = std.float.clamp_f32(at.x, 0.0f32, max_x)
-    let scroll_y = at.y
-    let look = look_of(th)
-    let all = rows(d, split)
-    let vr = vlist.visible_range(list.len(all), ROW_H, h, scroll_y, 4)
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    if float.gt(vr.top_spacer, 0.0f32) {
-        let none: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_top", key), [H(vr.top_spacer)], take none))
-    }
-    for i in vr.start .. vr.end {
-        match all[i] {
-            RowGap(gap, hidden) => { list.push(mut kids, gap_row(th, look, key, gap, hidden, w, shift, on_expand(gap))) },
-            RowLine(line) => {
-                let l = d.lines[line]
-                let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
-                if split {
-                    let on_old: Option[DiffLine] = if l.kind == LineAdded { None } else { Some(line_copy(l)) }
-                    let on_new: Option[DiffLine] = if l.kind == LineRemoved { None } else { Some(line_copy(l)) }
-                    half(th, look, on_old, 0u32, shift, mut cells)
-                    half(th, look, on_new, 1u32, shift, mut cells)
-                } else {
-                    list.push(mut cells, number_cell(th, look, l.old_no))
-                    let mut rest: List[ui_core.vnode.View[Msg]] = list.new()
-                    half(th, look, Some(line_copy(l)), 1u32, shift, mut rest)
-                    for take c in take rest { list.push(mut cells, take c) }
-                }
-                let mut spoken = string.new()
-                push_spoken(mut spoken, l)
-                list.push(mut kids, line_row(key, i, list.len(all), w, shift, take spoken, take cells))
-            },
-            RowPair(del, add) => {
-                let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
-                half(th, look, Some(line_copy(d.lines[del])), 0u32, shift, mut cells)
-                half(th, look, Some(line_copy(d.lines[add])), 1u32, shift, mut cells)
-                let mut spoken = string.new()
-                push_spoken(mut spoken, d.lines[del])
-                push_spoken(mut spoken, d.lines[add])
-                list.push(mut kids, line_row(key, i, list.len(all), w, shift, take spoken, take cells))
-            },
-        }
-    }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        let none: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("diff_bot", key), [H(vr.bottom_spacer)], take none))
-    }
-    let content = ui_core.vnode.col([W(w + max_x), AlignItems(AlignStart)], take kids)
-    let scroller: ui_core.vnode.View[Msg] = ScrollNode(
-        key: key,
-        style: ui_core.style.resolve_ops([W(w), H(h), ScrollXY, Bg(th.surface), Radius(th.radius_sm), SemRole(RoleList)]),
-        scroll_x: shift,
-        scroll_y: scroll_y,
-        label: take name,
-        child: box.new(take content),
-    )
-    // The bar lies over the bottom edge.
-    let thumb: ui_core.vnode.View[Msg] = scrollbar.scrollbar_h(th, bar_key(key), at.bar, bar_pos(at, d, split, w), w)
-    let bar: ui_core.vnode.View[Msg] = ui_core.vnode.overlay(
-        ui_core.vnode.key_indexed("diff_hbar_at", key),
-        ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0, 0.0),
-        [SemHidden],
-        take thumb,
-    )
-    ui_core.vnode.col([W(w), H(h), AlignItems(AlignStretch)], [take scroller, take bar])
-}
-
-// ============================================================================
-// A patch on a card
-// ============================================================================
-
-// Height of the strip that names a patch's file.
-pub const PATCH_HEADER_H: f32 = 34.0
-
-// Height of `patch_card`: the header, its rule, every line and the border.
-pub fn patch_card_height(p: Patch) -> f32 noalloc {
-    PATCH_HEADER_H + 1.0 + content_height(list.len(p.diff.lines)) + 2.0
-}
-
-// The key of the part of `patch_card` that scrolls sideways.
-pub fn patch_scroll_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("patch_scroll", key)
-}
-
-// A patch as a message shows it: a strip with the file's name and how many lines were added
-// and removed, over every line of the patch in the unified layout. It is `w` wide and as
-// tall as its lines (`patch_card_height`); lines longer than that scroll sideways under the
-// wheel and the view keeps its own place, so the app holds nothing for it.
-pub fn patch_card[Msg](th: theme.Theme, key: u64, p: Patch, w: f32) -> ui_core.vnode.View[Msg] {
-    let look = look_of(th)
-    let inner_w = std.float.max_f32(w - 2.0, 0.0f32)
-    let content_w = std.float.max_f32(inner_w, 2.0 * NUM_W + text_width(p.diff, FONT * 0.6))
-    let total = list.len(p.diff.lines)
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(total)
-    for i in 0 .. total {
-        let l = p.diff.lines[i]
-        let mut cells: List[ui_core.vnode.View[Msg]] = [number_cell(th, look, l.old_no)]
-        half(th, look, Some(line_copy(l)), 1u32, 0.0f32, mut cells)
-        let mut spoken = string.new()
-        push_spoken(mut spoken, l)
-        list.push(mut kids, line_row(key, i, total, content_w, 0.0f32, take spoken, take cells))
-    }
-    let mut name = "Changes to "
-    string.push(mut name, patch_name(p))
-    let lines: ui_core.vnode.View[Msg] = ui_core.vnode.named(
-        ui_core.vnode.scroll_free(
-            patch_scroll_key(key),
-            [H(content_height(total)), ScrollXY, Bg(th.surface), SemRole(RoleList)],
-            ui_core.vnode.col([W(content_w), Shrink(0.0), AlignItems(AlignStart)], take kids),
-        ),
-        take name,
-    )
-    let mut added = "+"
-    string.push_u64(mut added, p.diff.additions)
-    let mut removed = "-"
-    string.push_u64(mut removed, p.diff.deletions)
-    let header: ui_core.vnode.View[Msg] = ui_core.vnode.row(
-        [H(PATCH_HEADER_H), PadXY(x: 12.0, y: 0.0), Gap(8.0), AlignItems(AlignCenter), Bg(look.gutter)],
-        [
-            ui_core.vnode.text_v(patch_name(p), [FontSize(FONT), FontId(th.font_mono), TextColor(th.text), SemHidden]),
-            ui_core.vnode.box_v([WGrow(1.0)], []),
-            mono(th, take added, th.success),
-            mono(th, take removed, th.danger),
-        ],
-    )
-    ui_core.vnode.keyed_box(
-        key,
-        [Col, W(w), Pad(1.0), AlignItems(AlignStretch), Radius(10.0), Border(width: 1.0, color: th.border), Clip],
-        [take header, ui_core.vnode.box_v([H(1.0), Bg(th.border)], []), take lines],
-    )
 }
