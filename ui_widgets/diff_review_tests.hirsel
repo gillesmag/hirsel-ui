@@ -1,6 +1,6 @@
-// The patch parser and the review view: files, folds, wrapping, line selection, comments and
-// keys, driven by pointer and key events through a render root. The cases follow rune-kit's
-// diff/model/tests.rs and diff/state/tests.rs.
+// The patch parser and the review view: files, folds, wrapping, line and text selection,
+// comments, keys and the patch card's paints, driven by pointer and key events through a
+// render root. The cases follow rune-kit's diff/model/tests.rs and diff/state/tests.rs.
 
 type RMsg: key = Did(diff_review.Action)
 
@@ -49,6 +49,7 @@ fn pump(mut rr: ui_core.root.RenderRoot[RMsg], mut r: diff_review.Review) -> Got
             SigKey(codepoint, key_code, mods) => {
                 match diff_review.on_key(mut r, codepoint, key_code, mods) {
                     KeyCopy(take text) => { got.copied = take text },
+                    KeyAct(a) => { got.asked = Some(a) },
                     _ => {},
                 }
             },
@@ -378,7 +379,7 @@ fn a_press_on_a_line_number_selects_its_line_shift_and_a_drag_select_a_range_and
     release(mut rr, mut r, diff_review.number_key(k, 5, SideOld))
     assert(diff_review.selected_text(r) == "let b = 2;\nlet c = 3;\nlet d = 4;" && diff_review.selected_rows(r) == 4)
     // The rows of the range say so.
-    assert(rr.a11y.nodes[option.unwrap(find(rr, RoleListItem, "line 3: let c = 3;"))].sem.selected == SemOn)
+    assert(rr.a11y.nodes[option.unwrap(find(rr, RoleListItem, "unchanged line 3: let c = 3;"))].sem.selected == SemOn)
 
     // Ctrl+C asks for the lines; with Shift, for the patch.
     assert(type_key(mut rr, mut r, 0x63, ui_core.root.KEY_C, ui_core.root.MOD_CTRL).copied == "let b = 2;\nlet c = 3;\nlet d = 4;")
@@ -474,7 +475,9 @@ fn long_lines_scroll_sideways_as_far_as_the_longest_or_wrap_into_taller_rows() -
     let mut rr = root()
     settle(mut rr, mut r)
     let chars: f32 = float.from_int(r.widest)
-    let far = 28.0 + chars * r.cell_w - diff_review.text_room(VIEW_W, false)
+    // The bar, both numbers and the room before the code are 17 and two numbers wide; 24 follow
+    // the longest line.
+    let far = 24.0 + chars * r.cell_w - (VIEW_W - 17.0 - 2.0 * r.num_w)
     assert(float.gt(far, 100.0f32) && near(diff_review.max_scroll_x(r, VIEW_W), far, 0.01))
     assert(near(vrows.row_height(r.vr, 2), diff_review.LINE_H, 0.5))
     // A sideways wheel past the end stops at the end; the line numbers stay where they are.
@@ -579,12 +582,12 @@ fn a_review_reads_as_a_list_of_files_and_lines_that_say_what_happened_to_them() 
     // A file's header is a button that says what happened to the file and whether it is open.
     let head = option.unwrap(find(rr, RoleButton, "notes.txt, modified, 1 added, 1 removed"))
     assert(rr.a11y.nodes[head].sem.expanded == SemOn)
-    assert(has(rr, RoleListItem, "line 2: line 1"))
+    assert(has(rr, RoleListItem, "unchanged line 2: line 1"))
     let gone = option.unwrap(find(rr, RoleListItem, "removed line 3: line 2"))
     assert(rr.a11y.nodes[gone].sem.pos > 0)
     assert(has(rr, RoleListItem, "added line 3: line two"))
     // A folded stretch is a button that says how much it hides, with one to open it a step.
-    assert(has(rr, RoleButton, "36 unchanged lines") && has(rr, RoleButton, "Show the next 20 lines"))
+    assert(has(rr, RoleButton, "Show all 36 lines") && has(rr, RoleButton, "Show 20 more lines below"))
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
 
     // Side by side, the pair is one item that reads both sides.
@@ -606,7 +609,473 @@ fn a_review_reads_as_a_list_of_files_and_lines_that_say_what_happened_to_them() 
     let line = rect_of(rr, vrows.row_key(rkey(), 4))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: line.x + 300.0, y: line.y + 10.0))
     let _ = pump(mut rr, mut r)
-    assert(has(rr, RoleButton, "Add a comment on line 1"))
+    assert(has(rr, RoleButton, "Comment on line 1"))
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+// ============================================================================
+// Text selection
+// ============================================================================
+
+fn press_at(mut rr: ui_core.root.RenderRoot[RMsg], mut r: diff_review.Review, x: f32, y: f32, clicks: u32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: clicks))
+    let _ = pump(mut rr, mut r)
+}
+
+fn move_at(mut rr: ui_core.root.RenderRoot[RMsg], mut r: diff_review.Review, x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    let _ = pump(mut rr, mut r)
+}
+
+fn release_at(mut rr: ui_core.root.RenderRoot[RMsg], mut r: diff_review.Review, x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+    let _ = pump(mut rr, mut r)
+}
+
+@test
+fn a_drag_over_the_code_selects_text_on_the_side_of_the_line_it_began_on_and_the_keys_copy_it() -> Result[(), ()] {
+    let mut r = diff_review.review_new(small_file())
+    let mut rr = root()
+    settle(mut rr, mut r)
+    let k = rkey()
+    assert(diff_review.copy_side(r) == SideNew && diff_review.picked_text(r) == "")
+    // From the start of the first line to the end of `let c = 3;`: the removed line between
+    // them is not on the new side and is left out.
+    let a = rect_of(rr, diff_review.code_key(k, 1, SideNew))
+    let c = rect_of(rr, diff_review.code_key(k, 4, SideNew))
+    assert(float.gt(a.w, 100.0f32) && float.gt(c.w, 100.0f32))
+    press_at(mut rr, mut r, a.x + 1.0, a.y + 10.0, 1)
+    move_at(mut rr, mut r, c.x + c.w - 2.0, c.y + 10.0)
+    assert(diff_review.animating(r, 0.0) == false)
+    release_at(mut rr, mut r, c.x + c.w - 2.0, c.y + 10.0)
+    assert(diff_review.picked_text(r) == "let a = 1;\nlet b = 20;\nlet c = 3;")
+    assert(diff_review.copy_side(r) == SideNew)
+    let got = type_key(mut rr, mut r, 0x63, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    assert(got.copied == "let a = 1;\nlet b = 20;\nlet c = 3;")
+
+    // Begun on the removed line, the selection is of the old file: the added line is left out.
+    let gone = rect_of(rr, diff_review.code_key(k, 2, SideOld))
+    press_at(mut rr, mut r, gone.x + 1.0, gone.y + 10.0, 1)
+    move_at(mut rr, mut r, c.x + c.w - 2.0, c.y + 10.0)
+    release_at(mut rr, mut r, c.x + c.w - 2.0, c.y + 10.0)
+    assert(diff_review.copy_side(r) == SideOld)
+    assert(diff_review.picked_text(r) == "let b = 2;\nlet c = 3;")
+    // Text and lines are not selected together: a press on a number drops the text.
+    let _ = click(mut rr, mut r, diff_review.number_key(k, 1, SideNew), 0)
+    assert(diff_review.picked_text(r) == "" && diff_review.selection(r) == range(SideNew, 1, SideNew, 1))
+
+    // Two presses in a row take the word under the pointer, three the line.
+    press_at(mut rr, mut r, a.x + 1.0, a.y + 10.0, 2)
+    release_at(mut rr, mut r, a.x + 1.0, a.y + 10.0)
+    assert(diff_review.picked_text(r) == "let" && diff_review.selection(r) == None)
+    press_at(mut rr, mut r, a.x + 1.0, a.y + 10.0, 3)
+    release_at(mut rr, mut r, a.x + 1.0, a.y + 10.0)
+    assert(diff_review.picked_text(r) == "let a = 1;")
+    // A press that selects nothing leaves nothing, and Escape drops a selection.
+    press_at(mut rr, mut r, a.x + 1.0, a.y + 10.0, 1)
+    release_at(mut rr, mut r, a.x + 1.0, a.y + 10.0)
+    assert(diff_review.picked_text(r) == "")
+    press_at(mut rr, mut r, a.x + 1.0, a.y + 10.0, 3)
+    release_at(mut rr, mut r, a.x + 1.0, a.y + 10.0)
+    let _ = type_key(mut rr, mut r, 0, ui_core.root.KEY_ESCAPE, 0)
+    assert(diff_review.picked_text(r) == "")
+
+    // Side by side each half is its own side.
+    diff_review.set_split(mut r, true)
+    settle(mut rr, mut r)
+    let old = rect_of(rr, diff_review.code_key(k, 2, SideOld))
+    let new = rect_of(rr, diff_review.code_key(k, 2, SideNew))
+    assert(float.lt(old.x, new.x))
+    press_at(mut rr, mut r, old.x + 1.0, old.y + 10.0, 3)
+    release_at(mut rr, mut r, old.x + 1.0, old.y + 10.0)
+    assert(diff_review.picked_text(r) == "let b = 2;" && diff_review.copy_side(r) == SideOld)
+    press_at(mut rr, mut r, new.x + 1.0, new.y + 10.0, 3)
+    release_at(mut rr, mut r, new.x + 1.0, new.y + 10.0)
+    assert(diff_review.picked_text(r) == "let b = 20;" && diff_review.copy_side(r) == SideNew)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+// Every line changed: a header, then a hundred removed lines and a hundred added ones.
+fn all_changed() -> List[diff.DiffFile] {
+    [diff.file_from_texts("big.txt", "big.txt", numbered("old ", 0, 100), numbered("new ", 0, 100), 3)]
+}
+
+@test
+fn a_drag_held_past_the_bottom_edge_scrolls_the_lines_and_takes_the_selection_along() -> Result[(), ()] {
+    let mut r = diff_review.review_new(all_changed())
+    let mut rr = root()
+    settle(mut rr, mut r)
+    let k = rkey()
+    let _ = press(mut rr, mut r, diff_review.number_key(k, 2, SideOld), 0)
+    assert(diff_review.selected_rows(r) == 1 && !diff_review.animating(r, 0.0))
+    // Held 40 below the view: it scrolls by itself, frame after frame.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 20.0f32, y: VIEW_H + 40.0))
+    let _ = pump(mut rr, mut r)
+    assert(diff_review.animating(r, 0.0))
+    let mut now: f64 = 0.0
+    for _ in 0u64 .. 30 {
+        now += 0.05
+        let _ = diff_review.sync(mut r, rr, rkey(), now)
+        settle(mut rr, mut r)
+    }
+    assert(float.gt(vrows.scroll_y(r.vr), 200.0f32))
+    // More lines than the view holds are selected by now.
+    assert(diff_review.selected_rows(r) > 25)
+    let reached = diff_review.selected_rows(r)
+    // Let go, it stops.
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 20.0f32, y: VIEW_H + 40.0, button: 0u32, mods: 0u32))
+    let _ = pump(mut rr, mut r)
+    assert(!diff_review.animating(r, now))
+    let at = vrows.scroll_y(r.vr)
+    let _ = diff_review.sync(mut r, rr, rkey(), now + 1.0)
+    assert(near(vrows.scroll_y(r.vr), at, 0.01) && diff_review.selected_rows(r) == reached)
+    Ok(())
+}
+
+// ============================================================================
+// Comments by key, on folded lines, and their heights
+// ============================================================================
+
+fn folded_file() -> List[diff.DiffFile] {
+    let mut new = numbered("line ", 0, 100)
+    string.push(mut new, "changed\n")
+    string.push(mut new, numbered("line ", 101, 200))
+    [diff.file_from_texts("notes.txt", "notes.txt", numbered("line ", 0, 200), new, 3)]
+}
+
+@test
+fn the_c_key_asks_for_a_comment_and_a_comment_on_a_folded_line_opens_what_hides_it() -> Result[(), ()] {
+    let mut r = diff_review.review_new(folded_file())
+    let mut rr = root()
+    settle(mut rr, mut r)
+    let k = rkey()
+    // Without comments allowed the key is not the view's.
+    assert(type_key(mut rr, mut r, 0x63, 0, 0).asked == None)
+    diff_review.allow_notes(mut r, true)
+    // With nothing selected: the first line in view.
+    let first = diff_review.LineRef(side: SideNew, line: 98u64)
+    assert(r.rows[2] == RowLine(file: 0u64, line: 97u64))
+    assert(type_key(mut rr, mut r, 0x63, 0, 0).asked == Some(ActAddNote(file: 0u64, at: first)))
+    // With lines selected: the line the selection ends on.
+    let _ = click(mut rr, mut r, diff_review.number_key(k, 3, SideNew), 0)
+    let _ = click(mut rr, mut r, diff_review.number_key(k, 4, SideNew), ui_core.root.MOD_SHIFT)
+    let end = diff_review.LineRef(side: SideNew, line: 100u64)
+    assert(type_key(mut rr, mut r, 0x63, 0, 0).asked == Some(ActAddNote(file: 0u64, at: end)))
+
+    // Line 10 is folded away in the first gap: a comment on it opens the gap.
+    let rows = list.len(r.rows)
+    let hidden = diff_review.LineRef(side: SideNew, line: 10u64)
+    diff_review.add_note(mut r, 0, hidden, 9)
+    assert(list.len(r.rows) == rows + 97 + 1 - 1)
+    let at = row_index(r, RowComment(file: 0u64, id: 9u64))
+    assert(r.rows[at - 1] == RowLine(file: 0u64, line: 9u64))
+    // The app says how high its comment is before it is laid out; the layout then agrees.
+    assert(near(vrows.row_height(r.vr, at), 56.0, 0.01))
+    diff_review.set_note_height(mut r, 9, 48.0)
+    assert(near(vrows.row_height(r.vr, at), 48.0, 0.01))
+    assert(diff_review.reveal_line(mut r, 0, hidden))
+    settle(mut rr, mut r)
+    assert(near(rect_of(rr, vrows.row_key(k, at - 1)).y, diff_review.HEADER_H, 0.5))
+    assert(near(rect_of(rr, comment_key(9)).h, 48.0, 0.5) && near(vrows.row_height(r.vr, at), 48.0, 0.5))
+    // Its measured height is kept when the rows are worked out again.
+    diff_review.set_split(mut r, true)
+    assert(near(vrows.row_height(r.vr, row_index(r, RowComment(file: 0u64, id: 9u64))), 48.0, 0.5))
+    diff_review.set_split(mut r, false)
+
+    // A comment on a line of a folded file opens the file, and so does going to a line.
+    let _ = diff_review.apply(mut r, ActToggleFile(0u64))
+    assert(r.collapsed[0] && list.len(r.rows) == 1)
+    diff_review.add_note(mut r, 0, diff_review.LineRef(side: SideOld, line: 150u64), 10)
+    assert(!r.collapsed[0])
+    let far = row_index(r, RowComment(file: 0u64, id: 10u64))
+    assert(r.rows[far - 1] == RowLine(file: 0u64, line: 150u64))
+    let _ = diff_review.apply(mut r, ActToggleFile(0u64))
+    assert(diff_review.reveal_line(mut r, 0, diff_review.LineRef(side: SideOld, line: 120u64)) && !r.collapsed[0])
+    settle(mut rr, mut r)
+    assert(near(rect_of(rr, vrows.row_key(k, r.cursor)).y, diff_review.HEADER_H, 0.5))
+    assert(r.rows[r.cursor] == RowLine(file: 0u64, line: 120u64))
+    assert(!diff_review.reveal_line(mut r, 0, diff_review.LineRef(side: SideNew, line: 9999u64)))
+    assert(diff_review.remove_note(mut r, 9))
+    for z in r.note_sizes { assert(z.id != 9) }
+    Ok(())
+}
+
+// ============================================================================
+// Colours
+// ============================================================================
+
+fn classes_of(ss: diff_review.SideSyntax, line: u64) -> List[code.TokenClass] {
+    let mut out: List[code.TokenClass] = list.new()
+    for k in ss.starts[line] .. ss.starts[line + 1] { list.push(mut out, ss.classes[k]) }
+    out
+}
+
+fn has_class(all: List[code.TokenClass], class: code.TokenClass) -> bool {
+    for c in all { if c == class { return true } }
+    false
+}
+
+@test
+fn a_comment_or_string_that_runs_over_lines_is_coloured_as_one_on_each_side() -> Result[(), ()] {
+    let old = "fn a() {\n    /* one\n    two\n    three */\n    let x = 1;\n}\n"
+    let new = "fn a() {\n    /* one\n    2 + two\n    three */\n    let x = 1;\n}\n"
+    let files: List[diff.DiffFile] = [diff.file_from_texts("a.rs", "a.rs", old, new, 3)]
+    let r = diff_review.review_new(take files)
+    let d = r.files[0].diff
+    // Lines: `fn a() {`, `/* one`, the removed `two`, the added `2 + two`, `three */`, ...
+    assert(d.lines[2].kind == LineRemoved && d.lines[3].kind == LineAdded && d.lines[4].text == "    three */")
+    let comment: List[code.TokenClass] = [TokComment]
+    assert(classes_of(r.syntax[0].old, 2) == comment)
+    assert(classes_of(r.syntax[0].new, 3) == comment)
+    assert(classes_of(r.syntax[0].new, 4) == comment && classes_of(r.syntax[0].old, 4) == comment)
+    // A line is coloured on the side it is on: the added one has nothing on the old side.
+    assert(list.len(classes_of(r.syntax[0].old, 3)) == 0 && list.len(classes_of(r.syntax[0].new, 2)) == 0)
+    // After the comment closes the code is code again.
+    assert(list.len(classes_of(r.syntax[0].new, 5)) > 1 && has_class(classes_of(r.syntax[0].new, 5), TokKeyword))
+
+    // Between the hunks of a patch lines are missing, so what one hunk leaves open does not
+    // run into the next.
+    let patch = "--- a/b.rs\n+++ b/b.rs\n@@ -1,2 +1,2 @@\n /* open\n-old\n+new\n@@ -40,2 +40,2 @@\n let y = 2;\n-let z = 3;\n+let z = 4;\n"
+    let pr = diff_review.review_new(diff.parse(patch))
+    assert(classes_of(pr.syntax[0].new, 2) == comment)
+    assert(has_class(classes_of(pr.syntax[0].new, 3), TokKeyword) && !has_class(classes_of(pr.syntax[0].new, 3), TokComment))
+    // A file in no known language has one plain run to a line.
+    let plain = diff_review.review_new(folded_file())
+    assert(!has_class(plain.syntax[0].new.classes, TokKeyword) && !has_class(plain.syntax[0].new.classes, TokComment))
+    Ok(())
+}
+
+@test
+fn the_code_is_coloured_for_the_theme_and_the_gutter_fits_the_longest_line_number() -> Result[(), ()] {
+    let dark = code.look_for(theme.theme_dark())
+    let light = code.look_for(theme.theme_light())
+    assert(same(dark.keyword, code.look_dark(theme.theme_dark()).keyword) && same(light.keyword, code.look_light(theme.theme_light()).keyword))
+    assert(!same(dark.keyword, light.keyword))
+    // On white the colours are darker than the surface; on a dark surface lighter.
+    assert(float.lt(palette.luminance(light.keyword), palette.luminance(theme.theme_light().surface)))
+    assert(float.gt(palette.luminance(dark.keyword), palette.luminance(theme.theme_dark().surface)))
+    assert(float.ge(palette.contrast(light.string, theme.theme_light().surface), 4.0f32))
+
+    // Three digits at least; five for a patch at line 12345.
+    let mut small = diff_review.review_new(small_file())
+    assert(small.digits == 3)
+    let patch = "--- a/f.txt\n+++ b/f.txt\n@@ -12345,2 +12345,2 @@\n keep\n-old\n+new\n"
+    let mut r = diff_review.review_new(diff.parse(patch))
+    assert(r.digits == 5 && float.gt(r.num_w, small.num_w))
+    let mut rr = root()
+    settle(mut rr, mut r)
+    // The number cell is as wide as the review says and holds its number.
+    let cell = rect_of(rr, diff_review.number_key(rkey(), 2, SideNew))
+    assert(near(cell.w, r.num_w, 0.01))
+    // The row over the hunk says how many lines the patch left out before it.
+    assert(r.rows[1] == RowHunk(file: 0u64, section: 0u64))
+    assert(text_shown(rr, "12344 unchanged lines"))
+    settle(mut rr, mut small)
+    assert(!text_shown(rr, "12344 unchanged lines"))
+    Ok(())
+}
+
+fn same(a: ui_core.geom.Color, b: ui_core.geom.Color) -> bool noalloc {
+    near(a.r, b.r, 0.001) && near(a.g, b.g, 0.001) && near(a.b, b.b, 0.001) && near(a.a, b.a, 0.001)
+}
+
+// Whether some text node of the root reads `text`.
+fn text_shown(rr: ui_core.root.RenderRoot[RMsg], text: String) -> bool {
+    for t in rr.tree.texts { if t == text { return true } }
+    false
+}
+
+// ============================================================================
+// Layout details
+// ============================================================================
+
+@test
+fn an_added_or_deleted_file_is_one_column_side_by_side_and_a_fold_says_where_the_next_lines_start() -> Result[(), ()] {
+    let files: List[diff.DiffFile] = [
+        diff.file_from_texts("", "new.txt", "", "one\ntwo\n", 3),
+        diff.file_from_texts("gone.txt", "", "bye\n", "", 3),
+        diff.file_from_texts("src/a.rs", "src/a.rs", "let a = 1;\nlet b = 2;\n", "let a = 1;\nlet b = 20;\n", 3),
+    ]
+    let mut r = diff_review.review_new(take files)
+    diff_review.set_split(mut r, true)
+    let mut rr = root()
+    settle(mut rr, mut r)
+    let k = rkey()
+    // The added file's lines take the whole width on the new side; the deleted file's on the old.
+    assert(r.rows[1] == RowLine(file: 0u64, line: 0u64))
+    let added = rect_of(rr, diff_review.code_key(k, 1, SideNew))
+    assert(!shown(rr, diff_review.code_key(k, 1, SideOld)))
+    let gone_row = row_index(r, RowLine(file: 1u64, line: 0u64))
+    let gone = rect_of(rr, diff_review.code_key(k, gone_row, SideOld))
+    assert(!shown(rr, diff_review.code_key(k, gone_row, SideNew)))
+    assert(float.gt(added.w, VIEW_W - 80.0) && float.gt(gone.w, VIEW_W - 80.0))
+    // A changed file has two halves with a rule between them.
+    let pair = row_index(r, RowPair(file: 2u64, del: 1u64, add: 2u64))
+    let left = rect_of(rr, diff_review.code_key(k, pair, SideOld))
+    let right = rect_of(rr, diff_review.code_key(k, pair, SideNew))
+    assert(float.lt(left.x + left.w, VIEW_W / 2.0) && float.gt(right.x, VIEW_W / 2.0) && near(left.w, right.w, 1.5))
+    // A text selection in the one column is on that file's side.
+    press_at(mut rr, mut r, added.x + 1.0, added.y + 10.0, 3)
+    release_at(mut rr, mut r, added.x + 1.0, added.y + 10.0)
+    assert(diff_review.picked_text(r) == "one" && diff_review.copy_side(r) == SideNew)
+
+    // A fold says how many lines it hides and where the lines after it start, as a patch
+    // writes it; the last fold of a file has nothing after it.
+    let mut f = diff_review.review_new(folded_file())
+    settle(mut rr, mut f)
+    assert(text_shown(rr, "97 unchanged lines") && text_shown(rr, "@@ -98,7 +98,7 @@"))
+    assert(f.rows[1] == RowGap(file: 0u64, gap: 0u64, hidden: 97u64))
+    Ok(())
+}
+
+@test
+fn hostile_patches_draw_in_both_layouts_and_take_keys_and_presses() -> Result[(), ()] {
+    let cases: List[String] = [
+        "",
+        "diff --git\n--- \n+++ \n@@ -4294967295,4294967295 +4294967295,4294967295 @@\n-a\n+b\n\\ No newline",
+        "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,2 +1,2 @@\n let a = 1;\n-old\n+new\n@@ -1,2 +1,2 @@\n let a = 1;\n-old2\n+new2\n",
+        "--- a/f\n+++ b/f\n@@ -10,2 +10,2 @@\n ctx\n-old\n+new\n@@ -2,1 +2,1 @@\n-out_of_order\n+ok\n",
+        "diff --git a/zero.rs b/zero.rs\n--- a/zero.rs\n+++ b/zero.rs\n@@ -0,0 +0,0 @@\n",
+        "diff --git a/counts.rs b/counts.rs\n--- a/counts.rs\n+++ b/counts.rs\n@@ -1,999999 +1,999999 @@\n-only_old\n+only_new\n@@ -10,5 +10,5 @@\n@@ -20,1 +20,1 @@\n-a\n-extra_a\n+b\n+extra_b\n@@ -30,0 +30,2 @@\n-wrong_side\n+right_side\n",
+        "diff --git a/x b/y\n@@ -1,999999 +1,999999 @@\n+truncated",
+    ]
+    for patch in cases {
+        for split in [false, true] {
+            let mut r = diff_review.review_new(diff.parse(patch))
+            diff_review.set_split(mut r, split)
+            diff_review.allow_notes(mut r, true)
+            let mut rr = root()
+            settle(mut rr, mut r)
+            let _ = type_key(mut rr, mut r, 0x6A, 0, 0)
+            let _ = type_key(mut rr, mut r, 0x6B, 0, 0)
+            let _ = type_key(mut rr, mut r, 0x5D, 0, 0)
+            let _ = type_key(mut rr, mut r, 0x63, 0, 0)
+            diff_review.set_wrap(mut r, true)
+            settle(mut rr, mut r)
+            // Every row of lines can be pressed on its number and on its code.
+            for i in 0u64 .. list.len(r.rows) {
+                let sides: List[diff_review.Side] = [SideOld, SideNew]
+                for side in sides {
+                    if shown(rr, diff_review.number_key(rkey(), i, side)) { let _ = click(mut rr, mut r, diff_review.number_key(rkey(), i, side), 0) }
+                    if shown(rr, diff_review.code_key(rkey(), i, side)) { let _ = click(mut rr, mut r, diff_review.code_key(rkey(), i, side), 0) }
+                }
+            }
+            let _ = diff_review.selected_patch(r)
+            let _ = diff_review.reveal_line(mut r, 0, diff_review.LineRef(side: SideOld, line: 4294967295u64))
+            assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Paints on a patch card
+// ============================================================================
+
+type PMsg: key = PQuiet | PLoud
+
+fn card_patch() -> String {
+    "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@ fn main()\n let alpha = 1;\n-let beta = 2;\n+let beta = 20;\n let gamma = 3;\n"
+}
+
+// The spans of every rich text of the root, in order.
+fn all_spans[Msg](rr: ui_core.root.RenderRoot[Msg]) -> List[ui_core.vnode.RichSpan] {
+    let mut out: List[ui_core.vnode.RichSpan] = list.new()
+    for spans in rr.tree.rich_spans {
+        for sp in spans { list.push(mut out, ui_core.vnode.span_boxed(string.from(sp.text), sp.font_id, sp.size_px, sp.color, sp.bg)) }
+    }
+    out
+}
+
+fn painted[Msg](rr: ui_core.root.RenderRoot[Msg], text: String, bg: ui_core.geom.Color) -> bool {
+    for sp in all_spans(rr) { if sp.text == text && same(sp.bg, bg) { return true } }
+    false
+}
+
+@test
+fn a_patch_card_paints_matches_and_a_selection_given_in_bytes_of_its_patch() -> Result[(), ()] {
+    let source = card_patch()
+    let c = option.unwrap(diff_review.card_of_patch(source))
+    assert(list.len(c.starts) == 4)
+    // Each line's text is found in the patch after its sign.
+    for i in 0u64 .. 4 {
+        let l = c.file.diff.lines[i]
+        assert(string.slice(source, c.starts[i], c.starts[i] + string.byte_len(l.text)) == l.text)
+    }
+    // `beta` is in the removed and in the added line.
+    let first = option.unwrap(string.find(source, 0, "beta"))
+    let second = option.unwrap(string.find(source, first + 4, "beta"))
+    assert(diff_review.card_line_of(c, first) == Some(1u64) && diff_review.card_line_of(c, second) == Some(2u64))
+    assert(diff_review.card_line_of(c, 0) == Some(0u64))
+    let found = ui_core.geom.hex(0xFFE08A)
+    let ink = ui_core.geom.hex(0x111111)
+    let mut over = diff_review.card_draw_none()
+    list.push(mut over.paints, diff_review.SourcePaint(lo: first, hi: first + 4, bg: found, text: ink))
+    list.push(mut over.paints, diff_review.SourcePaint(lo: second, hi: second + 4, bg: found, text: ink))
+    // The selection runs from the middle of the first line into the header of nothing: all
+    // the lines after its start.
+    over.sel_lo = c.starts[0] + 4
+    over.sel_hi = string.byte_len(source)
+    over.sel_color = ui_core.geom.hex(0x3355AA)
+    let mut rr: ui_core.root.RenderRoot[PMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let card: ui_core.vnode.View[PMsg] = diff_review.patch_card_with(theme.theme_dark(), ui_core.vnode.key_str("pc"), c, 360.0, take over)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(300.0)], [take card]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let mut hits: u64 = 0
+    for sp in all_spans(rr) { if sp.text == "beta" && same(sp.bg, found) && same(sp.color, ink) { hits += 1 } }
+    assert(hits == 2)
+    // Four lines carry a selection: the first from its fifth byte.
+    let mut selected: u64 = 0
+    let mut first_lo: u64 = 99
+    for st in rr.tree.visuals {
+        if st.sel_hi > st.sel_lo {
+            if selected == 0 { first_lo = st.sel_lo }
+            selected += 1
+        }
+    }
+    assert(selected == 4 && first_lo == 4)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    // A card made from a file knows no patch text, and paints nothing.
+    let bare = diff_review.card_new(option.unwrap(diff.parse_patch(source)))
+    assert(diff_review.card_line_of(bare, first) == None)
+    let mut again = diff_review.card_draw_none()
+    list.push(mut again.paints, diff_review.SourcePaint(lo: first, hi: first + 4, bg: found, text: ink))
+    let plain: ui_core.vnode.View[PMsg] = diff_review.patch_card_with(theme.theme_dark(), ui_core.vnode.key_str("pc"), bare, 360.0, take again)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), H(300.0)], [take plain]))
+    ui_core.root.redraw(mut rr)
+    assert(!painted(rr, "beta", found))
+    Ok(())
+}
+
+@test
+fn a_search_in_a_document_marks_its_matches_inside_a_diff_fence() -> Result[(), ()] {
+    let mut text = "Before.\n\n```diff\n"
+    string.push(mut text, card_patch())
+    string.push(mut text, "```\n\nAfter.\n")
+    let d = markdown.parse(text)
+    let mut f = md_find.find_new()
+    md_find.search(mut f, d, "gamma", CaseInsensitive)
+    assert(md_find.count(f) == 1)
+    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let mut draw = md_view.draw_plain()
+    draw.width = 400.0
+    draw.marks = md_find.marks_of(f, 0)
+    let none: List[PMsg] = list.new()
+    let mut rr: ui_core.root.RenderRoot[PMsg] = ui_core.root.root_new(440.0f32, 400.0f32, 1.0f32)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0)], [md_view.doc_view_with(look, ui_core.vnode.key_str("pd"), d, draw, none)]))
+    ui_core.root.redraw(mut rr)
+    assert(painted(rr, "gamma", look.found_active))
+    // Without the search nothing is painted.
+    let mut bare = md_view.draw_plain()
+    bare.width = 400.0
+    let none2: List[PMsg] = list.new()
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0)], [md_view.doc_view_with(look, ui_core.vnode.key_str("pd"), d, bare, none2)]))
+    ui_core.root.redraw(mut rr)
+    assert(!painted(rr, "gamma", look.found_active))
     Ok(())
 }
