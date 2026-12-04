@@ -6,11 +6,16 @@
 // length. Lines are never wrapped: a block wider than its place scrolls sideways under the
 // wheel and keeps its own position (`ui_core.vnode.scroll_free`).
 //
-// The lexer is a small one of its own, driven by a table per language: it knows comments,
-// strings, numbers, keywords, capitalised type names and names that are called. It does not
-// parse, so it can be wrong where a language needs context (a regex literal, a generic
-// bracket); it is never wrong about where a token's bytes are, so the text always reads
-// back whole.
+// The lexer is a small one of its own, driven by a table per language (`spec_of` lists
+// them): it knows comments, strings, numbers, keywords, capitalised type names, names that
+// are called, the tags of markup and the lines of a patch. It does not parse, so it can be
+// wrong where a language needs context (a regex literal, a generic bracket); it is never
+// wrong about where a token's bytes are, so the text always reads back whole.
+//
+// Rune (MIT) draws code with Pierre's Highlights, a compiled lexer set under Apache-2.0
+// (crates/rune-highlights); none of that is used here. What is taken from Rune is the
+// shape of the block (crates/rune-kit/src/markdown/render/code.rs) and its list of
+// languages as a guide to which tables to write.
 
 pub type TokenClass: key =
     TokPlain
@@ -62,12 +67,30 @@ type Spec {
     keys: bool,
     // `$name` and `${..}` are variables (shell).
     dollars: bool,
+    // `--` to the end of the line (SQL, Lua, Haskell).
+    dash_comments: bool,
+    // `;` to the end of the line (Lisp, assembly, INI).
+    semi_comments: bool,
+    // `%` to the end of the line (TeX, Erlang).
+    percent_comments: bool,
+    // Keywords are matched whatever their case (SQL).
+    nocase: bool,
+    // `@name` is a function: a decorator, an annotation, an at-rule.
+    at_names: bool,
+    // A name followed by `:` or `=` is a key (YAML, TOML, CSS properties).
+    name_keys: bool,
+    // `<tag attr="..">` and `<!-- -->` (HTML, XML).
+    tags: bool,
+    // Lines are those of a patch: `+` added, `-` removed, `@@` a hunk.
+    patch_lines: bool,
 }
 
 fn plain_spec() -> Spec {
     Spec(
         keywords: [], types: [], slash_comments: false, hash_comments: false, single_quotes: false, backticks: false,
         triple_quotes: false, lifetimes: false, capital_types: false, calls: false, keys: false, dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -84,6 +107,8 @@ fn rust_spec() -> Spec {
         ],
         slash_comments: true, hash_comments: false, single_quotes: true, backticks: false, triple_quotes: false,
         lifetimes: true, capital_types: true, calls: true, keys: false, dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -99,6 +124,8 @@ fn script_spec() -> Spec {
         types: ["any", "bigint", "boolean", "never", "number", "object", "string", "symbol", "unknown"],
         slash_comments: true, hash_comments: false, single_quotes: true, backticks: true, triple_quotes: false,
         lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -112,6 +139,8 @@ fn python_spec() -> Spec {
         types: ["bool", "bytes", "dict", "float", "int", "list", "object", "set", "str", "tuple"],
         slash_comments: false, hash_comments: true, single_quotes: true, backticks: false, triple_quotes: true,
         lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -120,6 +149,8 @@ fn json_spec() -> Spec {
         keywords: ["false", "null", "true"], types: [], slash_comments: true, hash_comments: false, single_quotes: false,
         backticks: false, triple_quotes: false, lifetimes: false, capital_types: false, calls: false, keys: true,
         dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -131,6 +162,8 @@ fn shell_spec() -> Spec {
         ],
         types: [], slash_comments: false, hash_comments: true, single_quotes: true, backticks: true, triple_quotes: false,
         lifetimes: false, capital_types: false, calls: false, keys: false, dollars: true,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -145,6 +178,8 @@ fn hirsel_spec() -> Spec {
         ],
         slash_comments: true, hash_comments: false, single_quotes: true, backticks: false, triple_quotes: false,
         lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+        dash_comments: false, semi_comments: false, percent_comments: false, nocase: false, at_names: false, name_keys: false,
+        tags: false, patch_lines: false,
     )
 }
 
@@ -163,14 +198,315 @@ fn lower_ascii(s: String) -> String {
     out
 }
 
+// A language of the C family: `//` and `/* */` comments, both quotes, capitalised types
+// and calls, with its own words.
+fn c_like(take keywords: List[String], take types: List[String]) -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = take keywords
+    sp.types = take types
+    sp.slash_comments = true
+    sp.single_quotes = true
+    sp.capital_types = true
+    sp.calls = true
+    sp
+}
+
+fn go_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "false", "for", "func",
+            "go", "goto", "if", "import", "interface", "iota", "map", "nil", "package", "range", "return", "select", "struct",
+            "switch", "true", "type", "var",
+        ],
+        [
+            "any", "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32",
+            "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+        ],
+    )
+    sp.backticks = true
+    sp
+}
+
+fn c_spec() -> Spec {
+    c_like(
+        [
+            "alignas", "alignof", "auto", "break", "case", "catch", "class", "const", "constexpr", "continue", "default",
+            "delete", "do", "else", "enum", "explicit", "extern", "false", "final", "for", "friend", "goto", "if", "inline",
+            "namespace", "new", "noexcept", "nullptr", "operator", "override", "private", "protected", "public", "register",
+            "return", "sizeof", "static", "struct", "switch", "template", "this", "throw", "true", "try", "typedef",
+            "typename", "union", "using", "virtual", "volatile", "while",
+        ],
+        [
+            "bool", "char", "double", "float", "int", "int8_t", "int16_t", "int32_t", "int64_t", "long", "short", "signed",
+            "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "unsigned", "void", "wchar_t",
+        ],
+    )
+}
+
+fn java_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "abstract", "as", "assert", "break", "by", "case", "catch", "class", "companion", "const", "continue", "data",
+            "default", "do", "else", "enum", "extends", "false", "final", "finally", "for", "fun", "if", "implements",
+            "import", "in", "instanceof", "interface", "internal", "is", "lateinit", "native", "new", "null", "object",
+            "open", "override", "package", "private", "protected", "public", "record", "return", "sealed", "static", "super",
+            "suspend", "switch", "synchronized", "this", "throw", "throws", "transient", "true", "try", "val", "var",
+            "volatile", "when", "while", "yield",
+        ],
+        ["boolean", "byte", "char", "double", "float", "int", "long", "short", "void"],
+    )
+    sp.at_names = true
+    sp
+}
+
+fn csharp_spec() -> Spec {
+    c_like(
+        [
+            "abstract", "as", "async", "await", "base", "break", "case", "catch", "class", "const", "continue", "default",
+            "delegate", "do", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "for", "foreach",
+            "get", "if", "implicit", "in", "interface", "internal", "is", "lock", "namespace", "new", "null", "operator",
+            "out", "override", "params", "private", "protected", "public", "readonly", "record", "ref", "return", "sealed",
+            "set", "sizeof", "static", "struct", "switch", "this", "throw", "true", "try", "typeof", "using", "var",
+            "virtual", "where", "while", "yield",
+        ],
+        [
+            "bool", "byte", "char", "decimal", "double", "dynamic", "float", "int", "long", "object", "sbyte", "short",
+            "string", "uint", "ulong", "ushort", "void",
+        ],
+    )
+}
+
+fn swift_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "actor", "as", "associatedtype", "async", "await", "break", "case", "catch", "class", "continue", "default",
+            "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "fileprivate", "final", "for",
+            "func", "guard", "if", "import", "in", "init", "inout", "internal", "is", "let", "mutating", "nil", "open",
+            "operator", "override", "private", "protocol", "public", "repeat", "rethrows", "return", "self", "Self",
+            "static", "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "var",
+            "weak", "where", "while",
+        ],
+        ["Any", "Bool", "Character", "Double", "Float", "Int", "String", "UInt", "Void"],
+    )
+    sp.single_quotes = false
+    sp.at_names = true
+    sp
+}
+
+fn zig_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "align", "allowzero", "and", "anytype", "asm", "break", "catch", "comptime", "const", "continue", "defer",
+            "else", "enum", "errdefer", "error", "export", "extern", "false", "fn", "for", "if", "inline", "noalias",
+            "null", "or", "orelse", "packed", "pub", "return", "struct", "switch", "test", "true", "try", "undefined",
+            "union", "unreachable", "var", "volatile", "while",
+        ],
+        [
+            "bool", "comptime_int", "f32", "f64", "i8", "i16", "i32", "i64", "isize", "type", "u8", "u16", "u32", "u64",
+            "usize", "void",
+        ],
+    )
+    sp.at_names = true
+    sp
+}
+
+fn dart_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "default",
+            "do", "else", "enum", "export", "extends", "extension", "factory", "false", "final", "finally", "for", "get",
+            "if", "implements", "import", "in", "is", "late", "library", "mixin", "new", "null", "on", "part", "required",
+            "rethrow", "return", "set", "static", "super", "switch", "this", "throw", "true", "try", "typedef", "var",
+            "while", "with", "yield",
+        ],
+        ["bool", "double", "dynamic", "int", "num", "void"],
+    )
+    sp.at_names = true
+    sp
+}
+
+fn php_spec() -> Spec {
+    let mut sp = c_like(
+        [
+            "abstract", "and", "array", "as", "break", "case", "catch", "class", "clone", "const", "continue", "declare",
+            "default", "do", "echo", "else", "elseif", "enum", "extends", "false", "final", "finally", "fn", "for",
+            "foreach", "function", "global", "if", "implements", "include", "instanceof", "interface", "match",
+            "namespace", "new", "null", "or", "private", "protected", "public", "readonly", "require", "return", "static",
+            "switch", "throw", "trait", "true", "try", "use", "var", "while", "yield",
+        ],
+        ["bool", "float", "int", "mixed", "string", "void"],
+    )
+    sp.hash_comments = true
+    sp.dollars = true
+    sp
+}
+
+fn ruby_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "end", "ensure",
+        "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "require", "rescue", "retry", "return",
+        "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield",
+    ]
+    sp.hash_comments = true
+    sp.single_quotes = true
+    sp.capital_types = true
+    sp.calls = true
+    sp.at_names = true
+    sp
+}
+
+fn elixir_spec() -> Spec {
+    let mut sp = ruby_spec()
+    sp.keywords = [
+        "after", "alias", "and", "case", "catch", "cond", "def", "defimpl", "defmacro", "defmodule", "defp",
+        "defprotocol", "defstruct", "do", "else", "end", "false", "fn", "for", "if", "import", "in", "nil", "not", "or",
+        "quote", "raise", "receive", "require", "rescue", "true", "try", "unless", "unquote", "use", "when", "with",
+    ]
+    sp
+}
+
+fn lua_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil",
+        "not", "or", "repeat", "return", "then", "true", "until", "while",
+    ]
+    sp.dash_comments = true
+    sp.single_quotes = true
+    sp.calls = true
+    sp
+}
+
+fn haskell_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "case", "class", "data", "default", "deriving", "do", "else", "forall", "if", "import", "in", "infix", "infixl",
+        "infixr", "instance", "let", "module", "newtype", "of", "qualified", "then", "type", "where",
+    ]
+    sp.dash_comments = true
+    sp.capital_types = true
+    sp
+}
+
+fn sql_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "add", "all", "alter", "and", "as", "asc", "begin", "between", "by", "case", "check", "column", "commit",
+        "constraint", "create", "cross", "default", "delete", "desc", "distinct", "drop", "else", "end", "exists",
+        "false", "foreign", "from", "full", "group", "having", "if", "in", "index", "inner", "insert", "into", "is",
+        "join", "key", "left", "like", "limit", "not", "null", "offset", "on", "or", "order", "outer", "primary",
+        "references", "returning", "right", "rollback", "select", "set", "table", "then", "transaction", "true", "union",
+        "unique", "update", "using", "values", "view", "when", "where", "with",
+    ]
+    sp.types = [
+        "bigint", "blob", "boolean", "char", "date", "decimal", "double", "float", "int", "integer", "json", "jsonb",
+        "numeric", "real", "serial", "smallint", "text", "time", "timestamp", "uuid", "varchar",
+    ]
+    sp.dash_comments = true
+    sp.slash_comments = true
+    sp.single_quotes = true
+    sp.nocase = true
+    sp.calls = true
+    sp
+}
+
+fn yaml_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = ["false", "no", "null", "off", "on", "true", "yes"]
+    sp.hash_comments = true
+    sp.single_quotes = true
+    sp.name_keys = true
+    sp
+}
+
+fn ini_spec() -> Spec {
+    let mut sp = yaml_spec()
+    sp.semi_comments = true
+    sp
+}
+
+fn css_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = ["important", "from", "to"]
+    sp.slash_comments = true
+    sp.single_quotes = true
+    sp.at_names = true
+    sp.name_keys = true
+    sp.calls = true
+    sp
+}
+
+fn markup_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.tags = true
+    sp
+}
+
+fn patch_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.patch_lines = true
+    sp
+}
+
+fn make_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "LABEL", "RUN", "USER", "VOLUME", "WORKDIR",
+        "define", "else", "endef", "endif", "export", "ifdef", "ifeq", "ifndef", "ifneq", "include",
+    ]
+    sp.hash_comments = true
+    sp.single_quotes = true
+    sp.dollars = true
+    sp.name_keys = true
+    sp
+}
+
+fn lisp_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.keywords = [
+        "cond", "def", "defmacro", "defn", "defun", "define", "do", "else", "fn", "if", "lambda", "let", "loop", "nil",
+        "quote", "setq", "when",
+    ]
+    sp.semi_comments = true
+    sp
+}
+
+fn tex_spec() -> Spec {
+    let mut sp = plain_spec()
+    sp.percent_comments = true
+    sp
+}
+
 fn spec_of(lang: String) -> Spec {
     let l = lower_ascii(lang)
     if l == "rust" || l == "rs" { return rust_spec() }
-    if l == "typescript" || l == "ts" || l == "tsx" || l == "javascript" || l == "js" || l == "jsx" { return script_spec() }
+    if l == "typescript" || l == "ts" || l == "tsx" || l == "javascript" || l == "js" || l == "jsx" || l == "mjs" || l == "cjs" { return script_spec() }
     if l == "python" || l == "py" { return python_spec() }
-    if l == "json" || l == "jsonc" { return json_spec() }
-    if l == "bash" || l == "sh" || l == "shell" || l == "zsh" { return shell_spec() }
+    if l == "json" || l == "jsonc" || l == "json5" { return json_spec() }
+    if l == "bash" || l == "sh" || l == "shell" || l == "zsh" || l == "fish" || l == "console" { return shell_spec() }
     if l == "hirsel" { return hirsel_spec() }
+    if l == "go" || l == "golang" { return go_spec() }
+    if l == "c" || l == "h" || l == "cpp" || l == "c++" || l == "cc" || l == "hpp" || l == "cxx" || l == "objc" || l == "glsl" || l == "wgsl" { return c_spec() }
+    if l == "java" || l == "kotlin" || l == "kt" || l == "scala" || l == "groovy" { return java_spec() }
+    if l == "csharp" || l == "cs" || l == "c#" { return csharp_spec() }
+    if l == "swift" { return swift_spec() }
+    if l == "zig" { return zig_spec() }
+    if l == "dart" { return dart_spec() }
+    if l == "php" { return php_spec() }
+    if l == "ruby" || l == "rb" { return ruby_spec() }
+    if l == "elixir" || l == "ex" || l == "exs" { return elixir_spec() }
+    if l == "lua" { return lua_spec() }
+    if l == "haskell" || l == "hs" || l == "elm" { return haskell_spec() }
+    if l == "sql" || l == "postgres" || l == "postgresql" || l == "mysql" || l == "sqlite" { return sql_spec() }
+    if l == "yaml" || l == "yml" || l == "toml" { return yaml_spec() }
+    if l == "ini" || l == "conf" || l == "cfg" || l == "properties" || l == "env" { return ini_spec() }
+    if l == "css" || l == "scss" || l == "less" { return css_spec() }
+    if l == "html" || l == "xml" || l == "svg" || l == "vue" || l == "svelte" || l == "xhtml" { return markup_spec() }
+    if l == "diff" || l == "patch" { return patch_spec() }
+    if l == "dockerfile" || l == "docker" || l == "makefile" || l == "make" { return make_spec() }
+    if l == "lisp" || l == "clojure" || l == "clj" || l == "scheme" || l == "elisp" || l == "asm" { return lisp_spec() }
+    if l == "tex" || l == "latex" || l == "erlang" || l == "erl" || l == "matlab" { return tex_spec() }
     plain_spec()
 }
 
@@ -209,6 +545,25 @@ fn word_in(raw: Bytes, a: u64, b: u64, words: List[String]) -> bool noalloc {
 
 // Where the string that opens with `quote` at `at` ends: after its closing quote, at the
 // end of the line for one that may not cross it, or at the end of the text.
+// Whether `raw[a..b]` is `w` in any case; `w` is lower case.
+fn word_is_nocase(raw: Bytes, a: u64, b: u64, w: String) -> bool noalloc {
+    let wr = string.as_bytes(w)
+    if list.len(wr) != b - a { return false }
+    for i in 0 .. b - a {
+        let c = raw[a + i]
+        let low = if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+        if low != wr[i] { return false }
+    }
+    true
+}
+
+fn word_in_nocase(raw: Bytes, a: u64, b: u64, words: List[String]) -> bool noalloc {
+    for w in words {
+        if word_is_nocase(raw, a, b, w) { return true }
+    }
+    false
+}
+
 fn string_end(raw: Bytes, at: u64, quote: u8, multiline: bool) -> u64 noalloc {
     let n = list.len(raw)
     let mut i = at + 1
@@ -278,6 +633,37 @@ fn next_cut(raw: Bytes, at: u64, sp: Spec) -> Cut {
     if sp.hash_comments && c == b'#' {
         return Cut(class: TokComment, end: line_end(raw, at))
     }
+    if sp.dash_comments && c == b'-' && c1 == b'-' {
+        return Cut(class: TokComment, end: line_end(raw, at))
+    }
+    if (sp.semi_comments && c == b';') || (sp.percent_comments && c == b'%') {
+        return Cut(class: TokComment, end: line_end(raw, at))
+    }
+    if sp.tags && c == b'<' {
+        if at + 3 < n && c1 == b'!' && raw[at + 2] == b'-' && raw[at + 3] == b'-' {
+            let mut i = at + 4
+            while i + 2 < n && !(raw[i] == b'-' && raw[i + 1] == b'-' && raw[i + 2] == b'>') { i += 1 }
+            return Cut(class: TokComment, end: if i + 2 < n { i + 3 } else { n })
+        }
+        // The tag's name is a keyword, with the `<`, `</` or `<!` before it.
+        let mut i = at + 1
+        if i < n && (raw[i] == b'/' || raw[i] == b'!' || raw[i] == b'?') { i += 1 }
+        let name = i
+        while i < n && (is_name(raw[i]) || raw[i] == b'-' || raw[i] == b':') { i += 1 }
+        if i > name { return Cut(class: TokKeyword, end: i) }
+        return Cut(class: TokPunct, end: at + 1)
+    }
+    if sp.tags && is_name_start(c) {
+        // A name before `=` is an attribute.
+        let mut i = at + 1
+        while i < n && (is_name(raw[i]) || raw[i] == b'-' || raw[i] == b':') { i += 1 }
+        return Cut(class: if i < n && raw[i] == b'=' { TokType } else { TokPlain }, end: i)
+    }
+    if sp.at_names && c == b'@' && at + 1 < n && is_name_start(c1) {
+        let mut i = at + 1
+        while i < n && (is_name(raw[i]) || raw[i] == b'-') { i += 1 }
+        return Cut(class: TokFunction, end: i)
+    }
     if c == b'"' || (c == b'\'' && sp.single_quotes) {
         if sp.triple_quotes && at + 2 < n && c1 == c && raw[at + 2] == c {
             return Cut(class: TokString, end: triple_end(raw, at, c))
@@ -324,6 +710,20 @@ fn next_cut(raw: Bytes, at: u64, sp: Spec) -> Cut {
     if is_name_start(c) {
         let mut i = at + 1
         while i < n && is_name(raw[i]) { i += 1 }
+        if sp.name_keys {
+            // `name:` and `name =` are keys; a key may hold `-` and `.`.
+            let mut k = i
+            while k < n && (is_name(raw[k]) || raw[k] == b'-' || raw[k] == b'.') { k += 1 }
+            let after = skip_blanks(raw, k)
+            let next: u8 = if after + 1 < n { raw[after + 1] } else { 0 }
+            if after < n && ((raw[after] == b':' && next != b':') || (raw[after] == b'=' && next != b'=')) {
+                return Cut(class: TokType, end: k)
+            }
+        }
+        if sp.nocase {
+            if word_in_nocase(raw, at, i, sp.keywords) { return Cut(class: TokKeyword, end: i) }
+            if word_in_nocase(raw, at, i, sp.types) { return Cut(class: TokType, end: i) }
+        }
         if word_in(raw, at, i, sp.keywords) {
             return Cut(class: TokKeyword, end: i)
         }
@@ -357,8 +757,10 @@ fn push_number(mut s: String, n: u64, digits: u64) {
     string.push_u64(mut s, n)
 }
 
-// `src` cut into coloured runs as source in `lang` ("rust", "ts", "python", "json", "bash",
-// "hirsel" and their usual other names; anything else is left one colour). A final line
+// `src` cut into coloured runs as source in `lang`: Rust, TypeScript and JavaScript, Python,
+// JSON, shell, Hirsel, Go, C and C++, Java, Kotlin, Scala, C#, Swift, Zig, Dart, PHP, Ruby,
+// Elixir, Lua, Haskell, SQL, YAML, TOML, INI, CSS, HTML and XML, patches, Dockerfiles and
+// makefiles, Lisps and TeX, by their usual names; anything else is left one colour. A final line
 // break is dropped: it would draw an empty last line.
 pub fn highlight(lang: String, src: String) -> Code {
     let sp = spec_of(lang)
@@ -366,7 +768,8 @@ pub fn highlight(lang: String, src: String) -> Code {
     let mut n = list.len(raw)
     if n > 0 && raw[n - 1] == 0x0A { n -= 1 }
     if n > 0 && raw[n - 1] == 0x0D { n -= 1 }
-    let coloured = list.len(sp.keywords) > 0 || sp.slash_comments || sp.hash_comments
+    let coloured = list.len(sp.keywords) > 0 || sp.slash_comments || sp.hash_comments || sp.dash_comments || sp.semi_comments
+        || sp.percent_comments || sp.tags || sp.name_keys
     let mut tokens: List[Token] = list.new()
     let mut at: u64 = 0
     // The token being gathered: its class and where it started.
@@ -375,7 +778,24 @@ pub fn highlight(lang: String, src: String) -> Code {
     while at < n {
         let mut end = at
         let mut class = open_class
-        if is_space(raw[at]) {
+        if sp.patch_lines {
+            // A whole line at a time, by what it starts with.
+            end = line_end(raw, at)
+            if end < n { end += 1 }
+            let c = raw[at]
+            let c1: u8 = if at + 1 < n { raw[at + 1] } else { 0 }
+            class = if c == b'@' && c1 == b'@' {
+                TokFunction
+            } else if (c == b'+' && c1 == b'+') || (c == b'-' && c1 == b'-') || c == b'd' || c == b'i' {
+                TokComment
+            } else if c == b'+' {
+                TokString
+            } else if c == b'-' {
+                TokKeyword
+            } else {
+                TokPlain
+            }
+        } else if is_space(raw[at]) {
             while end < n && is_space(raw[end]) { end += 1 }
         } else if coloured {
             let cut = next_cut(raw, at, sp)
@@ -511,14 +931,55 @@ pub fn block_height(c: Code, line_h: f32) -> f32 noalloc {
     text_height(c, line_h) + 2.0 * BODY_PAD_Y + head + 2.0
 }
 
+// A stretch of a block's text drawn in colours of its own: a search match. `lo .. hi` are
+// bytes of `text_of`.
+pub type Paint {
+    lo: u64,
+    hi: u64,
+    bg: ui_core.geom.Color,
+    text: ui_core.geom.Color,
+}
+
 // The coloured lines, unwrapped, with their numbers before them when `numbered`.
 pub fn code_text[Msg](look: Look, c: Code, numbered: bool) -> ui_core.vnode.View[Msg] {
-    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(c.tokens))
+    code_text_with(look, c, numbered, 0u64, [], [])
+}
+
+// `code_text` whose text node has `key` (for `ui_core.root.text_hit`) and the style `ops`
+// (a `TextSel`), with `paints` drawn over its colours. `paints` are in order and apart.
+pub fn code_text_with[Msg](look: Look, c: Code, numbered: bool, key: u64, ops: List[ui_core.style.StyleOp], paints: List[Paint]) -> ui_core.vnode.View[Msg] {
+    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(c.tokens) + 2 * list.len(paints))
+    let mut at: u64 = 0
+    let mut pi: u64 = 0
+    let pn = list.len(paints)
     for t in c.tokens {
-        list.push(mut spans, ui_core.vnode.span(string.from(t.text), look.font, look.size, colour_of(look, t.class), false))
+        let len = string.byte_len(t.text)
+        let colour = colour_of(look, t.class)
+        if pi >= pn || paints[pi].lo >= at + len {
+            list.push(mut spans, ui_core.vnode.span(string.from(t.text), look.font, look.size, colour, false))
+            at += len
+            continue
+        }
+        // The token is cut where a paint starts and ends.
+        let mut pos: u64 = 0
+        while pos < len {
+            while pi < pn && paints[pi].hi <= at + pos { pi += 1 }
+            if pi < pn && paints[pi].lo <= at + pos {
+                let stop = if paints[pi].hi - at < len { paints[pi].hi - at } else { len }
+                list.push(mut spans, ui_core.vnode.span_boxed(string.from(string.slice(t.text, pos, stop)), look.font, look.size, paints[pi].text, paints[pi].bg))
+                pos = stop
+            } else {
+                let stop = if pi < pn && paints[pi].lo - at < len { paints[pi].lo - at } else { len }
+                list.push(mut spans, ui_core.vnode.span(string.from(string.slice(t.text, pos, stop)), look.font, look.size, colour, false))
+                pos = stop
+            }
+        }
+        at += len
     }
     let h = text_height(c, look.line_h)
-    let text: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text(take spans, [LineHeight(look.line_h), NoWrap, H(h), Shrink(0.0)])
+    let mut all: List[ui_core.style.StyleOp] = [LineHeight(look.line_h), NoWrap, H(h), Shrink(0.0)]
+    for op in ops { list.push(mut all, op) }
+    let text: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text_keyed(key, take spans, all)
     if !numbered {
         return take text
     }
@@ -543,6 +1004,20 @@ pub fn copy_key(key: u64) -> u64 noalloc {
 // button when `on_copy` is given, over the lines. It takes the width it is given; longer
 // lines scroll sideways. `key` must be unique among the blocks on screen.
 pub fn code_block[Msg](look: Look, key: u64, c: Code, numbered: bool, take on_copy: Option[Msg]) -> ui_core.vnode.View[Msg] {
+    code_block_with(look, key, c, numbered, take on_copy, 0u64, [], [])
+}
+
+// `code_block` whose text is drawn by `code_text_with(.., text_key, ops, paints)`.
+pub fn code_block_with[Msg](
+    look: Look,
+    key: u64,
+    c: Code,
+    numbered: bool,
+    take on_copy: Option[Msg],
+    text_key: u64,
+    ops: List[ui_core.style.StyleOp],
+    paints: List[Paint],
+) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     let named = string.byte_len(c.lang) > 0
     if named {
@@ -569,7 +1044,7 @@ pub fn code_block[Msg](look: Look, key: u64, c: Code, numbered: bool, take on_co
     list.push(mut kids, ui_core.vnode.scroll_free(
         scroll_key(key),
         [H(h), ScrollXY, PadXY(x: BODY_PAD_X, y: BODY_PAD_Y)],
-        code_text(look, c, numbered),
+        code_text_with(look, c, numbered, text_key, ops, paints),
     ))
     let mut label = string.new()
     if named {

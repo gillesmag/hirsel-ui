@@ -1,0 +1,801 @@
+// A Markdown document drawn: `doc_view` for one that is only read, `doc_view_with` for one
+// that is searched and selected.
+//
+// Ported from Rune's Markdown widget (MIT), crates/rune-kit/src/markdown: render.rs,
+// render/blocks.rs, render/inline.rs, render/code.rs, highlight.rs, image.rs, margin.rs,
+// style.rs and memo.rs.
+//
+// Every text of the document (`markdown.leaves`) is one rich text node with the key
+// `leaf_key(doc key, its number)`, wrapped by the layout. That is what makes a text
+// something to point at: `ui_core.root.text_hit` turns a point into a byte of it, a
+// selection is a `TextSel` on it and a search match a span with a background. Where links
+// are pressed as nodes of their own (`doc_view` given their messages), a paragraph that has
+// links is laid out word by word in a wrapping row instead; `doc_view_with` in its
+// `selectable` mode keeps the one node, and the app asks `md_select.link_at` what a press
+// landed on.
+//
+// Each block of the document sits behind a memo node stamped with its source
+// (`Doc.stamps`), the look, and what of the search and the selection falls in it: a block
+// that did not change is not compared again, which is what a document that grows at its
+// end (`md_stream`) leans on.
+//
+// A view cannot measure text, so a table's column is as wide as its longest cell is
+// estimated to be from its characters; text heights in `height_estimate` are estimates too.
+//
+// Not drawn as Rune draws it: text runs left to right only (`ui_text` has no bidirectional
+// reordering and no right-to-left shaping, so a block's direction cannot follow its first
+// strong character), lines are not justified, and links carry no icon and `:emoji:` names
+// no picture, because a rich text node holds text and nothing else.
+
+// Text sizes and spacing.
+pub type Sizes {
+    size: f32,
+    line_h: f32,
+    // Space between blocks.
+    gap: f32,
+    // Size and line height of headings of level 1, 2, 3, and 4 and deeper.
+    h1: f32,
+    h1_line: f32,
+    h2: f32,
+    h2_line: f32,
+    h3: f32,
+    h3_line: f32,
+    h4: f32,
+    h4_line: f32,
+    // Line height of fenced code.
+    code_line: f32,
+    // More space above a heading that is not the first block, on top of `gap`.
+    heading_above: f32,
+    // Space above and below a thematic break, on top of `gap`.
+    rule_margin: f32,
+    // Space between the items of a list, and between the blocks inside an item, a quote or
+    // a callout.
+    item_gap: f32,
+    inner_gap: f32,
+}
+
+// 14 px text on 22 px lines, blocks 14 px apart, headings of 20, 16, 14 and 14 px.
+pub fn sizes_default() -> Sizes noalloc {
+    Sizes(
+        size: 14.0, line_h: 22.0, gap: 14.0, h1: 20.0, h1_line: 28.0, h2: 16.0, h2_line: 24.0, h3: 14.0, h3_line: 22.0,
+        h4: 14.0, h4_line: 22.0, code_line: 20.0, heading_above: 0.0, rule_margin: 0.0, item_gap: 4.0, inner_gap: 6.0,
+    )
+}
+
+// `sizes_default` with the room a page of prose wants: headings stand off from what is
+// above them and a rule from both sides (Rune's margins).
+pub fn sizes_page() -> Sizes noalloc {
+    let mut z = sizes_default()
+    z.heading_above = 10.0
+    z.rule_margin = 18.0
+    z.item_gap = 8.0
+    z
+}
+
+// Fonts, colours and sizes a document is drawn in.
+pub type Look {
+    theme: theme.Theme,
+    regular: u32,
+    bold: u32,
+    // 0 where there is no italic font: emphasis is then drawn in `muted`.
+    italic: u32,
+    mono: u32,
+    text: ui_core.geom.Color,
+    // Quotes, list markers and emphasis without an italic font.
+    muted: ui_core.geom.Color,
+    // Struck text.
+    faint: ui_core.geom.Color,
+    // Links, the quote bar and a callout's title.
+    accent: ui_core.geom.Color,
+    border: ui_core.geom.Color,
+    // Behind inline code, and a callout's card.
+    raised: ui_core.geom.Color,
+    // Behind table cells.
+    cell: ui_core.geom.Color,
+    // The colour of inline code.
+    code_text: ui_core.geom.Color,
+    // Behind a search match, behind the one the search stands on, and the text on both.
+    found: ui_core.geom.Color,
+    found_active: ui_core.geom.Color,
+    found_text: ui_core.geom.Color,
+    // Behind selected text.
+    selection: ui_core.geom.Color,
+    sizes: Sizes,
+    code: code.Look,
+}
+
+// The look on a dark surface in `sizes_default`. `bold` and `italic` are the theme font's
+// other faces; pass 0 for a face there is none of.
+pub fn look_dark(th: theme.Theme, bold: u32, italic: u32) -> Look noalloc {
+    Look(
+        theme: th,
+        regular: th.font_ui,
+        bold: if bold == 0 { th.font_ui } else { bold },
+        italic: italic,
+        mono: th.font_mono,
+        text: th.text,
+        muted: th.text_muted,
+        faint: palette.mix_oklab(th.text_muted, th.bg, 0.45),
+        accent: th.accent,
+        border: th.border,
+        raised: th.surface_raised,
+        cell: th.bg,
+        code_text: ui_core.geom.hex(0xE0A882),
+        found: ui_core.geom.hex(0x6B5A1E),
+        found_active: ui_core.geom.hex(0xF2C744),
+        found_text: ui_core.geom.hex(0x16130A),
+        selection: palette.mix_oklab(th.accent, th.bg, 0.55),
+        sizes: sizes_default(),
+        code: code.look_dark(th),
+    )
+}
+
+// What stands where an image has not been given: a small broken-picture box and the
+// alternative text, the text alone, or nothing.
+pub type MissingImage: key = MissingGlyph | MissingAlt | MissingNothing
+
+// An image the app has loaded: the address the document names it by, its id in the root's
+// image store and its size in pixels.
+pub type Picture {
+    url: String,
+    image: u32,
+    w: f32,
+    h: f32,
+}
+
+// What `doc_view_with` draws beyond the document itself.
+pub type Draw {
+    // Texts keep to one node each, so that they can be pointed at; links are then not nodes
+    // of their own.
+    selectable: bool,
+    // What is selected (`md_select.span_in`).
+    sel: markdown.Span,
+    // Search matches, in order (`md_find`).
+    marks: List[markdown.Mark],
+    images: List[Picture],
+    missing: MissingImage,
+    // The width the document is given, when the caller knows it: an image is fitted to it
+    // and a patch is drawn as a diff card of that width. 0 for unknown: a patch is then
+    // drawn as code.
+    width: f32,
+}
+
+// Nothing selected, nothing found, no images.
+pub fn draw_plain() -> Draw {
+    Draw(selectable: false, sel: markdown.span_none(), marks: list.new(), images: list.new(), missing: MissingGlyph, width: 0.0f32)
+}
+
+// How runs are drawn: the size and colour of plain text, and whether all of it is bold.
+type Ink {
+    size: f32,
+    line_h: f32,
+    color: ui_core.geom.Color,
+    bold: bool,
+}
+
+fn span_of(look: Look, ink: Ink, r: markdown.Run, take text: String, found: u32) -> ui_core.vnode.RichSpan {
+    let mut font = look.regular
+    let mut color = ink.color
+    let mut size = ink.size
+    if r.em {
+        if look.italic == 0 { color = look.muted } else { font = look.italic }
+    }
+    if r.bold || ink.bold { font = look.bold }
+    if r.strike { color = look.faint }
+    if r.link != 0 { color = look.accent }
+    if r.code {
+        font = look.mono
+        size = ink.size - 1.0
+        if r.link == 0 { color = look.code_text }
+    }
+    let mut bg = if r.code { look.raised } else { ui_core.geom.transparent() }
+    // A match is drawn over whatever the text was: 1 found, 2 the one stood on.
+    if found != 0 {
+        color = look.found_text
+        bg = if found == 2 { look.found_active } else { look.found }
+    }
+    ui_core.vnode.RichSpan(text: take text, font_id: font, size_px: size, color: color, underline: r.link != 0, strike: r.strike, bg: bg)
+}
+
+fn has_links(runs: List[markdown.Run]) -> bool noalloc {
+    for r in runs {
+        if r.link != 0 { return true }
+    }
+    false
+}
+
+// What `doc_view` threads through the blocks: keys for the parts that need them, the number
+// of the next text and the next search match not yet drawn.
+type Walk {
+    key: u64,
+    next: u64,
+    leaf: u64,
+    mark: u64,
+}
+
+fn next_key(mut w: Walk) -> u64 noalloc {
+    w.next += 1
+    ui_core.vnode.key_indexed("md_part", w.key ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
+}
+
+// The key of the text numbered `leaf` of the document drawn with `key`.
+pub fn leaf_key(key: u64, leaf: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("md_leaf", key ^ int.wrapping_mul(leaf + 1, 0x9E3779B97F4A7C15u64))
+}
+
+// The matches of the text the walk is at: `marks[a..b]`. Moves the walk past them.
+fn leaf_marks(mut walk: Walk, draw: Draw) -> (u64, u64) noalloc {
+    let n = list.len(draw.marks)
+    while walk.mark < n && draw.marks[walk.mark].leaf < walk.leaf { walk.mark += 1 }
+    let a = walk.mark
+    while walk.mark < n && draw.marks[walk.mark].leaf == walk.leaf { walk.mark += 1 }
+    (a, walk.mark)
+}
+
+// The `TextSel` of the text numbered `leaf`, when the selection reaches into it.
+fn sel_ops(look: Look, draw: Draw, leaf: u64, mut ops: List[ui_core.style.StyleOp]) {
+    let s = draw.sel
+    if !s.on || leaf < s.lo_leaf || leaf > s.hi_leaf { return }
+    let lo: u64 = if leaf == s.lo_leaf { s.lo_byte } else { 0 }
+    let hi: u64 = if leaf == s.hi_leaf { s.hi_byte } else { 0xFFFFFFFFFFFFu64 }
+    if hi > lo { list.push(mut ops, TextSel(lo: lo, hi: hi, color: look.selection)) }
+}
+
+// Runs as spans, cut where the matches `marks[a..b]` start and end.
+fn spans_of(look: Look, ink: Ink, runs: List[markdown.Run], marks: List[markdown.Mark], a: u64, b: u64) -> List[ui_core.vnode.RichSpan] {
+    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(runs) + 2 * (b - a))
+    let mut at: u64 = 0
+    let mut mi = a
+    for r in runs {
+        let len = string.byte_len(r.text)
+        if mi >= b || marks[mi].lo >= at + len {
+            list.push(mut spans, span_of(look, ink, r, string.from(r.text), 0u32))
+            at += len
+            continue
+        }
+        let mut pos: u64 = 0
+        while pos < len {
+            while mi < b && marks[mi].hi <= at + pos { mi += 1 }
+            if mi < b && marks[mi].lo <= at + pos {
+                let stop = if marks[mi].hi - at < len { marks[mi].hi - at } else { len }
+                list.push(mut spans, span_of(look, ink, r, string.from(string.slice(r.text, pos, stop)), if marks[mi].active { 2u32 } else { 1u32 }))
+                pos = stop
+            } else {
+                let stop = if mi < b && marks[mi].lo - at < len { marks[mi].lo - at } else { len }
+                list.push(mut spans, span_of(look, ink, r, string.from(string.slice(r.text, pos, stop)), 0u32))
+                pos = stop
+            }
+        }
+        at += len
+    }
+    spans
+}
+
+// Runs laid out a word at a time in a wrapping row, each link that has a message one node
+// that takes a press.
+// Words are read out through the row's name; only the links are listed inside it.
+fn runs_flow[Msg: plain](look: Look, ink: Ink, runs: List[markdown.Run], links: List[Msg]) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let n = list.len(runs)
+    let mut i: u64 = 0
+    while i < n {
+        let r = runs[i]
+        let nth: u64 = int.widen(r.link)
+        if nth != 0 && nth <= list.len(links) {
+            // The runs of one link stay together, with the space that follows them.
+            let mut spans: List[ui_core.vnode.RichSpan] = list.new()
+            let link = r.link
+            let mut name = string.new()
+            while i < n && runs[i].link == link {
+                string.push(mut name, runs[i].text)
+                list.push(mut spans, span_of(look, ink, runs[i], string.from(runs[i].text), 0u32))
+                i += 1
+            }
+            list.push(mut kids, ui_core.vnode.named(
+                ui_core.vnode.clickable(
+                    0u64,
+                    [Cursor(CursorPointer), SemRole(RoleLink)],
+                    [],
+                    links[nth - 1],
+                    [ui_core.vnode.rich_text(take spans, [LineHeight(ink.line_h), SemHidden])],
+                ),
+                take name,
+            ))
+            continue
+        }
+        // Words keep the space after them, so the row needs no gap and a space is as wide
+        // as the font makes it.
+        let raw = string.as_bytes(r.text)
+        let len = list.len(raw)
+        let mut a: u64 = 0
+        while a < len {
+            let mut b = a
+            while b < len && raw[b] != b' ' && raw[b] != 0x0A { b += 1 }
+            let broke = b < len && raw[b] == 0x0A
+            while b < len && raw[b] == b' ' { b += 1 }
+            if b > a {
+                let one: List[ui_core.vnode.RichSpan] = [span_of(look, ink, r, string.from(string.slice(r.text, a, b)), 0u32)]
+                list.push(mut kids, ui_core.vnode.rich_text(take one, [LineHeight(ink.line_h), SemHidden]))
+            }
+            if broke {
+                // A line break: a full-width item of no height ends the row.
+                list.push(mut kids, ui_core.vnode.box_v([WPct(100.0), H(0.0)], []))
+                b += 1
+            }
+            a = b
+        }
+        i += 1
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.row([Wrap, AlignItems(AlignStart), SemRole(RoleGroup)], take kids),
+        markdown.plain_text(runs),
+    )
+}
+
+// One text of the document: the next leaf of the walk.
+fn leaf_view[Msg: plain](
+    look: Look,
+    ink: Ink,
+    runs: List[markdown.Run],
+    mut walk: Walk,
+    draw: Draw,
+    links: List[Msg],
+    ops: List[ui_core.style.StyleOp],
+) -> ui_core.vnode.View[Msg] {
+    let leaf = walk.leaf
+    let (a, b) = leaf_marks(mut walk, draw)
+    walk.leaf += 1
+    if !draw.selectable && b == a && list.len(links) > 0 && has_links(runs) {
+        return runs_flow(look, ink, runs, links)
+    }
+    let mut all: List[ui_core.style.StyleOp] = [LineHeight(ink.line_h)]
+    for op in ops { list.push(mut all, op) }
+    sel_ops(look, draw, leaf, mut all)
+    if draw.selectable { list.push(mut all, Cursor(CursorText)) }
+    ui_core.vnode.rich_text_keyed(leaf_key(walk.key, leaf), spans_of(look, ink, runs, draw.marks, a, b), all)
+}
+
+fn heading_size(z: Sizes, level: u32) -> f32 noalloc {
+    if level <= 1 { z.h1 } else if level == 2 { z.h2 } else if level == 3 { z.h3 } else { z.h4 }
+}
+
+fn heading_line(z: Sizes, level: u32) -> f32 noalloc {
+    if level <= 1 { z.h1_line } else if level == 2 { z.h2_line } else if level == 3 { z.h3_line } else { z.h4_line }
+}
+
+fn heading_ink(look: Look, level: u32) -> Ink noalloc {
+    Ink(size: heading_size(look.sizes, level), line_h: heading_line(look.sizes, level), color: look.text, bold: true)
+}
+
+const CELL_PAD: f32 = 8.0
+const CELL_MIN_W: f32 = 96.0
+// What a list's marker and gap, a quote's bar and gap, and a callout's padding and border
+// take from the width of what is inside them.
+const LIST_INDENT: f32 = 22.0
+const QUOTE_INDENT: f32 = 15.0
+const CALLOUT_INDENT: f32 = 26.0
+
+fn column_width(z: Sizes, units: u64) -> f32 noalloc {
+    let u: f32 = float.from_int(units)
+    std.float.max_f32(CELL_MIN_W, float.ceil(u * z.size / 100.0) + 2.0 * CELL_PAD)
+}
+
+fn row_height(z: Sizes) -> f32 noalloc {
+    z.line_h + 2.0 * CELL_PAD
+}
+
+fn cell_view[Msg: plain](
+    look: Look,
+    runs: List[markdown.Run],
+    w: f32,
+    align: markdown.CellAlign,
+    header: bool,
+    mut walk: Walk,
+    draw: Draw,
+    links: List[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let ink = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: look.text, bold: header)
+    let justify: ui_core.style.Justify = match align {
+        CellLeft => JustifyStart,
+        CellCenter => JustifyCenter,
+        CellRight => JustifyEnd,
+    }
+    ui_core.vnode.row(
+        [
+            W(w), H(row_height(look.sizes)), Shrink(0.0), Pad(CELL_PAD), JustifyContent(justify), AlignItems(AlignCenter), Bg(look.cell),
+            SemRole(if header { RoleColumnHeader } else { RoleCell }),
+        ],
+        [leaf_view(look, ink, runs, mut walk, draw, links, [])],
+    )
+}
+
+fn table_view[Msg: plain](
+    look: Look,
+    mut walk: Walk,
+    aligns: List[markdown.CellAlign],
+    widths: List[u64],
+    head: List[List[markdown.Run]],
+    rows: List[List[List[markdown.Run]]],
+    draw: Draw,
+    links: List[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let cols = list.len(aligns)
+    let mut name = "Table"
+    let mut head_cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
+    let mut total: f32 = 0.0
+    for c in 0 .. cols {
+        let w = column_width(look.sizes, widths[c])
+        total += w
+        string.push(mut name, if c == 0 { ": " } else { ", " })
+        string.push(mut name, markdown.plain_text(head[c]))
+        list.push(mut head_cells, cell_view(look, head[c], w, aligns[c], true, mut walk, draw, links))
+    }
+    if cols > 1 {
+        let gaps: f32 = float.from_int(cols - 1)
+        total += gaps
+    }
+    let mut lines: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take head_cells)]
+    for r in rows {
+        let mut cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
+        for c in 0 .. cols {
+            list.push(mut cells, cell_view(look, r[c], column_width(look.sizes, widths[c]), aligns[c], false, mut walk, draw, links))
+        }
+        list.push(mut lines, ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take cells))
+    }
+    let count: f32 = float.from_int(list.len(rows) + 1)
+    let h = count * row_height(look.sizes) + (count - 1.0)
+    // The gaps between the cells show the grid's background: the rules of the table.
+    let grid: ui_core.vnode.View[Msg] = ui_core.vnode.named(
+        ui_core.vnode.col([W(total), H(h), Shrink(0.0), Gap(1.0), Bg(look.border), SemRole(RoleTable)], take lines),
+        take name,
+    )
+    ui_core.vnode.scroll_free(next_key(mut walk), [H(h), ScrollXY], take grid)
+}
+
+fn task_box[Msg](look: Look, task: markdown.Task) -> ui_core.vnode.View[Msg] {
+    let mark: List[ui_core.vnode.View[Msg]] = if task == TaskDone {
+        [ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 9.0f32, look.text)]
+    } else if task == TaskDoing {
+        // Begun: a bar across the box.
+        [ui_core.vnode.box_v([W(7.0), H(1.5), Radius(1.0), Bg(look.text)], [])]
+    } else {
+        []
+    }
+    // The item says whether it is done; the box is only its picture.
+    let square: ui_core.vnode.View[Msg] = ui_core.vnode.row(
+        [W(13.0), H(13.0), Radius(3.5), Border(width: 1.0, color: look.muted), JustifyContent(JustifyCenter), AlignItems(AlignCenter), SemHidden],
+        take mark,
+    )
+    ui_core.vnode.row([H(look.sizes.line_h), Shrink(0.0), AlignItems(AlignCenter)], [take square])
+}
+
+// The matches `marks[a..b]` as what a code block paints.
+fn paints_of(look: Look, marks: List[markdown.Mark], a: u64, b: u64) -> List[code.Paint] {
+    let mut out: List[code.Paint] = list.with_capacity(b - a)
+    for i in a .. b {
+        list.push(mut out, code.Paint(lo: marks[i].lo, hi: marks[i].hi, bg: if marks[i].active { look.found_active } else { look.found }, text: look.found_text))
+    }
+    out
+}
+
+fn code_view[Msg](look: Look, mut walk: Walk, c: code.Code, draw: Draw) -> ui_core.vnode.View[Msg] {
+    let leaf = walk.leaf
+    let (a, b) = leaf_marks(mut walk, draw)
+    walk.leaf += 1
+    let mut ops: List[ui_core.style.StyleOp] = list.new()
+    sel_ops(look, draw, leaf, mut ops)
+    if draw.selectable { list.push(mut ops, Cursor(CursorText)) }
+    let none: Option[Msg] = None
+    code.code_block_with(look.code, next_key(mut walk), c, true, take none, leaf_key(walk.key, leaf), ops, paints_of(look, draw.marks, a, b))
+}
+
+fn picture_of(draw: Draw, url: String) -> Option[u64] noalloc {
+    for i in 0 .. list.len(draw.images) {
+        if draw.images[i].url == url { return Some(i) }
+    }
+    None
+}
+
+// An image at its own size, fitted to the width when that is known; or what stands for one
+// that was not given.
+fn image_view[Msg](look: Look, mut walk: Walk, alt: String, url: String, draw: Draw, width: f32, mut out: List[ui_core.vnode.View[Msg]]) {
+    if let Some(at) = picture_of(draw, url) {
+        let pic = draw.images[at]
+        let mut w = pic.w
+        let mut h = pic.h
+        if float.gt(width, 0.0f32) && float.gt(w, width) {
+            h = h * width / w
+            w = width
+        }
+        let shown: ui_core.vnode.View[Msg] = ui_core.vnode.image(next_key(mut walk), pic.image, [W(w), H(h), Shrink(0.0), Radius(4.0), SemRole(RoleImage)])
+        list.push(mut out, ui_core.vnode.row([AlignItems(AlignStart)], [ui_core.vnode.named(take shown, string.from(alt))]))
+        return
+    }
+    if draw.missing == MissingNothing { return }
+    let label: ui_core.vnode.View[Msg] = ui_core.vnode.text_v(string.from(alt), [
+        FontId(look.regular), FontSize(look.sizes.size), LineHeight(look.sizes.line_h), TextColor(look.muted), SemHidden,
+    ])
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if draw.missing == MissingGlyph {
+        // A picture frame with a stroke through it.
+        list.push(mut kids, ui_core.vnode.row(
+            [W(16.0), H(14.0), Shrink(0.0), Radius(3.0), Border(width: 1.0, color: look.muted), JustifyContent(JustifyCenter), AlignItems(AlignCenter), SemHidden],
+            [ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 8.0f32, look.muted)],
+        ))
+    }
+    list.push(mut kids, take label)
+    list.push(mut out, ui_core.vnode.named(
+        ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter), SemRole(RoleImage)], take kids),
+        string.from(alt),
+    ))
+}
+
+fn narrowed(width: f32, by: f32) -> f32 noalloc {
+    if float.gt(width, 0.0f32) { std.float.max_f32(width - by, 1.0f32) } else { 0.0f32 }
+}
+
+fn block_into[Msg: plain](
+    look: Look,
+    mut walk: Walk,
+    b: markdown.Block,
+    first: bool,
+    color: ui_core.geom.Color,
+    draw: Draw,
+    width: f32,
+    links: List[Msg],
+    mut out: List[ui_core.vnode.View[Msg]],
+) {
+    let z = look.sizes
+    let body = Ink(size: z.size, line_h: z.line_h, color: color, bold: false)
+    match b {
+        MdPara(runs) => { list.push(mut out, leaf_view(look, body, runs, mut walk, draw, links, [])) },
+        MdHeading(level, runs) => {
+            let mut ops: List[ui_core.style.StyleOp] = [SemRole(RoleHeading), SemLevel(level)]
+            if !first && float.gt(z.heading_above, 0.0f32) { list.push(mut ops, PadEdges(ui_core.geom.Edges(top: z.heading_above, right: 0.0, bottom: 0.0, left: 0.0))) }
+            // A heading is one node whatever its links: it is what a reader jumps to.
+            let none: List[Msg] = list.new()
+            list.push(mut out, leaf_view(look, heading_ink(look, level), runs, mut walk, draw, none, ops))
+        },
+        MdQuote(blocks: inner) => {
+            let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+            blocks_into(look, mut walk, inner, look.muted, draw, narrowed(width, QUOTE_INDENT), links, mut kids)
+            list.push(mut out, ui_core.vnode.row([Gap(12.0), AlignItems(AlignStretch)], [
+                ui_core.vnode.box_v([W(3.0), Shrink(0.0), Bg(look.accent), SemHidden], []),
+                ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(z.inner_gap), AlignItems(AlignStretch)], take kids),
+            ]))
+        },
+        MdList(ordered, start, items) => {
+            let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(items))
+            let mut number = start
+            for it in items {
+                let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+                blocks_into(look, mut walk, it.blocks, color, draw, narrowed(width, LIST_INDENT), links, mut kids)
+                let marker: ui_core.vnode.View[Msg] = if it.task != TaskNone {
+                    task_box(look, it.task)
+                } else {
+                    let mut label = string.new()
+                    if ordered {
+                        string.push_u64(mut label, number)
+                        string.push(mut label, ".")
+                    } else {
+                        string.push(mut label, "\u{2022}")
+                    }
+                    ui_core.vnode.text_v(take label, [
+                        FontId(look.regular), FontSize(z.size), LineHeight(z.line_h), TextColor(look.muted), Shrink(0.0), SemHidden,
+                    ])
+                }
+                number += 1
+                let mut ops: List[ui_core.style.StyleOp] = [Gap(9.0), AlignItems(AlignStart), SemRole(RoleListItem)]
+                if it.task == TaskDoing {
+                    list.push(mut ops, SemMixed)
+                } else if it.task != TaskNone {
+                    list.push(mut ops, SemChecked(it.task == TaskDone))
+                }
+                list.push(mut rows, ui_core.vnode.row(ops, [
+                    take marker,
+                    ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(z.inner_gap), AlignItems(AlignStretch)], take kids),
+                ]))
+            }
+            list.push(mut out, ui_core.vnode.col([Gap(z.item_gap), AlignItems(AlignStretch), SemRole(RoleList)], take rows))
+        },
+        MdCode(code: c) => { list.push(mut out, code_view(look, mut walk, c, draw)) },
+        MdDiff(patch, code: c) => {
+            if float.gt(width, 0.0f32) {
+                // The card draws the lines itself: the text is counted and not pointed at.
+                let _ = leaf_marks(mut walk, draw)
+                walk.leaf += 1
+                list.push(mut out, diff.patch_card(look.theme, next_key(mut walk), patch, width))
+            } else {
+                list.push(mut out, code_view(look, mut walk, c, draw))
+            }
+        },
+        MdTable(aligns, widths, head, rows) => {
+            list.push(mut out, table_view(look, mut walk, aligns, widths, head, rows, draw, links))
+        },
+        MdRule => {
+            let line: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([H(1.0), Bg(look.border), SemRole(RoleSeparator)], [])
+            if float.gt(z.rule_margin, 0.0f32) {
+                list.push(mut out, ui_core.vnode.col([PadXY(x: 0.0, y: z.rule_margin), AlignItems(AlignStretch)], [take line]))
+            } else {
+                list.push(mut out, take line)
+            }
+        },
+        MdImage(alt, url, title: _) => { image_view(look, mut walk, alt, url, draw, width, mut out) },
+        MdCallout(title, blocks: inner) => {
+            let name: List[markdown.Run] = [markdown.Run(text: string.from(title), bold: true, em: false, strike: false, code: false, link: 0u32)]
+            let none: List[Msg] = list.new()
+            let mut kids: List[ui_core.vnode.View[Msg]] = [
+                leaf_view(look, Ink(size: 13.0f32, line_h: 19.0f32, color: look.accent, bold: true), name, mut walk, draw, none, [SemHidden]),
+            ]
+            blocks_into(look, mut walk, inner, color, draw, narrowed(width, CALLOUT_INDENT), links, mut kids)
+            list.push(mut out, ui_core.vnode.named(
+                ui_core.vnode.col(
+                    [Gap(z.inner_gap), Pad(12.0), AlignItems(AlignStretch), Bg(look.raised), Radius(10.0), Border(width: 1.0, color: look.border), SemRole(RoleGroup)],
+                    take kids,
+                ),
+                string.from(title),
+            ))
+        },
+    }
+}
+
+fn blocks_into[Msg: plain](
+    look: Look,
+    mut walk: Walk,
+    blocks: List[markdown.Block],
+    color: ui_core.geom.Color,
+    draw: Draw,
+    width: f32,
+    links: List[Msg],
+    mut out: List[ui_core.vnode.View[Msg]],
+) {
+    for i in 0 .. list.len(blocks) {
+        block_into(look, mut walk, blocks[i], i == 0, color, draw, width, links, mut out)
+    }
+}
+
+fn mix(h: u64, v: u64) -> u64 noalloc {
+    int.wrapping_mul(h ^ v, 0x100000001B3u64) ^ (h >> 29)
+}
+
+fn color_bits(c: ui_core.geom.Color) -> u64 noalloc {
+    let r: u64 = int.widen(float.to_bits32(c.r))
+    let g: u64 = int.widen(float.to_bits32(c.g))
+    let b: u64 = int.widen(float.to_bits32(c.b))
+    mix(mix(r, g), b)
+}
+
+// A number that changes when the look or the way of drawing does.
+fn look_stamp(look: Look, draw: Draw) -> u64 noalloc {
+    let z = look.sizes
+    let mut h: u64 = int.widen(float.to_bits32(z.size))
+    h = mix(h, int.widen(float.to_bits32(z.line_h)))
+    h = mix(h, int.widen(float.to_bits32(z.gap)))
+    h = mix(h, int.widen(float.to_bits32(z.h1)))
+    h = mix(h, int.widen(float.to_bits32(z.heading_above + z.rule_margin * 3.0 + z.item_gap * 7.0 + z.inner_gap * 11.0)))
+    h = mix(h, int.widen(float.to_bits32(draw.width)))
+    h = mix(h, int.widen(look.regular))
+    h = mix(h, int.widen(look.bold))
+    h = mix(h, int.widen(look.italic))
+    h = mix(h, int.widen(look.mono))
+    h = mix(h, color_bits(look.text))
+    h = mix(h, color_bits(look.accent))
+    h = mix(h, color_bits(look.raised))
+    h = mix(h, color_bits(look.selection))
+    h = mix(h, color_bits(look.found))
+    h = mix(h, list.len(draw.images))
+    h = mix(h, if draw.selectable { 1u64 } else { 2u64 })
+    mix(h, if draw.missing == MissingGlyph { 1u64 } else if draw.missing == MissingAlt { 2u64 } else { 3u64 })
+}
+
+// What of the search and the selection falls on the texts `leaf_a .. leaf_b`, as a number.
+fn paint_stamp(draw: Draw, leaf_a: u64, leaf_b: u64, mark_a: u64, mark_b: u64) -> u64 noalloc {
+    let mut h: u64 = 0
+    for i in mark_a .. mark_b {
+        let m = draw.marks[i]
+        h = mix(mix(mix(h, m.leaf), m.lo), m.hi * 2 + (if m.active { 1u64 } else { 0u64 }))
+    }
+    let s = draw.sel
+    if s.on && leaf_b > leaf_a && s.lo_leaf < leaf_b && s.hi_leaf >= leaf_a {
+        h = mix(mix(mix(mix(mix(h, s.lo_leaf), s.lo_byte), s.hi_leaf), s.hi_byte), 0x5E1u64)
+    }
+    h
+}
+
+// The key of the memo node of the block numbered `block`.
+fn block_key(key: u64, block: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("md_block", key ^ int.wrapping_mul(block + 1, 0xD6E8FEB86659FD93u64))
+}
+
+// The document as a column of blocks that takes the width it is given. `key` must be unique
+// among the documents on screen. `links` holds the message a
+// press on each link sends, the document's first link first; a link past its end, and every
+// link when it is empty, is text like the rest. `markdown.link_url` says where a link goes.
+// (A message holds no text, so the address stays in the document.)
+pub fn doc_view[Msg: plain](look: Look, key: u64, doc: markdown.Doc, links: List[Msg]) -> ui_core.vnode.View[Msg] {
+    doc_view_with(look, key, doc, draw_plain(), links)
+}
+
+// `doc_view` with a selection, search matches, images and a known width (`Draw`).
+pub fn doc_view_with[Msg: plain](look: Look, key: u64, doc: markdown.Doc, draw: Draw, links: List[Msg]) -> ui_core.vnode.View[Msg] {
+    let n = list.len(doc.blocks)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(n)
+    let mut walk = Walk(key: key, next: 0u64, leaf: 0u64, mark: 0u64)
+    // Link messages cannot be compared, so blocks drawn with them are not kept by a stamp.
+    let kept = list.len(links) == 0 && list.len(doc.stamps) == n
+    let base = if kept { look_stamp(look, draw) } else { 0u64 }
+    for i in 0 .. n {
+        let leaf_a = walk.leaf
+        let mark_a = walk.mark
+        let mut one: List[ui_core.vnode.View[Msg]] = list.new()
+        block_into(look, mut walk, doc.blocks[i], i == 0, look.text, draw, draw.width, links, mut one)
+        let node = match list.pop(mut one) {
+            Some(made) => made,
+            None => continue,
+        }
+        if kept {
+            let stamp = mix(mix(base, doc.stamps[i]), paint_stamp(draw, leaf_a, walk.leaf, mark_a, walk.mark))
+            // The numbers its keys are made from are part of what a block is.
+            list.push(mut kids, ui_core.vnode.memo(block_key(key, i), mix(mix(stamp, leaf_a), walk.next), take node))
+        } else {
+            list.push(mut kids, take node)
+        }
+    }
+    let mut ops: List[ui_core.style.StyleOp] = [Col, Gap(look.sizes.gap), AlignItems(AlignStretch)]
+    if draw.selectable { list.push(mut ops, Draggable) }
+    ui_core.vnode.keyed_box(key, ops, take kids)
+}
+
+// ============================================================================
+// Height estimate
+// ============================================================================
+
+// Lines runs take in `width`, guessing half an em per character.
+fn runs_lines(runs: List[markdown.Run], size: f32, width: f32) -> f32 noalloc {
+    let mut count: u64 = 0
+    for r in runs { count += string.byte_len(r.text) }
+    let chars: f32 = float.from_int(count)
+    let per_line = std.float.max_f32(1.0f32, float.floor(std.float.max_f32(width, 1.0f32) / (size * 0.5)))
+    std.float.max_f32(1.0f32, float.ceil(chars / per_line))
+}
+
+fn blocks_height(z: Sizes, blocks: List[markdown.Block], width: f32, gap: f32) -> f32 noalloc {
+    let mut total: f32 = 0.0
+    let mut first = true
+    for b in blocks {
+        if !first { total += gap }
+        match b {
+            MdPara(runs) => { total += runs_lines(runs, z.size, width) * z.line_h },
+            MdHeading(level, runs) => {
+                total += runs_lines(runs, heading_size(z, level), width) * heading_line(z, level)
+                if !first { total += z.heading_above }
+            },
+            MdQuote(blocks: inner) => { total += blocks_height(z, inner, width - QUOTE_INDENT, z.inner_gap) },
+            MdList(ordered: _, start: _, items) => {
+                let mut rows: f32 = 0.0
+                for it in items {
+                    if float.gt(rows, 0.0f32) { rows += z.item_gap }
+                    rows += blocks_height(z, it.blocks, width - LIST_INDENT, z.inner_gap)
+                }
+                total += rows
+            },
+            MdCode(code: c) => { total += code.block_height(c, z.code_line) },
+            MdDiff(patch, code: _) => { total += diff.patch_card_height(patch) },
+            MdTable(aligns: _, widths: _, head: _, rows) => {
+                let count: f32 = float.from_int(list.len(rows) + 1)
+                total += count * row_height(z) + (count - 1.0)
+            },
+            MdRule => { total += 1.0 + 2.0 * z.rule_margin },
+            MdImage(..) => { total += z.line_h },
+            MdCallout(title: _, blocks: inner) => { total += 26.0 + 19.0 + z.inner_gap + blocks_height(z, inner, width - CALLOUT_INDENT, z.inner_gap) },
+        }
+        first = false
+    }
+    total
+}
+
+// Roughly how tall `doc_view` is at `width`: exact for code, tables and rules, a guess from
+// the number of characters for wrapped text. For a virtual list's first layout.
+pub fn height_estimate(z: Sizes, doc: markdown.Doc, width: f32) -> f32 noalloc {
+    blocks_height(z, doc.blocks, width, z.gap)
+}
