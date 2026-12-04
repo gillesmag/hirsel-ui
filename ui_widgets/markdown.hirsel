@@ -12,7 +12,7 @@
 // the nearest closing mark instead of the full delimiter rules.
 //
 // A paragraph is one rich text node, wrapped by the layout. Where links can be pressed
-// (`doc_view` is given `on_link`), a paragraph that has links is laid out word by word in a
+// (`doc_view` is given their messages), a paragraph that has links is laid out word by word in a
 // wrapping row instead, so each link is a node of its own that takes the press.
 //
 // A view cannot measure text, so a table's column is as wide as its longest cell is
@@ -878,9 +878,6 @@ pub type Look {
     code_text: ui_core.geom.Color,
     sizes: Sizes,
     code: code.Look,
-    // Added to a link's number in the message a press sends, so an app that draws many
-    // documents can tell whose link it was. 0 for one document.
-    link_base: u32,
 }
 
 // Text sizes and spacing.
@@ -928,7 +925,6 @@ pub fn look_dark(th: theme.Theme, bold: u32, italic: u32) -> Look noalloc {
         code_text: ui_core.geom.hex(0xE0A882),
         sizes: sizes_default(),
         code: code.look_dark(th),
-        link_base: 0u32,
     )
 }
 
@@ -984,15 +980,17 @@ fn runs_text[Msg](look: Look, ink: Ink, runs: List[Run], ops: List[ui_core.style
     ui_core.vnode.rich_text(take spans, all)
 }
 
-// Runs laid out a word at a time in a wrapping row, each link one node that takes a press.
+// Runs laid out a word at a time in a wrapping row, each link that has a message one node
+// that takes a press.
 // Words are read out through the row's name; only the links are listed inside it.
-fn runs_flow[Msg](look: Look, ink: Ink, runs: List[Run], on_link: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
+fn runs_flow[Msg: plain](look: Look, ink: Ink, runs: List[Run], links: List[Msg]) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     let n = list.len(runs)
     let mut i: u64 = 0
     while i < n {
         let r = runs[i]
-        if r.link != 0 {
+        let nth: u64 = int.widen(r.link)
+        if nth != 0 && nth <= list.len(links) {
             // The runs of one link stay together, with the space that follows them.
             let mut spans: List[ui_core.vnode.RichSpan] = list.new()
             let link = r.link
@@ -1007,7 +1005,7 @@ fn runs_flow[Msg](look: Look, ink: Ink, runs: List[Run], on_link: fn(u32) -> Msg
                     0u64,
                     [Cursor(CursorPointer), SemRole(RoleLink)],
                     [],
-                    on_link(look.link_base + link),
+                    links[nth - 1],
                     [ui_core.vnode.rich_text(take spans, [LineHeight(ink.line_h), SemHidden])],
                 ),
                 take name,
@@ -1043,11 +1041,9 @@ fn runs_flow[Msg](look: Look, ink: Ink, runs: List[Run], on_link: fn(u32) -> Msg
     )
 }
 
-fn runs_view[Msg](look: Look, ink: Ink, runs: List[Run], on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
-    if has_links(runs) {
-        if let Some(f) = on_link {
-            return runs_flow(look, ink, runs, f)
-        }
+fn runs_view[Msg: plain](look: Look, ink: Ink, runs: List[Run], links: List[Msg]) -> ui_core.vnode.View[Msg] {
+    if has_links(runs) && list.len(links) > 0 {
+        return runs_flow(look, ink, runs, links)
     }
     runs_text(look, ink, runs, [])
 }
@@ -1076,7 +1072,7 @@ fn row_height(z: Sizes) -> f32 noalloc {
     z.line_h + 2.0 * CELL_PAD
 }
 
-fn cell_view[Msg](look: Look, runs: List[Run], w: f32, align: CellAlign, header: bool, on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+fn cell_view[Msg: plain](look: Look, runs: List[Run], w: f32, align: CellAlign, header: bool, links: List[Msg]) -> ui_core.vnode.View[Msg] {
     let ink = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: look.text, bold: header)
     let justify: ui_core.style.Justify = match align {
         CellLeft => JustifyStart,
@@ -1088,7 +1084,7 @@ fn cell_view[Msg](look: Look, runs: List[Run], w: f32, align: CellAlign, header:
             W(w), H(row_height(look.sizes)), Shrink(0.0), Pad(CELL_PAD), JustifyContent(justify), AlignItems(AlignCenter), Bg(look.cell),
             SemRole(if header { RoleColumnHeader } else { RoleCell }),
         ],
-        [runs_view(look, ink, runs, on_link)],
+        [runs_view(look, ink, runs, links)],
     )
 }
 
@@ -1103,14 +1099,14 @@ fn next_key(mut w: Walk) -> u64 noalloc {
     ui_core.vnode.key_indexed("md_part", w.key ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
 }
 
-fn table_view[Msg](
+fn table_view[Msg: plain](
     look: Look,
     mut walk: Walk,
     aligns: List[CellAlign],
     widths: List[u64],
     head: List[List[Run]],
     rows: List[List[List[Run]]],
-    on_link: Option[fn(u32) -> Msg],
+    links: List[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let cols = list.len(aligns)
     let mut name = "Table"
@@ -1121,7 +1117,7 @@ fn table_view[Msg](
         total += w
         string.push(mut name, if c == 0 { ": " } else { ", " })
         string.push(mut name, plain_text(head[c]))
-        list.push(mut head_cells, cell_view(look, head[c], w, aligns[c], true, on_link))
+        list.push(mut head_cells, cell_view(look, head[c], w, aligns[c], true, links))
     }
     if cols > 1 {
         let gaps: f32 = float.from_int(cols - 1)
@@ -1131,7 +1127,7 @@ fn table_view[Msg](
     for r in rows {
         let mut cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
         for c in 0 .. cols {
-            list.push(mut cells, cell_view(look, r[c], column_width(look.sizes, widths[c]), aligns[c], false, on_link))
+            list.push(mut cells, cell_view(look, r[c], column_width(look.sizes, widths[c]), aligns[c], false, links))
         }
         list.push(mut lines, ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take cells))
     }
@@ -1159,24 +1155,24 @@ fn task_box[Msg](look: Look, done: bool) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.row([H(look.sizes.line_h), Shrink(0.0), AlignItems(AlignCenter)], [take square])
 }
 
-fn blocks_into[Msg](
+fn blocks_into[Msg: plain](
     look: Look,
     mut walk: Walk,
     blocks: List[Block],
     color: ui_core.geom.Color,
-    on_link: Option[fn(u32) -> Msg],
+    links: List[Msg],
     mut out: List[ui_core.vnode.View[Msg]],
 ) {
     let body = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: color, bold: false)
     for b in blocks {
         match b {
-            MdPara(runs) => { list.push(mut out, runs_view(look, body, runs, on_link)) },
+            MdPara(runs) => { list.push(mut out, runs_view(look, body, runs, links)) },
             MdHeading(level, runs) => {
                 list.push(mut out, runs_text(look, heading_ink(look, level), runs, [SemRole(RoleHeading), SemLevel(level)]))
             },
             MdQuote(blocks: inner) => {
                 let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-                blocks_into(look, mut walk, inner, look.muted, on_link, mut kids)
+                blocks_into(look, mut walk, inner, look.muted, links, mut kids)
                 list.push(mut out, ui_core.vnode.row([Gap(12.0), AlignItems(AlignStretch)], [
                     ui_core.vnode.box_v([W(3.0), Shrink(0.0), Bg(look.accent), SemHidden], []),
                     ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(6.0), AlignItems(AlignStretch)], take kids),
@@ -1187,7 +1183,7 @@ fn blocks_into[Msg](
                 let mut number = start
                 for it in items {
                     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-                    blocks_into(look, mut walk, it.blocks, color, on_link, mut kids)
+                    blocks_into(look, mut walk, it.blocks, color, links, mut kids)
                     let marker: ui_core.vnode.View[Msg] = if it.task != TaskNone {
                         task_box(look, it.task == TaskDone)
                     } else {
@@ -1217,14 +1213,14 @@ fn blocks_into[Msg](
                 list.push(mut out, code.code_block(look.code, next_key(mut walk), c, true, take none))
             },
             MdTable(aligns, widths, head, rows) => {
-                list.push(mut out, table_view(look, mut walk, aligns, widths, head, rows, on_link))
+                list.push(mut out, table_view(look, mut walk, aligns, widths, head, rows, links))
             },
             MdRule => { list.push(mut out, ui_core.vnode.box_v([H(1.0), Bg(look.border), SemRole(RoleSeparator)], [])) },
             MdCallout(title, blocks: inner) => {
                 let mut kids: List[ui_core.vnode.View[Msg]] = [
                     ui_core.vnode.text_v(string.from(title), [FontId(look.bold), FontSize(13.0), TextColor(look.accent), SemHidden]),
                 ]
-                blocks_into(look, mut walk, inner, color, on_link, mut kids)
+                blocks_into(look, mut walk, inner, color, links, mut kids)
                 list.push(mut out, ui_core.vnode.named(
                     ui_core.vnode.col(
                         [Gap(6.0), Pad(12.0), AlignItems(AlignStretch), Bg(look.raised), Radius(10.0), Border(width: 1.0, color: look.border), SemRole(RoleGroup)],
@@ -1238,13 +1234,14 @@ fn blocks_into[Msg](
 }
 
 // The document as a column of blocks that takes the width it is given. `key` must be unique
-// among the documents on screen. With `on_link`, a press on a link sends the message made
-// from the link's number (plus `look.link_base`), which `link_url` turns into where it goes. (A message holds no
-// text, so the address stays in the document.)
-pub fn doc_view[Msg](look: Look, key: u64, doc: Doc, on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+// among the documents on screen. `links` holds the message a
+// press on each link sends, the document's first link first; a link past its end, and every
+// link when it is empty, is text like the rest. `link_url` says where a link goes. (A
+// message holds no text, so the address stays in the document.)
+pub fn doc_view[Msg: plain](look: Look, key: u64, doc: Doc, links: List[Msg]) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(doc.blocks))
     let mut walk = Walk(key: key, next: 0u64)
-    blocks_into(look, mut walk, doc.blocks, look.text, on_link, mut kids)
+    blocks_into(look, mut walk, doc.blocks, look.text, links, mut kids)
     ui_core.vnode.keyed_box(key, [Col, Gap(look.sizes.gap), AlignItems(AlignStretch)], take kids)
 }
 
