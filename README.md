@@ -26,6 +26,33 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`examples/gpu_diff_darwin`**: The same golden scene (`examples/gpu_diff/scene.hirsel`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff_{cpu,gpu,heatmap}.png` and `out/gpu_diff_status.txt`, and fails below 99% pixel parity (currently 99.79%, 102 of 49,152 pixels differ).
 - **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring tree diff + `MemoNode`, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, SIMD `BoundsTree` batching, and 120 Hz spring stepping.
 
+## Chat examples
+
+Two apps in `examples/chat_app`, written once and shown by three hosts. They replicate the examples of [gpuix](https://github.com/remorses/gpuix/tree/main/examples) (Apache-2.0): the same windows, content and behaviour, rebuilt on this toolkit's widgets.
+
+- **chat** (`chat.hirsel`): a coding assistant's window. A sidebar of threads that collapses, a transcript of turns (Markdown, highlighted code, patches, folded work logs) in a measured virtual list that stays at the newest turn, a composer with model, effort and access pickers, and an inspector panel.
+- **infinite** (`infinite.hirsel`): a history of any length kept one window of pages at a time. Scrolling near an edge asks for the next page, which arrives a moment later without moving what is on screen; a link in a message opens the page around another message.
+
+Each host takes the app and the number of turns:
+
+```bash
+# Linux: a Wayland + Vulkan window, or PNGs in out/ when there is no compositor
+hirsel build --release -o out/chat examples/chat
+./out/chat                      # the chat window
+./out/chat infinite 1000        # the infinite history, 1,000 messages
+./out/chat chat 1000            # the chat window with a 1,000-turn thread
+
+# macOS: AppKit + Metal, the traffic lights inside the chat's own top strip
+hirsel build examples/chat_darwin -o target/chat_darwin
+./target/chat_darwin infinite 1000
+
+# Browser: WebGPU or WebGL2
+./examples/chat_web/build.sh
+python3 examples/chat_web/serve.py     # then open http://127.0.0.1:8787/?app=infinite&turns=1000
+```
+
+Without a compositor the Linux host writes `chat_main.png`, `chat_picker_open.png`, `chat_sidebar_collapsed.png` and `chat_1000_turns_scrolled.png`, or for the infinite history `infinite_main.png`, `infinite_loading_older.png` and `infinite_after_jump.png`.
+
 ## Shaders and host protocol
 
 - `shaders/uber.vert`, `shaders/uber.frag`, `shaders/post.vert`, `shaders/post.frag` (plus compiled `.spv` binaries): Vulkan 1.3 GLSL 450 uber-quad and multi-pass blur/layer post-process shaders (`./shaders/build.sh` compiles via `naga`).
