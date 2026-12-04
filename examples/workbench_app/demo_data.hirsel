@@ -1,12 +1,19 @@
 // The data widgets, each in a card to try: a 100,000-row log of mixed row heights with pinned
-// section headers (`vrows`, `sticky`), a 3,000-row table with resizable, sortable columns
-// (`table`), and a command palette over both (`palette_cmd`, Ctrl+K or Cmd+K).
+// section headers (`vrows`, `sticky`), two tables (`table`) and a command palette over them
+// (`palette_cmd`, Ctrl+K or Cmd+K).
+//
+// The first table has 3,000 rows: its columns resize (a double press on a handle fits one to
+// its content), sort, hide, and move when a header is dragged; its first column stays in
+// place; rows are selected with the pointer and the keys and copied with Ctrl+C. The second
+// is 100,000 rows by 200 columns of which only the window is built, with a frozen first
+// column and a cell cursor: a press, a sweep or Shift and the arrows select a rectangle and
+// Ctrl+C copies it as tab-separated text.
 
 pub type DemoMsg =
     LogJump
     | LogFollow
     | TableSort(u32)
-    | TableRow(u64)
+    | TableColumns
     | PaletteOpen
     | PaletteClose
     | PalettePick(u32)
@@ -14,6 +21,8 @@ pub type DemoMsg =
 const LOG_ROWS: u64 = 100000
 const SECTION: u64 = 500
 const TABLE_ROWS: u64 = 3000
+const WIDE_ROWS: u64 = 100000
+const WIDE_COLS: u64 = 200
 // Seconds between the rows a followed log gains.
 const TAIL_EVERY: f64 = 0.4
 const TOOLBAR_H: f32 = 32.0
@@ -48,7 +57,14 @@ pub type Demo {
     grid: ui_widgets.table.Table,
     // The table's rows in sorted order.
     order: List[u64],
-    picked_row: Option[u64],
+    // The table of many columns.
+    wide: ui_widgets.table.Table,
+    // The row last opened (Enter, or a double press).
+    opened: Option[u64],
+    // What was last copied, for the read-out, and the text of it until the host has it.
+    copied: String,
+    last_copy: String,
+    clip: Option[String],
     cmds: List[ui_widgets.palette_cmd.Command],
     pal: ui_widgets.palette_cmd.Palette,
     // Id of the command last run from the palette, 0 for none.
@@ -58,6 +74,7 @@ pub type Demo {
 
 fn log_key() -> u64 { ui_core.vnode.key_str("data_log") }
 fn grid_key() -> u64 { ui_core.vnode.key_str("data_grid") }
+fn wide_key() -> u64 { ui_core.vnode.key_str("data_wide") }
 fn pal_key() -> u64 { ui_core.vnode.key_str("data_palette") }
 
 pub fn demo_new() -> Demo {
@@ -71,7 +88,7 @@ pub fn demo_new() -> Demo {
         ui_widgets.table.bounded(ui_widgets.table.column("Kind", 110.0), 60.0, 240.0),
         ui_widgets.table.end_aligned(ui_widgets.table.bounded(ui_widgets.table.column("Size", 100.0), 60.0, 200.0)),
         ui_widgets.table.column("Modified", 130.0),
-        ui_widgets.table.fixed(ui_widgets.table.unsortable(ui_widgets.table.column("Mode", 90.0)))]
+        ui_widgets.table.labelled(ui_widgets.table.with_icon(ui_widgets.table.fixed(ui_widgets.table.unsortable(ui_widgets.table.column("Mode", 90.0))), ui_text.outline.ICON_LOCK), "File mode")]
     let mut order: List[u64] = list.with_capacity(TABLE_ROWS)
     for i in 0 .. TABLE_ROWS { list.push(mut order, i) }
 
@@ -99,6 +116,23 @@ pub fn demo_new() -> Demo {
     ui_widgets.vrows.set_lead(mut log, HEADER_H)
     let mut grid = ui_widgets.table.table_new(take cols, 26.0)
     ui_widgets.table.set_row_count(mut grid, TABLE_ROWS)
+    ui_widgets.table.set_reorderable(mut grid, true)
+    ui_widgets.table.set_frozen(mut grid, 1)
+    ui_widgets.table.set_auto_fit(mut grid, true)
+    ui_widgets.table.set_select(mut grid, PickRows)
+    let mut wide_cols: List[ui_widgets.table.Column] = list.with_capacity(WIDE_COLS)
+    list.push(mut wide_cols, ui_widgets.table.unsortable(ui_widgets.table.bounded(ui_widgets.table.column("Row", 72.0), 56.0, 160.0)))
+    for c in 1 .. WIDE_COLS {
+        let mut title = "C"
+        string.push_u64(mut title, c)
+        list.push(mut wide_cols, ui_widgets.table.end_aligned(ui_widgets.table.unsortable(ui_widgets.table.column(take title, 84.0))))
+    }
+    let mut wide = ui_widgets.table.table_new(take wide_cols, 24.0)
+    ui_widgets.table.set_row_count(mut wide, WIDE_ROWS)
+    ui_widgets.table.set_virtual_columns(mut wide, true)
+    ui_widgets.table.set_frozen(mut wide, 1)
+    ui_widgets.table.set_reorderable(mut wide, true)
+    ui_widgets.table.set_select(mut wide, PickCells)
     Demo(
         log: take log,
         log_headers: take headers,
@@ -107,7 +141,11 @@ pub fn demo_new() -> Demo {
         tail_at: 0.0f64,
         grid: take grid,
         order: take order,
-        picked_row: None,
+        wide: take wide,
+        opened: None,
+        copied: string.new(),
+        last_copy: string.new(),
+        clip: None,
         cmds: take cmds,
         pal: ui_widgets.palette_cmd.palette_new(),
         last_cmd: 0u32,
@@ -334,9 +372,80 @@ fn jump(mut d: Demo) {
 }
 
 fn sort_by(mut d: Demo, col: u64) {
-    if ui_widgets.table.sort_clicked(mut d.grid, col) {
-        resort(mut d)
-        d.grid.scroll_y = 0.0
+    if ui_widgets.table.sort_clicked(mut d.grid, col) { sorted(mut d) }
+}
+
+// The table's sort changed: order the rows again. The selection was of rows by where they
+// stood, so it goes.
+fn sorted(mut d: Demo) {
+    resort(mut d)
+    ui_widgets.table.clear_selection(mut d.grid)
+    d.grid.scroll_y = 0.0
+}
+
+// What the wide table shows in row `row` of column `col`.
+fn wide_text(row: u64, col: u64) -> String {
+    let mut s = string.new()
+    if col == 0 {
+        string.push_u64(mut s, row + 1)
+    } else {
+        string.push_u64(mut s, scramble(row * WIDE_COLS + col) % 10000)
+    }
+    s
+}
+
+// Puts what a table has selected on the clipboard, as tab-separated text, and notes how much.
+fn copy_selection(mut d: Demo, wide: bool) {
+    let range = if wide { ui_widgets.table.copy_range(d.wide) } else { ui_widgets.table.copy_range(d.grid) }
+    let mut out = string.new()
+    let mut rows: u64 = 0
+    for run in range.rows {
+        for at in run.lo .. run.hi {
+            let mut first = true
+            for c in range.cols {
+                let text = if wide { wide_text(at, c) } else { cell_text(c, d.order[at]) }
+                ui_widgets.table.tsv_cell(mut out, text, first)
+                first = false
+            }
+            string.push(mut out, "\n")
+            rows += 1
+        }
+    }
+    if rows == 0 { return }
+    let mut note = "Copied "
+    string.push_u64(mut note, rows)
+    string.push(mut note, if rows == 1 { " row of " } else { " rows of " })
+    string.push_u64(mut note, list.len(range.cols))
+    string.push(mut note, if list.len(range.cols) == 1 { " column" } else { " columns" })
+    d.copied = take note
+    d.last_copy = string.from(out)
+    d.clip = Some(take out)
+}
+
+// A column wide enough for its title and the longest text of the rows in view.
+fn fit_column(mut d: Demo, col: u64) {
+    let mut longest = string.byte_len(d.grid.cols[col].title)
+    let range = ui_widgets.table.visible_rows(d.grid)
+    for at in range.start .. range.end {
+        let n = string.byte_len(cell_text(col, d.order[at]))
+        if n > longest { longest = n }
+    }
+    let chars: f32 = float.from_int(longest)
+    let _ = ui_widgets.table.set_width(mut d.grid, col, chars * 7.0 + 16.0 + ui_widgets.table.HANDLE)
+}
+
+// Carries out what the tables asked for with the last key or drag.
+fn table_events(mut d: Demo) {
+    match ui_widgets.table.take_event(mut d.grid) {
+        TableSort(..) => { sorted(mut d) },
+        TableCopy => { copy_selection(mut d, false) },
+        TableFit(col) => { fit_column(mut d, col) },
+        TableOpen(row) => { d.opened = Some(d.order[row]) },
+        _ => {},
+    }
+    match ui_widgets.table.take_event(mut d.wide) {
+        TableCopy => { copy_selection(mut d, true) },
+        _ => {},
     }
 }
 
@@ -380,7 +489,10 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
             d.tail_at = now
         },
         TableSort(c) => { sort_by(mut d, int.widen(c)) },
-        TableRow(i) => { d.picked_row = Some(i) },
+        TableColumns => {
+            let hide = !d.grid.hidden[4]
+            let _ = ui_widgets.table.set_hidden(mut d.grid, 4, hide)
+        },
         PaletteOpen => { ui_widgets.palette_cmd.open(mut d.pal, d.cmds) },
         PaletteClose => { ui_widgets.palette_cmd.close(mut d.pal) },
         PalettePick(id) => {
@@ -414,15 +526,23 @@ pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: 
         ui_widgets.palette_cmd.open(mut d.pal, d.cmds)
         return true
     }
-    ui_widgets.table.on_key(mut d.grid, grid_key(), focus_key, key_code, mods)
+    let used = ui_widgets.table.on_key(mut d.grid, grid_key(), focus_key, key_code, mods)
+        || ui_widgets.table.on_key(mut d.wide, wide_key(), focus_key, key_code, mods)
+    table_events(mut d)
+    used
 }
 
 pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    ui_widgets.table.on_drag(mut d.grid, grid_key(), drag, now)
+    let used = ui_widgets.table.on_drag(mut d.grid, grid_key(), drag, now) || ui_widgets.table.on_drag(mut d.wide, wide_key(), drag, now)
+    table_events(mut d)
+    used
 }
 
 pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
-    ui_widgets.table.on_drag_end(mut d.grid, grid_key(), key, cancelled)
+    let used = ui_widgets.table.on_drag_end(mut d.grid, grid_key(), key, cancelled)
+        || ui_widgets.table.on_drag_end(mut d.wide, wide_key(), key, cancelled)
+    table_events(mut d)
+    used
 }
 
 pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
@@ -441,6 +561,11 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     let mut changed = false
     if ui_widgets.vrows.sync(mut d.log, rr, log_key()) { changed = true }
     if ui_widgets.table.sync(mut d.grid, rr, grid_key(), now) { changed = true }
+    if ui_widgets.table.sync(mut d.wide, rr, wide_key(), now) { changed = true }
+    // What was copied goes to the host's clipboard.
+    if let Some(take text) = replace(mut d.clip, None) {
+        ui_core.root.clipboard_store(mut rr, take text)
+    }
     if ui_widgets.palette_cmd.sync(mut d.pal, mut rr, pal_key()) { changed = true }
     let focus = ui_core.root.focused_key(rr)
     if focus != d.focus_key {
@@ -463,7 +588,7 @@ pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
 }
 
 pub fn wants_frames(d: Demo, now: f64) -> bool {
-    ui_widgets.vrows.following(d.log) || ui_widgets.table.animating(d.grid, now)
+    ui_widgets.vrows.following(d.log) || ui_widgets.table.animating(d.grid, now) || ui_widgets.table.animating(d.wide, now)
 }
 
 // ============================================================================
@@ -551,28 +676,20 @@ fn table_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vn
     let inner_w = w - CARD_PAD * 2.0
     let inner_h = std.float.max_f32(h - CARD_PAD * 2.0 - CARD_HEAD - 8.0, 40.0f32)
     let range = ui_widgets.table.visible_rows(d.grid)
-    let mut rows: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let cols = ui_widgets.table.cell_cols(d.grid)
+    let mut rows: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(range.end - range.start)
     for at in range.start .. range.end {
         let i = d.order[at]
-        let mut cells: List[ui_core.vnode.View[DemoMsg]] = list.new()
-        for c in 0u64 .. 5 {
+        let mut cells: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(list.len(cols))
+        for c in cols {
             list.push(mut cells, ui_widgets.table.text_cell(th, cell_text(c, i), c == 0))
         }
-        list.push(mut rows, ui_widgets.table.table_row(
-            th,
-            ui_core.vnode.key_indexed("data_grid_row", i),
-            at,
-            d.grid,
-            at % 2 == 1,
-            d.picked_row == Some(i),
-            TableRow(i),
-            take cells,
-        ))
+        list.push(mut rows, ui_widgets.table.grid_row(th, grid_key(), at, d.grid, at % 2 == 1, take cells))
     }
     let body = ui_widgets.table.table_view(
         th,
         grid_key(),
-        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.bg), Border(width: 1.0, color: th.border)],
+        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.surface), Border(width: 1.0, color: th.border)],
         d.grid,
         range,
         d.focus_key,
@@ -580,17 +697,68 @@ fn table_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vn
         sort_msg,
         take rows,
     )
-    let mut tools: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let mut tools: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(2)
     let mut note = string.new()
-    match d.picked_row {
-        Some(i) => {
-            string.push(mut note, "pkg-")
-            push_padded(mut note, name_no(i), 4)
-        },
-        None => { string.push(mut note, "3000 rows") },
+    let picked = ui_widgets.table.selected_count(d.grid)
+    if picked > 0 {
+        string.push_u64(mut note, picked)
+        string.push(mut note, " selected")
+    } else {
+        match d.opened {
+            Some(i) => {
+                string.push(mut note, "Opened pkg-")
+                push_padded(mut note, name_no(i), 4)
+            },
+            None => { string.push(mut note, "3000 rows") },
+        }
     }
-    list.push(mut tools, plain(th, take note, 11.5f32, false))
+    if float.gt(inner_w, 300.0f32) { list.push(mut tools, plain(th, take note, 11.5f32, false)) }
+    list.push(mut tools, tool_button(th, "data_columns", "Mode column", Some(!d.grid.hidden[4]), TableColumns))
     card(th, w, h, "Table", take tools, take body)
+}
+
+fn wide_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner_w = w - CARD_PAD * 2.0
+    let inner_h = std.float.max_f32(h - CARD_PAD * 2.0 - CARD_HEAD - 8.0, 40.0f32)
+    let range = ui_widgets.table.visible_rows(d.wide)
+    let cols = ui_widgets.table.cell_cols(d.wide)
+    let mut rows: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(range.end - range.start)
+    for at in range.start .. range.end {
+        let mut cells: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(list.len(cols))
+        for c in cols {
+            list.push(mut cells, ui_widgets.table.text_cell(th, wide_text(at, c), c == 0))
+        }
+        list.push(mut rows, ui_widgets.table.grid_row(th, wide_key(), at, d.wide, false, take cells))
+    }
+    let body = ui_widgets.table.table_view(
+        th,
+        wide_key(),
+        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        d.wide,
+        range,
+        d.focus_key,
+        "Readings",
+        sort_msg,
+        take rows,
+    )
+    // Where the cursor is, then what was last copied.
+    let mut note = string.new()
+    match ui_widgets.table.cursor_cell(d.wide) {
+        Some(at) => {
+            string.push(mut note, "Row ")
+            string.push_u64(mut note, at.row + 1)
+            string.push(mut note, ", ")
+            string.push(mut note, d.wide.cols[d.wide.shown[at.slot]].title)
+        },
+        None => { string.push(mut note, "100,000 rows by 200 columns") },
+    }
+    if string.byte_len(d.copied) > 0 {
+        string.push(mut note, " · ")
+        string.push(mut note, d.copied)
+    }
+    let mut tools: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(1)
+    list.push(mut tools, plain(th, take note, 11.5f32, false))
+    card(th, w, h, "Wide table", take tools, take body)
 }
 
 fn command_title(d: Demo, id: u32) -> String {
@@ -608,11 +776,15 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
     list.push(mut bar, plain(th, take last, 12.0f32, false))
 
     let body_h = std.float.max_f32(h - TOOLBAR_H - GAP, 80.0f32)
-    // The log takes a little under half the width; the table the rest.
+    // The log takes a little under half the width; the tables the rest.
     let log_w = std.float.max_f32((w - GAP) * 0.46, 120.0f32)
     let table_w = std.float.max_f32(w - GAP - log_w, 120.0f32)
+    // The two tables share the height, one over the other.
+    let table_h = std.float.max_f32((body_h - GAP) / 2.0, 60.0f32)
+    let mut tables: List[ui_core.vnode.View[DemoMsg]] = [table_card(th, d, table_w, table_h),
+        wide_card(th, d, table_w, body_h - GAP - table_h)]
     let mut cards: List[ui_core.vnode.View[DemoMsg]] = [log_card(th, d, log_w, body_h),
-        table_card(th, d, table_w, body_h)]
+        ui_core.vnode.col([W(table_w), H(body_h), Gap(GAP)], take tables)]
 
     let mut kids: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.named(
         ui_core.vnode.row([H(TOOLBAR_H), Gap(12.0), AlignItems(AlignCenter), Clip, SemRole(RoleToolbar)], take bar),
@@ -628,7 +800,13 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
 // ============================================================================
 
 fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
+    let _ = frame_clip(mut rr, mut d, w, h, now)
+}
+
+// A frame as a host runs it; what the host was asked to put on the clipboard, if anything.
+fn frame_clip(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) -> String {
     let th = ui_widgets.theme.theme_dark()
+    let mut stored = string.new()
     for _ in 0u64 .. 4 {
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
@@ -641,6 +819,7 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
                 SigPointerDrag(dr) => { let _ = on_drag(mut d, dr, now) },
                 SigPointerDragEnd(key: k, cancelled: c) => { let _ = on_drag_end(mut d, k, c) },
                 SigTextChanged(key: k, value: take v) => { let _ = on_text(mut d, k, v) },
+                SigClipboardStore(take text) => { stored = take text },
                 _ => {},
             }
         }
@@ -649,6 +828,7 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, now)
     }
+    stored
 }
 
 fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
@@ -700,9 +880,9 @@ fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), (
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
     let mut d = demo_new()
     frame(mut rr, mut d, 1000.0, 600.0, 0.0)
-    // A hundred thousand log rows and three thousand table rows, a few hundred nodes.
+    // A hundred thousand log rows and two tables of thousands, some hundreds of nodes.
     assert(ui_widgets.vrows.row_count(d.log) == 100000)
-    assert(live_nodes(rr) < 700)
+    assert(live_nodes(rr) < 1000)
     let port = rect_of(rr, log_key())
     // At the top the first section's header is pinned over itself.
     let pin0 = rect_of(rr, ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")))
@@ -724,7 +904,7 @@ fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), (
     }
     let pin = rect_of(rr, ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")))
     assert(close_to(pin.y, port.y) && close_to(pin.h, HEADER_H))
-    assert(live_nodes(rr) < 700)
+    assert(live_nodes(rr) < 1000)
 
     // Follow tail: the view goes to the end and each new row arrives at the bottom edge.
     click(mut rr, ui_core.vnode.key_str("data_follow"))
@@ -759,8 +939,35 @@ fn head_key(col: u64) -> u64 {
     ui_core.vnode.key_indexed("table_head", int.wrapping_add(int.wrapping_mul(grid_key(), 0x100000001b3u64), col))
 }
 
+fn press_at(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32, mods: u32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: mods, clicks: 1))
+}
+
+fn release_at(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0))
+}
+
+// Middle of the row at place `at` of the table with `key`.
+fn row_mid(rr: ui_core.root.RenderRoot[DemoMsg], key: u64, at: u64) -> ui_core.geom.Point {
+    let r = rect_of(rr, ui_widgets.table.grid_row_key(key, at))
+    let body = rect_of(rr, ui_widgets.table.body_key(key))
+    ui_core.geom.pt(body.x + 30.0, r.y + r.h / 2.0)
+}
+
+// Frames a sixtieth of a second apart until the tables are at rest; the time they were.
+fn rest(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, from: f64) -> f64 {
+    let mut now = from
+    for _ in 0u64 .. 200 {
+        now += 0.016
+        frame(mut rr, mut d, 1000.0, 600.0, now)
+        if !wants_frames(d, now) { return now }
+    }
+    now
+}
+
 @test
-fn data_table_resizes_a_column_sorts_by_a_header_and_picks_a_row() -> Result[(), ()] {
+fn data_table_resizes_and_fits_a_column_sorts_by_a_header_and_selects_and_copies_rows() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
     let mut d = demo_new()
     frame(mut rr, mut d, 1000.0, 600.0, 0.0)
@@ -770,10 +977,9 @@ fn data_table_resizes_a_column_sorts_by_a_header_and_picks_a_row() -> Result[(),
     let grip = rect_of(rr, ui_widgets.table.handle_key(grid_key(), 0))
     let gx = grip.x + grip.w / 2.0
     let gy = grip.y + grip.h / 2.0
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: gx, y: gy))
-    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: gx, y: gy, button: 0u32, mods: 0u32, clicks: 1u32))
+    press_at(mut rr, gx, gy, 0)
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: gx + 60.0, y: gy))
-    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: gx + 60.0, y: gy, button: 0u32, mods: 0u32))
+    release_at(mut rr, gx + 60.0, gy)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
     assert(close_to(d.grid.widths[0], 210.0))
     assert(close_to(rect_of(rr, head_key(1)).x, kind_before.x + 60.0))
@@ -784,9 +990,16 @@ fn data_table_resizes_a_column_sorts_by_a_header_and_picks_a_row() -> Result[(),
     press_key(mut rr, 0, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT)
     frame(mut rr, mut d, 1000.0, 600.0, 2.1)
     assert(close_to(d.grid.widths[0], 178.0))
+    // Enter fits the column to what is in it: "pkg-0000" comes to 79, so its bound of 80.
     press_key(mut rr, 0, ui_core.root.KEY_ENTER, 0)
     frame(mut rr, mut d, 1000.0, 600.0, 2.2)
-    assert(close_to(d.grid.widths[0], 150.0))
+    assert(close_to(d.grid.widths[0], 80.0))
+    // The Kind column has room to be exact: "Archive" at seven a character, and padding.
+    assert(ui_core.root.focus_key(mut rr, ui_widgets.table.handle_focus_key(grid_key(), 1)))
+    frame(mut rr, mut d, 1000.0, 600.0, 2.3)
+    press_key(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    frame(mut rr, mut d, 1000.0, 600.0, 2.4)
+    assert(close_to(d.grid.widths[1], 7.0 * 7.0 + 16.0 + ui_widgets.table.HANDLE))
 
     // A press on Size sorts ascending, a second one descending.
     click(mut rr, head_key(2))
@@ -796,11 +1009,126 @@ fn data_table_resizes_a_column_sorts_by_a_header_and_picks_a_row() -> Result[(),
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
     assert(sorted_by(d, 2, true))
 
-    // A press on the first row shown picks the row sorted to the top.
-    let first = d.order[0]
-    click(mut rr, ui_core.vnode.key_indexed("data_grid_row", first))
+    // A press selects the row sorted to the top, Shift and a press the rows down to the
+    // third, and Ctrl+C copies them, every column, as tab-separated text.
+    let top = row_mid(rr, grid_key(), 0)
+    press_at(mut rr, top.x, top.y, 0)
+    release_at(mut rr, top.x, top.y)
     frame(mut rr, mut d, 1000.0, 600.0, 5.0)
-    assert(d.picked_row == Some(first))
+    assert(ui_widgets.table.row_selected(d.grid, 0) && ui_widgets.table.selected_count(d.grid) == 1)
+    let third = row_mid(rr, grid_key(), 2)
+    press_at(mut rr, third.x, third.y, ui_core.root.MOD_SHIFT)
+    release_at(mut rr, third.x, third.y)
+    frame(mut rr, mut d, 1000.0, 600.0, 6.0)
+    assert(ui_widgets.table.selected_count(d.grid) == 3)
+    press_key(mut rr, 99, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    let stored = frame_clip(mut rr, mut d, 1000.0, 600.0, 6.1)
+    let mut want = string.new()
+    for at in 0u64 .. 3 {
+        for c in 0u64 .. 5 {
+            ui_widgets.table.tsv_cell(mut want, cell_text(c, d.order[at]), c == 0)
+        }
+        string.push(mut want, "\n")
+    }
+    assert(stored == want && d.copied == "Copied 3 rows of 5 columns")
+
+    // Enter opens the row the cursor is on; sorting again lets the selection go.
+    press_key(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    frame(mut rr, mut d, 1000.0, 600.0, 7.0)
+    assert(d.opened == Some(d.order[2]))
+    click(mut rr, head_key(0))
+    frame(mut rr, mut d, 1000.0, 600.0, 8.0)
+    assert(sorted_by(d, 0, false) && ui_widgets.table.selected_count(d.grid) == 0)
+    Ok(())
+}
+
+@test
+fn data_table_columns_move_by_their_headers_hide_and_the_first_stays_put() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0, 600.0, 0.0)
+    let body = rect_of(rr, ui_widgets.table.body_key(grid_key()))
+
+    // Carry Kind past Size: on letting go they have changed places and the cells follow.
+    let kind = rect_of(rr, head_key(1))
+    let size = rect_of(rr, head_key(2))
+    let hx = kind.x + 30.0
+    let hy = kind.y + kind.h / 2.0
+    press_at(mut rr, hx, hy, 0)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: hx + 120.0, y: hy))
+    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
+    assert(ui_widgets.table.carried(d.grid) == Some(1u64) && wants_frames(d, 1.0))
+    assert(close_to(rect_of(rr, head_key(1)).x, kind.x + 120.0))
+    release_at(mut rr, hx + 120.0, hy)
+    let landed = rest(mut rr, mut d, 1.0)
+    let cols = ui_widgets.table.cell_cols(d.grid)
+    assert(cols[1] == 2 && cols[2] == 1 && d.grid.sort_col == None)
+    assert(close_to(rect_of(rr, head_key(2)).x, kind.x) && close_to(rect_of(rr, head_key(1)).x, kind.x + size.w + ui_widgets.table.HANDLE))
+
+    // The Mode column hides and comes back.
+    click(mut rr, ui_core.vnode.key_str("data_columns"))
+    frame(mut rr, mut d, 1000.0, 600.0, landed + 1.0)
+    assert(d.grid.hidden[4] && !shown(rr, head_key(4)))
+    click(mut rr, ui_core.vnode.key_str("data_columns"))
+    frame(mut rr, mut d, 1000.0, 600.0, landed + 2.0)
+    assert(!d.grid.hidden[4] && shown(rr, head_key(4)))
+
+    // Scrolled sideways, Name stays at the left edge and the others go under it.
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: body.x + 200.0, y: body.y + 60.0, dx: -80.0, dy: 0.0))
+    frame(mut rr, mut d, 1000.0, 600.0, landed + 3.0)
+    assert(float.gt(d.grid.scroll_x, 10.0f32))
+    assert(close_to(rect_of(rr, head_key(0)).x, body.x))
+    assert(close_to(rect_of(rr, head_key(2)).x, kind.x - d.grid.scroll_x))
+    Ok(())
+}
+
+@test
+fn data_wide_table_builds_its_window_selects_cells_and_copies_them() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0, 600.0, 0.0)
+    // Twenty million cells and a log of a hundred thousand rows: a few hundred nodes.
+    assert(live_nodes(rr) < 1400)
+    let body = rect_of(rr, ui_widgets.table.body_key(wide_key()))
+    let grid = rect_of(rr, ui_widgets.table.body_key(grid_key()))
+    assert(float.gt(body.y, grid.y + grid.h) && float.le(body.y + body.h, 600.0f32) && float.gt(body.h, 100.0f32))
+
+    // A press on the second column of the third row, then a sweep to the fourth of the fifth.
+    let x1 = body.x + 72.0 + 40.0
+    let y1 = body.y + 24.0 * 2.0 + 12.0
+    press_at(mut rr, x1, y1, 0)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x1 + 84.0 * 2.0, y: y1 + 48.0))
+    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
+    release_at(mut rr, x1 + 84.0 * 2.0, y1 + 48.0)
+    frame(mut rr, mut d, 1000.0, 600.0, 1.1)
+    let at = option.unwrap(ui_widgets.table.cursor_cell(d.wide))
+    assert(at.row == 4 && at.slot == 3)
+    assert(ui_widgets.table.cell_selected(d.wide, 2, 1) && ui_widgets.table.cell_selected(d.wide, 3, 2) && !ui_widgets.table.cell_selected(d.wide, 5, 2))
+
+    // Shift and Right widens it; Ctrl+C copies three rows of four columns.
+    press_key(mut rr, 0, ui_core.root.KEY_RIGHT, ui_core.root.MOD_SHIFT)
+    frame(mut rr, mut d, 1000.0, 600.0, 2.0)
+    press_key(mut rr, 99, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    let stored = frame_clip(mut rr, mut d, 1000.0, 600.0, 2.1)
+    let mut want = string.new()
+    for row in 2u64 .. 5 {
+        for c in 1u64 .. 5 {
+            ui_widgets.table.tsv_cell(mut want, wide_text(row, c), c == 1)
+        }
+        string.push(mut want, "\n")
+    }
+    assert(stored == want && d.last_copy == want && d.copied == "Copied 3 rows of 4 columns")
+
+    // Ctrl+End goes to the last cell: the far corner is built, the first column still shows,
+    // and no more is built than before.
+    press_key(mut rr, 0, ui_core.root.KEY_END, ui_core.root.MOD_CTRL)
+    frame(mut rr, mut d, 1000.0, 600.0, 3.0)
+    let far = option.unwrap(ui_widgets.table.cursor_cell(d.wide))
+    assert(far.row == WIDE_ROWS - 1 && far.slot == WIDE_COLS - 1)
+    assert(shown(rr, ui_widgets.table.grid_row_key(wide_key(), WIDE_ROWS - 1)))
+    assert(close_to(rect_of(rr, ui_widgets.table.head_key(wide_key(), 0)).x, body.x))
+    assert(shown(rr, ui_widgets.table.head_key(wide_key(), WIDE_COLS - 1)) && !shown(rr, ui_widgets.table.head_key(wide_key(), 5)))
+    assert(live_nodes(rr) < 1400)
     Ok(())
 }
 
@@ -892,13 +1220,17 @@ fn data_demo_tells_assistive_technology_what_its_lists_and_table_are() -> Result
     let _ = ui_core.root.sync_a11y(mut rr)
     let mut saw_log = false
     let mut saw_table = false
+    let mut saw_wide = false
+    let mut saw_mode = false
     let mut follow_up = false
     for n in rr.a11y.nodes {
         if n.role == RoleList && n.label == "Log" { saw_log = true }
         if n.role == RoleTable && n.label == "Packages" && n.sem.count == 3000 { saw_table = true }
+        if n.role == RoleTable && n.label == "Readings" && n.sem.count == 100000 { saw_wide = true }
+        if n.role == RoleColumnHeader && n.label == "File mode" { saw_mode = true }
         if n.role == RoleButton && n.label == "Follow tail" && n.sem.pressed == SemOff { follow_up = true }
     }
-    assert(saw_log && saw_table && follow_up)
+    assert(saw_log && saw_table && saw_wide && saw_mode && follow_up)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
 
     // Following the tail is a toggle that says it is down.

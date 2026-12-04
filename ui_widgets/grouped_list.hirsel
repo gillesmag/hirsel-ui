@@ -1,0 +1,320 @@
+// A list of rows in titled groups: an optional search field over it, a header per group, rows
+// with an icon, a detail and a tick when chosen, rules between rows when asked, a message
+// when nothing matches, and a row at the foot that adds one. Pure views: the app keeps the
+// groups, the query and which row is active, and feeds key presses through `key_pressed`.
+//
+// The other lists here are `vlist` (rows built only in view), `select` (a dropped list of
+// options) and `palette_cmd` (a ranked command list); this one is the plain grouped list they
+// lack.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/containers/list.rs.
+
+pub const ROW_H: f32 = 30.0
+pub const HEADER_H: f32 = 24.0
+
+pub type Item {
+    id: u32,
+    title: String,
+    // Quieter text at the row's far end.
+    detail: String,
+    // Icon before the title (`ui_text.outline.ICON_*`), 0 for none.
+    icon: u32,
+    // The row is one of those chosen: it shows a tick.
+    checked: bool,
+    disabled: bool,
+}
+
+pub fn item(id: u32, take title: String) -> Item noalloc {
+    Item(id: id, title: take title, detail: string.new(), icon: 0u32, checked: false, disabled: false)
+}
+
+pub fn with_detail(take it: Item, take detail: String) -> Item noalloc {
+    let mut out = take it
+    out.detail = take detail
+    out
+}
+
+pub fn with_icon(take it: Item, icon: u32) -> Item noalloc {
+    let mut out = take it
+    out.icon = icon
+    out
+}
+
+pub fn checked(take it: Item, on: bool) -> Item noalloc {
+    let mut out = take it
+    out.checked = on
+    out
+}
+
+pub fn disabled(take it: Item) -> Item noalloc {
+    let mut out = take it
+    out.disabled = true
+    out
+}
+
+pub type Group {
+    // Empty for a group with no header.
+    title: String,
+    items: List[Item],
+}
+
+pub fn group(take title: String, take items: List[Item]) -> Group noalloc {
+    Group(title: take title, items: take items)
+}
+
+// How the list looks and what it has besides its rows.
+pub type Look {
+    // A rule between rows.
+    dividers: bool,
+    // Shown in place of the rows when there are none.
+    empty: String,
+    // Label of the row at the foot that adds an item; empty for no such row.
+    add: String,
+    // A search field over the rows, and what it says while empty.
+    search: bool,
+    placeholder: String,
+}
+
+pub fn look() -> Look noalloc {
+    Look(dividers: false, empty: "No results", add: string.new(), search: false, placeholder: "Search")
+}
+
+pub fn with_dividers(take l: Look) -> Look noalloc {
+    let mut out = take l
+    out.dividers = true
+    out
+}
+
+pub fn with_empty(take l: Look, take text: String) -> Look noalloc {
+    let mut out = take l
+    out.empty = take text
+    out
+}
+
+pub fn with_add(take l: Look, take label: String) -> Look noalloc {
+    let mut out = take l
+    out.add = take label
+    out
+}
+
+pub fn with_search(take l: Look, take placeholder: String) -> Look noalloc {
+    let mut out = take l
+    out.search = true
+    out.placeholder = take placeholder
+    out
+}
+
+fn contains(hay: String, needle: String) -> bool noalloc {
+    let h = string.as_bytes(hay)
+    let n = string.as_bytes(needle)
+    let hn = list.len(h)
+    let nn = list.len(n)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    for at in 0u64 .. hn - nn + 1 {
+        let mut same = true
+        for j in 0 .. nn {
+            if h[at + j] != n[j] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// The groups with only the items whose title or detail holds `query`, whatever its case;
+// groups left with none are dropped. An empty query keeps everything.
+pub fn filtered(groups: List[Group], query: String) -> List[Group] {
+    let want = list_nav.folded(query)
+    let mut out: List[Group] = list.with_capacity(list.len(groups))
+    for g in groups {
+        let mut kept: List[Item] = list.with_capacity(list.len(g.items))
+        for it in g.items {
+            if contains(list_nav.folded(it.title), want) || contains(list_nav.folded(it.detail), want) {
+                list.push(mut kept, Item(
+                    id: it.id, title: string.from(it.title), detail: string.from(it.detail), icon: it.icon, checked: it.checked,
+                    disabled: it.disabled,
+                ))
+            }
+        }
+        if list.len(kept) > 0 { list.push(mut out, Group(title: string.from(g.title), items: take kept)) }
+    }
+    out
+}
+
+// What a key press asks of the list.
+pub type ListKey =
+    // The active row is now the one with this id.
+    ListMoved(id: u32)
+    // Enter on the active row.
+    | ListPicked(id: u32)
+    | ListIgnored
+
+// A key press with the list (or its search field) focused: Up, Down, Home, End, Page Up and
+// Page Down move the active row among the enabled ones; Enter picks it.
+pub fn key_pressed(groups: List[Group], active: Option[u32], key_code: u32, mods: u32) -> ListKey {
+    let mut ids: List[u32] = list.new()
+    let mut off: List[bool] = list.new()
+    let mut at: Option[u64] = None
+    for g in groups {
+        for it in g.items {
+            if Some(it.id) == active { at = Some(list.len(ids)) }
+            list.push(mut ids, it.id)
+            list.push(mut off, it.disabled)
+        }
+    }
+    match list_nav.decode(list_nav.policy_search_list(true), key_code, mods, 8) {
+        Some(NavMove(step, extend: _)) => match list_nav.step_target(step, at, list.len(ids), false, off) {
+            Some(i) => ListMoved(id: ids[i]),
+            None => ListIgnored,
+        },
+        Some(NavActivate) => match at {
+            Some(i) => if off[i] { ListIgnored } else { ListPicked(id: ids[i]) },
+            None => ListIgnored,
+        },
+        _ => ListIgnored,
+    }
+}
+
+// Key of the search field: compare it with the key of a text change.
+pub fn search_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("glist_search", key)
+}
+
+// Key of the row that adds an item.
+pub fn add_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("glist_add", key)
+}
+
+// Key of the row of the item with `id`.
+pub fn item_key(key: u64, id: u32) -> u64 noalloc {
+    ui_core.vnode.key_indexed("glist_item", int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), int.widen(id)))
+}
+
+fn rule[Msg](th: theme.Theme) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    ui_core.vnode.box_v([H(1.0), Bg(th.border), SemHidden], take none)
+}
+
+// The list. `groups` are the rows to show (`filtered` by `query` where there is a search
+// field); `active` is the id of the row the keyboard is on and `focused` whether the list
+// holds the focus; `on_pick` makes the message for a press on a row and `on_add` is the
+// message of the row at the foot. `name` is what assistive technology calls the list; `ops`
+// size it.
+pub fn list_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    groups: List[Group],
+    l: Look,
+    query: String,
+    active: Option[u32],
+    focused: bool,
+    take name: String,
+    on_pick: fn(u32) -> Msg,
+    take on_add: Option[Msg],
+) -> ui_core.vnode.View[Msg] {
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut shown: u64 = 0
+    for g in groups {
+        let n = list.len(g.items)
+        if n > 0 && string.byte_len(g.title) > 0 {
+            let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+            list.push(mut one, ui_core.vnode.text_v(string.from(g.title), [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted)]))
+            list.push(mut rows, ui_core.vnode.box_v([Row, H(HEADER_H), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0)], take one))
+        }
+        let mut pos: u64 = 0
+        for it in g.items {
+            if l.dividers && pos > 0 { list.push(mut rows, rule(th)) }
+            pos += 1
+            shown += 1
+            let lit = Some(it.id) == active
+            let ink = if it.disabled { th.text_muted } else { th.text }
+            let mut lead: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+            if it.icon != 0 { list.push(mut lead, ui_core.vnode.icon(it.icon, 13.0f32, th.text_muted)) }
+            list.push(mut lead, ui_core.vnode.text_v(string.from(it.title), [FontSize(12.5), FontId(th.font_ui), TextColor(ink)]))
+            let mut tail: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+            if string.byte_len(it.detail) > 0 {
+                list.push(mut tail, ui_core.vnode.text_v(string.from(it.detail), [FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted)]))
+            }
+            if it.checked { list.push(mut tail, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 11.0f32, th.accent)) }
+            let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+            list.push(mut kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take lead))
+            list.push(mut kids, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take tail))
+            let mut base: List[ui_core.style.StyleOp] = [
+                SemRole(RoleOption),
+                SemSelected(it.checked),
+                SemPos(pos: int.narrow(pos), count: int.narrow(n)),
+                Row,
+                JustifyContent(JustifyBetween),
+                AlignItems(AlignCenter),
+                H(ROW_H),
+                PadXY(x: 8.0, y: 0.0),
+                Radius(th.radius_sm),
+                Bg(if lit { th.surface_raised } else { ui_core.geom.transparent() }),
+            ]
+            if lit && focused { list.push(mut base, SemActive) }
+            if it.disabled {
+                list.push(mut base, SemDisabled)
+                list.push(mut base, Opacity(0.55))
+                list.push(mut rows, ui_core.vnode.described(
+                    ui_core.vnode.keyed_box(item_key(key, it.id), base, take kids),
+                    string.from(it.title),
+                    string.from(it.detail),
+                ))
+            } else {
+                list.push(mut base, Cursor(CursorPointer))
+                list.push(mut base, NoTabStop)
+                // The row reads as its title; its detail is its value.
+                list.push(mut rows, ui_core.vnode.described(
+                    ui_core.vnode.clickable(item_key(key, it.id), base, [Bg(th.surface_alt)], on_pick(it.id), take kids),
+                    string.from(it.title),
+                    string.from(it.detail),
+                ))
+            }
+        }
+    }
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(4)
+    if l.search {
+        let no_submit: Option[Msg] = None
+        list.push(mut kids, ui_core.vnode.named(ui_core.vnode.text_input(
+            search_key(key),
+            string.from(query),
+            string.from(l.placeholder),
+            [H(30.0), PadXY(x: 8.0, y: 6.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border), FontSize(12.5), FontId(th.font_ui), TextColor(th.text)],
+            [Border(width: 1.0, color: th.border_focus)],
+            take no_submit,
+        ), string.from(l.placeholder)))
+    }
+    if shown == 0 {
+        let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+        list.push(mut one, ui_core.vnode.text_v(string.from(l.empty), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text_muted)]))
+        list.push(mut kids, ui_core.vnode.box_v([Row, H(ROW_H * 2.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), SemRole(RoleStatus)], take one))
+    } else {
+        list.push(mut kids, ui_core.vnode.named(ui_core.vnode.col([AlignItems(AlignStretch), SemRole(RoleListBox)], take rows), take name))
+    }
+    if string.byte_len(l.add) > 0 {
+        if let Some(take msg) = take on_add {
+            list.push(mut kids, rule(th))
+            let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+            list.push(mut one, ui_core.vnode.text_v("+", [FontSize(13.0), FontId(th.font_ui), TextColor(th.accent), SemHidden]))
+            list.push(mut one, ui_core.vnode.text_v(string.from(l.add), [FontSize(12.5), FontId(th.font_ui), TextColor(th.accent)]))
+            list.push(mut kids, ui_core.vnode.clickable(
+                add_key(key),
+                [Row, Gap(8.0), AlignItems(AlignCenter), H(ROW_H), PadXY(x: 8.0, y: 0.0), Radius(th.radius_sm), Cursor(CursorPointer)],
+                [Bg(th.surface_alt)],
+                take msg,
+                take one,
+            ))
+        }
+    }
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 3)
+    list.push(mut all, Col)
+    list.push(mut all, AlignItems(AlignStretch))
+    list.push(mut all, Gap(4.0))
+    for op in ops { list.push(mut all, op) }
+    ui_core.vnode.keyed_box(key, take all, take kids)
+}

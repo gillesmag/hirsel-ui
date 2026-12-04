@@ -1,0 +1,838 @@
+// Tests for the table's columns that move, hide, freeze and build only in view, and for its
+// selection of rows and of cells (`table`).
+
+type TMsg =
+    TSort(u32)
+
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.51f32)
+}
+
+fn tkey() -> u64 {
+    ui_core.vnode.key_str("tt")
+}
+
+fn mk_sort(c: u32) -> TMsg {
+    TSort(c)
+}
+
+fn live_nodes(rr: ui_core.root.RenderRoot[TMsg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1 }
+    }
+    n
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn cell_text(row: u64, col: u64) -> String {
+    "r\(row)c\(col)"
+}
+
+// `n` columns 100 wide over `rows` rows 24 high.
+fn plain_table(n: u64, width: f32, rows: u64) -> table.Table {
+    let mut cols: List[table.Column] = list.with_capacity(n)
+    for i in 0 .. n {
+        list.push(mut cols, table.column("C\(i)", width))
+    }
+    let mut t = table.table_new(take cols, 24.0)
+    table.set_row_count(mut t, rows)
+    t
+}
+
+// The table in a 600 by 400 window: 30 of header, a rule, then 369 of rows.
+fn tview(t: table.Table, focus: u64) -> ui_core.vnode.View[TMsg] {
+    let th = theme.theme_dark()
+    let range = table.visible_rows(t)
+    let cols = table.cell_cols(t)
+    let mut rows: List[ui_core.vnode.View[TMsg]] = list.with_capacity(range.end - range.start)
+    for i in range.start .. range.end {
+        let mut cells: List[ui_core.vnode.View[TMsg]] = list.with_capacity(list.len(cols))
+        for c in cols {
+            list.push(mut cells, table.text_cell(th, cell_text(i, c), false))
+        }
+        list.push(mut rows, table.grid_row(th, tkey(), i, t, false, take cells))
+    }
+    table.table_view(th, tkey(), [W(600.0), H(400.0)], t, range, focus, "Grid", mk_sort, take rows)
+}
+
+// What the table asked of the app.
+type Seen {
+    opened: Option[u64],
+    copied: String,
+    fit: Option[u64],
+    sorted: Option[u64],
+    moved: Option[u64],
+    moved_to: u64,
+}
+
+fn seen_new() -> Seen {
+    Seen(opened: None, copied: string.new(), fit: None, sorted: None, moved: None, moved_to: 0u64)
+}
+
+// The selection as an app would put it on the clipboard.
+fn tsv(t: table.Table) -> String {
+    let range = table.copy_range(t)
+    let mut out = string.new()
+    for run in range.rows {
+        for i in run.lo .. run.hi {
+            let mut first = true
+            for c in range.cols {
+                table.tsv_cell(mut out, cell_text(i, c), first)
+                first = false
+            }
+            string.push(mut out, "\n")
+        }
+    }
+    out
+}
+
+fn note(mut t: table.Table, mut seen: Seen) {
+    match table.take_event(mut t) {
+        TableOpen(row) => { seen.opened = Some(row) },
+        TableCopy => { seen.copied = tsv(t) },
+        TableFit(col) => { seen.fit = Some(col) },
+        TableSort(col) => { seen.sorted = Some(col) },
+        TableMoved(col, to) => {
+            seen.moved = Some(col)
+            seen.moved_to = to
+        },
+        TableNone => {},
+    }
+}
+
+// As a host's loop goes: signals to the table, then the view, then what layout found.
+fn settle(mut rr: ui_core.root.RenderRoot[TMsg], mut t: table.Table, mut seen: Seen, now: f64) {
+    for _ in 0u64 .. 3 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(TSort(c)) => { let _ = table.sort_clicked(mut t, int.widen(c)) },
+                SigPointerDrag(d) => { let _ = table.on_drag(mut t, tkey(), d, now) },
+                SigPointerDragEnd(key: k, cancelled: c) => { let _ = table.on_drag_end(mut t, tkey(), k, c) },
+                SigKey(codepoint: _, key_code: kc, mods: m) => {
+                    let _ = table.on_key(mut t, tkey(), ui_core.root.focused_key(rr), kc, m)
+                },
+                _ => {},
+            }
+            note(mut t, mut seen)
+        }
+        let _ = table.sync(mut t, rr, tkey(), now)
+        let focus = ui_core.root.focused_key(rr)
+        ui_core.root.set_view(mut rr, tview(t, focus))
+        ui_core.root.redraw(mut rr)
+        let _ = table.sync(mut t, rr, tkey(), now)
+    }
+}
+
+// Frames a sixtieth of a second apart from `from` until nothing moves; the time it ended at.
+fn run_out(mut rr: ui_core.root.RenderRoot[TMsg], mut t: table.Table, mut seen: Seen, from: f64) -> f64 {
+    let mut now = from
+    for _ in 0u64 .. 240 {
+        now += 0.016
+        settle(mut rr, mut t, mut seen, now)
+        if !table.animating(t, now) { return now }
+    }
+    now
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32, mods: u32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: mods, clicks: 1u32))
+}
+
+fn drag_to(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn tap(mut rr: ui_core.root.RenderRoot[TMsg], key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: mods))
+}
+
+// Middle of the cell in row `row`, place `slot`, as the table is scrolled.
+fn cell_x(t: table.Table, slot: u64) -> f32 {
+    let mid = (t.xs[slot] + t.xs[slot + 1]) / 2.0
+    if slot < t.frozen { mid } else { mid - t.scroll_x }
+}
+
+fn cell_y(t: table.Table, row: u64) -> f32 {
+    let i: f32 = float.from_int(row)
+    31.0f32 + i * 24.0 + 12.0 - t.scroll_y
+}
+
+fn click_cell(mut rr: ui_core.root.RenderRoot[TMsg], t: table.Table, row: u64, slot: u64, mods: u32) {
+    press(mut rr, cell_x(t, slot), cell_y(t, row), mods)
+    release(mut rr, cell_x(t, slot), cell_y(t, row))
+}
+
+fn head_x(rr: ui_core.root.RenderRoot[TMsg], col: u64) -> f32 {
+    rect_of(rr, table.head_key(tkey(), col)).x
+}
+
+fn same_cols(a: List[u64], b: List[u64]) -> bool {
+    if list.len(a) != list.len(b) { return false }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ============================================================================
+// The window of a very large table
+// ============================================================================
+
+@test
+fn a_hundred_thousand_rows_by_two_hundred_columns_build_and_lay_out_only_their_window() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(200, 100.0, 100000)
+    table.set_virtual_columns(mut t, true)
+    table.set_frozen(mut t, 2)
+    table.set_select(mut t, PickCells)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    assert(near(table.total_width(t), 20000.0) && near(table.content_height(t), 2400000.0))
+    // Twenty million cells; a few hundred are built: some twenty rows of the two frozen
+    // columns and the dozen in or near the view.
+    let rows = table.visible_rows(t)
+    assert(rows.end - rows.start < 24)
+    assert(list.len(table.cell_cols(t)) < 16)
+    let built = live_nodes(rr)
+    assert(built < 900)
+
+    // A wheel step down one row lays out less than is built: nothing outside the window.
+    ui_core.root.reset_stats(mut rr)
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 300.0, y: 200.0, dx: 0.0, dy: -24.0))
+    settle(mut rr, mut t, mut seen, 0.1)
+    assert(near(t.scroll_y, 24.0))
+    assert(rr.stats.layout_nodes < built)
+    assert(live_nodes(rr) < 900)
+
+    // A step sideways builds the next column and drops one behind; the frozen ones stay.
+    ui_core.root.reset_stats(mut rr)
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 300.0, y: 200.0, dx: -100.0, dy: 0.0))
+    settle(mut rr, mut t, mut seen, 0.2)
+    assert(near(t.scroll_x, 100.0))
+    assert(rr.stats.layout_nodes < built)
+    assert(live_nodes(rr) < 900)
+
+    // Far into both: still a window, the frozen headers at the left edge and the columns
+    // scrolled to after them.
+    table.scroll_to(mut t, 2000000.0)
+    t.scroll_x = 15000.0
+    settle(mut rr, mut t, mut seen, 0.3)
+    assert(near(table.scroll_top(t), 2000000.0) && near(t.scroll_x, 15000.0))
+    assert(live_nodes(rr) < 900)
+    assert(near(head_x(rr, 0), 0.0) && near(head_x(rr, 1), 100.0))
+    assert(near(head_x(rr, 152), 200.0))
+    assert(float.lt(head_x(rr, 100), -500.0))
+    let win = table.col_window(t)
+    assert(win.lo > 140 && win.lo <= 152 && win.hi >= 156 && win.hi < 170)
+    let row = rect_of(rr, table.grid_row_key(tkey(), 83340))
+    assert(near(row.h, 24.0) && float.ge(row.y, 31.0f32) && float.lt(row.y, 400.0f32))
+
+    // A press there lands on the cell under it, in the frozen columns and past them.
+    press(mut rr, 250.0, 100.0, 0)
+    release(mut rr, 250.0, 100.0)
+    settle(mut rr, mut t, mut seen, 0.4)
+    let at = option.unwrap(table.cursor_cell(t))
+    assert(at.slot == 152 && at.row == table.visible_rows(t).start + 4 || at.row == table.visible_rows(t).start + 5)
+    press(mut rr, 150.0, 100.0, ui_core.root.MOD_SHIFT)
+    release(mut rr, 150.0, 100.0)
+    settle(mut rr, mut t, mut seen, 0.5)
+    assert(option.unwrap(table.cursor_cell(t)).slot == 1)
+    assert(table.cell_selected(t, at.row, 77) && !table.cell_selected(t, at.row, 153))
+    Ok(())
+}
+
+// ============================================================================
+// Columns
+// ============================================================================
+
+@test
+fn columns_move_within_their_group_hide_and_keep_their_neighbours() -> Result[(), ()] {
+    let mut t = plain_table(5, 100.0, 10)
+    table.set_frozen(mut t, 1)
+    assert(table.slot_of(t, 3) == Some(3u64) && near(table.frozen_width(t), 100.0))
+    assert(table.move_column(mut t, 3, 1))
+    assert(same_cols(table.cell_cols(t), [0u64, 3u64, 1u64, 2u64, 4u64]))
+    // The frozen column stays among the frozen, and the others stay out of them.
+    assert(!table.move_column(mut t, 0, 3))
+    assert(table.move_column(mut t, 1, 0))
+    assert(same_cols(table.cell_cols(t), [0u64, 1u64, 3u64, 2u64, 4u64]))
+    assert(table.move_column(mut t, 1, 9))
+    assert(same_cols(table.cell_cols(t), [0u64, 3u64, 2u64, 4u64, 1u64]))
+
+    // A hidden column leaves the row and comes back where it was.
+    assert(table.set_hidden(mut t, 2, true) && !table.set_hidden(mut t, 2, true))
+    assert(same_cols(table.cell_cols(t), [0u64, 3u64, 4u64, 1u64]) && near(table.total_width(t), 400.0))
+    assert(table.slot_of(t, 2) == None)
+    assert(table.move_column(mut t, 1, 1))
+    assert(table.set_hidden(mut t, 2, false))
+    assert(same_cols(table.cell_cols(t), [0u64, 1u64, 3u64, 2u64, 4u64]))
+    // The last column showing cannot be hidden.
+    assert(table.set_hidden(mut t, 0, true) && table.set_hidden(mut t, 1, true))
+    assert(table.set_hidden(mut t, 3, true) && table.set_hidden(mut t, 2, true))
+    assert(!table.set_hidden(mut t, 4, true) && near(table.total_width(t), 100.0))
+    Ok(())
+}
+
+@test
+fn a_dragged_header_carries_its_column_the_others_step_aside_and_a_press_sorts() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(5, 100.0, 50)
+    table.set_reorderable(mut t, true)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    assert(near(head_x(rr, 1), 100.0) && near(head_x(rr, 3), 300.0))
+
+    // A press let go where it began sorts, as does a press that barely moved.
+    press(mut rr, 340.0, 15.0, 0)
+    drag_to(mut rr, 343.0, 15.0)
+    release(mut rr, 343.0, 15.0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    assert(seen.sorted == Some(3u64) && t.sort_col == Some(3u64) && !t.sort_desc)
+    assert(table.carried(t) == None && same_cols(table.cell_cols(t), [0u64, 1u64, 2u64, 3u64, 4u64]))
+
+    // Carry the second column 130 to the right: its middle passes the third column's.
+    press(mut rr, 140.0, 15.0, 0)
+    drag_to(mut rr, 270.0, 15.0)
+    settle(mut rr, mut t, mut seen, 2.0)
+    assert(table.carried(t) == Some(1u64) && table.animating(t, 2.0))
+    assert(near(head_x(rr, 1), 230.0))
+    // The third steps aside on its spring: under way at first, then a column's width left.
+    settle(mut rr, mut t, mut seen, 2.05)
+    let part = head_x(rr, 2)
+    assert(float.lt(part, 199.0f32) && float.gt(part, 101.0f32))
+    let rested = run_out(mut rr, mut t, mut seen, 2.05)
+    assert(near(head_x(rr, 2), 100.0) && near(head_x(rr, 3), 300.0) && near(head_x(rr, 1), 230.0))
+    // The rows keep their order until the column lands.
+    assert(same_cols(table.cell_cols(t), [0u64, 1u64, 2u64, 3u64, 4u64]))
+
+    // Let go: the column lands in the third place and its header eases the last of the way.
+    release(mut rr, 270.0, 15.0)
+    settle(mut rr, mut t, mut seen, rested + 0.016)
+    assert(seen.moved == Some(1u64) && seen.moved_to == 2)
+    assert(same_cols(table.cell_cols(t), [0u64, 2u64, 1u64, 3u64, 4u64]))
+    assert(table.carried(t) == None && table.animating(t, rested + 0.016))
+    let landing = head_x(rr, 1)
+    assert(float.gt(landing, 201.0f32) && float.lt(landing, 231.0f32))
+    let done = run_out(mut rr, mut t, mut seen, rested + 0.016)
+    assert(near(head_x(rr, 1), 200.0) && near(head_x(rr, 2), 100.0) && !table.animating(t, done))
+    // Sorting stayed with the column it was on.
+    assert(t.sort_col == Some(3u64))
+
+    // Escape while carrying lets the column go back.
+    press(mut rr, 40.0, 15.0, 0)
+    drag_to(mut rr, 390.0, 15.0)
+    settle(mut rr, mut t, mut seen, done + 1.0)
+    assert(table.carried(t) == Some(0u64))
+    tap(mut rr, ui_core.root.KEY_ESCAPE, 0)
+    settle(mut rr, mut t, mut seen, done + 1.1)
+    release(mut rr, 390.0, 15.0)
+    let back = run_out(mut rr, mut t, mut seen, done + 1.1)
+    assert(table.carried(t) == None && same_cols(table.cell_cols(t), [0u64, 2u64, 1u64, 3u64, 4u64]))
+    assert(near(head_x(rr, 0), 0.0) && near(head_x(rr, 2), 100.0) && !table.animating(t, back))
+    Ok(())
+}
+
+@test
+fn flexible_columns_share_the_width_left_over_until_the_user_sizes_them() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut cols: List[table.Column] = list.with_capacity(3)
+    list.push(mut cols, table.column("A", 100.0))
+    list.push(mut cols, table.flexible(table.column("B", 100.0), 1.0))
+    list.push(mut cols, table.flexible(table.bounded(table.column("C", 100.0), 50.0, 360.0), 3.0))
+    let mut t = table.table_new(take cols, 24.0)
+    table.set_row_count(mut t, 20)
+    let mut seen = seen_new()
+    assert(near(table.total_width(t), 300.0))
+    settle(mut rr, mut t, mut seen, 0.0)
+    // 300 to spare: a quarter to B, three quarters to C.
+    assert(near(t.widths[0], 100.0) && near(t.widths[1], 175.0) && near(t.widths[2], 325.0))
+    assert(!table.overflows_x(t))
+    // B sized by hand keeps that width; C takes the rest, up to its bound.
+    assert(table.set_width(mut t, 1, 120.0))
+    assert(near(t.widths[1], 120.0) && near(t.widths[2], 360.0))
+    assert(table.reset_width(mut t, 1))
+    assert(near(t.widths[1], 175.0) && near(t.widths[2], 325.0))
+    Ok(())
+}
+
+@test
+fn frozen_columns_stay_while_the_rest_scroll_and_sideways_arrows_scroll_them() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(6, 150.0, 200)
+    table.set_frozen(mut t, 1)
+    table.set_select(mut t, PickRows)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    assert(table.overflows_x(t) && near(head_x(rr, 0), 0.0) && near(head_x(rr, 1), 150.0))
+
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 300.0, y: 200.0, dx: -60.0, dy: 0.0))
+    settle(mut rr, mut t, mut seen, 0.1)
+    assert(near(t.scroll_x, 60.0))
+    assert(near(head_x(rr, 0), 0.0) && near(head_x(rr, 1), 90.0))
+    assert(near(rect_of(rr, table.grid_row_key(tkey(), 3)).x, -60.0))
+
+    // A press at the left edge is on the frozen column's cell, and takes the keyboard focus.
+    press(mut rr, 20.0, cell_y(t, 3), 0)
+    release(mut rr, 20.0, cell_y(t, 3))
+    settle(mut rr, mut t, mut seen, 0.2)
+    assert(table.row_selected(t, 3) && table.selected_count(t) == 1)
+    assert(ui_core.root.focused_key(rr) == table.grid_focus_key(tkey()) && t.focused)
+
+    // Right and Left scroll the columns where there is no cell cursor to move.
+    tap(mut rr, ui_core.root.KEY_RIGHT, 0)
+    settle(mut rr, mut t, mut seen, 0.3)
+    assert(near(t.scroll_x, 60.0 + table.SIDE_STEP) && near(head_x(rr, 1), 50.0) && near(head_x(rr, 0), 0.0))
+    tap(mut rr, ui_core.root.KEY_LEFT, 0)
+    tap(mut rr, ui_core.root.KEY_LEFT, 0)
+    tap(mut rr, ui_core.root.KEY_LEFT, 0)
+    settle(mut rr, mut t, mut seen, 0.4)
+    assert(near(t.scroll_x, 0.0) && table.row_selected(t, 3))
+
+    // A column scrolled under the frozen one is brought out from behind it.
+    t.scroll_x = 200.0
+    table.reveal_col(mut t, 1)
+    assert(near(t.scroll_x, 0.0))
+    table.reveal_col(mut t, 5)
+    assert(near(t.scroll_x, 300.0))
+    Ok(())
+}
+
+// ============================================================================
+// Selecting rows
+// ============================================================================
+
+@test
+fn rows_are_selected_by_press_shift_and_ctrl_by_a_sweep_and_by_the_keys() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(4, 150.0, 1000)
+    table.set_select(mut t, PickRows)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+
+    click_cell(mut rr, t, 2, 0, 0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    assert(table.row_selected(t, 2) && table.selected_count(t) == 1 && t.cursor == Some(2u64))
+    click_cell(mut rr, t, 5, 1, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 2.0)
+    assert(table.selected_count(t) == 4 && table.row_selected(t, 2) && table.row_selected(t, 5) && !table.row_selected(t, 6))
+    click_cell(mut rr, t, 3, 2, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 3.0)
+    assert(table.selected_count(t) == 3 && !table.row_selected(t, 3) && table.row_selected(t, 4))
+    click_cell(mut rr, t, 9, 2, ui_core.root.MOD_META)
+    settle(mut rr, mut t, mut seen, 4.0)
+    assert(table.selected_count(t) == 4 && table.row_selected(t, 9))
+    // Copy takes the rows in order, every column.
+    tap(mut rr, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 4.5)
+    assert(seen.copied == "r2c0\tr2c1\tr2c2\tr2c3\nr4c0\tr4c1\tr4c2\tr4c3\nr5c0\tr5c1\tr5c2\tr5c3\nr9c0\tr9c1\tr9c2\tr9c3\n")
+
+    // A sweep selects from where it began to where the pointer is.
+    press(mut rr, cell_x(t, 1), cell_y(t, 1), 0)
+    drag_to(mut rr, cell_x(t, 2), cell_y(t, 4))
+    settle(mut rr, mut t, mut seen, 6.0)
+    release(mut rr, cell_x(t, 2), cell_y(t, 4))
+    settle(mut rr, mut t, mut seen, 6.1)
+    assert(table.selected_count(t) == 4 && table.row_selected(t, 1) && table.row_selected(t, 4) && seen.opened == None)
+
+    // Two presses on a row open it.
+    click_cell(mut rr, t, 6, 0, 0)
+    settle(mut rr, mut t, mut seen, 8.0)
+    click_cell(mut rr, t, 6, 0, 0)
+    settle(mut rr, mut t, mut seen, 8.2)
+    assert(seen.opened == Some(6u64) && table.selected_count(t) == 1)
+
+    // The rows are one tab stop, and the keys move the cursor from where the press left it.
+    assert(ui_core.root.focused_key(rr) == table.grid_focus_key(tkey()))
+    tap(mut rr, ui_core.root.KEY_DOWN, 0)
+    settle(mut rr, mut t, mut seen, 9.0)
+    assert(t.cursor == Some(7u64) && table.row_selected(t, 7) && table.selected_count(t) == 1)
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 9.1)
+    assert(t.cursor == Some(9u64) && table.selected_count(t) == 3 && table.row_selected(t, 7))
+    // A page is a screen less a row, and the row it lands on is scrolled into view.
+    tap(mut rr, ui_core.root.KEY_PAGE_DOWN, 0)
+    settle(mut rr, mut t, mut seen, 9.2)
+    assert(t.cursor == Some(23u64) && table.selected_count(t) == 1)
+    assert(near(t.scroll_y, 24.0 * 24.0 - 369.0))
+    tap(mut rr, ui_core.root.KEY_END, 0)
+    settle(mut rr, mut t, mut seen, 9.3)
+    assert(t.cursor == Some(999u64) && near(t.scroll_y, 24000.0 - 369.0))
+    tap(mut rr, ui_core.root.KEY_PAGE_UP, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 9.4)
+    assert(t.cursor == Some(985u64) && table.selected_count(t) == 15)
+    tap(mut rr, ui_core.root.KEY_HOME, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 9.5)
+    assert(t.cursor == Some(0u64) && near(t.scroll_y, 0.0) && table.selected_count(t) == 1)
+    tap(mut rr, ui_core.root.KEY_END, ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 9.6)
+    assert(t.cursor == Some(999u64) && table.selected_count(t) == 1000)
+
+    // Enter opens the cursor's row; Space takes it out of the selection; Ctrl+A selects all
+    // and Escape lets go.
+    tap(mut rr, ui_core.root.KEY_ENTER, 0)
+    settle(mut rr, mut t, mut seen, 9.7)
+    assert(seen.opened == Some(999u64))
+    tap(mut rr, ui_core.root.KEY_SPACE, 0)
+    settle(mut rr, mut t, mut seen, 9.8)
+    assert(table.selected_count(t) == 999 && !table.row_selected(t, 999))
+    tap(mut rr, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 9.9)
+    assert(table.selected_count(t) == 1000)
+    tap(mut rr, ui_core.root.KEY_ESCAPE, 0)
+    settle(mut rr, mut t, mut seen, 10.0)
+    assert(table.selected_count(t) == 0 && t.cursor == Some(999u64))
+    Ok(())
+}
+
+@test
+fn a_single_row_selection_holds_one_row_and_a_table_that_does_not_select_scrolls_by_key() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(4, 150.0, 1000)
+    table.set_select(mut t, PickRow)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    click_cell(mut rr, t, 2, 0, 0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    click_cell(mut rr, t, 5, 0, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 2.0)
+    assert(table.selected_count(t) == 1 && table.row_selected(t, 5))
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    tap(mut rr, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 3.0)
+    assert(table.selected_count(t) == 1 && table.row_selected(t, 6))
+    // Ctrl and a press on the selected row lets it go.
+    click_cell(mut rr, t, 6, 0, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 4.0)
+    assert(table.selected_count(t) == 0)
+
+    // With nothing to select the keys scroll: a row, a screen, the ends, and sideways.
+    table.set_select(mut t, PickOff)
+    assert(t.cursor == None)
+    assert(ui_core.root.focus_key(mut rr, table.grid_focus_key(tkey())))
+    settle(mut rr, mut t, mut seen, 5.0)
+    tap(mut rr, ui_core.root.KEY_DOWN, 0)
+    tap(mut rr, ui_core.root.KEY_DOWN, 0)
+    settle(mut rr, mut t, mut seen, 5.1)
+    assert(near(t.scroll_y, 48.0))
+    tap(mut rr, ui_core.root.KEY_PAGE_DOWN, 0)
+    tap(mut rr, ui_core.root.KEY_UP, 0)
+    settle(mut rr, mut t, mut seen, 5.2)
+    assert(near(t.scroll_y, 48.0 + 369.0 - 24.0))
+    tap(mut rr, ui_core.root.KEY_END, 0)
+    settle(mut rr, mut t, mut seen, 5.3)
+    assert(near(t.scroll_y, 24000.0 - 369.0))
+    tap(mut rr, ui_core.root.KEY_PAGE_UP, 0)
+    tap(mut rr, ui_core.root.KEY_HOME, 0)
+    tap(mut rr, ui_core.root.KEY_RIGHT, 0)
+    settle(mut rr, mut t, mut seen, 5.4)
+    assert(near(t.scroll_y, 0.0) && near(t.scroll_x, 0.0))
+    // A press on such a table selects nothing, and Ctrl+C is not the table's.
+    click_cell(mut rr, t, 2, 0, 0)
+    tap(mut rr, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 6.0)
+    assert(table.selected_count(t) == 0 && seen.copied == "")
+    Ok(())
+}
+
+fn key_to(mut t: table.Table, key_code: u32, mods: u32) -> bool {
+    table.on_key(mut t, tkey(), table.grid_focus_key(tkey()), key_code, mods)
+}
+
+@test
+fn a_row_selection_stays_on_its_rows_as_rows_come_and_go() -> Result[(), ()] {
+    let mut t = plain_table(3, 100.0, 100)
+    table.set_select(mut t, PickRows)
+    // Keys with another node focused are not the table's.
+    assert(!table.on_key(mut t, tkey(), 77, ui_core.root.KEY_DOWN, 0))
+    assert(key_to(mut t, ui_core.root.KEY_DOWN, 0) && t.cursor == Some(0u64))
+    for _ in 0u64 .. 3 {
+        assert(key_to(mut t, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT))
+    }
+    assert(table.selected_count(t) == 4 && t.cursor == Some(3u64))
+    // Five rows put in at 2 split the run; the cursor goes with its row.
+    table.rows_inserted(mut t, 2, 5)
+    assert(t.total == 105 && table.selected_count(t) == 4 && t.cursor == Some(8u64))
+    assert(table.row_selected(t, 1) && !table.row_selected(t, 2) && !table.row_selected(t, 6) && table.row_selected(t, 7))
+    // The first three taken out take the rows selected among them.
+    table.rows_removed(mut t, 0, 3)
+    assert(t.total == 102 && table.selected_count(t) == 2 && t.cursor == Some(5u64))
+    assert(table.row_selected(t, 4) && table.row_selected(t, 5))
+    // Fewer rows than the selection reached.
+    table.set_row_count(mut t, 5)
+    assert(table.selected_count(t) == 1 && table.row_selected(t, 4) && t.cursor == Some(4u64))
+    table.select_all(mut t)
+    assert(table.selected_count(t) == 5)
+    table.clear_selection(mut t)
+    assert(table.selected_count(t) == 0 && !key_to(mut t, ui_core.root.KEY_ESCAPE, 0))
+    table.set_row_count(mut t, 0)
+    assert(t.cursor == None && !key_to(mut t, ui_core.root.KEY_DOWN, 0))
+    Ok(())
+}
+
+// ============================================================================
+// Selecting cells
+// ============================================================================
+
+@test
+fn cells_take_a_cursor_and_a_range_by_press_sweep_and_arrows_and_copy_as_tab_separated_text() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(6, 150.0, 1000)
+    table.set_frozen(mut t, 1)
+    table.set_select(mut t, PickCells)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    assert(t.cursor == None)
+
+    click_cell(mut rr, t, 2, 1, 0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    let at = option.unwrap(table.cursor_cell(t))
+    assert(at.row == 2 && at.slot == 1 && table.cell_selected(t, 2, 1) && !table.cell_selected(t, 2, 2))
+    // Shift and a press runs the rectangle from the anchor.
+    click_cell(mut rr, t, 4, 3, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 2.0)
+    assert(table.cell_selected(t, 3, 2) && table.cell_selected(t, 4, 3) && table.cell_selected(t, 2, 1))
+    assert(!table.cell_selected(t, 3, 0) && !table.cell_selected(t, 5, 2))
+
+    // A sweep does the same from where it began.
+    press(mut rr, cell_x(t, 1), cell_y(t, 1), 0)
+    drag_to(mut rr, cell_x(t, 2), cell_y(t, 3))
+    settle(mut rr, mut t, mut seen, 3.0)
+    release(mut rr, cell_x(t, 2), cell_y(t, 3))
+    settle(mut rr, mut t, mut seen, 3.1)
+    let swept = option.unwrap(table.cursor_cell(t))
+    assert(swept.row == 3 && swept.slot == 2 && table.cell_selected(t, 1, 1) && table.cell_selected(t, 2, 2) && !table.cell_selected(t, 4, 2))
+
+    // An arrow moves the cursor and lets the range go; with Shift it stretches it.
+    tap(mut rr, ui_core.root.KEY_RIGHT, 0)
+    settle(mut rr, mut t, mut seen, 4.0)
+    assert(table.cell_selected(t, 3, 3) && !table.cell_selected(t, 3, 2))
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    tap(mut rr, ui_core.root.KEY_RIGHT, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 4.1)
+    let far = option.unwrap(table.cursor_cell(t))
+    assert(far.row == 5 && far.slot == 4)
+    // The cursor's column was scrolled into view.
+    assert(near(t.scroll_x, 150.0))
+    tap(mut rr, ui_core.root.KEY_C, ui_core.root.MOD_META)
+    settle(mut rr, mut t, mut seen, 4.2)
+    assert(seen.copied == "r3c3\tr3c4\nr4c3\tr4c4\nr5c3\tr5c4\n")
+
+    // Columns copy in the order they show.
+    assert(table.move_column(mut t, 4, 3))
+    tap(mut rr, ui_core.root.KEY_C, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 4.3)
+    assert(seen.copied == "r3c4\tr3c3\nr4c4\tr4c3\nr5c4\tr5c3\n")
+
+    // End and Home go to the ends of the row; with Ctrl to the last and first cell.
+    tap(mut rr, ui_core.root.KEY_END, 0)
+    settle(mut rr, mut t, mut seen, 5.0)
+    let end = option.unwrap(table.cursor_cell(t))
+    assert(end.row == 5 && end.slot == 5 && near(t.scroll_x, 300.0))
+    tap(mut rr, ui_core.root.KEY_HOME, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 5.1)
+    assert(table.cell_selected(t, 5, 0) && table.cell_selected(t, 5, 5) && !table.cell_selected(t, 4, 3))
+    tap(mut rr, ui_core.root.KEY_END, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 5.2)
+    let last = option.unwrap(table.cursor_cell(t))
+    assert(last.row == 999 && last.slot == 5 && near(t.scroll_y, 24000.0 - 369.0))
+    tap(mut rr, ui_core.root.KEY_PAGE_UP, 0)
+    settle(mut rr, mut t, mut seen, 5.3)
+    assert(option.unwrap(table.cursor_cell(t)).row == 985)
+    tap(mut rr, ui_core.root.KEY_HOME, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 5.4)
+    let first = option.unwrap(table.cursor_cell(t))
+    assert(first.row == 0 && first.slot == 0 && near(t.scroll_y, 0.0))
+    // Left at the first column stays there.
+    tap(mut rr, ui_core.root.KEY_LEFT, 0)
+    tap(mut rr, ui_core.root.KEY_UP, 0)
+    settle(mut rr, mut t, mut seen, 5.5)
+    assert(option.unwrap(table.cursor_cell(t)).slot == 0 && option.unwrap(table.cursor_cell(t)).row == 0)
+
+    // Ctrl+A takes every cell; Escape leaves the cursor's alone; Enter opens its row.
+    tap(mut rr, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    settle(mut rr, mut t, mut seen, 6.0)
+    assert(table.cell_selected(t, 500, 3) && table.cell_selected(t, 0, 0) && table.cell_selected(t, 999, 5))
+    tap(mut rr, ui_core.root.KEY_ESCAPE, 0)
+    settle(mut rr, mut t, mut seen, 6.1)
+    assert(!table.cell_selected(t, 500, 3) && table.cell_selected(t, 999, 5))
+    tap(mut rr, ui_core.root.KEY_ENTER, 0)
+    settle(mut rr, mut t, mut seen, 6.2)
+    assert(seen.opened == Some(999u64))
+    // A hidden column takes the cursor back inside the columns that show.
+    assert(table.set_hidden(mut t, 5, true))
+    assert(option.unwrap(table.cursor_cell(t)).slot == 4)
+    Ok(())
+}
+
+@test
+fn tab_separated_text_keeps_one_cell_to_a_field() -> Result[(), ()] {
+    let mut out = string.new()
+    table.tsv_cell(mut out, "a\tb", true)
+    table.tsv_cell(mut out, "c\nd\r", false)
+    table.tsv_cell(mut out, "", false)
+    table.tsv_cell(mut out, "é", false)
+    assert(out == "a b\tc d \t\té")
+    Ok(())
+}
+
+// ============================================================================
+// Fitting, following and assistive technology
+// ============================================================================
+
+@test
+fn a_double_press_on_a_handle_asks_for_a_fit_and_a_table_that_sticks_follows_its_end() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut t = plain_table(3, 100.0, 100)
+    table.set_auto_fit(mut t, true)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    assert(table.set_width(mut t, 1, 180.0))
+    settle(mut rr, mut t, mut seen, 0.5)
+    let grip = rect_of(rr, table.handle_key(tkey(), 1))
+    let gx = grip.x + grip.w / 2.0
+    press(mut rr, gx, 15.0, 0)
+    release(mut rr, gx, 15.0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    press(mut rr, gx, 15.0, 0)
+    release(mut rr, gx, 15.0)
+    settle(mut rr, mut t, mut seen, 1.2)
+    // The width is the app's to work out; until it does the column keeps its own.
+    assert(seen.fit == Some(1u64) && near(t.widths[1], 180.0))
+    assert(table.set_width(mut t, 1, 64.0))
+    seen.fit = None
+    assert(ui_core.root.focus_key(mut rr, table.handle_focus_key(tkey(), 2)))
+    tap(mut rr, ui_core.root.KEY_ENTER, 0)
+    settle(mut rr, mut t, mut seen, 2.0)
+    assert(seen.fit == Some(2u64))
+
+    // At its end and told to stick, the table stays at its end as rows arrive.
+    table.scroll_to(mut t, table.content_height(t))
+    settle(mut rr, mut t, mut seen, 3.0)
+    assert(near(t.scroll_y, 2400.0 - 369.0))
+    table.set_stick(mut t, true)
+    table.set_row_count(mut t, 110)
+    settle(mut rr, mut t, mut seen, 3.1)
+    assert(near(t.scroll_y, 2640.0 - 369.0))
+    // Scrolled away from the end it is left where it is.
+    table.scroll_to(mut t, 480.0)
+    table.set_row_count(mut t, 120)
+    settle(mut rr, mut t, mut seen, 3.2)
+    assert(near(t.scroll_y, 480.0))
+    Ok(())
+}
+
+fn a11y_find(rr: ui_core.root.RenderRoot[TMsg], role: ui_core.a11y.A11yRole, label: String) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label { return Some(i) }
+    }
+    None
+}
+
+// The table inside the window's root, with the accessibility tree brought up to date.
+fn show_a11y(mut rr: ui_core.root.RenderRoot[TMsg], t: table.Table) {
+    let mut kids: List[ui_core.vnode.View[TMsg]] = list.with_capacity(1)
+    list.push(mut kids, tview(t, ui_core.root.focused_key(rr)))
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([], take kids))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+@test
+fn a_grid_tells_assistive_technology_its_size_its_selection_and_where_the_cursor_is() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut cols: List[table.Column] = list.with_capacity(3)
+    list.push(mut cols, table.labelled(table.with_icon(table.column("", 60.0), ui_text.outline.ICON_LOCK), "Locked"))
+    list.push(mut cols, table.column("Name", 200.0))
+    list.push(mut cols, table.end_aligned(table.column("Size", 120.0)))
+    let mut t = table.table_new(take cols, 24.0)
+    table.set_row_count(mut t, 500)
+    table.set_select(mut t, PickCells)
+    table.set_reorderable(mut t, true)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    click_cell(mut rr, t, 2, 1, 0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    tap(mut rr, ui_core.root.KEY_RIGHT, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 1.1)
+    let _ = table.sort_clicked(mut t, 1)
+    show_a11y(mut rr, t)
+
+    let tbl = option.unwrap(a11y_find(rr, RoleTable, "Grid"))
+    assert(rr.a11y.nodes[tbl].sem.count == 500)
+    // An icon header is named by its label; a sorted one says which way.
+    let lock = option.unwrap(a11y_find(rr, RoleColumnHeader, "Locked"))
+    assert(rr.a11y.nodes[lock].sem.pos == 1 && rr.a11y.nodes[lock].sem.count == 3)
+    let name = option.unwrap(a11y_find(rr, RoleColumnHeader, "Name"))
+    assert(rr.a11y.nodes[name].value == "sorted ascending" && rr.a11y.nodes[name].sem.pos == 2)
+    assert(a11y_find(rr, RoleSeparator, "Width of Locked") != None)
+    // Rows know which of the 500 they are; cells their column, whether they are selected,
+    // and which one the cursor is on.
+    let mut selected: u64 = 0
+    let mut active: u64 = 0
+    let mut rows: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == RoleCell && node.sem.selected == SemOn { selected += 1 }
+        if node.role == RoleCell && node.sem.active { active += 1 }
+        if node.role == RoleRow && node.sem.count == 500 { rows += 1 }
+    }
+    assert(selected == 4 && active == 1 && rows > 10 && rows < 24)
+    let cur = option.unwrap(a11y_find(rr, RoleCell, "r3c2"))
+    assert(rr.a11y.nodes[cur].sem.active && rr.a11y.nodes[cur].sem.pos == 3 && rr.a11y.nodes[cur].sem.count == 3)
+    assert(rr.a11y.focused_id == rr.a11y.nodes[cur].node_id)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    // A row selection marks its rows, and the cursor's row is the active one.
+    table.set_select(mut t, PickRows)
+    settle(mut rr, mut t, mut seen, 2.0)
+    click_cell(mut rr, t, 4, 0, 0)
+    settle(mut rr, mut t, mut seen, 3.0)
+    tap(mut rr, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT)
+    settle(mut rr, mut t, mut seen, 3.1)
+    show_a11y(mut rr, t)
+    let mut on: u64 = 0
+    let mut at: u32 = 0
+    for node in rr.a11y.nodes {
+        if node.role == RoleRow && node.sem.selected == SemOn { on += 1 }
+        if node.role == RoleRow && node.sem.active { at = node.sem.pos }
+    }
+    assert(on == 2 && at == 6)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+@test
+fn rows_of_their_own_heights_select_by_where_they_really_are() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let mut cols: List[table.Column] = list.with_capacity(2)
+    list.push(mut cols, table.column("A", 200.0))
+    list.push(mut cols, table.column("B", 200.0))
+    let mut t = table.table_new_variable(take cols, 40.0)
+    table.set_row_count(mut t, 300)
+    table.set_frozen(mut t, 1)
+    table.set_select(mut t, PickRows)
+    let mut seen = seen_new()
+    settle(mut rr, mut t, mut seen, 0.0)
+    let third = rect_of(rr, table.grid_row_key(tkey(), 2))
+    assert(near(third.y, 31.0 + 80.0) && near(third.h, 40.0))
+    press(mut rr, 300.0, third.y + 20.0, 0)
+    release(mut rr, 300.0, third.y + 20.0)
+    settle(mut rr, mut t, mut seen, 1.0)
+    assert(table.row_selected(t, 2) && table.selected_count(t) == 1)
+    Ok(())
+}

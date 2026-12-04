@@ -1,0 +1,602 @@
+// The Containers demo: sections that open under a header on their own and stacked
+// (`disclosure`), cards (`card`), shortcuts drawn as key caps (`keybind`), a grouped list with
+// a search field (`grouped_list`) and numbers that roll to their new value (`rolling`).
+//
+// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
+// keys to `on_key`, text changes to `on_text`. `sync` runs after each layout and `tick` each
+// frame while `wants_frames`.
+
+pub type DemoMsg: key =
+    // A collapsible's header: 0 the build settings, 1 the notes.
+    ToggleOpen(u32)
+    | ToggleSection(u32)
+    // A card's action: 0 deploy, 1 dismiss.
+    | CardAct(u32)
+    | ListPick(u32)
+    | ListAdd
+    // Adds to the counter: 0 one, 1 a hundred and thirty-seven, 2 takes off two hundred and fifty.
+    | Bump(u32)
+    | AutoToggle
+
+pub type Demo {
+    // The two collapsibles and the three sections of the accordion.
+    open: List[bool],
+    sections: List[bool],
+    // How many times the deploy card's action ran, and whether the notice is still there.
+    deploys: u64,
+    notice: bool,
+    groups: List[ui_widgets.grouped_list.Group],
+    query: String,
+    active: Option[u32],
+    added: u32,
+    count: u64,
+    rate: ui_widgets.rolling.Rolling,
+    price: ui_widgets.rolling.Rolling,
+    // The counter changes by itself every so often.
+    auto: bool,
+    auto_at: f64,
+    focus_key: u64,
+}
+
+const GAP: f32 = 12.0
+const PAD: f32 = 12.0
+const HEAD_H: f32 = 24.0
+// Seconds between the counter's own changes.
+const AUTO_EVERY: f64 = 1.4
+const ID_ADDED: u32 = 100
+
+pub fn disclosure_key(which: u64) -> u64 noalloc { ui_core.vnode.key_indexed("containers_disclosure", which) }
+pub fn accordion_key() -> u64 noalloc { ui_core.vnode.key_str("containers_accordion") }
+pub fn card_key(which: u64) -> u64 noalloc { ui_core.vnode.key_indexed("containers_card", which) }
+pub fn list_key() -> u64 noalloc { ui_core.vnode.key_str("containers_list") }
+pub fn bump_key(which: u32) -> u64 noalloc { ui_core.vnode.key_indexed("containers_bump", int.widen(which)) }
+pub fn auto_key() -> u64 noalloc { ui_core.vnode.key_str("containers_auto") }
+pub fn act_key(which: u32) -> u64 noalloc { ui_core.vnode.key_indexed("containers_act", int.widen(which)) }
+
+fn rate_text(count: u64) -> String {
+    let mut s = string.new()
+    if count >= 1000 {
+        string.push_u64(mut s, count / 1000)
+        string.push(mut s, ",")
+        let rest = count % 1000
+        if rest < 100 { string.push(mut s, "0") }
+        if rest < 10 { string.push(mut s, "0") }
+        string.push_u64(mut s, rest)
+    } else {
+        string.push_u64(mut s, count)
+    }
+    string.push(mut s, " req/s")
+    s
+}
+
+// A cent and a quarter a request.
+fn price_text(count: u64) -> String {
+    let cents = count * 5 / 4
+    let mut s = "$"
+    string.push_u64(mut s, cents / 100)
+    string.push(mut s, ".")
+    if cents % 100 < 10 { string.push(mut s, "0") }
+    string.push_u64(mut s, cents % 100)
+    s
+}
+
+pub fn demo_new() -> Demo {
+    let mut editors: List[ui_widgets.grouped_list.Item] = [
+        ui_widgets.grouped_list.with_detail(ui_widgets.grouped_list.with_icon(ui_widgets.grouped_list.item(1, "Format on save"), ui_text.outline.ICON_PENCIL), "Editor"),
+        ui_widgets.grouped_list.checked(ui_widgets.grouped_list.with_icon(ui_widgets.grouped_list.item(2, "Word wrap"), ui_text.outline.ICON_LIST), true),
+        ui_widgets.grouped_list.disabled(ui_widgets.grouped_list.with_detail(ui_widgets.grouped_list.item(3, "Vim keys"), "Not installed")),
+    ]
+    let mut tools: List[ui_widgets.grouped_list.Item] = [
+        ui_widgets.grouped_list.with_icon(ui_widgets.grouped_list.item(4, "Run tests on change"), ui_text.outline.ICON_ZAP),
+        ui_widgets.grouped_list.checked(ui_widgets.grouped_list.with_detail(ui_widgets.grouped_list.with_icon(ui_widgets.grouped_list.item(5, "Sign commits"), ui_text.outline.ICON_LOCK), "Git"), true),
+        ui_widgets.grouped_list.with_detail(ui_widgets.grouped_list.with_icon(ui_widgets.grouped_list.item(6, "Rebase on pull"), ui_text.outline.ICON_GIT_BRANCH), "Git"),
+    ]
+    let mut groups: List[ui_widgets.grouped_list.Group] = [
+        ui_widgets.grouped_list.group("Editing", take editors),
+        ui_widgets.grouped_list.group("Tools", take tools),
+    ]
+    let count: u64 = 1284
+    Demo(
+        open: [true, false],
+        sections: [true, false, false],
+        deploys: 0u64,
+        notice: true,
+        groups: take groups,
+        query: string.new(),
+        active: None,
+        added: 0u32,
+        count: count,
+        rate: ui_widgets.rolling.rolling_new(rate_text(count)),
+        price: ui_widgets.rolling.rolling_new(price_text(count)),
+        auto: false,
+        auto_at: 0.0f64,
+        focus_key: 0u64,
+    )
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+fn scramble(i: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(i + 11, 2654435761u64)
+    (a >> 7) % 100000
+}
+
+fn set_count(mut d: Demo, count: u64) {
+    d.count = count
+    let _ = ui_widgets.rolling.set_text(mut d.rate, rate_text(count))
+    let _ = ui_widgets.rolling.set_text(mut d.price, price_text(count))
+}
+
+// Flips the tick of the item with `id`.
+fn toggle_item(mut d: Demo, id: u32) {
+    for g in 0u64 .. list.len(d.groups) {
+        for i in 0u64 .. list.len(d.groups[g].items) {
+            if d.groups[g].items[i].id == id && !d.groups[g].items[i].disabled {
+                d.groups[g].items[i].checked = !d.groups[g].items[i].checked
+            }
+        }
+    }
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        ToggleOpen(which) => { ui_widgets.disclosure.toggled(mut d.open, int.widen(which), false) },
+        // One section of the stack at a time.
+        ToggleSection(which) => { ui_widgets.disclosure.toggled(mut d.sections, int.widen(which), true) },
+        CardAct(which) => {
+            if which == 0 { d.deploys += 1 } else { d.notice = false }
+        },
+        ListPick(id) => {
+            d.active = Some(id)
+            toggle_item(mut d, id)
+        },
+        ListAdd => {
+            d.added += 1
+            let mut title = "Custom rule "
+            string.push_u64(mut title, int.widen(d.added))
+            let last = list.len(d.groups) - 1
+            list.push(mut d.groups[last].items, ui_widgets.grouped_list.item(ID_ADDED + d.added, take title))
+        },
+        Bump(which) => {
+            let next = if which == 0 {
+                d.count + 1
+            } else if which == 1 {
+                d.count + 137
+            } else if d.count > 250 {
+                d.count - 250
+            } else {
+                0u64
+            }
+            set_count(mut d, next)
+        },
+        AutoToggle => {
+            d.auto = !d.auto
+            d.auto_at = now
+        },
+    }
+}
+
+// With the list's search field focused the arrows move the active row and Enter ticks it.
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if focus_key != ui_widgets.grouped_list.search_key(list_key()) { return false }
+    let rows = ui_widgets.grouped_list.filtered(d.groups, d.query)
+    match ui_widgets.grouped_list.key_pressed(rows, d.active, key_code, mods) {
+        ListMoved(id) => {
+            d.active = Some(id)
+            true
+        },
+        ListPicked(id) => {
+            toggle_item(mut d, id)
+            true
+        },
+        ListIgnored => false,
+    }
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    false
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    false
+}
+
+pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
+    false
+}
+
+pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
+    false
+}
+
+// Typing in the search field narrows the list; the active row goes to the first match.
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    if key != ui_widgets.grouped_list.search_key(list_key()) { return false }
+    d.query = string.from(value)
+    let rows = ui_widgets.grouped_list.filtered(d.groups, d.query)
+    d.active = if list.len(rows) > 0 && string.byte_len(d.query) > 0 { Some(rows[0].items[0].id) } else { None }
+    true
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    false
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let focus = ui_core.root.focused_key(rr)
+    if focus == d.focus_key { return false }
+    d.focus_key = focus
+    true
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let mut changed = false
+    if d.auto && float.ge(now - d.auto_at, AUTO_EVERY) {
+        d.auto_at = now
+        let step = scramble(d.count) % 900
+        set_count(mut d, if d.count % 2 == 0 { d.count + step } else if d.count > step { d.count - step } else { step })
+        changed = true
+    }
+    if ui_widgets.rolling.tick(mut d.rate, dt_s) { changed = true }
+    if ui_widgets.rolling.tick(mut d.price, dt_s) { changed = true }
+    changed
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    d.auto || ui_widgets.rolling.animating(d.rate) || ui_widgets.rolling.animating(d.price)
+}
+
+// ============================================================================
+// The view
+// ============================================================================
+
+fn plain[Msg](th: ui_widgets.theme.Theme, take s: String, size: f32, strong: bool) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
+}
+
+fn small_button(th: ui_widgets.theme.Theme, key: u64, take label: String, held: Option[bool], take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    let lit = held == Some(true)
+    let mut ops: List[ui_core.style.StyleOp] = list.with_capacity(9)
+    match held {
+        Some(on) => { list.push(mut ops, SemPressed(on)) },
+        None => {},
+    }
+    list.append(mut ops, [
+        PadXY(x: 10.0, y: 5.0),
+        Radius(th.radius_sm),
+        Bg(if lit { th.accent } else { th.surface_raised }),
+        Border(width: 1.0, color: if lit { th.accent } else { th.border }),
+        FontSize(12.0),
+        FontId(th.font_ui),
+        TextColor(if lit { th.text_inverse } else { th.text }),
+        Cursor(CursorPointer),
+    ])
+    ui_core.vnode.button(key, take label, take ops, [Bg(if lit { th.accent_hover } else { th.border })], take msg)
+}
+
+// A titled panel around one widget.
+fn panel(th: ui_widgets.theme.Theme, w: f32, h: f32, take title: String, take body: List[ui_core.vnode.View[DemoMsg]]) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [
+        ui_core.vnode.row([H(HEAD_H), AlignItems(AlignCenter)], [plain(th, take title, 13.0f32, true)]),
+        ui_core.vnode.col([HGrow(1.0), AlignItems(AlignStretch), Gap(8.0), Clip], take body),
+    ]
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(PAD), Gap(8.0), AlignItems(AlignStretch), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border), Clip],
+        take kids,
+    )
+}
+
+fn shortcut(th: ui_widgets.theme.Theme, take what: String, keys: List[String], look: ui_widgets.keybind.KeyLook) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.row(
+        [H(24.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+        [plain(th, take what, 12.5f32, false), ui_widgets.keybind.keybind(th, keys, look, false)],
+    )
+}
+
+fn sections_panel(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let build = ui_widgets.disclosure.collapsible(
+        th,
+        disclosure_key(0),
+        ui_widgets.disclosure.trigger("Build settings", d.open[0]),
+        ToggleOpen(0),
+        [ui_widgets.keybind.keybind(th, ["Ctrl", "b"], KeysGhost, false)],
+        [plain(th, "Profile: release", 12.5f32, false), plain(th, "Target: x86_64-linux", 12.5f32, false)],
+    )
+    let none: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let notes = ui_widgets.disclosure.collapsible(
+        th,
+        disclosure_key(1),
+        ui_widgets.disclosure.ghost(ui_widgets.disclosure.arrow_at_end(ui_widgets.disclosure.trigger("Notes", d.open[1]))),
+        ToggleOpen(1),
+        take none,
+        [plain(th, "Nothing is waiting on this build.", 12.5f32, false)],
+    )
+    let off: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let none_too: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let locked = ui_widgets.disclosure.collapsible(
+        th,
+        disclosure_key(2),
+        ui_widgets.disclosure.disabled(ui_widgets.disclosure.trigger("Signing (no key)", false)),
+        ToggleOpen(1),
+        take off,
+        take none_too,
+    )
+    let stack = ui_widgets.disclosure.accordion(
+        th,
+        accordion_key(),
+        [],
+        [
+            ui_widgets.disclosure.section("General", d.sections[0]),
+            ui_widgets.disclosure.section("Network", d.sections[1]),
+            ui_widgets.disclosure.section_disabled(ui_widgets.disclosure.section("Billing", d.sections[2])),
+        ],
+        section_msg,
+        [
+            plain(th, "Name, region and time zone.", 12.5f32, false),
+            plain(th, "Proxy, ports and allowed hosts.", 12.5f32, false),
+            plain(th, "Plan and invoices.", 12.5f32, false),
+        ],
+    )
+    let _ = w
+    panel(th, w, h, "Sections", [take build, take notes, take locked, take stack])
+}
+
+fn section_msg(which: u32) -> DemoMsg {
+    ToggleSection(which)
+}
+
+fn pick_msg(id: u32) -> DemoMsg {
+    ListPick(id)
+}
+
+fn cards_panel(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut ran = string.new()
+    if d.deploys == 0 {
+        string.push(mut ran, "Not deployed yet")
+    } else {
+        string.push(mut ran, "Deployed ")
+        string.push_u64(mut ran, d.deploys)
+        string.push(mut ran, if d.deploys == 1 { " time" } else { " times" })
+    }
+    let mut body: List[ui_core.vnode.View[DemoMsg]] = [ui_widgets.card.card(
+        th,
+        card_key(0),
+        [],
+        ui_widgets.card.with_accent(
+            ui_widgets.card.with_icon(ui_widgets.card.with_description(ui_widgets.card.card_new("Deploy"), "Ships the current build to production."), ui_text.outline.ICON_ZAP),
+            th.success,
+        ),
+        [plain(th, take ran, 12.0f32, true)],
+        [small_button(th, act_key(0), "Deploy now", None, CardAct(0))],
+    )]
+    if d.notice {
+        let none: List[ui_core.vnode.View[DemoMsg]] = list.new()
+        list.push(mut body, ui_widgets.card.card(
+            th,
+            card_key(1),
+            [],
+            ui_widgets.card.with_accent(ui_widgets.card.with_description(ui_widgets.card.card_new("Heads up"), "Two checks are still running."), th.warning),
+            take none,
+            [small_button(th, act_key(1), "Dismiss", None, CardAct(1))],
+        ))
+    }
+    list.push(mut body, shortcut(th, "Command palette", ["Ctrl", "k"], KeysNeutral))
+    list.push(mut body, shortcut(th, "Find in files", ["Ctrl", "Shift", "f"], KeysNeutral))
+    list.push(mut body, shortcut(th, "Go back", ["Alt", "Left"], KeysGhost))
+    panel(th, w, h, "Cards and shortcuts", take body)
+}
+
+fn list_panel(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let look = ui_widgets.grouped_list.with_add(
+        ui_widgets.grouped_list.with_search(ui_widgets.grouped_list.with_dividers(ui_widgets.grouped_list.look()), "Filter settings"),
+        "Add a rule",
+    )
+    let focused = d.focus_key == ui_widgets.grouped_list.search_key(list_key())
+    let add: Option[DemoMsg] = Some(ListAdd)
+    let rows = ui_widgets.grouped_list.list_view(
+        th,
+        list_key(),
+        [],
+        ui_widgets.grouped_list.filtered(d.groups, d.query),
+        look,
+        d.query,
+        d.active,
+        focused,
+        "Settings",
+        pick_msg,
+        take add,
+    )
+    panel(th, w, h, "Grouped list", [take rows])
+}
+
+fn rolling_panel(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let buttons = ui_core.vnode.row(
+        [Gap(6.0), AlignItems(AlignCenter), Wrap],
+        [
+            small_button(th, bump_key(0), "+1", None, Bump(0)),
+            small_button(th, bump_key(1), "+137", None, Bump(1)),
+            small_button(th, bump_key(2), "-250", None, Bump(2)),
+            small_button(th, auto_key(), "Live", Some(d.auto), AutoToggle),
+        ],
+    )
+    panel(th, w, h, "Rolling text", [
+        ui_widgets.rolling.rolling_view(th, d.rate, 26.0f32, th.text),
+        ui_widgets.rolling.rolling_view(th, d.price, 15.0f32, th.text_muted),
+        take buttons,
+    ])
+}
+
+// Named `demo_view` because `view` is a reserved word.
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let col_w = std.float.max_f32((w - GAP * 2.0) / 3.0, 120.0f32)
+    let roll_h = std.float.min_f32(150.0f32, std.float.max_f32(h * 0.34, 96.0f32))
+    let list_h = std.float.max_f32(h - GAP - roll_h, 80.0f32)
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_str("containers_demo"),
+        [Row, W(w), H(h), Gap(GAP)],
+        [
+            sections_panel(th, d, col_w, h),
+            cards_panel(th, d, col_w, h),
+            ui_core.vnode.col([W(col_w), H(h), Gap(GAP)], [list_panel(th, d, col_w, list_h), rolling_panel(th, d, col_w, roll_h)]),
+        ],
+    )
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0
+const TEST_H: f32 = 600.0
+
+// A frame as a host runs it: signals to the demo, a tick, then the view and what layout found.
+fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64, dt: f32) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(m) => { update(mut d, m, now) },
+                SigKey(codepoint: cp, key_code: kc, mods: m) => { let _ = on_key(mut d, d.focus_key, cp, kc, m, now) },
+                SigPointerDrag(dr) => { let _ = on_drag(mut d, dr, now) },
+                SigPointerDragEnd(key: k, cancelled: c) => { let _ = on_drag_end(mut d, k, c) },
+                SigTextChanged(key: k, value: take v) => { let _ = on_text(mut d, k, v) },
+                SigWheel(turn) => { if wheel_wanted(d, turn) { let _ = on_wheel(mut d, turn, now) } },
+                SigRightClick(key: k, x, y) => { let _ = on_right_click(mut d, k, x, y) },
+                _ => {},
+            }
+        }
+        let _ = sync(mut d, mut rr, now)
+        ui_core.root.set_view(mut rr, demo_view(th, d, w, h))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, now)
+    }
+    if wants_frames(d, now) { let _ = tick(mut d, now, dt) }
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn shown(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> bool {
+    float.gt(rect_of(rr, key).w, 0.0f32)
+}
+
+fn click(mut rr: ui_core.root.RenderRoot[DemoMsg], node_key: u64) {
+    let r = rect_of(rr, node_key)
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0, clicks: 1))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0))
+}
+
+fn press_key(mut rr: ui_core.root.RenderRoot[DemoMsg], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: 0))
+}
+
+fn has(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == label { return true }
+    }
+    false
+}
+
+@test
+fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, TEST_W, TEST_H, 0.0, 0.016)
+    assert(shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0))) && !shown(rr, ui_widgets.disclosure.content_key(disclosure_key(1))))
+    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(1)))
+    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(0)))
+    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(2)))
+    frame(mut rr, mut d, TEST_W, TEST_H, 1.0, 0.016)
+    assert(!d.open[0] && d.open[1])
+    assert(!shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0))) && shown(rr, ui_widgets.disclosure.content_key(disclosure_key(1))))
+
+    // Opening Network closes General; Billing is disabled.
+    click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 1))
+    frame(mut rr, mut d, TEST_W, TEST_H, 2.0, 0.016)
+    assert(!d.sections[0] && d.sections[1])
+    click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 2))
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.0, 0.016)
+    assert(d.sections[1] && !d.sections[2])
+    Ok(())
+}
+
+@test
+fn containers_cards_act_the_list_filters_and_ticks_and_the_counter_rolls() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, TEST_W, TEST_H, 0.0, 0.016)
+    click(mut rr, act_key(0))
+    click(mut rr, act_key(1))
+    frame(mut rr, mut d, TEST_W, TEST_H, 1.0, 0.016)
+    assert(d.deploys == 1 && !d.notice && !shown(rr, card_key(1)) && shown(rr, card_key(0)))
+
+    // A press on a row ticks it; the foot row adds one.
+    assert(!d.groups[0].items[0].checked)
+    click(mut rr, ui_widgets.grouped_list.item_key(list_key(), 1))
+    click(mut rr, ui_widgets.grouped_list.add_key(list_key()))
+    frame(mut rr, mut d, TEST_W, TEST_H, 2.0, 0.016)
+    assert(d.groups[0].items[0].checked && d.active == Some(1u32) && list.len(d.groups[1].items) == 4)
+    assert(shown(rr, ui_widgets.grouped_list.item_key(list_key(), ID_ADDED + 1)))
+
+    // Typing "git" leaves the two Git rows; Down and Enter tick the second.
+    assert(ui_core.root.focus_key(mut rr, ui_widgets.grouped_list.search_key(list_key())))
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.0, 0.016)
+    press_key(mut rr, 103, 71)
+    press_key(mut rr, 105, 73)
+    press_key(mut rr, 116, 84)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.1, 0.016)
+    assert(d.query == "git" && d.active == Some(5u32))
+    assert(!shown(rr, ui_widgets.grouped_list.item_key(list_key(), 1)) && shown(rr, ui_widgets.grouped_list.item_key(list_key(), 6)))
+    press_key(mut rr, 0, ui_core.root.KEY_DOWN)
+    press_key(mut rr, 0, ui_core.root.KEY_ENTER)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.2, 0.016)
+    assert(d.active == Some(6u32) && d.groups[1].items[2].checked)
+
+    // +137 rolls the counter to its new text over some frames; Live keeps it changing.
+    assert(d.rate.text == "1,284 req/s" && d.price.text == "$16.05" && !wants_frames(d, 4.0))
+    click(mut rr, bump_key(1))
+    frame(mut rr, mut d, TEST_W, TEST_H, 4.0, 0.016)
+    assert(d.count == 1421 && d.rate.text == "1,421 req/s" && wants_frames(d, 4.0))
+    let mut now: f64 = 4.0
+    let mut frames: u64 = 0
+    while wants_frames(d, now) && frames < 400 {
+        now += 0.016
+        frame(mut rr, mut d, TEST_W, TEST_H, now, 0.016)
+        frames += 1
+    }
+    assert(frames > 10 && frames < 200)
+    click(mut rr, bump_key(2))
+    click(mut rr, bump_key(0))
+    click(mut rr, auto_key())
+    frame(mut rr, mut d, TEST_W, TEST_H, 10.0, 0.016)
+    assert(d.count == 1172 && d.auto)
+    frame(mut rr, mut d, TEST_W, TEST_H, 10.0 + AUTO_EVERY + 0.1, 0.016)
+    assert(d.count != 1172 && wants_frames(d, 12.0))
+    Ok(())
+}
+
+@test
+fn containers_demo_fits_a_small_pane_and_reads_cleanly() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 700.0, 420.0, 0.0, 0.016)
+    let whole = rect_of(rr, ui_core.vnode.key_str("containers_demo"))
+    assert(float.le(whole.w, 700.5f32) && float.le(whole.h, 420.5f32))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(has(rr, RoleButton, "Build settings") && has(rr, RoleGroup, "Build settings") && has(rr, RoleButton, "Network"))
+    assert(has(rr, RoleGroup, "Deploy") && has(rr, RoleGroup, "Ctrl K") && has(rr, RoleGroup, "Ctrl Shift F"))
+    assert(has(rr, RoleListBox, "Settings") && has(rr, RoleOption, "Word wrap") && has(rr, RoleTextInput, "Filter settings"))
+    assert(has(rr, RoleLabel, "1,284 req/s") && has(rr, RoleLabel, "$16.05"))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
