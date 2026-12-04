@@ -409,6 +409,8 @@ pub type RowWindow {
     bottom_spacer: f32,
     total_height: f32,
     scroll_y: f32,
+    // How many rows there are in all.
+    count: u64,
 }
 
 // The rows on screen at the current scroll position, with the overscan.
@@ -416,7 +418,7 @@ pub fn window(r: Rows) -> RowWindow noalloc {
     let total = total_height(r)
     let y = scroll_y(r)
     if r.count == 0u64 {
-        return RowWindow(start: 0u64, end: 0u64, top_spacer: 0.0f32, bottom_spacer: 0.0f32, total_height: 0.0f32, scroll_y: 0.0f32)
+        return RowWindow(start: 0u64, end: 0u64, top_spacer: 0.0f32, bottom_spacer: 0.0f32, total_height: 0.0f32, scroll_y: 0.0f32, count: 0u64)
     }
     let first = row_at(r, y).index
     let last = row_at(r, y + std.float.max_f32(r.viewport, 1.0f32)).index
@@ -424,7 +426,7 @@ pub fn window(r: Rows) -> RowWindow noalloc {
     let end_raw = last + 1u64 + r.overscan
     let end = if end_raw < r.count { end_raw } else { r.count }
     let top = offset_of(r, start)
-    RowWindow(start: start, end: end, top_spacer: top, bottom_spacer: std.float.max_f32(0.0f32, total - offset_of(r, end)), total_height: total, scroll_y: y)
+    RowWindow(start: start, end: end, top_spacer: top, bottom_spacer: std.float.max_f32(0.0f32, total - offset_of(r, end)), total_height: total, scroll_y: y, count: r.count)
 }
 
 // Key of the node `rows_view` wraps row `i` in; its height is the row's.
@@ -507,10 +509,13 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
 }
 
 // The scroll view with `key` holding `rows`, the built rows `win.start .. win.end` in order.
+// Assistive technology is told a list called `name`, each row an item that knows its place
+// among all the rows.
 pub fn rows_view[Msg](
     key: u64,
     ops: List[ui_core.style.StyleOp],
     win: RowWindow,
+    take name: String,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(rows) + 2u64)
@@ -518,11 +523,13 @@ pub fn rows_view[Msg](
         let none: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("vrows_top", key), [H(win.top_spacer)], take none))
     }
+    let count: u32 = if win.count > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { int.narrow(win.count) }
     let mut i = win.start
     for take row in take rows {
         let mut one: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut one, take row)
-        list.push(mut kids, ui_core.vnode.keyed_box(row_key(key, i), [], take one))
+        let pos: u32 = if i >= 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { int.narrow(i + 1u64) }
+        list.push(mut kids, ui_core.vnode.keyed_box(row_key(key, i), [SemRole(RoleListItem), SemPos(pos: pos, count: count)], take one))
         i += 1u64
     }
     if float.gt(win.bottom_spacer, 0.0f32) {
@@ -530,5 +537,9 @@ pub fn rows_view[Msg](
         list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("vrows_bot", key), [H(win.bottom_spacer)], take none))
     }
     let content = ui_core.vnode.col([AlignItems(AlignStretch)], take kids)
-    ui_core.vnode.scroll(key, ops, 0.0f32, win.scroll_y, take content)
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 2u64)
+    for op in ops { list.push(mut all, op) }
+    list.push(mut all, SemRole(RoleList))
+    list.push(mut all, SemPos(pos: 0u32, count: count))
+    ui_core.vnode.named(ui_core.vnode.scroll(key, take all, 0.0f32, win.scroll_y, take content), take name)
 }

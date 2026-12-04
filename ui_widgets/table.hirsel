@@ -515,15 +515,21 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
     changed || hs.changed || vs.changed
 }
 
+fn narrow_u32(v: u64) -> u32 noalloc {
+    if v > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { int.narrow(v) }
+}
+
 // A cell holding `text`.
 pub fn text_cell[Msg](th: theme.Theme, take text: String, strong: bool) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.text_v(take text, [FontSize(12.5), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
 }
 
-// One row of the table: `cells` in column order, each clipped to its column.
+// One row of the table, row `index` of the app's rows: `cells` in column order, each clipped
+// to its column.
 pub fn table_row[Msg](
     th: theme.Theme,
     row_key: u64,
+    index: u64,
     t: Table,
     striped: bool,
     selected: bool,
@@ -546,6 +552,8 @@ pub fn table_row[Msg](
                     H(t.row_h),
                     PadXY(x: 8.0, y: 0.0),
                     Clip,
+                    SemRole(RoleCell),
+                    SemPos(pos: narrow_u32(i + 1u64), count: narrow_u32(n)),
                 ],
                 take one,
             ))
@@ -561,7 +569,10 @@ pub fn table_row[Msg](
     }
     ui_core.vnode.clickable(
         row_key,
-        [Row, W(total_width(t)), H(t.row_h), AlignItems(AlignCenter), Bg(bg), Cursor(CursorPointer)],
+        [
+            Row, W(total_width(t)), H(t.row_h), AlignItems(AlignCenter), Bg(bg), Cursor(CursorPointer),
+            SemRole(RoleRow), SemSelected(selected), SemPos(pos: narrow_u32(index + 1u64), count: narrow_u32(t.total)),
+        ],
         [Bg(th.surface_alt)],
         take on_click,
         take kids,
@@ -596,6 +607,8 @@ pub fn table_row_var[Msg](
                     MinH(t.row_h),
                     PadXY(x: 8.0, y: 4.0),
                     Clip,
+                    SemRole(RoleCell),
+                    SemPos(pos: narrow_u32(i + 1u64), count: narrow_u32(n)),
                 ],
                 take one,
             ))
@@ -611,7 +624,10 @@ pub fn table_row_var[Msg](
     }
     let row = ui_core.vnode.clickable(
         ui_core.vnode.key_indexed("table_row_var", mix(key, index)),
-        [Row, W(total_width(t)), MinH(t.row_h), AlignItems(AlignStretch), Bg(bg), Cursor(CursorPointer)],
+        [
+            Row, W(total_width(t)), MinH(t.row_h), AlignItems(AlignStretch), Bg(bg), Cursor(CursorPointer),
+            SemRole(RoleRow), SemSelected(selected), SemPos(pos: narrow_u32(index + 1u64), count: narrow_u32(t.total)),
+        ],
         [Bg(th.surface_alt)],
         take on_click,
         take kids,
@@ -648,18 +664,30 @@ fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort
             PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 1.0f32, bottom: 0.0f32, left: 8.0f32)),
             Clip,
             Cursor(if c.sortable { CursorPointer } else { CursorDefault }),
+            SemRole(RoleColumnHeader),
+            SemPos(pos: narrow_u32(i + 1u64), count: narrow_u32(n)),
         ]
+        // The header reads as its title, then how the rows are sorted by it.
+        let order = if !sorted { "" } else if t.sort_desc { "sorted descending" } else { "sorted ascending" }
         if c.sortable {
             let col_idx: u32 = int.narrow(i)
-            list.push(mut cells, ui_core.vnode.clickable(
-                ui_core.vnode.key_indexed("table_head", mix(key, i)),
-                cell_ops,
-                [Bg(th.surface_raised)],
-                on_sort(col_idx),
-                take cell,
+            list.push(mut cells, ui_core.vnode.described(
+                ui_core.vnode.clickable(
+                    ui_core.vnode.key_indexed("table_head", mix(key, i)),
+                    cell_ops,
+                    [Bg(th.surface_raised)],
+                    on_sort(col_idx),
+                    take cell,
+                ),
+                string.from(c.title),
+                string.from(order),
             ))
         } else {
-            list.push(mut cells, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("table_head", mix(key, i)), cell_ops, take cell))
+            list.push(mut cells, ui_core.vnode.described(
+                ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("table_head", mix(key, i)), cell_ops, take cell),
+                string.from(c.title),
+                string.from(order),
+            ))
         }
         // The handle: a hairline that thickens when it is focused or held.
         let held = resizing_col(t) == Some(i)
@@ -678,17 +706,22 @@ fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort
         if c.resizable {
             let grip = ui_core.vnode.keyed_box(
                 handle_key(key, i),
-                [Row, W(HANDLE), H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyEnd), Cursor(CursorColResize), Draggable],
+                [
+                    Row, W(HANDLE), H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyEnd), Cursor(CursorColResize), Draggable,
+                    SemRole(RoleSeparator), SemVertical, SemRange(now: t.widths[i], min: c.min, max: c.max),
+                ],
                 take one,
             )
-            list.push(mut cells, ui_core.vnode.focusable(handle_focus_key(key, i), 0, 0u64, take grip))
+            let mut grip_name = string.from("Width of ")
+            string.push(mut grip_name, c.title)
+            list.push(mut cells, ui_core.vnode.focusable(handle_focus_key(key, i), 0, 0u64, ui_core.vnode.named(take grip, take grip_name)))
         } else {
             list.push(mut cells, ui_core.vnode.box_v([Row, W(HANDLE), H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyEnd)], take one))
         }
     }
     // The header keeps its place while the rows scroll down, and follows them sideways.
     let strip = ui_core.vnode.row(
-        [W(total_width(t)), H(HEADER_H), Offset(x: 0.0f32 - t.scroll_x, y: 0.0f32)],
+        [W(total_width(t)), H(HEADER_H), Offset(x: 0.0f32 - t.scroll_x, y: 0.0f32), SemRole(RoleRow)],
         take cells,
     )
     let mut one: List[ui_core.vnode.View[Msg]] = list.new()
@@ -702,7 +735,8 @@ fn header_view[Msg](th: theme.Theme, key: u64, t: Table, focus_key: u64, on_sort
 
 // The table: its header, the built rows `range.start .. range.end` (`visible_rows`,
 // `table_row`) and a bar along each edge the rows overflow. `ops` size the whole. `focus_key` is the key of the node holding the keyboard
-// focus (`ui_core.root.focused_key`); `on_sort` makes the message for a press on a header.
+// focus (`ui_core.root.focused_key`); `name` is what assistive technology calls the table;
+// `on_sort` makes the message for a press on a header.
 pub fn table_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -710,6 +744,7 @@ pub fn table_view[Msg](
     t: Table,
     range: vlist.VirtualRange,
     focus_key: u64,
+    take name: String,
     on_sort: fn(u32) -> Msg,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
@@ -746,13 +781,13 @@ pub fn table_view[Msg](
         list.push(mut area, ui_core.vnode.overlay(
             ui_core.vnode.key_indexed("table_vbar_at", key),
             ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0f32, 0.0f32),
-            [],
+            [SemHidden],
             scrollbar.scrollbar_v(th, vbar_key(key), t.vbar, vpos(t), t.view_h),
         ))
         list.push(mut area, ui_core.vnode.overlay(
             ui_core.vnode.key_indexed("table_hbar_at", key),
             ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0f32, 0.0f32),
-            [],
+            [SemHidden],
             scrollbar.scrollbar_h(th, hbar_key(key), t.hbar, hpos(t), t.view_w),
         ))
     }
@@ -762,5 +797,8 @@ pub fn table_view[Msg](
     list.push(mut all, AlignItems(AlignStretch))
     list.push(mut all, Clip)
     for op in ops { list.push(mut all, op) }
-    ui_core.vnode.keyed_box(key, take all, take kids)
+    // Rows are built only where they show, so the table says how many there are.
+    list.push(mut all, SemRole(RoleTable))
+    list.push(mut all, SemPos(pos: 0u32, count: narrow_u32(t.total)))
+    ui_core.vnode.named(ui_core.vnode.keyed_box(key, take all, take kids), take name)
 }
