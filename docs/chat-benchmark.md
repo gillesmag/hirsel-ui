@@ -17,14 +17,14 @@ scale 2, frames built into a scene and not rasterised. Times in milliseconds.
 | Mount, cost of the 1,000 turns over a 1-turn mount | 88.9 | 11.9 | 7.5x |
 | Idle frame p50 / p95 | 7.26 / 7.44 | 0.60 / 0.60 | 12x |
 | Wheel frame, alternating ±160, p50 / p95 | 7.51 / 7.79 | 1.01 / 1.37 | 7.4x / 5.7x |
-| Wheel frame, 200 steps down, p50 / p95 / max | 7.52 / 8.69 / 16.31 | 2.86 / 3.98 / 4.53 | 2.6x / 2.2x / 3.6x |
+| Wheel frame, 200 steps down, p50 / p95 / max | 7.52 / 8.69 / 16.31 | 2.13 / 2.91 / 3.48 | 3.5x / 3.0x / 4.7x |
 | Sidebar click (see note 2) p50 / max | 65.85 / 75.02 | 0.67 / 0.90 | not like for like |
 | Peak memory, mount only | 134.1 MB | 8.1 MB | 16x |
 | **10,000 turns** | | | |
 | Mount, in process | 739.1 | 39.4 | 19x |
 | Idle frame p50 / p95 | 12.67 / 13.66 | 0.60 / 0.60 | 21x |
 | Wheel frame, alternating, p50 / p95 | 12.92 / 13.34 | 1.01 / 1.38 | 13x / 9.7x |
-| Wheel frame, 200 steps down, p50 / p95 / max | 12.97 / 14.45 / 22.10 | 2.89 / 4.09 / 4.79 | 4.5x / 3.5x / 4.6x |
+| Wheel frame, 200 steps down, p50 / p95 / max | 12.97 / 14.45 / 22.10 | 2.14 / 2.92 / 3.46 | 6.1x / 4.9x / 6.4x |
 | Peak memory, mount only | 307.9 MB | 17.7 MB | 17x |
 | **1 turn (the floor)** | | | |
 | Mount, in process | 137.9 | 6.4 | 21x |
@@ -38,10 +38,10 @@ within 3 %):
 
 | Measure | p50 | p95 | max |
 |---|---|---|---|
-| Wheel by a whole window (800 px), every row on screen new | 3.85 | 4.93 | 5.03 |
+| Wheel by a whole window (800 px), every row on screen new | 3.11 | 3.71 | 4.17 |
 | Sidebar move, each of its 14 frames | 1.40 | 1.47 | 1.54 |
 | Typing one character in the composer | 0.85 | 0.88 | 1.10 |
-| Sending a message (user turn, reply, scroll to the end) | 2.70 | 4.38 | 4.38 |
+| Sending a message (user turn, reply, scroll to the end) | 1.86 | 3.00 | 3.00 |
 | Infinite chat, 1,000 messages: idle frame | 0.18 | 0.19 | 0.20 |
 | Infinite chat: wheel 160 px up, pages landing on the way | 3.6 | 9.1 | 15.2 |
 
