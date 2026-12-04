@@ -1103,6 +1103,58 @@ pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect]
     Some(geom.rect(r.x - st.offset_x, r.y - st.offset_y, r.w, r.h))
 }
 
+// The text a rich text node shows: its spans one after the other.
+fn rich_text_of(spans: List[vnode.RichSpan]) -> String {
+    let mut out = string.new()
+    for sp in spans {
+        string.push(mut out, sp.text)
+    }
+    out
+}
+
+// The rich text node that the node with `key` is, or has as its first child.
+fn rich_text_under[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE { return id }
+    let idx: u64 = int.widen(id)
+    if rr.tree.links[idx].kind == KindRichText { return id }
+    let child = rr.tree.links[idx].first_child
+    if child != arena.NONE_NODE && rr.tree.links[int.widen(child)].kind == KindRichText { return child }
+    arena.NONE_NODE
+}
+
+// The byte of the rich text under the node with `key` nearest the window point (`x`, `y`),
+// as the text was last laid out: where a press puts a caret. A point above the text is on
+// its first line and one below on its last. None when there is no such text.
+pub fn rich_text_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u64] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let idx: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    match rr.tree.text_layouts[idx] {
+        Some(lay) => Some(ui_text.text.hit_test_point(lay, rich_text_of(rr.tree.rich_spans[idx]), x - wr.x - st.pad.left, y - wr.y - st.pad.top)),
+        None => None,
+    }
+}
+
+// Where a caret before byte `byte` of the rich text under the node with `key` stands in
+// the window, as the text was last laid out. None when there is no such text.
+pub fn rich_text_caret[Msg](rr: RenderRoot[Msg], key: u64, byte: u64) -> Option[geom.Rect] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let idx: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[idx]
+    let st = rr.tree.styles[idx]
+    match rr.tree.text_layouts[idx] {
+        Some(lay) => {
+            let cp = ui_text.text.caret_pos_for_byte(lay, rich_text_of(rr.tree.rich_spans[idx]), byte)
+            Some(geom.rect(wr.x + st.pad.left + cp.x, wr.y + st.pad.top + cp.y, 2.0, cp.height))
+        },
+        None => None,
+    }
+}
+
 // The MOD_* bits held at the last pointer press: for a click whose meaning they change
 // (Shift extends a selection, Ctrl or Cmd toggles one row).
 // The host says which modifiers are held, for events that carry none of their own: it calls
@@ -1731,9 +1783,10 @@ fn handle_text_input_key[Msg: plain](
     ed.enter_submits = rr.tree.styles[fidx].enter_submits
     ed.mac_keys = rr.mac_keys
     // Home and End have nowhere to go in an empty single-line field, so they pass on to
-    // whatever the field searches (a list under it).
-    let nowhere = !is_multiline && string.byte_len(ed.text) == 0
-    if nowhere && !chord && (key_code == KEY_HOME || key_code == KEY_END) {
+    // whatever the field searches (a list under it). With a modifier they are the app's in
+    // any single-line field: a number field takes Ctrl+End for its upper bound.
+    let nowhere = !is_multiline && (chord || string.byte_len(ed.text) == 0)
+    if nowhere && (key_code == KEY_HOME || key_code == KEY_END) {
         rr.tree.edits[fidx] = Some(take ed)
         return false
     }
@@ -2143,6 +2196,19 @@ fn paint_node_into_fragment[Msg](
                     geom.corners_zero(),
                     false,
                     col,
+                    geom.transparent(),
+                    0.0,
+                    id,
+                )
+            }
+            if vis.caret {
+                let cp = ui_text.text.caret_pos_for_byte(lay, rich_text_of(t.rich_spans[idx]), vis.caret_at)
+                scene.scene_push_rect(
+                    mut scratch,
+                    geom.rect(ox + cp.x - 0.75, oy + cp.y + 1.0, 1.5, std.float.max_f32(cp.height - 2.0, 8.0f32)),
+                    geom.corners_all(0.75),
+                    false,
+                    geom.color_scale_alpha(vis.caret_color, eff_opacity),
                     geom.transparent(),
                     0.0,
                     id,

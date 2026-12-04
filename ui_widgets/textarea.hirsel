@@ -1,95 +1,77 @@
-// A multi-line text area the app owns: its lines, cursor and selection, editing with undo,
-// the clipboard commands, and a themed view.
+// A text area the app owns: an editing buffer (`ui_edit`) with a themed view. One widget
+// in two looks: a code area (fixed lines, a gutter of line numbers, a highlighter) and a
+// prose area (lines that wrap, bold, italic, links, pills, headings, lists, quotes, code
+// blocks and rules), which without its frame is a chat composer.
 //
-// The text is UTF-8. A column counts characters (Unicode scalar values) from the start of
-// its line, never bytes. The cursor stops only between grapheme clusters
-// (`ui_text.grapheme`): a letter with its accents, a flag or a joined emoji is one step for
-// the arrows, Backspace, Delete and a click, though it is several columns.
+// The text is UTF-8 and offsets are bytes, as in the engine. A column counts characters
+// from the start of its line. The caret stops only between grapheme clusters and never
+// inside a pill.
 //
-// Widths are measured, not assumed: `textarea_view` lays the caret and the selection out in
-// the flow of the text, `textarea_press` finds the column under the pointer by shaping the
-// line in the view's font, and `textarea_sync`, called once the root is at hand, makes Up
-// and Down keep their horizontal place.
+// The view draws one row per line of the text. A row's text is one rich text node, so the
+// selection, the caret and the composing text of an input method sit where the font puts
+// them whatever the glyphs' widths. A code area's rows have one height and are measured by
+// shaping, so a line needs no node to be found: only a window of the lines has to be
+// mounted (`textarea_window`). A prose area's rows are as tall as their wrapped text, and
+// the widget asks the root where they are.
 //
-// The app hands key presses to `textarea_handle_key` and carries out what the outcome asks:
-// `clipboard` goes to the system clipboard, `wants_paste` asks for it, and the text that
-// comes back goes to `textarea_paste`.
+// The app hands key presses to `textarea_handle_key` (or `textarea_key` for the whole
+// outcome) and carries out what the outcome asks: `clipboard` goes to the system
+// clipboard, `wants_paste` asks for it, and the text that comes back goes to
+// `textarea_paste`. It calls `textarea_sync` once the root is at hand, so Up and Down keep
+// their horizontal place.
+//
+// Ported from Rune (MIT): crates/rune-kit/src/controls/text_input/area.rs and mod.rs (the
+// multi-line input, its plain composer mode, read-only mode, line fills and pill styles)
+// and crates/rune-kit/examples/rich_editor.rs (how blocks are drawn). The editing itself is
+// `ui_edit`, ported from crates/rune-edit.
 
-// The text and cursor at one moment, for undo.
-pub type TextSnapshot {
-    lines: List[String],
-    cursor_line: u64,
-    cursor_col: u64,
-}
-
-pub type TextAreaState {
-    lines: List[String],
-    cursor_line: u64,
-    cursor_col: u64,
-    // The other end of the selection; equal to the cursor when nothing is selected.
-    anchor_line: u64,
-    anchor_col: u64,
-    undo: List[TextSnapshot],
-    redo: List[TextSnapshot],
-    // The last edit was a typed character: the next one joins its undo step.
-    typing: bool,
-    // The column Up and Down aim for, kept while they cross shorter lines; None after any
-    // other move or edit.
-    goal_col: Option[u64],
-    // The same aim as a distance from the line's left edge, once `textarea_sync` has
-    // measured it.
-    goal_x: Option[f32],
-    // An Up or Down that `textarea_sync` has yet to place by measure.
-    vmove: Option[VMove],
-}
-
-// Where an Up or Down started, and whether it extends the selection.
+// An Up or Down the engine made by column, for `textarea_sync` to redo by measure.
 pub type VMove {
-    from_line: u64,
-    from_col: u64,
+    from: u64,
+    up: bool,
     extend: bool,
 }
 
-fn forget_goal(mut st: TextAreaState) noalloc {
-    st.goal_col = None
-    st.goal_x = None
-    st.vmove = None
+pub type TextAreaState {
+    edit: ui_edit.edit.TextEdit,
+    vmove: Option[VMove],
+    // The caret moved: `textarea_sync` scrolls it into view.
+    reveal: bool,
+    // The lines mounted, for a long text in a code area: `line_limit` of them from
+    // `first_line`; 0 for all.
+    first_line: u64,
+    line_limit: u64,
 }
 
-// Undo steps kept.
-pub const UNDO_DEPTH: u64 = 200
-
-fn slice_utf8(s: String, start: u64, end: u64) -> String {
-    let raw = string.as_bytes(s)
-    let n = list.len(raw)
-    let lo = if start < n { start } else { n }
-    let hi = if end < n { end } else { n }
-    if lo >= hi {
-        return string.new()
-    }
-    let mut out: List[u8] = list.with_capacity(hi - lo)
-    for i in lo .. hi {
-        list.push(mut out, raw[i])
-    }
-    match string.from_utf8(take out) {
-        Ok(take res) => take res,
-        Error(_) => string.new(),
-    }
+// A plain multi-line area holding `s`, the caret at its end.
+pub fn textarea_from_string(s: String) -> TextAreaState {
+    textarea_of(ui_edit.edit.new(string.from(s)))
 }
 
-// A byte that continues a character begun earlier.
-fn is_tail_byte(b: u8) -> bool noalloc {
-    b >= 0x80 && b < 0xC0
+// An area over an engine buffer the app set up: a rich one (`ui_edit.edit.new_rich`), a
+// composer (`enter_submits`), a read-only one.
+pub fn textarea_of(take ed: ui_edit.edit.TextEdit) -> TextAreaState {
+    TextAreaState(edit: take ed, vmove: None, reveal: false, first_line: 0, line_limit: 0)
 }
+
+pub fn textarea_to_string(st: TextAreaState) -> String {
+    string.from(st.edit.text)
+}
+
+// Mounts only `limit` lines from `first` (0 for all): a long text in a code area whose
+// app scrolls it and knows which lines show.
+pub fn textarea_window(mut st: TextAreaState, first: u64, limit: u64) noalloc {
+    st.first_line = first
+    st.line_limit = limit
+}
+
+// ---------------------------------------------------------------------------
+// Lines and columns
+// ---------------------------------------------------------------------------
 
 // Characters in `s`.
 pub fn textarea_char_len(s: String) -> u64 noalloc {
-    let raw = string.as_bytes(s)
-    let mut n: u64 = 0
-    for i in 0u64 .. list.len(raw) {
-        if !is_tail_byte(raw[i]) { n += 1 }
-    }
-    n
+    ui_edit.model.char_count(s, 0, string.byte_len(s))
 }
 
 // Byte offset of column `col` in `s`; its length when the column is at or past the end.
@@ -98,7 +80,7 @@ pub fn textarea_byte_of_col(s: String, col: u64) -> u64 noalloc {
     let n = list.len(raw)
     let mut seen: u64 = 0
     for i in 0 .. n {
-        if !is_tail_byte(raw[i]) {
+        if raw[i] < 0x80 || raw[i] >= 0xC0 {
             if seen == col { return i }
             seen += 1
         }
@@ -106,300 +88,25 @@ pub fn textarea_byte_of_col(s: String, col: u64) -> u64 noalloc {
     n
 }
 
-// The column of the character that holds byte `byte` of `s`.
-pub fn textarea_col_of_byte(s: String, byte: u64) -> u64 noalloc {
-    let raw = string.as_bytes(s)
-    let n = list.len(raw)
-    let stop = if byte < n { byte } else { n }
-    let mut col: u64 = 0
-    for i in 0 .. stop {
-        if !is_tail_byte(raw[i]) { col += 1 }
-    }
-    // Inside a character: it belongs to the one already counted.
-    if stop < n && is_tail_byte(raw[stop]) && col > 0 { col -= 1 }
-    col
+pub fn textarea_line_count(st: TextAreaState) -> u64 noalloc {
+    ui_edit.edit.line_count(st.edit)
 }
 
-// Columns `from..to` of `s`.
-pub fn textarea_slice_cols(s: String, from: u64, to: u64) -> String {
-    slice_utf8(s, textarea_byte_of_col(s, from), textarea_byte_of_col(s, to))
+// The text of line `line`, without its line break.
+pub fn textarea_line(st: TextAreaState, line: u64) -> String {
+    ui_edit.edit.line_text(st.edit, line)
 }
 
-// The nearest column at or before `col` where the cursor may stop.
-pub fn textarea_snap_col(line: String, col: u64) -> u64 noalloc {
-    textarea_col_of_byte(line, ui_text.grapheme.floor_boundary(line, textarea_byte_of_col(line, col)))
+// The line the caret is on, and its column there.
+pub fn textarea_cursor_line(st: TextAreaState) -> u64 noalloc {
+    ui_edit.edit.line_of(st.edit, st.edit.focus)
 }
 
-// The cursor stop before `col`, and the one after it.
-fn prev_col(line: String, col: u64) -> u64 noalloc {
-    textarea_col_of_byte(line, ui_text.grapheme.prev_boundary(line, textarea_byte_of_col(line, col)))
+pub fn textarea_cursor_col(st: TextAreaState) -> u64 noalloc {
+    ui_edit.edit.column_of(st.edit, st.edit.focus)
 }
 
-fn next_col(line: String, col: u64) -> u64 noalloc {
-    let at = ui_text.grapheme.floor_boundary(line, textarea_byte_of_col(line, col))
-    textarea_col_of_byte(line, ui_text.grapheme.next_boundary(line, at))
-}
-
-fn join_two(a: String, b: String) -> String {
-    let mut out: List[u8] = list.with_capacity(string.byte_len(a) + string.byte_len(b))
-    list.append(mut out, string.as_bytes(a))
-    list.append(mut out, string.as_bytes(b))
-    match string.from_utf8(take out) {
-        Ok(take res) => take res,
-        Error(_) => string.new(),
-    }
-}
-
-pub fn textarea_from_string(s: String) -> TextAreaState {
-    let raw = string.as_bytes(s)
-    let n = list.len(raw)
-    let mut lines: List[String] = list.new()
-    let mut start: u64 = 0
-    for i in 0 .. n {
-        if raw[i] == 10 {
-            list.push(mut lines, slice_utf8(s, start, i))
-            start = i + 1
-        }
-    }
-    list.push(mut lines, slice_utf8(s, start, n))
-    let last_line = list.len(lines) - 1
-    let last_col = textarea_char_len(lines[last_line])
-    TextAreaState(
-        lines: take lines,
-        cursor_line: last_line,
-        cursor_col: last_col,
-        anchor_line: last_line,
-        anchor_col: last_col,
-        undo: list.new(),
-        redo: list.new(),
-        typing: false,
-        goal_col: None,
-        goal_x: None,
-        vmove: None,
-    )
-}
-
-pub fn textarea_to_string(st: TextAreaState) -> String {
-    let mut out: List[u8] = list.new()
-    let n = list.len(st.lines)
-    for i in 0 .. n {
-        if i > 0 {
-            list.push(mut out, 10u8)
-        }
-        list.append(mut out, string.as_bytes(st.lines[i]))
-    }
-    match string.from_utf8(take out) {
-        Ok(take res) => take res,
-        Error(_) => string.new(),
-    }
-}
-
-// Puts the character `codepoint` at the cursor. False when it is not a character.
-pub fn textarea_insert_codepoint(mut st: TextAreaState, codepoint: u32) -> bool {
-    let ch = match char.from_u32(codepoint) {
-        Some(c) => c,
-        None => return false,
-    }
-    if list.len(st.lines) == 0 {
-        list.push(mut st.lines, string.new())
-    }
-    let line = string.from(st.lines[st.cursor_line])
-    let len = textarea_char_len(line)
-    let col = if st.cursor_col <= len { st.cursor_col } else { len }
-    let mut next = textarea_slice_cols(line, 0, col)
-    string.push_char(mut next, ch)
-    string.push(mut next, textarea_slice_cols(line, col, len))
-    st.lines[st.cursor_line] = take next
-    st.cursor_col = col + 1
-    forget_goal(mut st)
-    true
-}
-
-pub fn textarea_newline(mut st: TextAreaState) {
-    if list.len(st.lines) == 0 {
-        list.push(mut st.lines, string.new())
-    }
-    let line = string.from(st.lines[st.cursor_line])
-    let col = if st.cursor_col <= textarea_char_len(line) { st.cursor_col } else { textarea_char_len(line) }
-    let left = textarea_slice_cols(line, 0, col)
-    let right = textarea_slice_cols(line, col, textarea_char_len(line))
-    st.lines[st.cursor_line] = take left
-    let old_n = list.len(st.lines)
-    let mut next_lines: List[String] = list.with_capacity(old_n + 1)
-    for i in 0 .. old_n {
-        list.push(mut next_lines, string.from(st.lines[i]))
-        if i == st.cursor_line {
-            list.push(mut next_lines, string.from(right))
-        }
-    }
-    st.lines = take next_lines
-    st.cursor_line += 1
-    st.cursor_col = 0
-}
-
-pub fn textarea_backspace(mut st: TextAreaState) {
-    if list.len(st.lines) == 0 {
-        return
-    }
-    let line = string.from(st.lines[st.cursor_line])
-    if st.cursor_col > 0 {
-        let col = if st.cursor_col <= textarea_char_len(line) { st.cursor_col } else { textarea_char_len(line) }
-        // The whole cluster before the cursor goes.
-        let from = prev_col(line, col)
-        let left = textarea_slice_cols(line, 0, from)
-        let right = textarea_slice_cols(line, col, textarea_char_len(line))
-        st.lines[st.cursor_line] = join_two(left, right)
-        st.cursor_col = from
-    } else if st.cursor_line > 0 {
-        let prev_idx = st.cursor_line - 1
-        let prev_len = textarea_char_len(st.lines[prev_idx])
-        let merged = join_two(st.lines[prev_idx], line)
-        let old_n = list.len(st.lines)
-        let mut next_lines: List[String] = list.with_capacity(old_n - 1)
-        for i in 0 .. old_n {
-            if i == prev_idx {
-                list.push(mut next_lines, string.from(merged))
-            } else if i != st.cursor_line {
-                list.push(mut next_lines, string.from(st.lines[i]))
-            }
-        }
-        st.lines = take next_lines
-        st.cursor_line = prev_idx
-        st.cursor_col = prev_len
-    }
-}
-
-// Up and Down keep aiming for the column they started from, across shorter lines.
-fn move_line(mut st: TextAreaState, line: u64) noalloc {
-    let want = match st.goal_col {
-        Some(c) => c,
-        None => st.cursor_col,
-    }
-    // Until `textarea_sync` measures, the same column of the new line stands in.
-    st.vmove = Some(VMove(from_line: st.cursor_line, from_col: st.cursor_col, extend: false))
-    st.cursor_line = line
-    let max_c = textarea_char_len(st.lines[line])
-    st.cursor_col = textarea_snap_col(st.lines[line], if want < max_c { want } else { max_c })
-    st.goal_col = Some(want)
-}
-
-pub fn textarea_move_up(mut st: TextAreaState) noalloc {
-    if st.cursor_line > 0 {
-        move_line(mut st, st.cursor_line - 1)
-    }
-}
-
-pub fn textarea_move_down(mut st: TextAreaState) noalloc {
-    let n = list.len(st.lines)
-    if st.cursor_line + 1 < n {
-        move_line(mut st, st.cursor_line + 1)
-    }
-}
-
-pub fn textarea_move_left(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    if st.cursor_col > 0 {
-        st.cursor_col = prev_col(st.lines[st.cursor_line], st.cursor_col)
-    } else if st.cursor_line > 0 {
-        st.cursor_line -= 1
-        st.cursor_col = textarea_char_len(st.lines[st.cursor_line])
-    }
-}
-
-pub fn textarea_move_right(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    let n = list.len(st.lines)
-    if n == 0 {
-        return
-    }
-    let cur_len = textarea_char_len(st.lines[st.cursor_line])
-    if st.cursor_col < cur_len {
-        st.cursor_col = next_col(st.lines[st.cursor_line], st.cursor_col)
-    } else if st.cursor_line + 1 < n {
-        st.cursor_line += 1
-        st.cursor_col = 0
-    }
-}
-
-pub fn textarea_move_home(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    st.cursor_col = 0
-}
-
-// A letter, digit or underscore, or anything outside ASCII: what a word is made of.
-fn is_word_at(line: String, col: u64) -> bool noalloc {
-    let raw = string.as_bytes(line)
-    let at = textarea_byte_of_col(line, col)
-    if at >= list.len(raw) { return false }
-    let b = raw[at]
-    b >= 0x80 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
-}
-
-// To the start of the word before the cursor, crossing to the line above at a line's start.
-pub fn textarea_move_word_left(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    if list.len(st.lines) == 0 { return }
-    if st.cursor_col == 0 {
-        textarea_move_left(mut st)
-        return
-    }
-    let mut col = st.cursor_col
-    while col > 0 && !is_word_at(st.lines[st.cursor_line], col - 1) { col -= 1 }
-    while col > 0 && is_word_at(st.lines[st.cursor_line], col - 1) { col -= 1 }
-    st.cursor_col = textarea_snap_col(st.lines[st.cursor_line], col)
-}
-
-// To the end of the word after the cursor, crossing to the line below at a line's end.
-pub fn textarea_move_word_right(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    if list.len(st.lines) == 0 { return }
-    let len = textarea_char_len(st.lines[st.cursor_line])
-    if st.cursor_col >= len {
-        textarea_move_right(mut st)
-        return
-    }
-    let mut col = st.cursor_col
-    while col < len && !is_word_at(st.lines[st.cursor_line], col) { col += 1 }
-    while col < len && is_word_at(st.lines[st.cursor_line], col) { col += 1 }
-    // Not into the middle of a cluster: on to its end.
-    let snapped = textarea_snap_col(st.lines[st.cursor_line], col)
-    st.cursor_col = if snapped < col { next_col(st.lines[st.cursor_line], snapped) } else { col }
-}
-
-pub fn textarea_move_end(mut st: TextAreaState) noalloc {
-    forget_goal(mut st)
-    if st.cursor_line < list.len(st.lines) {
-        st.cursor_col = textarea_char_len(st.lines[st.cursor_line])
-    }
-}
-
-pub fn textarea_delete_forward(mut st: TextAreaState) {
-    let n = list.len(st.lines)
-    if n == 0 || st.cursor_line >= n {
-        return
-    }
-    let line = string.from(st.lines[st.cursor_line])
-    let len = textarea_char_len(line)
-    if st.cursor_col < len {
-        let left = textarea_slice_cols(line, 0, st.cursor_col)
-        let right = textarea_slice_cols(line, next_col(line, st.cursor_col), len)
-        st.lines[st.cursor_line] = join_two(left, right)
-    } else if st.cursor_line + 1 < n {
-        let next_idx = st.cursor_line + 1
-        let merged = join_two(line, st.lines[next_idx])
-        let mut next_lines: List[String] = list.with_capacity(n - 1)
-        for i in 0 .. n {
-            if i == st.cursor_line {
-                list.push(mut next_lines, string.from(merged))
-            } else if i != next_idx {
-                list.push(mut next_lines, string.from(st.lines[i]))
-            }
-        }
-        st.lines = take next_lines
-    }
-}
-
-// A selection, start before end.
+// A selection in lines and columns, start before end.
 pub type TextRange: key {
     start_line: u64,
     start_col: u64,
@@ -408,173 +115,55 @@ pub type TextRange: key {
 }
 
 pub fn textarea_has_selection(st: TextAreaState) -> bool noalloc {
-    st.anchor_line != st.cursor_line || st.anchor_col != st.cursor_col
+    ui_edit.edit.has_selection(st.edit)
 }
 
 pub fn textarea_selection(st: TextAreaState) -> TextRange noalloc {
-    let cursor_first = st.cursor_line < st.anchor_line || (st.cursor_line == st.anchor_line && st.cursor_col <= st.anchor_col)
-    if cursor_first {
-        TextRange(start_line: st.cursor_line, start_col: st.cursor_col, end_line: st.anchor_line, end_col: st.anchor_col)
-    } else {
-        TextRange(start_line: st.anchor_line, start_col: st.anchor_col, end_line: st.cursor_line, end_col: st.cursor_col)
-    }
-}
-
-// The selected columns of `line`, as (from, to); `to` is one past the line's end when the
-// selection runs on to the next line. None when the line has none of it.
-pub fn textarea_selected_cols(st: TextAreaState, line: u64) -> Option[TextRange] noalloc {
-    if !textarea_has_selection(st) || line >= list.len(st.lines) { return None }
-    let r = textarea_selection(st)
-    if line < r.start_line || line > r.end_line { return None }
-    let len = textarea_char_len(st.lines[line])
-    let from = if line == r.start_line { r.start_col } else { 0u64 }
-    let to = if line == r.end_line { r.end_col } else { len + 1 }
-    Some(TextRange(start_line: line, start_col: from, end_line: line, end_col: to))
+    let (lo, hi) = ui_edit.edit.selection(st.edit)
+    TextRange(
+        start_line: ui_edit.edit.line_of(st.edit, lo),
+        start_col: ui_edit.edit.column_of(st.edit, lo),
+        end_line: ui_edit.edit.line_of(st.edit, hi),
+        end_col: ui_edit.edit.column_of(st.edit, hi),
+    )
 }
 
 pub fn textarea_selected_text(st: TextAreaState) -> String {
-    if !textarea_has_selection(st) { return string.new() }
-    let r = textarea_selection(st)
-    let mut out = string.new()
-    for i in r.start_line .. r.end_line + 1 {
-        let len = textarea_char_len(st.lines[i])
-        let from = if i == r.start_line { r.start_col } else { 0u64 }
-        let to = if i == r.end_line { r.end_col } else { len }
-        string.push(mut out, textarea_slice_cols(st.lines[i], from, to))
-        if i < r.end_line { string.push(mut out, "\n") }
+    ui_edit.edit.selected_text(st.edit)
+}
+
+// Puts the caret at column `col` of line `line`, both kept inside the text and off the
+// middle of a cluster. `extend`: Shift is held, or the press is being dragged, so the
+// selection runs from where it was anchored.
+pub fn textarea_place(mut st: TextAreaState, line: u64, col: u64, extend: bool) noalloc {
+    let n = ui_edit.edit.line_count(st.edit)
+    let row = if line < n { line } else { n - 1 }
+    ui_edit.edit.set_cursor(mut st.edit, ui_edit.edit.byte_of(st.edit, row, col), extend)
+    st.vmove = None
+    st.reveal = true
+}
+
+// ---------------------------------------------------------------------------
+// Keys, paste, undo
+// ---------------------------------------------------------------------------
+
+// Lines a Page Up or Page Down moves by.
+const PAGE_LINES: u64 = 10
+
+// A key press, as `SigKey` carries it, with everything the engine reports back: `submit`
+// for Enter in a composer, `blur` for Escape, the clipboard commands. Up and Down are
+// placed by measure at the next `textarea_sync`.
+pub fn textarea_key(mut st: TextAreaState, codepoint: u32, key_code: u32, mods: u32) -> ui_edit.keys.KeyOutcome {
+    let from = st.edit.focus
+    let out = ui_edit.keys.handle_key(mut st.edit, codepoint, key_code, mods)
+    st.vmove = None
+    if out.vertical == VertUp || out.vertical == VertDown {
+        st.vmove = Some(VMove(from: from, up: out.vertical == VertUp, extend: out.extend))
     }
+    if out.vertical == VertPageUp { ui_edit.edit.move_lines(mut st.edit, PAGE_LINES, true, out.extend) }
+    if out.vertical == VertPageDown { ui_edit.edit.move_lines(mut st.edit, PAGE_LINES, false, out.extend) }
+    if out.handled { st.reveal = true }
     out
-}
-
-fn drop_selection(mut st: TextAreaState) noalloc {
-    st.anchor_line = st.cursor_line
-    st.anchor_col = st.cursor_col
-}
-
-fn snapshot_of(st: TextAreaState) -> TextSnapshot {
-    let mut lines: List[String] = list.with_capacity(list.len(st.lines))
-    for i in 0u64 .. list.len(st.lines) {
-        list.push(mut lines, string.from(st.lines[i]))
-    }
-    TextSnapshot(lines: take lines, cursor_line: st.cursor_line, cursor_col: st.cursor_col)
-}
-
-// Call before an edit: what is there now becomes an undo step.
-fn remember(mut st: TextAreaState) {
-    let snap = snapshot_of(st)
-    list.push(mut st.undo, take snap)
-    if list.len(st.undo) > UNDO_DEPTH {
-        let _ = list.remove(mut st.undo, 0u64)
-    }
-    st.redo = list.new()
-}
-
-fn restore(mut st: TextAreaState, take snap: TextSnapshot) {
-    let TextSnapshot(lines: take lines, cursor_line, cursor_col) = take snap
-    st.cursor_line = cursor_line
-    st.cursor_col = cursor_col
-    st.lines = take lines
-    drop_selection(mut st)
-    st.typing = false
-    forget_goal(mut st)
-}
-
-// Takes back the last edit. False when there is none.
-pub fn textarea_undo(mut st: TextAreaState) -> bool {
-    let n = list.len(st.undo)
-    if n == 0 { return false }
-    let now = snapshot_of(st)
-    list.push(mut st.redo, take now)
-    let snap = list.remove(mut st.undo, n - 1)
-    restore(mut st, take snap)
-    true
-}
-
-pub fn textarea_redo(mut st: TextAreaState) -> bool {
-    let n = list.len(st.redo)
-    if n == 0 { return false }
-    let now = snapshot_of(st)
-    list.push(mut st.undo, take now)
-    let snap = list.remove(mut st.redo, n - 1)
-    restore(mut st, take snap)
-    true
-}
-
-// Removes the selected text, leaving the cursor where it began. False when nothing is
-// selected. Not an undo step by itself: the caller remembers first.
-fn delete_selection(mut st: TextAreaState) -> bool {
-    if !textarea_has_selection(st) { return false }
-    let r = textarea_selection(st)
-    let left = textarea_slice_cols(st.lines[r.start_line], 0, r.start_col)
-    let right = textarea_slice_cols(st.lines[r.end_line], r.end_col, textarea_char_len(st.lines[r.end_line]))
-    let mut next: List[String] = list.new()
-    for i in 0u64 .. list.len(st.lines) {
-        if i == r.start_line {
-            list.push(mut next, join_two(left, right))
-        } else if i < r.start_line || i > r.end_line {
-            list.push(mut next, string.from(st.lines[i]))
-        }
-    }
-    st.lines = take next
-    st.cursor_line = r.start_line
-    st.cursor_col = r.start_col
-    drop_selection(mut st)
-    true
-}
-
-// Puts `piece`, which has no line break, at the cursor.
-fn insert_text(mut st: TextAreaState, piece: String) {
-    if list.len(st.lines) == 0 {
-        list.push(mut st.lines, string.new())
-    }
-    let line = string.from(st.lines[st.cursor_line])
-    let len = textarea_char_len(line)
-    let col = if st.cursor_col <= len { st.cursor_col } else { len }
-    let mut next = textarea_slice_cols(line, 0, col)
-    string.push(mut next, piece)
-    string.push(mut next, textarea_slice_cols(line, col, len))
-    st.lines[st.cursor_line] = take next
-    st.cursor_col = col + textarea_char_len(piece)
-}
-
-// Puts `text` at the cursor, in place of the selection, as one undo step.
-pub fn textarea_paste(mut st: TextAreaState, text: String) {
-    if textarea_char_len(text) == 0 { return }
-    remember(mut st)
-    st.typing = false
-    let _ = delete_selection(mut st)
-    // Line breaks split lines (CR LF counts once), a tab is four spaces, other control
-    // characters are left out, and everything else goes in as it is.
-    let raw = string.as_bytes(text)
-    let n = list.len(raw)
-    let mut run_start: u64 = 0
-    let mut i: u64 = 0
-    while i <= n {
-        let b = if i < n { raw[i] } else { 10u8 }
-        if b < 32 || b == 127 {
-            if i > run_start { insert_text(mut st, slice_utf8(text, run_start, i)) }
-            run_start = i + 1
-            if i < n {
-                if b == 10 {
-                    textarea_newline(mut st)
-                } else if b == 9 {
-                    insert_text(mut st, "    ")
-                }
-            }
-        }
-        i += 1
-    }
-    forget_goal(mut st)
-    drop_selection(mut st)
-}
-
-pub fn textarea_select_all(mut st: TextAreaState) noalloc {
-    let n = list.len(st.lines)
-    if n == 0 { return }
-    st.anchor_line = 0
-    st.anchor_col = 0
-    st.cursor_line = n - 1
-    st.cursor_col = textarea_char_len(st.lines[n - 1])
 }
 
 // What a key press did, and what it asks of the app.
@@ -589,147 +178,61 @@ pub type TextAreaOutcome {
     wants_paste: bool,
 }
 
-fn outcome(handled: bool, edited: bool) -> TextAreaOutcome {
-    TextAreaOutcome(handled: handled, edited: edited, clipboard: None, wants_paste: false)
-}
-
-const KEY_A: u32 = 65
-const KEY_C: u32 = 67
-const KEY_V: u32 = 86
-const KEY_X: u32 = 88
-const KEY_Y: u32 = 89
-const KEY_Z: u32 = 90
-
-// A key press, as `SigKey` carries it. Ctrl or Cmd with A, C, X, V, Z (Shift+Z or Y to redo)
-// are the selection, clipboard and undo commands; Ctrl or Alt with Left or Right moves by a
-// word; Shift with a movement key selects.
+// A key press, for an app that needs only the editing and the clipboard: Ctrl or Cmd with
+// A, C, X, V, Z (Shift+Z or Y to redo), Ctrl or Alt with an arrow or a deletion for a
+// word, Shift with a movement key to select.
 pub fn textarea_handle_key(mut st: TextAreaState, codepoint: u32, key_code: u32, mods: u32) -> TextAreaOutcome {
-    let shift = (mods & ui_core.root.MOD_SHIFT) != 0
-    let sideways = key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT
-    if sideways && (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT)) != 0 && (mods & ui_core.root.MOD_META) == 0 {
-        st.typing = false
-        if key_code == ui_core.root.KEY_LEFT { textarea_move_word_left(mut st) } else { textarea_move_word_right(mut st) }
-        if !shift { drop_selection(mut st) }
-        return outcome(true, false)
-    }
-    if (mods & ui_core.root.MOD_ALT) != 0 {
-        return outcome(false, false)
-    }
-    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 {
-        if key_code == KEY_A {
-            textarea_select_all(mut st)
-            return outcome(true, false)
-        }
-        if key_code == KEY_C {
-            let mut out = outcome(true, false)
-            if textarea_has_selection(st) { out.clipboard = Some(textarea_selected_text(st)) }
-            return out
-        }
-        if key_code == KEY_X {
-            if !textarea_has_selection(st) { return outcome(true, false) }
-            let mut out = outcome(true, true)
-            out.clipboard = Some(textarea_selected_text(st))
-            remember(mut st)
-            st.typing = false
-            let _ = delete_selection(mut st)
-            return out
-        }
-        if key_code == KEY_V {
-            let mut out = outcome(true, false)
-            out.wants_paste = true
-            return out
-        }
-        if key_code == KEY_Z && !shift {
-            return outcome(true, textarea_undo(mut st))
-        }
-        if key_code == KEY_Y || (key_code == KEY_Z && shift) {
-            return outcome(true, textarea_redo(mut st))
-        }
-        return outcome(false, false)
-    }
-
-    let moves = key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_LEFT
-        || key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
-    if moves {
-        st.typing = false
-        // Without Shift, Left and Right first go to that end of the selection.
-        if !shift && textarea_has_selection(st) && (key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT) {
-            let r = textarea_selection(st)
-            if key_code == ui_core.root.KEY_LEFT {
-                st.cursor_line = r.start_line
-                st.cursor_col = r.start_col
-            } else {
-                st.cursor_line = r.end_line
-                st.cursor_col = r.end_col
-            }
-            forget_goal(mut st)
-            drop_selection(mut st)
-            return outcome(true, false)
-        }
-        if key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_DOWN {
-            if key_code == ui_core.root.KEY_UP { textarea_move_up(mut st) } else { textarea_move_down(mut st) }
-            match st.vmove {
-                Some(v) => { st.vmove = Some(VMove(from_line: v.from_line, from_col: v.from_col, extend: shift)) },
-                None => {},
-            }
-        } else if key_code == ui_core.root.KEY_LEFT {
-            textarea_move_left(mut st)
-        } else if key_code == ui_core.root.KEY_RIGHT {
-            textarea_move_right(mut st)
-        } else if key_code == ui_core.root.KEY_HOME {
-            textarea_move_home(mut st)
-        } else {
-            textarea_move_end(mut st)
-        }
-        if !shift { drop_selection(mut st) }
-        return outcome(true, false)
-    }
-
-    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_BACKSPACE || key_code == ui_core.root.KEY_DELETE {
-        remember(mut st)
-        st.typing = false
-        if delete_selection(mut st) {
-            if key_code == ui_core.root.KEY_ENTER { textarea_newline(mut st) }
-        } else if key_code == ui_core.root.KEY_ENTER {
-            textarea_newline(mut st)
-        } else if key_code == ui_core.root.KEY_BACKSPACE {
-            textarea_backspace(mut st)
-        } else {
-            textarea_delete_forward(mut st)
-        }
-        forget_goal(mut st)
-        drop_selection(mut st)
-        return outcome(true, true)
-    }
-    if codepoint >= 32 && codepoint != 127 && char.from_u32(codepoint) != None {
-        // A run of typed characters is one undo step; a space starts the next.
-        let had_selection = textarea_has_selection(st)
-        if !st.typing || had_selection || codepoint == 32 { remember(mut st) }
-        let _ = delete_selection(mut st)
-        let _ = textarea_insert_codepoint(mut st, codepoint)
-        drop_selection(mut st)
-        st.typing = true
-        return outcome(true, true)
-    }
-    outcome(false, false)
+    let out = textarea_key(mut st, codepoint, key_code, mods)
+    let ui_edit.keys.KeyOutcome(handled: handled, edited: edited, clipboard: take copied, wants_paste: wants_paste, ..) = take out
+    TextAreaOutcome(handled: handled, edited: edited, clipboard: take copied, wants_paste: wants_paste)
 }
 
-// Puts the cursor at column `col` of line `line`, both kept inside the text and
-// off the middle of a cluster. `extend`: Shift is held, or the press is being dragged, so
-// the selection runs from where it was anchored.
-pub fn textarea_place(mut st: TextAreaState, line: u64, col: u64, extend: bool) noalloc {
-    let n = list.len(st.lines)
-    if n == 0 { return }
-    let row = if line < n { line } else { n - 1 }
-    let max_c = textarea_char_len(st.lines[row])
-    st.cursor_line = row
-    st.cursor_col = textarea_snap_col(st.lines[row], if col < max_c { col } else { max_c })
-    st.typing = false
-    forget_goal(mut st)
-    if !extend { drop_selection(mut st) }
+// Puts `text` at the caret, in place of the selection, as one undo step. Line breaks
+// split lines (CR LF counts once), a tab is four spaces and other control characters are
+// left out.
+pub fn textarea_paste(mut st: TextAreaState, text: String) {
+    let raw = string.as_bytes(text)
+    let mut tabs = false
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 9 { tabs = true }
+    }
+    if !tabs {
+        let _ = ui_edit.edit.paste(mut st.edit, text)
+    } else {
+        let mut spaced = string.new()
+        let mut from: u64 = 0
+        for i in 0u64 .. list.len(raw) {
+            if raw[i] == 9 {
+                if i > from { string.push(mut spaced, string.slice(text, from, i)) }
+                string.push(mut spaced, "    ")
+                from = i + 1
+            }
+        }
+        if list.len(raw) > from { string.push(mut spaced, string.slice(text, from, list.len(raw))) }
+        let _ = ui_edit.edit.paste(mut st.edit, spaced)
+    }
+    st.vmove = None
+    st.reveal = true
 }
 
-// How a text area is drawn: its font, its measures and its colours.
+// Takes back the last edit. False when there is none.
+pub fn textarea_undo(mut st: TextAreaState) -> bool {
+    st.vmove = None
+    st.reveal = true
+    ui_edit.edit.undo(mut st.edit)
+}
+
+pub fn textarea_redo(mut st: TextAreaState) -> bool {
+    st.vmove = None
+    st.reveal = true
+    ui_edit.edit.redo(mut st.edit)
+}
+
+// ---------------------------------------------------------------------------
+// Looks
+// ---------------------------------------------------------------------------
+
+// How a code area is drawn: its font, its measures and its colours.
 pub type TextAreaLook {
     font_id: u32,
     font_size: f32,
@@ -769,103 +272,646 @@ pub fn plain_spans(text: String, look: TextAreaLook) -> List[ui_core.vnode.RichS
     out
 }
 
-// Space between a line's left edge and its line number or text.
+// How any area is drawn. A code look (`TextAreaLook`) is turned into one of these.
+pub type AreaLook {
+    font: u32,
+    // The bold face; the regular one where there is none.
+    bold: u32,
+    // The italic face; 0 where there is none, and emphasis is then drawn in `muted`.
+    italic: u32,
+    mono: u32,
+    font_size: f32,
+    // Height of a line of text, and the space between two rows.
+    line_h: f32,
+    line_gap: f32,
+    // Space inside the border.
+    pad: f32,
+    // Width of the line numbers' column; 0 for none.
+    gutter: f32,
+    // Lines wrap to the area's width. Without it every row has one height and the view
+    // clips what does not fit.
+    wrap: bool,
+    // The well, the border and the focus ring. A composer that sits in a frame of its own
+    // goes without.
+    chrome: bool,
+    // The area grows with its text up to this height, then scrolls; 0 to grow without end.
+    max_h: f32,
+    text: ui_core.geom.Color,
+    muted: ui_core.geom.Color,
+    accent: ui_core.geom.Color,
+    // Behind selected text.
+    selection: ui_core.geom.Color,
+    link: ui_core.geom.Color,
+    // Behind inline code and code blocks.
+    code_bg: ui_core.geom.Color,
+    pill_bg: ui_core.geom.Color,
+    pill_text: ui_core.geom.Color,
+    // Line numbers.
+    number: ui_core.geom.Color,
+    well: ui_core.geom.Color,
+    border: ui_core.geom.Color,
+    border_focus: ui_core.geom.Color,
+    radius: f32,
+}
+
+// A prose area in the theme's interface font: 14 px text on 22 px lines that wrap, in a
+// well with a focus ring. `bold` and `italic` are the font's other faces; pass 0 for a
+// face there is none of.
+pub fn area_look(th: theme.Theme, bold: u32, italic: u32) -> AreaLook noalloc {
+    AreaLook(
+        font: th.font_ui, bold: if bold == 0 { th.font_ui } else { bold }, italic: italic, mono: th.font_mono,
+        font_size: 14.0f32, line_h: 22.0f32, line_gap: 0.0f32, pad: 10.0f32, gutter: 0.0f32,
+        wrap: true, chrome: true, max_h: 0.0f32,
+        text: th.text, muted: th.text_muted, accent: th.accent,
+        selection: ui_core.geom.color_scale_alpha(th.accent, 0.35),
+        link: th.accent, code_bg: th.surface_raised,
+        pill_bg: ui_core.geom.color_scale_alpha(th.accent, 0.22), pill_text: th.accent,
+        number: th.text_muted,
+        well: th.surface, border: th.border, border_focus: th.border_focus, radius: th.radius_md,
+    )
+}
+
+// A composer: the prose area without its frame, for a message box that draws its own. It
+// grows with its text up to `max_h`, then scrolls.
+pub fn composer_look(th: theme.Theme, bold: u32, italic: u32, max_h: f32) -> AreaLook noalloc {
+    let mut look = area_look(th, bold, italic)
+    look.chrome = false
+    look.pad = 0.0
+    look.max_h = max_h
+    look
+}
+
+fn code_look(look: TextAreaLook) -> AreaLook noalloc {
+    AreaLook(
+        font: look.font_id, bold: look.font_id, italic: 0u32, mono: look.font_id,
+        font_size: look.font_size, line_h: look.line_h, line_gap: look.line_gap, pad: look.pad, gutter: look.gutter,
+        wrap: false, chrome: true, max_h: 0.0f32,
+        text: look.text, muted: look.muted, accent: look.accent,
+        selection: ui_core.geom.color_scale_alpha(look.accent, 0.35),
+        link: look.accent, code_bg: ui_core.geom.transparent(),
+        pill_bg: ui_core.geom.color_scale_alpha(look.accent, 0.22), pill_text: look.accent,
+        number: look.comment,
+        well: look.well, border: look.border, border_focus: look.border_focus, radius: look.radius,
+    )
+}
+
+// A colour or a box over bytes `start..end` of the text, from outside the document: a
+// highlighter's tokens, a search hit, a diagnostic. A transparent `color` or `bg` leaves
+// what is there.
+pub type Decoration {
+    start: u64,
+    end: u64,
+    color: ui_core.geom.Color,
+    bg: ui_core.geom.Color,
+    underline: bool,
+}
+
+// A background behind the whole of line `line`: the current line, a changed line, a
+// breakpoint.
+pub type LineFill {
+    line: u64,
+    color: ui_core.geom.Color,
+}
+
+// What an app adds to an area's view besides its text.
+pub type AreaExtras {
+    // Ordered by start.
+    decorations: List[Decoration],
+    fills: List[LineFill],
+    // Shown in an empty area.
+    placeholder: String,
+}
+
+pub fn no_extras() -> AreaExtras {
+    AreaExtras(decorations: list.new(), fills: list.new(), placeholder: string.new())
+}
+
+// ---------------------------------------------------------------------------
+// A line as spans
+// ---------------------------------------------------------------------------
+
+// A stretch of a line in one style: bytes `a..b` of the line, or the composing text.
+type Seg {
+    a: u64,
+    b: u64,
+    color: ui_core.geom.Color,
+    bg: ui_core.geom.Color,
+    font: u32,
+    size: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    underline: bool,
+    strike: bool,
+    // The font was chosen by a highlighter: marks do not change it.
+    fixed: bool,
+    composing: bool,
+}
+
+// What is done to the segs of a range.
+type Paint =
+    PaintBold
+    | PaintItalic
+    | PaintUnderline
+    | PaintStrike
+    | PaintCode(bg: ui_core.geom.Color)
+    | PaintColor(color: ui_core.geom.Color)
+    | PaintLink(color: ui_core.geom.Color)
+    | PaintPill(bg: ui_core.geom.Color, color: ui_core.geom.Color)
+    | PaintBg(bg: ui_core.geom.Color)
+    | PaintDeco(color: ui_core.geom.Color, bg: ui_core.geom.Color, underline: bool)
+
+// Makes `at` a boundary between two segs.
+fn cut(mut segs: List[Seg], at: u64) {
+    for i in 0u64 .. list.len(segs) {
+        let s = segs[i]
+        if s.a < at && at < s.b && !s.composing {
+            let mut left = s
+            left.b = at
+            let mut right = s
+            right.a = at
+            segs[i] = left
+            let mut next: List[Seg] = list.with_capacity(list.len(segs) + 1)
+            for j in 0u64 .. list.len(segs) {
+                list.push(mut next, segs[j])
+                if j == i { list.push(mut next, right) }
+            }
+            segs = take next
+            return
+        }
+    }
+}
+
+fn has_alpha(c: ui_core.geom.Color) -> bool noalloc {
+    float.gt(c.a, 0.0f32)
+}
+
+fn paint(mut segs: List[Seg], a: u64, b: u64, what: Paint) {
+    if a >= b { return }
+    cut(mut segs, a)
+    cut(mut segs, b)
+    for i in 0u64 .. list.len(segs) {
+        if segs[i].a < a || segs[i].b > b || segs[i].composing { continue }
+        match what {
+            PaintBold => { segs[i].bold = true },
+            PaintItalic => { segs[i].italic = true },
+            PaintUnderline => { segs[i].underline = true },
+            PaintStrike => { segs[i].strike = true },
+            PaintCode(bg) => {
+                segs[i].mono = true
+                if has_alpha(bg) { segs[i].bg = bg }
+            },
+            PaintColor(color) => { segs[i].color = color },
+            PaintLink(color) => {
+                segs[i].color = color
+                segs[i].underline = true
+            },
+            PaintPill(bg, color) => {
+                segs[i].bg = bg
+                segs[i].color = color
+            },
+            PaintBg(bg) => { segs[i].bg = bg },
+            PaintDeco(color, bg, underline) => {
+                if has_alpha(color) { segs[i].color = color }
+                if has_alpha(bg) { segs[i].bg = bg }
+                if underline { segs[i].underline = true }
+            },
+        }
+    }
+}
+
+fn hex_digit(b: u8) -> Option[u32] noalloc {
+    let v: u32 = if b >= 48 && b <= 57 {
+        int.widen(b - 48)
+    } else if b >= 97 && b <= 102 {
+        int.widen(b - 87)
+    } else if b >= 65 && b <= 70 {
+        int.widen(b - 55)
+    } else {
+        return None
+    }
+    Some(v)
+}
+
+// The colour `#rrggbb` names; `fallback` for anything else.
+fn color_of(hex: String, fallback: ui_core.geom.Color) -> ui_core.geom.Color noalloc {
+    let raw = string.as_bytes(hex)
+    if list.len(raw) != 7 || raw[0] != 35 { return fallback }
+    let mut v: u32 = 0
+    for i in 1u64 .. 7 {
+        match hex_digit(raw[i]) {
+            Some(d) => { v = v * 16 + d },
+            None => { return fallback },
+        }
+    }
+    ui_core.geom.hex(v)
+}
+
+// How much larger a heading of `level` is than body text.
+fn heading_scale(level: u8) -> f32 noalloc {
+    if level <= 1 { return 1.6f32 }
+    if level == 2 { return 1.35f32 }
+    if level == 3 { return 1.15f32 }
+    1.0f32
+}
+
+fn block_scale(block: ui_edit.model.Block) -> f32 noalloc {
+    match block {
+        BlkHeading(level) => heading_scale(level),
+        _ => 1.0f32,
+    }
+}
+
+// A highlighter for a code area: called with a line's text, it returns the line as
+// coloured spans.
+type Highlighter {
+    look: TextAreaLook,
+    spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
+}
+
+// The spans of line `line` and, when the caret is to be drawn on it, the byte of the
+// row's text it stands before.
+type LineSpans {
+    spans: List[ui_core.vnode.RichSpan],
+    caret: Option[u64],
+}
+
+// `selected`: the selection and the caret show (the area has the focus). `hl`: a
+// highlighter to colour the line with.
+fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: AreaExtras, selected: bool, hl: Option[Highlighter]) -> LineSpans {
+    let start = ui_edit.edit.line_start(ed, line)
+    let end = ui_edit.edit.line_end(ed, line)
+    let len = end - start
+    let text = ui_edit.model.sub(ed.text, start, end)
+    let block = ui_edit.edit.block_of(ed, line)
+    let size = look.font_size * block_scale(block)
+    let heading = is_heading(block)
+    let base = Seg(
+        a: 0, b: len,
+        color: if block == ui_edit.model.quote_block() { look.muted } else { look.text },
+        bg: ui_core.geom.transparent(),
+        font: look.font, size: size,
+        bold: heading, italic: false, mono: block == ui_edit.model.code_block(), underline: false, strike: false,
+        fixed: false, composing: false,
+    )
+    let mut segs: List[Seg] = list.new()
+    match hl {
+        Some(h) => {
+            let f = h.spans
+            let colored = f(text, h.look)
+            let mut at: u64 = 0
+            for sp in colored {
+                let n = string.byte_len(sp.text)
+                if n == 0 { continue }
+                let mut seg = base
+                seg.a = at
+                seg.b = at + n
+                seg.color = sp.color
+                seg.bg = sp.bg
+                seg.font = sp.font_id
+                seg.size = sp.size_px
+                seg.underline = sp.underline
+                seg.strike = sp.strike
+                seg.fixed = true
+                list.push(mut segs, seg)
+                at += n
+            }
+            // A highlighter that does not give the line back whole is not trusted.
+            if at != len {
+                list.clear(mut segs)
+                if len > 0 { list.push(mut segs, base) }
+            }
+        },
+        None => { if len > 0 { list.push(mut segs, base) } },
+    }
+
+    // The document's marks, then the app's decorations, then the selection over both.
+    for m in ed.marks {
+        if m.end <= start || m.start >= end { continue }
+        let a = if m.start > start { m.start - start } else { 0u64 }
+        let b = if m.end < end { m.end - start } else { len }
+        match m.mark {
+            MkBold => paint(mut segs, a, b, PaintBold),
+            MkItalic => paint(mut segs, a, b, PaintItalic),
+            MkUnderline => paint(mut segs, a, b, PaintUnderline),
+            MkStrike => paint(mut segs, a, b, PaintStrike),
+            MkCode => paint(mut segs, a, b, PaintCode(bg: look.code_bg)),
+            MkLink(..) => paint(mut segs, a, b, PaintLink(color: look.link)),
+            MkColor(hex) => paint(mut segs, a, b, PaintColor(color: color_of(hex, look.text))),
+            MkPill(..) => paint(mut segs, a, b, PaintPill(bg: look.pill_bg, color: look.pill_text)),
+        }
+    }
+    for d in extras.decorations {
+        if d.end <= start || d.start >= end { continue }
+        let a = if d.start > start { d.start - start } else { 0u64 }
+        let b = if d.end < end { d.end - start } else { len }
+        paint(mut segs, a, b, PaintDeco(color: d.color, bg: d.bg, underline: d.underline))
+    }
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    let composing = ui_edit.edit.is_composing(ed)
+    let caret_here = selected && ed.focus >= start && ed.focus <= end
+    if selected && lo < hi && !composing && lo < end && hi > start {
+        let a = if lo > start { lo - start } else { 0u64 }
+        let b = if hi < end { hi - start } else { len }
+        paint(mut segs, a, b, PaintBg(bg: look.selection))
+    }
+
+    // The composing text stands in place of the selection, on the line its start is on.
+    let mut caret_at = if ed.focus > start { ed.focus - start } else { 0u64 }
+    let mut comp_text = string.new()
+    if composing && lo >= start && lo <= end {
+        let a = lo - start
+        let b = if hi < end { hi - start } else { len }
+        cut(mut segs, a)
+        cut(mut segs, b)
+        let mut next: List[Seg] = list.with_capacity(list.len(segs) + 1)
+        let mut placed = false
+        let mut comp = base
+        comp.a = a
+        comp.b = a
+        comp.underline = true
+        comp.composing = true
+        for s in segs {
+            if !placed && s.a >= a {
+                list.push(mut next, comp)
+                placed = true
+            }
+            if s.a >= a && s.b <= b { continue }
+            list.push(mut next, s)
+        }
+        if !placed { list.push(mut next, comp) }
+        segs = take next
+        match ed.composition {
+            Some(c) => {
+                comp_text = string.from(c.text)
+                let n = string.byte_len(c.text)
+                caret_at = a + (if c.cursor_end < n { c.cursor_end } else { n })
+            },
+            None => {},
+        }
+    }
+
+    let mut out: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(segs) + 1)
+    for s in segs {
+        let font = if s.fixed {
+            s.font
+        } else if s.mono {
+            look.mono
+        } else if s.bold {
+            look.bold
+        } else if s.italic && look.italic != 0 {
+            look.italic
+        } else {
+            look.font
+        }
+        // Emphasis without an italic face is drawn muted.
+        let color = if s.italic && look.italic == 0 && !s.fixed && !s.mono && !s.bold { look.muted } else { s.color }
+        let piece = if s.composing { string.from(comp_text) } else { ui_edit.model.sub(text, s.a, s.b) }
+        list.push(mut out, ui_core.vnode.RichSpan(text: take piece, font_id: font, size_px: s.size, color: color, underline: s.underline, strike: s.strike, bg: s.bg))
+    }
+    // An empty row still has a line's height and a place for the caret; a selected line
+    // break shows as a sliver past the text. The placeholder stands in an empty document.
+    let break_selected = selected && !composing && lo <= end && hi > end
+    if list.len(out) == 0 {
+        let empty_doc = string.byte_len(ed.text) == 0 && string.byte_len(extras.placeholder) > 0
+        if empty_doc {
+            list.push(mut out, ui_core.vnode.span(string.from(extras.placeholder), look.font, size, look.muted, false))
+        } else {
+            list.push(mut out, ui_core.vnode.span_boxed(" ", base_font(base, look), size, look.text, if break_selected { look.selection } else { ui_core.geom.transparent() }))
+        }
+    } else if break_selected {
+        list.push(mut out, ui_core.vnode.span_boxed(" ", base_font(base, look), size, look.text, look.selection))
+    }
+    LineSpans(spans: take out, caret: if caret_here { Some(caret_at) } else { None })
+}
+
+fn base_font(base: Seg, look: AreaLook) -> u32 noalloc {
+    if base.mono { look.mono } else if base.bold { look.bold } else { look.font }
+}
+
+fn is_heading(block: ui_edit.model.Block) -> bool noalloc {
+    match block {
+        BlkHeading(..) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The view
+// ---------------------------------------------------------------------------
+
+// Space between a row's left edge and its line number or text.
 const ROW_PAD: f32 = 6.0
+
+// How far a list level is indented, and the room a bullet or number takes.
+const INDENT: f32 = 18.0
+const MARKER_W: f32 = 22.0
 
 // How far right of the view's left edge the text of a line begins.
 pub fn textarea_text_left(look: TextAreaLook) -> f32 noalloc {
     look.pad + ROW_PAD + look.gutter
 }
 
-fn caret_h(look: TextAreaLook) -> f32 noalloc {
-    look.line_h * 0.75
+// The key of the node that holds line `line`'s text in the area with `key`.
+fn row_key(key: u64, line: u64) -> u64 noalloc {
+    let mixed = int.wrapping_mul(key ^ int.wrapping_add(line, 0x9E3779B97F4A7C15u64), 0xBF58476D1CE4E5B9u64)
+    let out = mixed ^ (mixed >> 31)
+    if out == 0 { 1 } else { out }
 }
 
-fn push_run[Msg](
-    mut kids: List[ui_core.vnode.View[Msg]],
-    line: String,
-    lo: u64,
-    hi: u64,
-    selected: bool,
-    look: TextAreaLook,
-    spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
-) {
-    if hi <= lo { return }
-    let run: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text(spans(textarea_slice_cols(line, lo, hi), look), [])
-    if selected {
-        list.push(mut kids, ui_core.vnode.box_v([Bg(ui_core.geom.color_scale_alpha(look.accent, 0.35)), Radius(2.0)], [take run]))
-    } else {
-        list.push(mut kids, take run)
+fn scroll_key(key: u64) -> u64 noalloc {
+    row_key(key, 0xFFFFFFFFu64)
+}
+
+// Which number a numbered item shows: its place among the items of its level since the
+// list began.
+fn item_number(ed: ui_edit.edit.TextEdit, line: u64, level: u8) -> u64 noalloc {
+    let mut n: u64 = 1
+    let mut i = line
+    while i > 0 {
+        i -= 1
+        match ui_edit.edit.block_of(ed, i) {
+            BlkNumbered(level: l) => {
+                if l < level { break }
+                if l == level && !ui_edit.edit.line_is_soft(ed, i) { n += 1 }
+            },
+            BlkBullet(level: l) => { if l <= level { break } },
+            _ => break,
+        }
+    }
+    n
+}
+
+// What stands before a line's text: the indent and marker of its block.
+fn lead[Msg](mut kids: List[ui_core.vnode.View[Msg]], ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook) {
+    let soft = ui_edit.edit.line_is_soft(ed, line)
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    match ui_edit.edit.block_of(ed, line) {
+        BlkBullet(level) => {
+            let depth: f32 = float.from_int(level)
+            let marker: ui_core.vnode.View[Msg] = if soft { ui_core.vnode.box_v([W(MARKER_W)], take none) } else {
+                ui_core.vnode.text_v("\u{2022}", [W(MARKER_W), FontSize(look.font_size), FontId(look.font), TextColor(look.muted), LineHeight(look.line_h)])
+            }
+            list.push(mut kids, ui_core.vnode.row([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: depth * INDENT))], [take marker]))
+        },
+        BlkNumbered(level) => {
+            let depth: f32 = float.from_int(level)
+            let n = item_number(ed, line, level)
+            let marker: ui_core.vnode.View[Msg] = if soft { ui_core.vnode.box_v([W(MARKER_W)], take none) } else {
+                ui_core.vnode.text_v("\(n).", [W(MARKER_W), FontSize(look.font_size), FontId(look.font), TextColor(look.muted), LineHeight(look.line_h)])
+            }
+            list.push(mut kids, ui_core.vnode.row([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: depth * INDENT))], [take marker]))
+        },
+        BlkQuote => {
+            list.push(mut kids, ui_core.vnode.box_v([W(3.0), HGrow(1.0), MinH(look.line_h), Radius(1.5), Bg(look.border)], take none))
+            list.push(mut kids, ui_core.vnode.box_v([W(9.0)], list.new()))
+        },
+        _ => {},
     }
 }
 
-fn caret[Msg](look: TextAreaLook) -> ui_core.vnode.View[Msg] {
-    let none: List[ui_core.vnode.View[Msg]] = list.new()
-    ui_core.vnode.box_v([W(1.5), H(caret_h(look)), Bg(look.accent)], take none)
+fn fill_of(extras: AreaExtras, line: u64) -> ui_core.geom.Color noalloc {
+    for f in extras.fills {
+        if f.line == line { return f.color }
+    }
+    ui_core.geom.transparent()
 }
 
-// One line: its number, then its text with the selection behind the selected part and the
-// caret between the two characters it stands between. Both sit in the flow of the text, so
-// they are where the font puts them whatever the glyphs' widths.
-fn line_view[Msg](
+// One line: its number, what its block puts before it, then its text.
+fn row_view[Msg](
+    key: u64,
     st: TextAreaState,
-    idx: u64,
+    line: u64,
     focused: bool,
-    look: TextAreaLook,
-    spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
+    look: AreaLook,
+    extras: AreaExtras,
+    hl: Option[Highlighter],
 ) -> ui_core.vnode.View[Msg] {
-    let line = st.lines[idx]
-    let is_cur = focused && idx == st.cursor_line
+    let block = ui_edit.edit.block_of(st.edit, line)
+    let is_cur = focused && line == ui_edit.edit.line_of(st.edit, st.edit.focus)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     if float.gt(look.gutter, 0.0f32) {
-        let ln = idx + 1
+        let ln = line + 1
         list.push(mut kids, ui_core.vnode.text_v(
             "\(ln)",
-            [W(look.gutter), FontSize(look.font_size), FontId(look.font_id), TextColor(if is_cur { look.accent } else { look.comment })],
+            [W(look.gutter), FontSize(look.font_size), FontId(look.mono), TextColor(if is_cur { look.accent } else { look.number })],
         ))
     }
-    let n = textarea_char_len(line)
-    // The selected columns; one past the end when the selection runs on to the next line.
-    let (sel_lo, sel_hi) = match textarea_selected_cols(st, idx) {
-        Some(r) => (r.start_col, r.end_col),
-        None => (0u64, 0u64),
-    }
-    let sel_end = if sel_hi < n { sel_hi } else { n }
-    let sel_start = if sel_lo < sel_end { sel_lo } else { sel_end }
-    let at = if !is_cur { n + 1 } else if st.cursor_col < n { st.cursor_col } else { n }
-    // The caret sits at one end of the selection, so the line is at most three runs.
-    if at == sel_start {
-        push_run(mut kids, line, 0u64, sel_start, false, look, spans)
-        list.push(mut kids, caret(look))
-        push_run(mut kids, line, sel_start, sel_end, true, look, spans)
-        push_run(mut kids, line, sel_end, n, false, look, spans)
-    } else if at <= n && at != sel_end {
-        push_run(mut kids, line, 0u64, at, false, look, spans)
-        list.push(mut kids, caret(look))
-        push_run(mut kids, line, at, n, false, look, spans)
-    } else {
-        push_run(mut kids, line, 0u64, sel_start, false, look, spans)
-        push_run(mut kids, line, sel_start, sel_end, true, look, spans)
-        if at == sel_end {
-            list.push(mut kids, caret(look))
-        }
-        push_run(mut kids, line, sel_end, n, false, look, spans)
-    }
-    // A selected line break shows as a sliver past the text.
-    if sel_hi > n {
+    let line_h = look.line_h * block_scale(block)
+    if block == ui_edit.model.rule_block() {
+        // A rule is a line across the row; the caret on it shows as the rule in the accent.
         let none: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.box_v([W(6.0), H(caret_h(look)), Bg(ui_core.geom.color_scale_alpha(look.accent, 0.35))], take none))
+        list.push(mut kids, ui_core.vnode.keyed_box(row_key(key, line), [Grow, H(if is_cur { 2.0f32 } else { 1.0f32 }), Bg(if is_cur { look.accent } else { look.border })], take none))
+        return ui_core.vnode.row([H(look.line_h), PadXY(x: ROW_PAD, y: 0.0), AlignItems(AlignCenter), SemHidden], take kids)
     }
-    let row_bg = if is_cur { ui_core.geom.color_scale_alpha(look.accent, 0.10) } else { ui_core.geom.transparent() }
-    // Wider than any line, so the text never wraps; the view clips what does not fit. A screen
-    // reader gets the text as the area's value, not as these runs and line numbers.
-    ui_core.vnode.row([W(2400.0), H(look.line_h), PadXY(x: ROW_PAD, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter), SemHidden], take kids)
+    lead(mut kids, st.edit, line, look)
+    let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl)
+    let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
+    if !look.wrap { list.push(mut text_ops, NoWrap) }
+    match caret {
+        Some(at) => { if !st.edit.read_only { list.push(mut text_ops, TextCaret(at: at, color: look.accent)) } },
+        None => {},
+    }
+    let text: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text(take spans, text_ops)
+    let holder_ops: List[ui_core.style.StyleOp] = if look.wrap { [Grow, Shrink(1.0), MinW(0.0)] } else { [] }
+    list.push(mut kids, ui_core.vnode.keyed_box(row_key(key, line), holder_ops, [take text]))
+
+    let fill = fill_of(extras, line)
+    let row_bg = if has_alpha(fill) {
+        fill
+    } else if block == ui_edit.model.code_block() && has_alpha(look.code_bg) {
+        look.code_bg
+    } else if is_cur && !look.wrap {
+        ui_core.geom.color_scale_alpha(look.accent, 0.10)
+    } else {
+        ui_core.geom.transparent()
+    }
+    // A screen reader gets the text as the area's value, not as these rows.
+    if look.wrap {
+        ui_core.vnode.row([MinH(line_h), PadXY(x: ROW_PAD, y: 0.0), Radius(4.0), Bg(row_bg), SemHidden], take kids)
+    } else {
+        ui_core.vnode.row([H(look.line_h), PadXY(x: ROW_PAD, y: 0.0), Radius(4.0), Bg(row_bg), AlignItems(AlignCenter), SemHidden], take kids)
+    }
 }
 
-// The text area. The node with `key` is `Draggable` and sends `on_press` when pressed: hand
-// its drag to `textarea_press` to place the cursor and drag out a selection. `ops` size it
-// (and may restyle it); `spans` colours a stretch of a line (`plain_spans` for one colour).
-// To a screen reader it is a multi-line text input called `name` whose value is the text.
+// The lines mounted: all of them, or the window `textarea_window` set, kept inside the text.
+fn window_of(st: TextAreaState) -> (u64, u64) noalloc {
+    let n = ui_edit.edit.line_count(st.edit)
+    if st.line_limit == 0 || st.first_line >= n { return (0u64, n) }
+    let last = st.first_line + st.line_limit
+    (st.first_line, if last < n { last } else { n })
+}
+
+fn build[Msg](
+    key: u64,
+    take name: String,
+    st: TextAreaState,
+    focused: bool,
+    look: AreaLook,
+    ops: List[ui_core.style.StyleOp],
+    extras: AreaExtras,
+    hl: Option[Highlighter],
+    take on_press: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let n = ui_edit.edit.line_count(st.edit)
+    // Only a window of the lines when the rows have one height; spacers stand for the rest.
+    let (first, last) = if look.wrap { (0u64, n) } else { window_of(st) }
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(last - first + 2)
+    let pitch = look.line_h + look.line_gap
+    if first > 0 {
+        let above: f32 = float.from_int(first)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut rows, ui_core.vnode.box_v([H(above * pitch - look.line_gap)], take none))
+    }
+    for i in first .. last {
+        list.push(mut rows, row_view(key, st, i, focused, look, extras, hl))
+    }
+    if last < n {
+        let below: f32 = float.from_int(n - last)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut rows, ui_core.vnode.box_v([H(below * pitch - look.line_gap)], take none))
+    }
+    let mut all: List[ui_core.style.StyleOp] = [
+        Col,
+        Clip,
+        Pad(look.pad),
+        Cursor(CursorText),
+        Draggable,
+        // The font is on the node itself too, so an app can read it back from the tree.
+        FontId(look.font),
+        FontSize(look.font_size),
+        SemRole(RoleTextInput),
+        // Only read by the accessibility tree here: the node holds no text of its own to wrap.
+        Multiline,
+    ]
+    if look.chrome {
+        list.push(mut all, Radius(look.radius))
+        list.push(mut all, Bg(look.well))
+        list.push(mut all, Border(width: if focused { 1.5f32 } else { 1.0f32 }, color: if focused { look.border_focus } else { look.border }))
+    }
+    if st.edit.read_only { list.push(mut all, SemReadOnly) }
+    let scrolls = look.wrap && float.gt(look.max_h, 0.0f32)
+    if !scrolls { list.push(mut all, Gap(look.line_gap)) }
+    for i in 0u64 .. list.len(ops) {
+        list.push(mut all, ops[i])
+    }
+    let body: List[ui_core.vnode.View[Msg]] = if scrolls {
+        [ui_core.vnode.scroll_free(scroll_key(key), [MaxH(look.max_h)], ui_core.vnode.col([Gap(look.line_gap)], take rows))]
+    } else {
+        take rows
+    }
+    let none: List[ui_core.style.StyleOp] = list.new()
+    ui_core.vnode.described(
+        ui_core.vnode.clickable(key, all, none, take on_press, take body),
+        take name,
+        textarea_to_string(st),
+    )
+}
+
+// The code area. The node with `key` is `Draggable` and sends `on_press` when pressed: hand
+// its drag to `textarea_press` to place the caret and drag out a selection. `ops` size it
+// (and may restyle it); `spans` colours a line (`plain_spans` for one colour). To a screen
+// reader it is a multi-line text input called `name` whose value is the text.
 pub fn textarea_view[Msg](
     key: u64,
     take name: String,
@@ -876,114 +922,226 @@ pub fn textarea_view[Msg](
     spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
     take on_press: Msg,
 ) -> ui_core.vnode.View[Msg] {
-    let n = list.len(st.lines)
-    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(n)
-    for i in 0 .. n {
-        list.push(mut rows, line_view(st, i, focused, look, spans))
+    build(key, take name, st, focused, code_look(look), ops, no_extras(), Some(Highlighter(look: look, spans: spans)), take on_press)
+}
+
+// The area in any look: prose that wraps, a composer, or code with decorations and line
+// fills from the app. Pressing, dragging and naming work as in `textarea_view`; hand the
+// drag to `area_press`.
+pub fn area_view[Msg](
+    key: u64,
+    take name: String,
+    st: TextAreaState,
+    focused: bool,
+    look: AreaLook,
+    ops: List[ui_core.style.StyleOp],
+    extras: AreaExtras,
+    take on_press: Msg,
+) -> ui_core.vnode.View[Msg] {
+    build(key, take name, st, focused, look, ops, extras, None, take on_press)
+}
+
+// ---------------------------------------------------------------------------
+// Where things are
+// ---------------------------------------------------------------------------
+
+// Line `line` shaped on one line in the look's fonts: how a row of a code area is measured
+// without its node.
+fn shaped[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, line: u64, look: AreaLook) -> ui_text.text.TextLayout {
+    let LineSpans(spans: take spans, ..) = line_spans(st.edit, line, look, no_extras(), false, None)
+    let mut styled: List[ui_text.text.StyledSpan] = list.with_capacity(list.len(spans))
+    for i in 0u64 .. list.len(spans) {
+        let bi: u32 = int.narrow(i)
+        list.push(mut styled, ui_text.text.StyledSpan(
+            text: string.from(spans[i].text), font_id: spans[i].font_id, size_px: spans[i].size_px,
+            brush_index: bi, underline: false, strike: false, fill: false,
+        ))
     }
-    let mut all: List[ui_core.style.StyleOp] = [
-        Col,
-        Clip,
-        Pad(look.pad),
-        Gap(look.line_gap),
-        Radius(look.radius),
-        Cursor(CursorText),
-        Draggable,
-        // The font is on the node itself too, so an app can read it back from the tree.
-        FontId(look.font_id),
-        FontSize(look.font_size),
-        Bg(look.well),
-        Border(width: if focused { 1.5f32 } else { 1.0f32 }, color: if focused { look.border_focus } else { look.border }),
-        SemRole(RoleTextInput),
-        // Only read by the accessibility tree here: the node holds no text of its own to wrap.
-        Multiline,
-    ]
-    for i in 0u64 .. list.len(ops) {
-        list.push(mut all, ops[i])
+    ui_text.text.layout_rich_text(mut rr.fonts, styled, None, None)
+}
+
+fn text_left(look: AreaLook) -> f32 noalloc {
+    look.pad + ROW_PAD + look.gutter
+}
+
+// The caret stop of line `line` nearest to `x` from the left edge of its text.
+fn stop_at_x[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, line: u64, look: AreaLook, x: f32) -> u64 {
+    let start = ui_edit.edit.line_start(st.edit, line)
+    let len = ui_edit.edit.line_end(st.edit, line) - start
+    if len == 0 { return start }
+    let lay = shaped(mut rr, st, line, look)
+    let byte = ui_text.text.hit_test_byte_index(lay, len, std.float.max_f32(x, 0.0f32))
+    let lo = ui_edit.edit.snap(st.edit, start + byte)
+    if lo == start + byte { return lo }
+    // Inside a cluster or a pill: whichever end of it is nearer.
+    let hi = ui_edit.edit.next_stop(st.edit, lo)
+    let x_lo = ui_text.text.caret_x_for_byte(lay, lo - start)
+    let x_hi = ui_text.text.caret_x_for_byte(lay, hi - start)
+    if float.lt(x - x_lo, x_hi - x) { lo } else { hi }
+}
+
+// Distance from the left edge of a line's text to the caret stop at byte `pos`.
+fn x_of_stop[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, pos: u64, look: AreaLook) -> f32 {
+    let line = ui_edit.edit.line_of(st.edit, pos)
+    let start = ui_edit.edit.line_start(st.edit, line)
+    if pos == start { return 0.0f32 }
+    let lay = shaped(mut rr, st, line, look)
+    ui_text.text.caret_x_for_byte(lay, pos - start)
+}
+
+// The line whose row is under window height `y`, among the rows mounted: rows are found
+// by their nodes, top to bottom.
+fn row_under[Msg](rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, y: f32) -> u64 {
+    let n = ui_edit.edit.line_count(st.edit)
+    let mut lo: u64 = 0
+    let mut hi = n - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match ui_core.root.rect_of_key(rr, row_key(key, mid)) {
+            Some(r) => { if float.lt(y, r.y + r.h) { hi = mid } else { lo = mid + 1 } },
+            None => { hi = mid },
+        }
     }
-    let none: List[ui_core.style.StyleOp] = list.new()
-    ui_core.vnode.described(
-        ui_core.vnode.clickable(key, all, none, take on_press, take rows),
-        take name,
-        textarea_to_string(st),
-    )
+    lo
 }
 
-fn shaped[Msg](mut rr: ui_core.root.RenderRoot[Msg], text: String, look: TextAreaLook) -> ui_text.text.TextLayout {
-    ui_text.text.layout_text(mut rr.fonts, text, look.font_id, look.font_size, 0, None)
-}
-
-// Distance from the left edge of `line`'s text to the cursor stop at column `col`, measured
-// in the look's font.
-pub fn textarea_col_x[Msg](mut rr: ui_core.root.RenderRoot[Msg], line: String, col: u64, look: TextAreaLook) -> f32 {
-    let lay = shaped(mut rr, line, look)
-    ui_text.text.caret_x_for_byte(lay, textarea_byte_of_col(line, col))
-}
-
-// The cursor stop of `line` nearest to `x` from the left edge of its text.
-pub fn textarea_col_at[Msg](mut rr: ui_core.root.RenderRoot[Msg], line: String, x: f32, look: TextAreaLook) -> u64 {
-    let lay = shaped(mut rr, line, look)
-    let byte = ui_text.text.hit_test_byte_index(lay, string.byte_len(line), std.float.max_f32(x, 0.0f32))
-    let lo = ui_text.grapheme.floor_boundary(line, byte)
-    if lo == byte { return textarea_col_of_byte(line, lo) }
-    // Inside a cluster: whichever end of it is nearer.
-    let hi = ui_text.grapheme.next_boundary(line, lo)
-    let x_lo = ui_text.text.caret_x_for_byte(lay, lo)
-    let x_hi = ui_text.text.caret_x_for_byte(lay, hi)
-    textarea_col_of_byte(line, if float.lt(x - x_lo, x_hi - x) { lo } else { hi })
-}
-
-// The line and column under the point (`x`, `y`) of the window, for the view with `key` as
-// the root last laid it out. The cursor's own place when the view is not mounted.
-pub fn textarea_point[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, look: TextAreaLook, x: f32, y: f32) -> (u64, u64) {
-    let n = list.len(st.lines)
+// The byte under the point (`x`, `y`) of the window, for the view with `key` as the root
+// last laid it out. The caret's own place when the view is not mounted.
+fn point[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, look: AreaLook, x: f32, y: f32) -> u64 {
     let r = match ui_core.root.rect_of_key(rr, key) {
         Some(found) => found,
-        None => return (st.cursor_line, st.cursor_col),
+        None => return st.edit.focus,
     }
-    if n == 0 { return (0u64, 0u64) }
+    let n = ui_edit.edit.line_count(st.edit)
+    if look.wrap {
+        let line = row_under(rr, st, key, y)
+        let start = ui_edit.edit.line_start(st.edit, line)
+        let len = ui_edit.edit.line_end(st.edit, line) - start
+        return match ui_core.root.rich_text_hit(rr, row_key(key, line), x, y) {
+            Some(byte) => start + (if byte < len { byte } else { len }),
+            None => start,
+        }
+    }
     let local_y = std.float.max_f32(y - r.y - look.pad, 0.0f32)
     let row_res: Result[u64, FloatError] = float.to_int(float.floor(local_y / std.float.max_f32(look.line_h + look.line_gap, 1.0f32)))
     let line = match row_res { Ok(v) => if v < n { v } else { n - 1 }, Error(_) => 0u64 }
-    (line, textarea_col_at(mut rr, st.lines[line], x - r.x - textarea_text_left(look), look))
+    stop_at_x(mut rr, st, line, look, x - r.x - text_left(look))
+}
+
+// A press or a drag step at (`x`, `y`) of the window on the view with `key`: the caret
+// goes to the stop under it. `extend`: Shift is held, or the press is being dragged.
+pub fn area_press[Msg](mut rr: ui_core.root.RenderRoot[Msg], mut st: TextAreaState, key: u64, look: AreaLook, x: f32, y: f32, extend: bool) {
+    let pos = point(mut rr, st, key, look, x, y)
+    ui_edit.edit.set_cursor(mut st.edit, pos, extend)
+    st.vmove = None
+}
+
+// `area_press` for a code area.
+pub fn textarea_press[Msg](mut rr: ui_core.root.RenderRoot[Msg], mut st: TextAreaState, key: u64, look: TextAreaLook, x: f32, y: f32, extend: bool) {
+    area_press(mut rr, mut st, key, code_look(look), x, y, extend)
 }
 
 // Where the caret of the view with `key` stands in the window, as the root last laid the
 // view out: what an input method's window is placed by. None when the view is not mounted.
-pub fn textarea_caret_rect[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, look: TextAreaLook) -> Option[ui_core.geom.Rect] {
+pub fn area_caret_rect[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, look: AreaLook) -> Option[ui_core.geom.Rect] {
     let r = ui_core.root.rect_of_key(rr, key)?
-    if st.cursor_line >= list.len(st.lines) { return None }
-    let x = textarea_col_x(mut rr, st.lines[st.cursor_line], st.cursor_col, look)
-    let row: f32 = float.from_int(st.cursor_line)
-    Some(ui_core.geom.rect(r.x + textarea_text_left(look) + x, r.y + look.pad + row * (look.line_h + look.line_gap), 2.0, look.line_h))
+    let line = ui_edit.edit.line_of(st.edit, st.edit.focus)
+    if look.wrap {
+        return ui_core.root.rich_text_caret(rr, row_key(key, line), st.edit.focus - ui_edit.edit.line_start(st.edit, line))
+    }
+    let x = x_of_stop(mut rr, st, st.edit.focus, look)
+    let row: f32 = float.from_int(line)
+    Some(ui_core.geom.rect(r.x + text_left(look) + x, r.y + look.pad + row * (look.line_h + look.line_gap), 2.0, look.line_h))
 }
 
-// A press or a drag step at (`x`, `y`) of the window on the view with `key`: the cursor goes
-// to the stop under it. `extend` as in `textarea_place`.
-pub fn textarea_press[Msg](mut rr: ui_core.root.RenderRoot[Msg], mut st: TextAreaState, key: u64, look: TextAreaLook, x: f32, y: f32, extend: bool) {
-    let (line, col) = textarea_point(mut rr, st, key, look, x, y)
-    textarea_place(mut st, line, col, extend)
+pub fn textarea_caret_rect[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, key: u64, look: TextAreaLook) -> Option[ui_core.geom.Rect] {
+    area_caret_rect(mut rr, st, key, code_look(look))
+}
+
+// Leaves the caret at `pos` without ending the run of Up and Down moves.
+fn land(mut st: TextAreaState, pos: u64, extend: bool, x: f32) noalloc {
+    let at = ui_edit.edit.snap(st.edit, pos)
+    st.edit.focus = at
+    if !extend { st.edit.anchor = at }
+    st.edit.goal_x = Some(x)
+}
+
+// An Up or Down through wrapped rows: by the lines as laid out, in the row the caret was
+// in or the one next to it. None when a row it needs is not mounted.
+fn wrapped_target[Msg](rr: ui_core.root.RenderRoot[Msg], ed: ui_edit.edit.TextEdit, key: u64, v: VMove) -> Option[(u64, f32)] {
+    let line = ui_edit.edit.line_of(ed, v.from)
+    let start = ui_edit.edit.line_start(ed, line)
+    let caret = ui_core.root.rich_text_caret(rr, row_key(key, line), v.from - start)?
+    let row = ui_core.root.rect_of_key(rr, row_key(key, line))?
+    let x = match ed.goal_x {
+        Some(kept) => kept,
+        None => caret.x,
+    }
+    let probe = if v.up { caret.y - caret.h * 0.5 } else { caret.y + caret.h * 1.5 }
+    let inside = if v.up { float.ge(probe, row.y) } else { float.lt(probe, row.y + row.h) }
+    if inside {
+        let byte = ui_core.root.rich_text_hit(rr, row_key(key, line), x, probe)?
+        let len = ui_edit.edit.line_end(ed, line) - start
+        return Some((start + (if byte < len { byte } else { len }), x))
+    }
+    if v.up && line == 0 { return Some((0u64, x)) }
+    if !v.up && line + 1 >= ui_edit.edit.line_count(ed) { return Some((string.byte_len(ed.text), x)) }
+    let next = if v.up { line - 1 } else { line + 1 }
+    let next_row = ui_core.root.rect_of_key(rr, row_key(key, next))?
+    let byte = ui_core.root.rich_text_hit(rr, row_key(key, next), x, if v.up { next_row.y + next_row.h - 1.0 } else { next_row.y + 1.0 })?
+    let next_start = ui_edit.edit.line_start(ed, next)
+    let next_len = ui_edit.edit.line_end(ed, next) - next_start
+    Some((next_start + (if byte < next_len { byte } else { next_len }), x))
 }
 
 // Call once the root is at hand after keys were handled (an app does it where it reads
-// layout back): an Up or Down then lands under where the cursor was, by measure, and keeps
-// that place across lines too short to reach it. True when the cursor moved.
-pub fn textarea_sync[Msg](mut st: TextAreaState, mut rr: ui_core.root.RenderRoot[Msg], look: TextAreaLook) -> bool {
-    let v = match st.vmove {
-        Some(found) => found,
-        None => return false,
-    }
+// layout back): an Up or Down then lands under where the caret was, by measure, and keeps
+// that place across lines too short to reach it; and a caret that moved out of a
+// scrolling area's sight is brought back. True when the caret moved.
+pub fn area_sync[Msg](mut st: TextAreaState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, look: AreaLook) -> bool {
+    let mut moved = false
+    let pending = st.vmove
     st.vmove = None
-    let n = list.len(st.lines)
-    if v.from_line >= n || st.cursor_line >= n { return false }
-    let x = match st.goal_x {
-        Some(kept) => kept,
-        None => textarea_col_x(mut rr, st.lines[v.from_line], v.from_col, look),
+    match pending {
+        Some(v) => {
+            let before = st.edit.focus
+            if look.wrap {
+                match wrapped_target(rr, st.edit, key, v) {
+                    Some((pos, x)) => land(mut st, pos, v.extend, x),
+                    None => {},
+                }
+            } else {
+                // The engine moved by column; the same line, by measure.
+                let x = match st.edit.goal_x {
+                    Some(kept) => kept,
+                    None => x_of_stop(mut rr, st, v.from, look),
+                }
+                let line = ui_edit.edit.line_of(st.edit, st.edit.focus)
+                let ends = (v.up && st.edit.focus == 0 && ui_edit.edit.line_of(st.edit, v.from) == 0)
+                    || (!v.up && st.edit.focus == string.byte_len(st.edit.text) && ui_edit.edit.line_of(st.edit, v.from) + 1 == ui_edit.edit.line_count(st.edit))
+                // A move off the first or last line went to the text's end: it stays there.
+                if !ends {
+                    let pos = stop_at_x(mut rr, st, line, look, x)
+                    land(mut st, pos, v.extend, x)
+                } else {
+                    st.edit.goal_x = Some(x)
+                }
+            }
+            moved = st.edit.focus != before
+        },
+        None => {},
     }
-    st.goal_x = Some(x)
-    let col = textarea_col_at(mut rr, st.lines[st.cursor_line], x, look)
-    let moved = col != st.cursor_col
-    st.cursor_col = col
-    if !v.extend { drop_selection(mut st) }
+    if st.reveal {
+        st.reveal = false
+        if look.wrap && float.gt(look.max_h, 0.0f32) {
+            let line = ui_edit.edit.line_of(st.edit, st.edit.focus)
+            let _ = ui_core.root.scroll_into_view(mut rr, scroll_key(key), row_key(key, line))
+        }
+    }
     moved
+}
+
+// `area_sync` for a code area, whose rows are measured without their nodes.
+pub fn textarea_sync[Msg](mut st: TextAreaState, mut rr: ui_core.root.RenderRoot[Msg], look: TextAreaLook) -> bool {
+    area_sync(mut st, mut rr, 0u64, code_look(look))
 }
