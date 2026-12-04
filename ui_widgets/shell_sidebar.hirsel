@@ -26,6 +26,11 @@
 // the number of sections, not the number of rows. Rows of one section share a height: the
 // tall one when the section is `two_line`.
 //
+// Filter: `filter_field_view` is a search field for the `header`. What is typed in it (hand
+// `SigTextChanged` to `text_changed`) leaves only the rows whose label, second line,
+// `keywords` or section title has the text, with every section open; rows cannot be moved
+// while it narrows the list. Clearing it brings back the sections as they were, folds and all.
+//
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/shell/sidebar.rs. Moving a row between sections comes from
 // ui_widgets.sortable (rune-kit's sortable), which Rune's sidebar does not use.
@@ -73,10 +78,12 @@ pub type SideRow {
     status: RowStatus,
     // Levels the row is moved in.
     depth: u32,
+    // Words the filter also finds the row by, though they are not drawn.
+    keywords: String,
 }
 
 pub fn side_row(id: u64, take label: String, icon: u32) -> SideRow {
-    SideRow(id: id, label: take label, icon: icon, subtitle: string.new(), detail: string.new(), badge: string.new(), status: StatusNone, depth: 0u32)
+    SideRow(id: id, label: take label, icon: icon, subtitle: string.new(), detail: string.new(), badge: string.new(), status: StatusNone, depth: 0u32, keywords: string.new())
 }
 
 pub type SideSection {
@@ -173,6 +180,10 @@ pub type Sidebar {
     drag_key: u64,
     drag_slot: Option[sortable.SortSlot],
     drag_at: f64,
+    // What the filter field holds, and the sections as they are without it: while it narrows
+    // the list, `sections` holds only the rows it leaves.
+    filter: String,
+    unfiltered: List[SideSection],
 }
 
 pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
@@ -199,6 +210,8 @@ pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
         drag_key: 0u64,
         drag_slot: None,
         drag_at: 0.0f64,
+        filter: string.new(),
+        unfiltered: list.new(),
     )
 }
 
@@ -215,6 +228,8 @@ pub fn row_focus_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_index
 pub fn header_key(key: u64, section: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_header", key ^ ui_core.vnode.key_indexed("side_id", section)) }
 // The text field of the name being edited.
 pub fn rename_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_rename", key) }
+// The filter field (`filter_field_view`).
+pub fn filter_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_filter", key) }
 
 // ============================================================================
 // Where things are
@@ -377,7 +392,12 @@ pub fn selected(sb: Sidebar) -> Option[u64] noalloc {
 pub fn select(mut sb: Sidebar, id: u64) -> bool {
     let at = match find(sb, id) {
         Some(a) => a,
-        None => return false,
+        None => {
+            // A row the filter hides is selected all the same: it shows so when it is back.
+            if !kept_aside(sb, id) || sb.selected == Some(id) { return false }
+            sb.selected = Some(id)
+            return true
+        },
     }
     let changed = sb.selected != Some(id)
     sb.selected = Some(id)
@@ -440,6 +460,12 @@ pub fn rename_commit(mut sb: Sidebar) -> SideResult {
         return did(SideNothing)
     }
     sb.sections[at.group].rows[at.index].label = string.from(name)
+    // The same row in the sections the filter keeps aside.
+    for si in 0u64 .. list.len(sb.unfiltered) {
+        for i in 0u64 .. list.len(sb.unfiltered[si].rows) {
+            if sb.unfiltered[si].rows[i].id == id { sb.unfiltered[si].rows[i].label = string.from(name) }
+        }
+    }
     did(SideRenamed(id: id, name: take name))
 }
 
@@ -499,8 +525,102 @@ pub fn update(mut sb: Sidebar, msg: SideMsg, now: f64) -> SideResult {
     }
 }
 
-// The text of the field with `input_key` changed. True when it is the name being edited.
+// ============================================================================
+// Filter
+// ============================================================================
+
+fn lower_byte(b: u8) -> u8 noalloc {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Whether `text` has `needle` in it, ASCII case aside.
+fn has_folded(text: String, needle: String) -> bool {
+    let hay = string.as_bytes(text)
+    let pat = string.as_bytes(needle)
+    let n = list.len(hay)
+    let m = list.len(pat)
+    if m == 0 { return true }
+    if m > n { return false }
+    for start in 0u64 .. n - m + 1 {
+        let mut same = true
+        for j in 0 .. m {
+            if lower_byte(hay[start + j]) != lower_byte(pat[j]) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// True while the filter narrows the list.
+pub fn is_filtered(sb: Sidebar) -> bool noalloc {
+    string.byte_len(sb.filter) > 0
+}
+
+// The row with `id` is one the filter hides.
+fn kept_aside(sb: Sidebar, id: u64) -> bool noalloc {
+    for si in 0u64 .. list.len(sb.unfiltered) {
+        for i in 0u64 .. list.len(sb.unfiltered[si].rows) {
+            if sb.unfiltered[si].rows[i].id == id { return true }
+        }
+    }
+    false
+}
+
+// The sections of `all` with the rows that have `text` in their label, second line, keywords
+// or section title; a section with none is left out, and the others are open.
+fn narrowed(all: List[SideSection], text: String) -> List[SideSection] {
+    let mut out: List[SideSection] = list.new()
+    for sec in all {
+        let by_title = has_folded(sec.title, text)
+        let mut rows: List[SideRow] = list.new()
+        for row in sec.rows {
+            if by_title || has_folded(row.label, text) || has_folded(row.subtitle, text) || has_folded(row.keywords, text) {
+                list.push(mut rows, clone(row))
+            }
+        }
+        if list.len(rows) == 0 { continue }
+        list.push(mut out, SideSection(id: sec.id, title: string.from(sec.title), collapsible: sec.collapsible, collapsed: false, two_line: sec.two_line, rows: take rows))
+    }
+    out
+}
+
+// Narrows the list to the rows that have `text` in them; an empty `text` brings every row
+// back, in the sections as they were. True when what shows changed.
+pub fn set_filter(mut sb: Sidebar, text: String) -> bool {
+    if text == sb.filter { return false }
+    let was = is_filtered(sb)
+    sb.filter = string.from(text)
+    // A row on the move goes back, and a name being edited is dropped.
+    sb.sort.phase = SortIdle
+    springs.clear(mut sb.shifts)
+    sb.rename = None
+    sb.drag_key = 0
+    sb.drag_slot = None
+    sb.scroll_want = Some(0.0f32)
+    if !is_filtered(sb) {
+        if was { sb.sections = replace(mut sb.unfiltered, list.new()) }
+        return true
+    }
+    if !was { sb.unfiltered = replace(mut sb.sections, list.new()) }
+    sb.sections = narrowed(sb.unfiltered, text)
+    true
+}
+
+// The first row that shows: what Enter in the filter field opens.
+pub fn first_shown(sb: Sidebar) -> Option[u64] noalloc {
+    for si in 0u64 .. list.len(sb.sections) {
+        if shown_rows(sb.sections[si]) > 0 { return Some(sb.sections[si].rows[0].id) }
+    }
+    None
+}
+
+// The text of the field with `input_key` changed. True when it is the filter or the name
+// being edited.
 pub fn text_changed(mut sb: Sidebar, input_key: u64, value: String) -> bool {
+    if input_key == filter_key(sb.key) { return set_filter(mut sb, value) }
     if input_key != rename_key(sb.key) { return false }
     let was = replace(mut sb.rename, None)
     match take was {
@@ -575,7 +695,7 @@ pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> Sid
         if id == 0 { return none() }
         let out = pressed(mut sb, id, now)
         sb.focus_want = !is_renaming(sb)
-        if !sb.reorderable || is_renaming(sb) { return SideResult(handled: true, event: event_of(take out)) }
+        if !sb.reorderable || is_renaming(sb) || is_filtered(sb) { return SideResult(handled: true, event: event_of(take out)) }
         let slot = match find(sb, id) {
             Some(s) => s,
             None => return none(),
@@ -738,7 +858,7 @@ pub fn key_pressed(mut sb: Sidebar, codepoint: u32, key_code: u32, mods: u32, no
     let typing = sb.typed.typing && float.le(now - sb.typed.at, list_nav.TYPE_PAUSE)
     let carried = sortable.lifted_by_keyboard(sb.sort)
     let lifts = key_code == ui_core.root.KEY_SPACE && !typing && !alt
-    if sb.reorderable && (carried || lifts || (alt && steps)) {
+    if sb.reorderable && !is_filtered(sb) && (carried || lifts || (alt && steps)) {
         refresh_layout(mut sb)
         let cursor = selected_slot(sb)
         let fx = sortable.key_pressed(mut sb.sort, cursor, key_code, mods)
@@ -1125,6 +1245,24 @@ fn section_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, top: f32, wrap: fn(t
     ui_core.vnode.named(ui_core.vnode.box_v(ops, take kids), take title)
 }
 
+// A search field for the sidebar's `header`: what is typed in it narrows the list (hand the
+// field's `SigTextChanged` to `text_changed`). `on_submit` is sent on Enter; the app opens
+// `first_shown` then.
+pub fn filter_field_view[Msg: plain](th: theme.Theme, sb: Sidebar, take hint: String, on_submit: Msg) -> ui_core.vnode.View[Msg] {
+    let field: ui_core.vnode.View[Msg] = ui_core.vnode.named(ui_core.vnode.text_input(
+        filter_key(sb.key),
+        string.from(sb.filter),
+        string.from(hint),
+        [WGrow(1.0), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface), Border(width: 1.0, color: th.border), FontSize(12.5), FontId(th.font_ui), TextColor(th.text)],
+        [Border(width: 1.0, color: th.border_focus)],
+        Some(on_submit),
+    ), take hint)
+    ui_core.vnode.row(
+        [Shrink(0.0), AlignItems(AlignCenter), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: INSET + 2.0, bottom: 6.0f32, left: INSET + 2.0))],
+        [take field],
+    )
+}
+
 // The sidebar: `header` above the list and `footer` under it (`ui_core.vnode.empty()` for
 // none), neither scrolling with it. `name` is what a screen reader calls the list
 // ("Projects"). It fills the pane it is put in.
@@ -1141,6 +1279,9 @@ pub fn sidebar_view[Msg](
     for si in 0u64 .. list.len(sb.sections) {
         list.push(mut parts, section_view(th, sb, si, top, wrap))
         top += section_h(sb.sections[si]) + SECTION_GAP
+    }
+    if is_filtered(sb) && list.len(sb.sections) == 0 {
+        list.push(mut parts, ui_core.vnode.row([H(ROW_HEIGHT), AlignItems(AlignCenter), PadXY(x: INSET, y: 0.0), SemRole(RoleStatus)], [label_text(th, "Nothing matches", 12.5f32, th.text_muted)]))
     }
     let content = ui_core.vnode.col(
         [AlignItems(AlignStretch), Gap(SECTION_GAP), PadEdges(ui_core.geom.Edges(top: TOP_PAD, right: INSET, bottom: BOTTOM_PAD, left: INSET))],

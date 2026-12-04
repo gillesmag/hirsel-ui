@@ -1,47 +1,48 @@
-// The workbench's navigation: the table of pages grouped into categories of widgets, and the
-// sidebar that shows it as a tree with one tab stop, a filter field, sections that fold, and
-// type-ahead. It knows nothing of what a page draws; the app keeps the open page and asks this
-// module which code draws it (`module_of`).
+// The workbench's navigation: the table of pages, one per family of widgets, grouped into
+// categories. The sidebar that shows it is `ui_widgets.shell_sidebar`: a section per category,
+// a row per page, the filter field above them. This module builds that sidebar from the
+// table and knows nothing of what a page draws; the app keeps the open page and asks which
+// code draws it (`module_of`) and which of that module's parts it is (`part_of`).
 //
-// The app maps `NavMsg` into its own messages, sends the tree's keys to `on_key` while
-// `list_key()` holds the keyboard, and the filter field's text to `set_filter`.
+// A page's id is its place in `pages()`. The three the app draws itself come first, so their
+// ids are the constants below; every other page is looked up by its slug (`page_of`).
 
 pub const PAGE_OVERVIEW: u32 = 0
 pub const PAGE_TREE: u32 = 1
 pub const PAGE_METRICS: u32 = 2
-pub const PAGE_WIDGETS: u32 = 3
-pub const PAGE_LISTS: u32 = 4
-pub const PAGE_MENUS: u32 = 5
-pub const PAGE_CONTROLS: u32 = 6
-pub const PAGE_INPUTS: u32 = 7
-pub const PAGE_DATA: u32 = 8
-pub const PAGE_VIEWS: u32 = 9
-pub const PAGE_COUNT: u32 = 10
 
 const CAT_STUDIO: u32 = 0
 const CAT_INPUTS: u32 = 1
 const CAT_MENUS: u32 = 2
 const CAT_OVERLAYS: u32 = 3
-const CAT_DATA: u32 = 4
-const CAT_VIEWS: u32 = 5
-const CAT_COUNT: u32 = 6
+const CAT_CONTAINERS: u32 = 4
+const CAT_DATA: u32 = 5
+const CAT_VIEWS: u32 = 6
+const CAT_CONTENT: u32 = 7
+const CAT_CHARTS: u32 = 8
+const CAT_SHELL: u32 = 9
+const CAT_COUNT: u32 = 10
 
-pub const SIDEBAR_W: f32 = 228.0
-const PAD: f32 = 12.0
-const ROW_H: f32 = 30.0
-const ROW_GAP: f32 = 2.0
-const FILTER_H: f32 = 32.0
+// The sidebar's first width.
+pub const SIDEBAR_W: f32 = 232.0
 
 // Which code draws a page: the app itself, or one of the demo modules. Every place the app
 // hands something to the open page is a `match` on this, so a new variant is flagged by the
 // compiler at each of them.
 pub type Module: key =
     ModStudio
+    | ModInputs
     | ModMenus
     | ModControls
-    | ModInputs
+    | ModFeedback
+    | ModContainers
     | ModData
+    | ModLists
     | ModViews
+    | ModMarkdown
+    | ModEditor
+    | ModCharts
+    | ModShell
 
 pub type Page {
     id: u32,
@@ -50,54 +51,99 @@ pub type Page {
     // The page's name in file names: a host's screenshot of it is `workbench_<slug>.png`.
     slug: String,
     module: Module,
-    // The widgets on the page, for the filter: "tooltip" finds the page that shows tooltips.
+    // Which of the module's pages this is: one of its `PART_*`.
+    part: u32,
+    // Other words for what the page shows, for the filter: "calendar" finds the date picker.
     keywords: String,
 }
 
-fn entry(id: u32, category: u32, title: String, slug: String, module: Module, keywords: String) -> Page {
-    Page(id: id, category: category, title: string.from(title), slug: string.from(slug), module: module, keywords: string.from(keywords))
+fn entry(category: u32, title: String, slug: String, module: Module, part: u32, keywords: String) -> Page {
+    Page(id: 0u32, category: category, title: string.from(title), slug: string.from(slug), module: module, part: part, keywords: string.from(keywords))
 }
 
-// Every page, in the order the sidebar lists them. A category shows when a page names it.
+// Every page, in the order the sidebar lists them. A new page is one line here.
 pub fn pages() -> List[Page] {
-    [
-        entry(PAGE_OVERVIEW, CAT_STUDIO, "Overview", "overview", ModStudio, "kpi cards code editor text area split divider virtual list switches slider packages"),
-        entry(PAGE_TREE, CAT_STUDIO, "Scene tree", "scene_tree", ModStudio, "node tree inspector outline density select"),
-        entry(PAGE_METRICS, CAT_STUDIO, "Pass metrics", "pass_metrics", ModStudio, "counters frame graph table columns"),
-        entry(PAGE_INPUTS, CAT_INPUTS, "Fields", "fields", ModInputs, "number field date picker calendar range time field colour color picker"),
-        entry(PAGE_MENUS, CAT_MENUS, "Menus", "menus", ModMenus, "dropdown submenu context menu select combobox"),
-        entry(PAGE_CONTROLS, CAT_OVERLAYS, "Popovers and tabs", "popovers_and_tabs", ModControls, "tooltip popover hover card tabs radio group segmented control"),
-        entry(PAGE_WIDGETS, CAT_OVERLAYS, "Toasts and dialogs", "toasts_and_dialogs", ModStudio, "toast popup menu modal dialog select list box progress bar"),
-        entry(PAGE_DATA, CAT_DATA, "Log and table", "log_and_table", ModData, "virtual rows sticky headers table sort resize command palette"),
-        entry(PAGE_LISTS, CAT_DATA, "Lists and trees", "lists_and_trees", ModStudio, "reorder sortable board drag file tree filter"),
-        entry(PAGE_VIEWS, CAT_VIEWS, "Diff and zoom", "diff_and_zoom", ModViews, "theme palette diff split unified zoom pan image"),
+    let mut all: List[Page] = [
+        entry(CAT_STUDIO, "Overview", "overview", ModStudio, 0, "kpi cards code editor text area split divider virtual list switches slider packages"),
+        entry(CAT_STUDIO, "Scene tree", "scene_tree", ModStudio, 0, "node tree inspector outline density select"),
+        entry(CAT_STUDIO, "Pass metrics", "pass_metrics", ModStudio, 0, "counters frame time chart table columns"),
+
+        entry(CAT_INPUTS, "Number field", "number_field", ModInputs, demo_inputs.PART_NUMBER, "stepper spin drag"),
+        entry(CAT_INPUTS, "Date picker", "date_picker", ModInputs, demo_inputs.PART_DATE, "calendar range day"),
+        entry(CAT_INPUTS, "Time field", "time_field", ModInputs, demo_inputs.PART_TIME, "clock hours minutes segments"),
+        entry(CAT_INPUTS, "Colour picker", "colour_picker", ModInputs, demo_inputs.PART_COLOR, "color hsv hue alpha swatch hex"),
+        entry(CAT_INPUTS, "Text fields", "text_fields", ModEditor, demo_editor.PART_FIELDS, "input label help validation error email"),
+        entry(CAT_INPUTS, "Slider and shortcut", "slider_and_shortcut", ModCharts, demo_charts.PART_RANGE, "range two thumbs key recorder chord"),
+
+        entry(CAT_MENUS, "Dropdown menu", "dropdown_menu", ModMenus, demo_menus.PART_DROPDOWN, "submenu menu bar file"),
+        entry(CAT_MENUS, "Context menu", "context_menu", ModMenus, demo_menus.PART_CONTEXT, "right click"),
+        entry(CAT_MENUS, "Select", "select", ModMenus, demo_menus.PART_SELECT, "list box option language"),
+        entry(CAT_MENUS, "Combobox", "combobox", ModMenus, demo_menus.PART_COMBO, "autocomplete type filter city"),
+        entry(CAT_MENUS, "Radio and segmented", "radio_and_segmented", ModControls, demo_controls.PART_CHOICE, "radio group segmented control choice"),
+        entry(CAT_MENUS, "Command palette", "command_palette", ModData, demo_data.PART_PALETTE, "commands search fuzzy ctrl+k"),
+
+        entry(CAT_OVERLAYS, "Tooltips", "tooltips", ModControls, demo_controls.PART_TOOLTIPS, "tip hint delay"),
+        entry(CAT_OVERLAYS, "Popover", "popover", ModControls, demo_controls.PART_POPOVER, "popup anchored form"),
+        entry(CAT_OVERLAYS, "Hover card", "hover_card", ModControls, demo_controls.PART_HOVER, "preview profile"),
+        entry(CAT_OVERLAYS, "Toasts", "toasts", ModFeedback, demo_feedback.PART_TOASTS, "notification stack snackbar"),
+        entry(CAT_OVERLAYS, "Dialogs and popups", "dialogs_and_popups", ModFeedback, demo_feedback.PART_POPUPS, "modal dialog menu window edge flip focus trap"),
+        entry(CAT_OVERLAYS, "Progress indicators", "progress_indicators", ModCharts, demo_charts.PART_PROGRESS, "spinner loader progress circle busy"),
+
+        entry(CAT_CONTAINERS, "Disclosure and accordion", "disclosure_and_accordion", ModContainers, demo_containers.PART_SECTIONS, "sections fold collapse expand"),
+        entry(CAT_CONTAINERS, "Cards", "cards", ModContainers, demo_containers.PART_CARDS, "card shortcut keys hint"),
+        entry(CAT_CONTAINERS, "Grouped list", "grouped_list", ModContainers, demo_containers.PART_LIST, "settings rows dividers search"),
+        entry(CAT_CONTAINERS, "Rolling text", "rolling_text", ModContainers, demo_containers.PART_ROLLING, "numbers digits animate counter"),
+
+        entry(CAT_DATA, "Table", "table", ModData, demo_data.PART_TABLE, "sort resize columns rows"),
+        entry(CAT_DATA, "Wide table", "wide_table", ModData, demo_data.PART_WIDE, "cells columns pinned copy 100,000 rows"),
+        entry(CAT_DATA, "Log", "log", ModData, demo_data.PART_LOG, "virtual list rows sticky headers follow"),
+        entry(CAT_DATA, "Keyboard list", "keyboard_list", ModLists, demo_lists.PART_KEYS, "list box type ahead scroll bar roving"),
+        entry(CAT_DATA, "Reorderable list", "reorderable_list", ModLists, demo_lists.PART_REORDER, "drag rows reorder favourites"),
+        entry(CAT_DATA, "Sortable board", "sortable_board", ModLists, demo_lists.PART_BOARD, "drag cards groups kanban"),
+        entry(CAT_DATA, "Tree", "tree", ModLists, demo_lists.PART_TREE, "files folders filter multi select"),
+
+        entry(CAT_VIEWS, "Diff", "diff", ModViews, demo_views.PART_DIFF, "unified split review hunks comments"),
+        entry(CAT_VIEWS, "Image zoom", "image_zoom", ModViews, demo_views.PART_ZOOM, "pan pinch stage"),
+        entry(CAT_VIEWS, "Theme palette", "theme_palette", ModViews, demo_views.PART_THEME, "colours seed generate dark light"),
+        entry(CAT_VIEWS, "Tabs", "tabs", ModControls, demo_controls.PART_TABS, "tab strip vertical close reopen"),
+
+        entry(CAT_CONTENT, "Markdown", "markdown", ModMarkdown, 0, "document stream find select copy code blocks"),
+        entry(CAT_CONTENT, "Rich text editor", "rich_text_editor", ModEditor, demo_editor.PART_RICH, "bold italic lists headings undo mentions"),
+        entry(CAT_CONTENT, "Composer", "composer", ModEditor, demo_editor.PART_COMPOSER, "chat message send grows"),
+
+        entry(CAT_CHARTS, "Line chart", "line_chart", ModCharts, demo_charts.PART_LINE, "series hover readout axis"),
+        entry(CAT_CHARTS, "Bar chart", "bar_chart", ModCharts, demo_charts.PART_BARS, "grouped stacked bars"),
+        entry(CAT_CHARTS, "Live chart", "live_chart", ModCharts, demo_charts.PART_LIVE, "frame time streaming"),
+
+        entry(CAT_SHELL, "App shell", "app_shell", ModShell, 0, "sidebar toolbar title bar tab strip inspector split panes window"),
     ]
+    for i in 0u64 .. list.len(all) {
+        all[i].id = int.narrow(i)
+    }
+    all
 }
 
-pub fn category_title(c: u32) -> String {
+pub fn page_count() -> u32 {
+    int.narrow(list.len(pages()))
+}
+
+fn category_title(c: u32) -> String {
     if c == CAT_STUDIO { "Studio" }
     else if c == CAT_INPUTS { "Inputs" }
-    else if c == CAT_MENUS { "Menus and selection" }
-    else if c == CAT_OVERLAYS { "Overlays and controls" }
+    else if c == CAT_MENUS { "Selection and menus" }
+    else if c == CAT_OVERLAYS { "Overlays and feedback" }
+    else if c == CAT_CONTAINERS { "Containers" }
     else if c == CAT_DATA { "Data" }
-    else { "Views" }
-}
-
-fn category_icon(c: u32) -> u32 noalloc {
-    if c == CAT_STUDIO { ui_text.outline.ICON_SPARKLE }
-    else if c == CAT_INPUTS { ui_text.outline.ICON_PENCIL }
-    else if c == CAT_MENUS { ui_text.outline.ICON_LIST }
-    else if c == CAT_OVERLAYS { ui_text.outline.ICON_COPY }
-    else if c == CAT_DATA { ui_text.outline.ICON_LIST_FILTER }
-    else { ui_text.outline.ICON_CODE }
+    else if c == CAT_VIEWS { "Views" }
+    else if c == CAT_CONTENT { "Content" }
+    else if c == CAT_CHARTS { "Charts" }
+    else { "Shell" }
 }
 
 fn find_page(id: u32) -> Page {
     let all = pages()
-    for p in all {
-        if p.id == id { return clone(p) }
-    }
-    clone(all[0])
+    let at: u64 = int.widen(id)
+    if at < list.len(all) { clone(all[at]) } else { clone(all[0]) }
 }
 
 pub fn page_title(id: u32) -> String {
@@ -110,368 +156,89 @@ pub fn page_slug(id: u32) -> String {
     g
 }
 
-pub fn page_category(id: u32) -> u32 {
-    find_page(id).category
+// The title of the category page `id` is listed under.
+pub fn page_category_title(id: u32) -> String {
+    category_title(find_page(id).category)
 }
 
 pub fn module_of(id: u32) -> Module {
     find_page(id).module
 }
 
-// ---- state ----------------------------------------------------------------------------
-
-// One row of the tree: a category heading or a page under it.
-pub type NavRow: key = RowCat(u32) | RowPage(u32)
-
-pub type NavState {
-    // Per category: folded shut.
-    closed: List[bool],
-    filter: String,
-    // The row the keys act on.
-    cursor: NavRow,
-    typed: ui_widgets.list_nav.TypeAhead,
-    // The sidebar is put away; the title bar's button brings it back.
-    hidden: bool,
-    // The cursor moved by a key: the app scrolls its row into view after the next layout.
-    reveal: bool,
-    // Counts every change, for a memo hash.
-    gen: u64,
+pub fn part_of(id: u32) -> u32 {
+    find_page(id).part
 }
 
-pub fn nav_new() -> NavState {
-    let mut closed: List[bool] = list.new()
-    for _ in 0 .. CAT_COUNT { list.push(mut closed, false) }
-    NavState(
-        closed: take closed,
-        filter: string.new(),
-        cursor: RowPage(PAGE_OVERVIEW),
-        typed: ui_widgets.list_nav.type_ahead_new(),
-        hidden: false,
-        reveal: false,
-        gen: 0,
-    )
-}
-
-fn lower_byte(b: u8) -> u8 noalloc {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
-}
-
-// Whether `text` has `needle` in it, ASCII case aside.
-fn contains_folded(text: String, needle: String) -> bool {
-    let hay = string.as_bytes(text)
-    let pat = string.as_bytes(needle)
-    let n = list.len(hay)
-    let m = list.len(pat)
-    if m == 0 { return true }
-    if m > n { return false }
-    for start in 0u64 .. n - m + 1 {
-        let mut same = true
-        for j in 0 .. m {
-            if lower_byte(hay[start + j]) != lower_byte(pat[j]) {
-                same = false
-                break
-            }
-        }
-        if same { return true }
+// The page whose slug is `slug`; the Overview when there is none.
+pub fn page_of(slug: String) -> u32 {
+    for p in pages() {
+        if p.slug == slug { return p.id }
     }
-    false
+    PAGE_OVERVIEW
 }
 
-fn filtering(st: NavState) -> bool {
-    string.byte_len(st.filter) > 0
+// ---- the sidebar ----------------------------------------------------------------------
+
+pub fn side_key() -> u64 noalloc { ui_core.vnode.key_str("wb_nav") }
+
+// The sidebar's number for a page's row, and for the section of the category it is in:
+// neither is 0.
+pub fn row_id(page: u32) -> u64 noalloc {
+    let at: u64 = int.widen(page)
+    at + 1
 }
 
-// A page shows under the filter when its title, its widgets or its category has the text.
-fn page_matches(st: NavState, p: Page) -> bool {
-    if !filtering(st) { return true }
-    contains_folded(p.title, st.filter) || contains_folded(p.keywords, st.filter) || contains_folded(category_title(p.category), st.filter)
+pub fn section_id(page: u32) -> u64 {
+    let at: u64 = int.widen(find_page(page).category)
+    at + 1
 }
 
-// The rows on show, top to bottom: each category that has a page to show, then its pages
-// unless it is folded. A filter shows every match and ignores the folds.
-pub fn rows(st: NavState) -> List[NavRow] {
+// The page a row of the sidebar stands for.
+pub fn page_of_row(id: u64) -> u32 {
+    if id == 0 { PAGE_OVERVIEW } else { int.narrow(id - 1) }
+}
+
+// The sidebar: a section per category, a row per page, the Overview selected. Its rows stay
+// where the table puts them and keep their names.
+pub fn sidebar_new() -> ui_widgets.shell_sidebar.Sidebar {
     let all = pages()
-    let mut out: List[NavRow] = list.new()
+    let mut sections: List[ui_widgets.shell_sidebar.SideSection] = list.new()
     for c in 0 .. CAT_COUNT {
-        let mut any = false
+        let mut rows: List[ui_widgets.shell_sidebar.SideRow] = list.new()
         for p in all {
-            if p.category == c && page_matches(st, p) { any = true }
+            if p.category != c { continue }
+            let mut row = ui_widgets.shell_sidebar.side_row(row_id(p.id), string.from(p.title), 0)
+            row.keywords = string.from(p.keywords)
+            list.push(mut rows, take row)
         }
-        if !any { continue }
-        list.push(mut out, RowCat(c))
-        let ci: u64 = int.widen(c)
-        if st.closed[ci] && !filtering(st) { continue }
-        for p in all {
-            if p.category == c && page_matches(st, p) { list.push(mut out, RowPage(p.id)) }
-        }
+        if list.len(rows) == 0 { continue }
+        let at: u64 = int.widen(c)
+        list.push(mut sections, ui_widgets.shell_sidebar.side_section(at + 1, category_title(c), take rows))
     }
-    out
+    let mut sb = ui_widgets.shell_sidebar.sidebar_new(side_key(), take sections)
+    sb.reorderable = false
+    sb.renamable = false
+    let _ = ui_widgets.shell_sidebar.select(mut sb, row_id(PAGE_OVERVIEW))
+    sb
 }
 
-fn row_index(shown: List[NavRow], row: NavRow) -> Option[u64] {
-    for i in 0 .. list.len(shown) {
-        if shown[i] == row { return Some(i) }
-    }
-    None
-}
-
-fn row_label(row: NavRow) -> String {
-    match row {
-        RowCat(c) => category_title(c),
-        RowPage(id) => page_title(id),
-    }
-}
-
-// Where the pill behind the open page sits in the tree, in pixels from its top; None while
-// that page's row is folded away or filtered out.
-pub fn pill_y(st: NavState, page: u32) -> Option[f32] {
-    match row_index(rows(st), RowPage(page)) {
-        Some(i) => {
-            let f: f32 = float.from_int(i)
-            Some(f * (ROW_H + ROW_GAP))
-        },
-        None => None,
-    }
-}
-
-// The first page the filter leaves on show: what Enter in the filter field opens.
-pub fn first_match(st: NavState) -> Option[u32] {
-    for r in rows(st) {
-        match r {
-            RowPage(id) => { return Some(id) },
-            RowCat(_) => {},
+@test
+fn pages_have_their_place_as_id_a_slug_of_their_own_and_a_row_in_the_sidebar() -> Result[(), ()] {
+    let all = pages()
+    assert(page_count() > 30 && all[0].id == PAGE_OVERVIEW)
+    assert(page_of("scene_tree") == PAGE_TREE && page_of("pass_metrics") == PAGE_METRICS && page_of("no such page") == PAGE_OVERVIEW)
+    let sb = sidebar_new()
+    assert(list.len(sb.sections) == int.widen(CAT_COUNT))
+    assert(ui_widgets.shell_sidebar.selected(sb) == Some(row_id(PAGE_OVERVIEW)))
+    for i in 0u64 .. list.len(all) {
+        assert(all[i].id == int.narrow(i) && page_of(all[i].slug) == all[i].id)
+        assert(page_of_row(row_id(all[i].id)) == all[i].id)
+        assert(ui_widgets.shell_sidebar.find(sb, row_id(all[i].id)) != None)
+        for j in 0 .. i {
+            assert(all[j].slug != all[i].slug && all[j].title != all[i].title)
         }
     }
-    None
-}
-
-pub fn set_filter(mut st: NavState, take text: String) {
-    st.filter = take text
-    st.gen += 1
-    // The cursor stays on a row that shows.
-    let shown = rows(st)
-    if row_index(shown, st.cursor) == None && list.len(shown) > 0 {
-        st.cursor = shown[0]
-    }
-}
-
-pub fn toggle_category(mut st: NavState, c: u32) {
-    let ci: u64 = int.widen(c)
-    if ci >= list.len(st.closed) || filtering(st) { return }
-    st.closed[ci] = !st.closed[ci]
-    st.cursor = RowCat(c)
-    st.gen += 1
-}
-
-pub fn toggle_hidden(mut st: NavState) {
-    st.hidden = !st.hidden
-    st.gen += 1
-}
-
-// The page was opened, from here or from anywhere else: its category unfolds and the cursor
-// goes to its row.
-pub fn opened(mut st: NavState, page: u32) {
-    let ci: u64 = int.widen(page_category(page))
-    st.closed[ci] = false
-    st.cursor = RowPage(page)
-    st.reveal = true
-    st.gen += 1
-}
-
-// Whether the cursor's row should be scrolled into view, asked once.
-pub fn take_reveal(mut st: NavState) -> bool {
-    let r = st.reveal
-    st.reveal = false
-    r
-}
-
-pub type NavKey: key =
-    KeyIgnored
-    // The cursor moved or a category folded.
-    | KeyMoved
-    // Open this page.
-    | KeyGo(u32)
-
-fn move_to(mut st: NavState, row: NavRow) -> NavKey {
-    st.cursor = row
-    st.reveal = true
-    st.gen += 1
-    KeyMoved
-}
-
-// A key while the tree holds the keyboard: Up, Down, Home, End and the page keys move the
-// cursor; Right opens a category or steps into it, Left closes it or steps out to it; Enter
-// and Space open a page or fold a category; typing jumps to the row that starts so.
-pub fn on_key(mut st: NavState, codepoint: u32, key_code: u32, mods: u32, now: f64) -> NavKey {
-    let shown = rows(st)
-    let at = row_index(shown, st.cursor)
-    let cur = st.cursor
-    if key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_LEFT {
-        let right = key_code == ui_core.root.KEY_RIGHT
-        return match cur {
-            RowCat(c) => {
-                let ci: u64 = int.widen(c)
-                let open = !st.closed[ci] || filtering(st)
-                if right && open {
-                    match at {
-                        Some(i) => if i + 1 < list.len(shown) { move_to(mut st, shown[i + 1]) } else { KeyIgnored },
-                        None => KeyIgnored,
-                    }
-                } else if right != open {
-                    toggle_category(mut st, c)
-                    KeyMoved
-                } else {
-                    KeyIgnored
-                }
-            },
-            RowPage(id) => if right { KeyIgnored } else { move_to(mut st, RowCat(page_category(id))) },
-        }
-    }
-    let mut labels: List[String] = list.new()
-    for r in shown { list.push(mut labels, row_label(r)) }
-    let mut cfg = ui_widgets.list_nav.roving_menu()
-    cfg.wrap = false
-    let none_off: List[bool] = list.new()
-    match ui_widgets.list_nav.roving_key(cfg, mut st.typed, at, codepoint, key_code, mods, now, labels, none_off) {
-        RovingMoved(i) => move_to(mut st, shown[i]),
-        RovingActivate(i) => match shown[i] {
-            RowPage(id) => KeyGo(id),
-            RowCat(c) => {
-                toggle_category(mut st, c)
-                KeyMoved
-            },
-        },
-        RovingEscape => KeyIgnored,
-        RovingIgnored => KeyIgnored,
-    }
-}
-
-// ---- view -----------------------------------------------------------------------------
-
-pub type NavMsg: key =
-    NavGo(u32)
-    | NavToggle(u32)
-    // Enter in the filter field.
-    | NavSubmit
-
-pub fn list_key() -> u64 noalloc { ui_core.vnode.key_str("nav_tree") }
-pub fn scroll_key() -> u64 noalloc { ui_core.vnode.key_str("nav_scroll") }
-pub fn filter_key() -> u64 noalloc { ui_core.vnode.key_str("nav_filter") }
-
-pub fn row_key(row: NavRow) -> u64 noalloc {
-    match row {
-        RowCat(c) => ui_core.vnode.key_indexed("nav_cat", int.widen(c)),
-        RowPage(id) => ui_core.vnode.key_indexed("nav_page", int.widen(id)),
-    }
-}
-
-pub type NavLook {
-    th: ui_widgets.theme.Theme,
-    regular: u32,
-    bold: u32,
-    well: ui_core.geom.Color,
-}
-
-fn label[Msg](take s: String, size: f32, font: u32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
-    ui_core.vnode.text_v(take s, [FontSize(size), FontId(font), TextColor(color)])
-}
-
-fn row_view(look: NavLook, st: NavState, row: NavRow, current: u32, focused: bool, count: u32) -> ui_core.vnode.View[NavMsg] {
-    let th = look.th
-    let on_cursor = focused && row == st.cursor
-    let ring = if on_cursor { th.border_focus } else { ui_core.geom.transparent() }
-    let mut ops: List[ui_core.style.StyleOp] = [
-        Row, H(ROW_H), AlignItems(AlignCenter), Gap(8.0), Radius(7.0), Border(width: 1.5, color: ring),
-        SemRole(RoleTreeItem),
-    ]
-    if on_cursor { list.push(mut ops, SemActive) }
-    match row {
-        RowCat(c) => {
-            let ci: u64 = int.widen(c)
-            let open = !st.closed[ci] || filtering(st)
-            list.push(mut ops, PadXY(x: 6.0, y: 0.0))
-            list.push(mut ops, SemLevel(1))
-            list.push(mut ops, SemExpanded(open))
-            list.push(mut ops, SemPos(pos: c + 1, count: count))
-            let chevron = if open { ui_text.outline.ICON_CHEVRON_DOWN } else { ui_text.outline.ICON_CHEVRON_RIGHT }
-            let kids: List[ui_core.vnode.View[NavMsg]] = [
-                ui_core.vnode.icon(chevron, 10.0f32, th.text_muted),
-                ui_core.vnode.icon(category_icon(c), 12.0f32, th.text_muted),
-                label(category_title(c), 11.5, look.bold, th.text_muted),
-            ]
-            ui_core.vnode.clickable(row_key(row), take ops, [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.55))], NavToggle(c), take kids)
-        },
-        RowPage(id) => {
-            let is_open = id == current
-            // Under the category's icon, past its chevron.
-            list.push(mut ops, PadEdges(ui_core.geom.Edges(top: 0.0, right: 8.0, bottom: 0.0, left: 34.0)))
-            list.push(mut ops, SemLevel(2))
-            list.push(mut ops, SemSelected(is_open))
-            let kids: List[ui_core.vnode.View[NavMsg]] = [
-                label(page_title(id), 13.0, if is_open { look.bold } else { look.regular }, if is_open { th.text } else { th.text_muted }),
-            ]
-            ui_core.vnode.clickable(row_key(row), take ops, [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.55))], NavGo(id), take kids)
-        },
-    }
-}
-
-// The sidebar, `h` pixels tall. `current` is the open page, `focused` whether the tree holds
-// the keyboard, `pill` where the pill behind the open page has got to (`pill_y` at rest).
-pub fn nav_view(look: NavLook, st: NavState, current: u32, focused: bool, pill: f32, h: f32) -> ui_core.vnode.View[NavMsg] {
-    let th = look.th
-    let inner_w = SIDEBAR_W - PAD * 2.0
-    let filter = ui_core.vnode.named(
-        ui_core.vnode.text_input(
-            filter_key(),
-            string.from(st.filter),
-            "Filter pages...",
-            [
-                WGrow(1.0), H(FILTER_H), PadXY(x: 8.0, y: 6.0), Radius(7.0), Bg(look.well),
-                Border(width: 1.0, color: th.border), FontSize(12.0), FontId(look.regular), TextColor(th.text),
-            ],
-            [Border(width: 1.5, color: th.border_focus)],
-            Some(NavSubmit),
-        ),
-        "Filter pages",
-    )
-    let filter_kids: List[ui_core.vnode.View[NavMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_SEARCH, 14.0f32, th.text_muted), take filter]
-    let filter_row = ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take filter_kids)
-
-    let shown = rows(st)
-    let mut cats: u32 = 0
-    for r in shown {
-        match r {
-            RowCat(_) => { cats += 1 },
-            RowPage(_) => {},
-        }
-    }
-    let mut items: List[ui_core.vnode.View[NavMsg]] = list.new()
-    // The open page's row sits on a pill that slides between rows on a spring.
-    if let Some(_) = pill_y(st, current) {
-        let none: List[ui_core.vnode.View[NavMsg]] = list.new()
-        list.push(mut items, ui_core.vnode.overlay(
-            ui_core.vnode.key_str("nav_pill"),
-            ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0, pill),
-            [W(inner_w), H(ROW_H), Row, AlignItems(AlignCenter), Radius(7.0), Bg(ui_core.geom.color_scale_alpha(th.accent, 0.16)), SemHidden],
-            ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(th.accent)], take none),
-        ))
-    }
-    for r in shown {
-        list.push(mut items, row_view(look, st, r, current, focused, cats))
-    }
-    let body: ui_core.vnode.View[NavMsg] = if list.len(shown) == 0 {
-        label("No page matches.", 12.0, look.regular, th.text_muted)
-    } else {
-        ui_core.vnode.focusable(
-            list_key(),
-            0,
-            0,
-            ui_core.vnode.named(ui_core.vnode.col([W(inner_w), Gap(ROW_GAP), SemRole(RoleTree)], take items), "Pages"),
-        )
-    }
-    let list_h = std.float.max_f32(h - PAD * 2.0 - FILTER_H - 10.0, ROW_H)
-    ui_core.vnode.col(
-        [W(SIDEBAR_W), H(h), Pad(PAD), Gap(10.0), Bg(th.surface), Border(width: 1.0, color: th.border)],
-        [take filter_row, ui_core.vnode.scroll_free(scroll_key(), [W(inner_w), H(list_h)], take body)],
-    )
+    assert(page_title(page_of("diff")) == "Diff" && page_category_title(page_of("diff")) == "Views")
+    assert(module_of(page_of("tabs")) == ModControls && part_of(page_of("tabs")) == demo_controls.PART_TABS)
+    Ok(())
 }

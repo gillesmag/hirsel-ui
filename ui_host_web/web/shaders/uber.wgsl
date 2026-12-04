@@ -7,7 +7,6 @@ const KIND_GLYPH: u32         = 2u;
 const KIND_INSET_SHADOW: u32  = 3u;
 const KIND_GRADIENT: u32      = 4u;
 const KIND_SEGMENT: u32       = 5u;
-const KIND_TRIANGLE: u32      = 6u;
 const KIND_IMAGE: u32         = 7u;
 const KIND_LAYER: u32         = 8u;
 const KIND_LAYER_END: u32     = 9u;

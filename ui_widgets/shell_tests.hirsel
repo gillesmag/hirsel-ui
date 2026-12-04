@@ -152,6 +152,7 @@ type TMsg: key =
     | TShell(shell_page.ShellMsg)
     | TWindow(shell_titlebar.WindowButton)
     | TPing(u64)
+    | TFilterEnter
 
 fn wrap_side(take m: shell_sidebar.SideMsg) -> TMsg { TSide(m) }
 fn wrap_strip(take m: tab_strip.StripMsg) -> TMsg { TStrip(m) }
@@ -616,6 +617,77 @@ fn sidebar_builds_only_the_rows_near_what_shows_and_keeps_the_selected_one() -> 
     // It also still has the keyboard, though its node is now at another place in the list.
     assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 2000))
     assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 2)).y - rect_of(rr, shell_sidebar.row_key(side_key(), 1)).y, 30.0))
+    Ok(())
+}
+
+// The sidebar under its filter field.
+fn side_mount_filter(mut rr: ui_core.root.RenderRoot[TMsg], mut sb: shell_sidebar.Sidebar, mut log: SideLog) {
+    let th = theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        let field = shell_sidebar.filter_field_view(th, sb, "Filter projects", TFilterEnter)
+        let v = shell_sidebar.sidebar_view(th, sb, "Projects", take field, ui_core.vnode.empty(), wrap_side)
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(SIDE_W), H(SIDE_H)], [take v]))
+        ui_core.root.redraw(mut rr)
+        side_note(mut log, shell_sidebar.sync(mut sb, mut rr))
+    }
+}
+
+@test
+fn sidebar_filter_narrows_the_rows_opens_folded_sections_and_brings_them_back_as_they_were() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    sb.sections[1].rows[2].keywords = "greek third"
+    let _ = shell_sidebar.set_collapsed(mut sb, 100, true)
+    let mut log = side_log()
+    side_mount_filter(mut rr, mut sb, mut log)
+    assert(!shell_sidebar.is_filtered(sb) && shown(rr, shell_sidebar.row_key(side_key(), 11)))
+
+    // Typed in the field: only the rows with the text stay, case aside.
+    let field = rect_of(rr, shell_sidebar.filter_key(side_key()))
+    assert(float.gt(field.w, 100.0f32))
+    press_at(mut rr, field.x + 20.0, field.y + field.h / 2.0)
+    release_at(mut rr, field.x + 20.0, field.y + field.h / 2.0)
+    type_text(mut rr, "GA")
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigTextChanged(key: k, value: take v) => { assert(shell_sidebar.text_changed(mut sb, k, v)) },
+            _ => {},
+        }
+    }
+    side_mount_filter(mut rr, mut sb, mut log)
+    assert(shell_sidebar.is_filtered(sb) && sb.filter == "GA")
+    assert(list.len(sb.sections) == 1 && ids_of(sb, 0) == [13u64])
+    assert(shown(rr, shell_sidebar.row_key(side_key(), 13)) && !shown(rr, shell_sidebar.row_key(side_key(), 11)))
+    assert(shell_sidebar.first_shown(sb) == Some(13u64))
+    assert(audit_clean(mut rr) && is_listed(rr, RoleTextInput, "Filter projects"))
+
+    // A row is found by its keywords, and a section's title brings all its rows, opened.
+    assert(shell_sidebar.set_filter(mut sb, "third") && ids_of(sb, 0) == [13u64])
+    assert(shell_sidebar.set_filter(mut sb, "pinned") && !shell_sidebar.set_filter(mut sb, "pinned"))
+    assert(list.len(sb.sections) == 1 && ids_of(sb, 0) == [1u64, 2u64, 3u64] && !sb.sections[0].collapsed)
+    side_mount_filter(mut rr, mut sb, mut log)
+    assert(shown(rr, shell_sidebar.row_key(side_key(), 1)))
+
+    // Rows stay where they are while the filter narrows the list, and a hidden row can
+    // still be selected.
+    sb.focused = true
+    let _ = shell_sidebar.select(mut sb, 1)
+    let lifted = shell_sidebar.key_pressed(mut sb, 0, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT, 1.0)
+    assert(!lifted.handled && ids_of(sb, 0) == [1u64, 2u64, 3u64] && !shell_sidebar.is_moving(sb))
+    assert(shell_sidebar.select(mut sb, 12) && shell_sidebar.selected(sb) == Some(12u64))
+
+    // Nothing matches: the list says so, and Enter has nothing to open.
+    assert(shell_sidebar.set_filter(mut sb, "zzz") && list.len(sb.sections) == 0)
+    assert(shell_sidebar.first_shown(sb) == None)
+    side_mount_filter(mut rr, mut sb, mut log)
+    assert(audit_clean(mut rr))
+
+    // Cleared: both sections again, the first still folded, the selection kept.
+    assert(shell_sidebar.set_filter(mut sb, ""))
+    assert(list.len(sb.sections) == 2 && sb.sections[0].collapsed && ids_of(sb, 1) == [11u64, 12u64, 13u64, 14u64])
+    assert(shell_sidebar.selected(sb) == Some(12u64))
+    side_mount_filter(mut rr, mut sb, mut log)
+    assert(shown(rr, shell_sidebar.row_key(side_key(), 12)) && !shown(rr, shell_sidebar.row_key(side_key(), 1)))
     Ok(())
 }
 

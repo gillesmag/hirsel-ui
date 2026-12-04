@@ -1,0 +1,453 @@
+// The feedback pages of the workbench: toasts, and popups with a modal dialog.
+//
+// The toast stack is the app's (one stack for the whole window): the Toasts page asks for
+// toasts through `take_asks`, which the app drains after each `update`.
+
+// The page a call of `demo_view` draws.
+pub const PART_TOASTS: u32 = 1
+pub const PART_POPUPS: u32 = 2
+
+// The rows of the demo menus.
+pub const MENU_RENAME: u32 = 1
+pub const MENU_DUPLICATE: u32 = 2
+pub const MENU_DELETE: u32 = 3
+pub const MENU_MOVE_INBOX: u32 = 4
+pub const MENU_MOVE_ARCHIVE: u32 = 5
+pub const MENU_MOVE_SHARED: u32 = 6
+
+// The buttons the three menus hang from: in the card, at the window's bottom edge, at its
+// right edge.
+pub const POPUP_CARD: u32 = 1
+pub const POPUP_BOTTOM: u32 = 2
+pub const POPUP_RIGHT: u32 = 3
+
+// The toast buttons: four levels, then one that stays until closed.
+pub const TOAST_STICKY: u32 = 4
+
+pub type DemoMsg: key =
+    FbToast(u32)
+    | FbClearToasts
+    | FbOpenPopup(u32)
+    | FbClosePopup
+    // A press on a row of the open menu.
+    | FbMenuItem(u64)
+    | FbOpenModal
+    | FbCloseModal
+    | FbToggleChoice
+    | FbCloseChoice
+    | FbChoose(u32)
+
+// What the page asks of the app's toast stack.
+pub type ToastAsk =
+    AskShow(key: String, item: ui_widgets.toast.ToastItem, secs: Option[f64])
+    | AskClear
+
+// Seconds a toast stays before it closes on its own.
+const TOAST_SECS: f64 = 5.0
+
+pub type Demo {
+    asks: List[ToastAsk],
+    sticky: u64,
+    // Which button's menu is open (0 for none); one menu state serves the three.
+    popup: u32,
+    menu_model: ui_widgets.menu.MenuModel,
+    menu_st: ui_widgets.menu.MenuState,
+    // The button the menu was last open under: where it is drawn while it fades out.
+    menu_shown: u32,
+    // The row last chosen from a menu (0 for none yet).
+    menu_last: u32,
+    modal: bool,
+    choice: u32,
+    choice_sel: ui_widgets.select.SelectState,
+    focus_key: u64,
+}
+
+// The rows of the three demo menus: two actions, a submenu and a dangerous one.
+fn menu_rows() -> ui_widgets.menu.MenuModel {
+    let mut m = ui_widgets.menu.model_new()
+    let _ = ui_widgets.menu.add_action(mut m, None, MENU_RENAME, "Rename")
+    let _ = ui_widgets.menu.add_action(mut m, None, MENU_DUPLICATE, "Duplicate")
+    let to = ui_widgets.menu.add_submenu(mut m, None, "Move To")
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_INBOX, "Inbox")
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_ARCHIVE, "Archive")
+    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_SHARED, "Shared")
+    let _ = ui_widgets.menu.add_separator(mut m, None)
+    let del = ui_widgets.menu.add_action(mut m, None, MENU_DELETE, "Delete")
+    ui_widgets.menu.set_danger(mut m, del, true)
+    m
+}
+
+pub fn demo_new() -> Demo {
+    Demo(
+        asks: list.new(),
+        sticky: 0u64,
+        popup: 0u32,
+        menu_model: menu_rows(),
+        menu_st: ui_widgets.menu.menu_new(),
+        menu_shown: 0u32,
+        menu_last: 0u32,
+        modal: false,
+        choice: 0u32,
+        choice_sel: ui_widgets.select.select_new(),
+        focus_key: 0u64,
+    )
+}
+
+// What the page asked of the toast stack since the last call, oldest first.
+pub fn take_asks(mut d: Demo) -> List[ToastAsk] {
+    replace(mut d.asks, list.new())
+}
+
+// Key of the menu hung from button `id`, of that button, and of the other nodes a test or
+// the app finds.
+pub fn menu_key(id: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_menu", int.widen(id)) }
+pub fn popup_button_key(id: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_pop", int.widen(id)) }
+pub fn toast_button_key(kind: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_toast", int.widen(kind)) }
+pub fn clear_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_toast_clear") }
+pub fn open_modal_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_open_modal") }
+pub fn modal_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_modal") }
+pub fn modal_done_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_modal_done") }
+pub fn choice_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_choice") }
+
+fn menu_label(id: u32) -> String {
+    if id == MENU_RENAME { "Rename" }
+    else if id == MENU_DUPLICATE { "Duplicate" }
+    else if id == MENU_DELETE { "Delete" }
+    else if id == MENU_MOVE_INBOX { "Move to Inbox" }
+    else if id == MENU_MOVE_ARCHIVE { "Move to Archive" }
+    else { "Move to Shared" }
+}
+
+fn choice_label(i: u32) -> String {
+    if i == 0 { "Every commit" } else if i == 1 { "Nightly" } else { "On request" }
+}
+
+fn choice_labels() -> List[String] {
+    [choice_label(0), choice_label(1), choice_label(2)]
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+fn ask(mut d: Demo, take title: String, take detail: String, level: ui_widgets.toast.ToastLevel) {
+    // The same message asked for again updates the toast already on screen.
+    let mut key = string.from(title)
+    string.push(mut key, "\n")
+    string.push(mut key, detail)
+    list.push(mut d.asks, AskShow(key: take key, item: ui_widgets.toast.toast_item(take title, take detail, level), secs: Some(TOAST_SECS)))
+}
+
+fn close_menu(mut d: Demo) {
+    ui_widgets.menu.close_menu(mut d.menu_st)
+    d.popup = 0
+}
+
+// What a key or a press did to the open menu. True when the view must be rebuilt.
+fn menu_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
+    match o {
+        MenuActivated(id) => {
+            d.popup = 0
+            d.menu_last = id
+            true
+        },
+        MenuChanged => true,
+        MenuClosed => {
+            d.popup = 0
+            true
+        },
+        MenuIgnored => false,
+    }
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    let _ = now
+    match msg {
+        FbToast(kind) => {
+            if kind == 0 {
+                ask(mut d, "Build queued", "3 packages ahead of yours", ToastInfo)
+            } else if kind == 1 {
+                ask(mut d, "Suite passed", "10,000 pipeline rows verified", ToastSuccess)
+            } else if kind == 2 {
+                ask(mut d, "Cache nearly full", "412 MB of 512 MB in use", ToastWarning)
+            } else if kind == 3 {
+                ask(mut d, "Deploy failed", "The host refused the connection", ToastDanger)
+            } else {
+                // Each one is its own toast, and none of them leaves by itself.
+                d.sticky += 1
+                let mut title = "Reminder "
+                string.push_u64(mut title, d.sticky)
+                let key = string.from(title)
+                list.push(mut d.asks, AskShow(key: take key, item: ui_widgets.toast.toast_item(take title, "Stays until you close it", ToastInfo), secs: None))
+            }
+        },
+        FbClearToasts => { list.push(mut d.asks, AskClear) },
+        FbOpenPopup(id) => {
+            if d.menu_st.open && d.popup == id {
+                close_menu(mut d)
+            } else {
+                d.popup = id
+                ui_widgets.menu.open_menu(mut d.menu_st)
+            }
+        },
+        FbClosePopup => { close_menu(mut d) },
+        FbMenuItem(item) => {
+            let o = ui_widgets.menu.clicked(d.menu_model, mut d.menu_st, item)
+            let _ = menu_outcome(mut d, o)
+        },
+        FbOpenModal => {
+            d.modal = true
+            ui_widgets.select.close_select(mut d.choice_sel)
+        },
+        FbCloseModal => {
+            d.modal = false
+            ui_widgets.select.close_select(mut d.choice_sel)
+        },
+        FbToggleChoice => {
+            let none_off: List[bool] = list.new()
+            let cur: u64 = int.widen(d.choice)
+            // Enter on the focused trigger with the list open picks the highlighted option.
+            if let Some(i) = ui_widgets.select.trigger_pressed(mut d.choice_sel, Some(cur), 3, none_off) {
+                d.choice = int.narrow(i)
+            }
+        },
+        FbCloseChoice => { ui_widgets.select.close_select(mut d.choice_sel) },
+        FbChoose(i) => {
+            d.choice = i
+            ui_widgets.select.close_select(mut d.choice_sel)
+        },
+    }
+}
+
+// An open menu takes the keys: arrows, Home, End, Right and Left for its submenu, Enter,
+// Space, typed letters, and Escape, which closes one level. In the dialog the select takes
+// them while its list is open or its trigger has the keyboard.
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if d.menu_st.open {
+        let o = ui_widgets.menu.key_pressed(d.menu_model, mut d.menu_st, codepoint, key_code, mods, now)
+        return menu_outcome(mut d, o)
+    }
+    if d.modal && key_code != ui_core.root.KEY_ESCAPE && (d.choice_sel.open || focus_key == choice_key()) {
+        let none_off: List[bool] = list.new()
+        let cur: u64 = int.widen(d.choice)
+        return match ui_widgets.select.key_pressed(mut d.choice_sel, Some(cur), choice_labels(), none_off, codepoint, key_code, mods, now) {
+            SelectPicked(i) => {
+                d.choice = int.narrow(i)
+                true
+            },
+            SelectChanged => true,
+            SelectIgnored => false,
+        }
+    }
+    false
+}
+
+// Leaving the page shuts its menu; the dialog closes itself (it is a popup).
+pub fn left(mut d: Demo) {
+    close_menu(mut d)
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    let focus = ui_core.root.focused_key(rr)
+    if focus != d.focus_key {
+        d.focus_key = focus
+        changed = true
+    }
+    if d.menu_st.open { d.menu_shown = d.popup }
+    if d.menu_shown != 0 {
+        if ui_widgets.menu.sync(d.menu_model, mut d.menu_st, mut rr, menu_key(d.menu_shown), now) { changed = true }
+    }
+    if d.modal && ui_widgets.select.sync(mut d.choice_sel, mut rr, choice_key(), now) { changed = true }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let _ = dt_s
+    ui_widgets.menu.tick(d.menu_model, mut d.menu_st, now)
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    let _ = now
+    let due = match ui_widgets.menu.next_due(d.menu_st) {
+        Some(_) => true,
+        None => false,
+    }
+    due || ui_widgets.menu.moving(d.menu_st) || ui_widgets.select.moving(d.choice_sel)
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color), LineHeight(size + 5.0)])
+}
+
+fn push_button(th: ui_widgets.theme.Theme, key: u64, take label: String, take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.button(
+        key,
+        take label,
+        [PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(th.surface_alt), Border(width: 1.0, color: th.border), TextColor(th.text), FontSize(12.5), FontId(th.font_ui)],
+        [Bg(th.surface_raised)],
+        take msg,
+    )
+}
+
+fn card(th: ui_widgets.theme.Theme, w: f32, take title: String, take hint: String, take body: List[ui_core.vnode.View[DemoMsg]]) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [
+        ui_core.vnode.text_v(take title, [FontSize(13.5), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)]),
+        text(th, take hint, 11.5, th.text_muted),
+    ]
+    for take v in take body {
+        list.push(mut kids, take v)
+    }
+    ui_core.vnode.col([W(w), Pad(14.0), Gap(10.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)], take kids)
+}
+
+fn menu_item_msg(item: u64) -> DemoMsg noalloc { FbMenuItem(item) }
+
+// A button with a menu hung below its left edge. Where the window leaves no room there, the
+// menu opens upward or slides back inside.
+fn menu_button(th: ui_widgets.theme.Theme, d: Demo, id: u32, take label: String, width: f32) -> ui_core.vnode.View[DemoMsg] {
+    let open = d.menu_st.open && d.popup == id
+    let trigger = ui_core.vnode.clickable(
+        popup_button_key(id),
+        [
+            Row, Gap(8.0), AlignItems(AlignCenter), PadXY(x: 12.0, y: 7.0), Radius(7.0), Bg(th.surface_alt), Border(width: 1.0, color: if open { th.border_focus } else { th.border }),
+            SemPopup, SemExpanded(open),
+        ],
+        [Bg(th.surface_raised)],
+        FbOpenPopup(id),
+        [
+            ui_core.vnode.text_v(take label, [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)]),
+            ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted),
+        ],
+    )
+    // The two buttons the menu is not open under get a shut one; the one it has just closed
+    // under keeps it while it fades out.
+    if open || (!d.menu_st.open && d.menu_shown == id) {
+        ui_widgets.menu.dropdown_view(th, menu_key(id), d.menu_model, d.menu_st, width, take trigger, menu_item_msg, FbClosePopup)
+    } else {
+        ui_widgets.menu.dropdown_view(th, menu_key(id), d.menu_model, ui_widgets.menu.menu_new(), width, take trigger, menu_item_msg, FbClosePopup)
+    }
+}
+
+fn choice_pick(i: u64) -> DemoMsg { FbChoose(int.narrow(i)) }
+
+fn modal_view(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.View[DemoMsg] {
+    let none_off: List[bool] = list.new()
+    let field = ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], [
+        text(th, "Run the suite", 12.5, th.text_muted),
+        ui_widgets.select.select_view(
+            th, choice_key(), 170.0f32, "Run the suite", choice_labels(), none_off, Some(int.widen(d.choice)), string.new(),
+            d.choice_sel, d.focus_key == choice_key(), FbToggleChoice, FbCloseChoice, choice_pick,
+        ),
+    ])
+    let done = ui_core.vnode.button(
+        modal_done_key(),
+        "Done",
+        [PadXY(x: 14.0, y: 7.0), Radius(7.0), Bg(th.accent), TextColor(th.text_inverse), FontSize(12.5), FontId(th.font_ui)],
+        [Bg(th.accent_hover)],
+        FbCloseModal,
+    )
+    ui_widgets.controls.modal_dialog(
+        th,
+        modal_key(),
+        "Schedule",
+        380.0f32,
+        FbCloseModal,
+        ui_core.vnode.col([Gap(14.0)], [
+            text(th, "The view behind is inert and Tab stays in here. With the list open, Escape closes the list first, then the dialog; focus returns to the button that opened it.", 12.5, th.text),
+            take field,
+            ui_core.vnode.row([JustifyContent(JustifyEnd)], [take done]),
+        ]),
+    )
+}
+
+fn toasts_page(th: ui_widgets.theme.Theme, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    let buttons = ui_core.vnode.row([Gap(8.0), Wrap], [
+        push_button(th, toast_button_key(0), "Info", FbToast(0u32)),
+        push_button(th, toast_button_key(1), "Success", FbToast(1u32)),
+        push_button(th, toast_button_key(2), "Warning", FbToast(2u32)),
+        push_button(th, toast_button_key(3), "Danger", FbToast(3u32)),
+        push_button(th, toast_button_key(TOAST_STICKY), "Stays until closed", FbToast(TOAST_STICKY)),
+        push_button(th, clear_key(), "Clear all", FbClearToasts),
+    ])
+    card(
+        th, std.float.min_f32(w, 560.0f32),
+        "Toasts",
+        "Newest in front, two more peeking behind. Point at the stack to spread it out; timers wait while you do. The same toast shown twice updates the one on screen. Escape clears them.",
+        [take buttons],
+    )
+}
+
+fn popups_page(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let status = if d.menu_last == 0 { "Nothing chosen yet" } else { "Last chosen: \(menu_label(d.menu_last))" }
+    let popups = card(
+        th, std.float.min_f32(w, 560.0f32),
+        "Popups and dialogs",
+        "Popups draw above everything and are not clipped by the panel they belong to. Escape or a press outside closes the top one, and that press does nothing else.",
+        [
+            ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [
+                menu_button(th, d, POPUP_CARD, "Menu", 200.0),
+                push_button(th, open_modal_key(), "Open dialog", FbOpenModal),
+            ]),
+            ui_core.vnode.box_v([SemRole(RoleStatus)], [text(th, take status, 12.0, th.accent)]),
+        ],
+    )
+    // Against the right edge a menu wider than its button slides back inside the window;
+    // against the bottom edge it has no room below.
+    let head = ui_core.vnode.row([W(w), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Gap(16.0)], [
+        ui_core.vnode.box_v([WGrow(1.0), Shrink(1.0), MinW(0.0)], [text(th, "Menus stay inside the window: the one on the right slides left, the one at the bottom opens upward.", 11.5, th.text_muted)]),
+        menu_button(th, d, POPUP_RIGHT, "No room to the right", 260.0),
+    ])
+    let foot = ui_core.vnode.row([W(w), AlignItems(AlignCenter)], [menu_button(th, d, POPUP_BOTTOM, "No room below", 200.0)])
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [take head, take popups, ui_core.vnode.box_v([HGrow(1.0)], list.new()), take foot]
+    if d.modal { list.push(mut kids, modal_view(th, d)) }
+    ui_core.vnode.col([W(w), H(h), Gap(16.0)], take kids)
+}
+
+// Named `demo_view` because `view` is a reserved word.
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, part: u32, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    if part == PART_TOASTS {
+        return ui_core.vnode.col([W(w), H(h)], [toasts_page(th, w)])
+    }
+    popups_page(th, d, w, h)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+@test
+fn toast_buttons_ask_for_a_toast_each_and_the_sticky_one_for_a_new_one_every_time() -> Result[(), ()] {
+    let mut d = demo_new()
+    update(mut d, FbToast(0u32), 0.0)
+    update(mut d, FbToast(TOAST_STICKY), 0.0)
+    update(mut d, FbToast(TOAST_STICKY), 0.0)
+    update(mut d, FbClearToasts, 0.0)
+    let asks = take_asks(mut d)
+    assert(list.len(asks) == 4)
+    let mut keys: List[String] = list.new()
+    let mut timed: u64 = 0
+    let mut clears: u64 = 0
+    for a in asks {
+        match a {
+            AskShow(key: k, item: _, secs: s) => {
+                list.push(mut keys, string.from(k))
+                match s {
+                    Some(_) => { timed += 1 },
+                    None => {},
+                }
+            },
+            AskClear => { clears += 1 },
+        }
+    }
+    // Only the first leaves by itself; the two reminders are two toasts.
+    assert(timed == 1 && clears == 1)
+    assert(keys[1] != keys[2])
+    // Drained: nothing is asked for twice.
+    assert(list.len(take_asks(mut d)) == 0)
+    Ok(())
+}

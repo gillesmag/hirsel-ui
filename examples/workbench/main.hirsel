@@ -14,12 +14,13 @@ fn load_font_or_zero(mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg]
 fn load_fonts(mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg], fonts_root: Dir) -> workbench.app.FontSet waits {
     let reg = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Regular.ttf")
     let bold = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Bold.ttf")
+    let italic = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Italic.ttf")
     let mono = load_font_or_zero(mut rr, fonts_root, "noto/NotoSansMono-Regular.ttf")
     if mono != 0 {
         ui_text.text.register_fallback(mut rr.fonts, mono)
     }
     let emblem = workbench.app.register_studio_emblem(mut rr)
-    workbench.app.FontSet(regular: reg, bold: bold, mono: mono, logo_img: emblem)
+    workbench.app.FontSet(regular: reg, bold: bold, mono: mono, logo_img: emblem, italic: italic)
 }
 
 fn drain_and_apply_headless(
@@ -71,6 +72,7 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
     ui_core.root.bind_key(mut rr, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, workbench.app.ACTION_RUN_SUITE)
     let fonts = load_fonts(mut rr, fonts_root)
     let mut st = workbench.app.initial_state()
+    workbench.app.set_fonts(mut st, fonts)
     let mut live = workbench.app.live_new()
     ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
     ui_core.root.redraw(mut rr)
@@ -89,90 +91,108 @@ fn render_headless_workbench(out_dir: Dir, fonts_root: Dir) -> Result[(), ui_hos
     write_png(rr, out_dir, "workbench.png", 1040, 640, scale)?
     write_png(rr, out_dir, page_file(workbench.nav.PAGE_OVERVIEW), 1040, 640, scale)?
 
-    // "Toasts and dialogs": three toasts stacked, the list's highlight moved by keys, and the
-    // menu at the bottom edge open, where it has to flip up.
-    let mut wst = workbench.app.initial_state()
-    workbench.app.set_clock(mut wst, 1.0)
-    workbench.app.apply_msg(mut wst, SelectPage(workbench.nav.PAGE_WIDGETS))
-    workbench.app.apply_msg(mut wst, GalToast(0u32))
-    workbench.app.apply_msg(mut wst, GalToast(2u32))
-    workbench.app.apply_msg(mut wst, GalToast(1u32))
-    for _ in 0u64 .. 6 {
-        let _ = workbench.app.handle_key(mut wst, 0, ui_core.root.KEY_DOWN, 0)
-    }
-    workbench.app.apply_msg(mut wst, GalOpenPopup(2u32))
-    for step in 0u64 .. 6 {
-        // The menu fades in by the clock: move it on so the picture has the menu arrived.
-        if step == 3 { workbench.app.set_clock(mut wst, 1.5) }
-        ui_core.root.set_view(mut rr, workbench.app.render(wst, fonts, live, workbench.app.settled_anim(wst)))
-        ui_core.root.redraw(mut rr)
-        let _ = workbench.app.sync_from_root(mut rr, mut wst, live)
-    }
-    write_png(rr, out_dir, page_file(workbench.nav.PAGE_WIDGETS), 1040, 640, scale)?
-
-    // "Lists and trees", caught with a card of the board in mid drag and two files selected.
-    let mut lst = workbench.app.initial_state()
-    workbench.app.apply_msg(mut lst, SelectPage(workbench.nav.PAGE_LISTS))
-    workbench.app.apply_msg(mut lst, FilePick(7u64))
-    lst.press_mods = ui_core.root.MOD_SHIFT
-    workbench.app.apply_msg(mut lst, FilePick(9u64))
-    for step in 0u64 .. 4 {
-        ui_core.root.set_view(mut rr, workbench.app.render(lst, fonts, live, workbench.app.settled_anim(lst)))
-        ui_core.root.redraw(mut rr)
-        let _ = workbench.app.sync_from_root(mut rr, mut lst, live)
-        if step == 1 || step == 2 {
-            // The press, then 70 points down: past the card below it.
-            let dy = if step == 1 { 0.0f32 } else { 70.0f32 }
-            let card = ui_core.root.PointerDrag(key: ui_core.vnode.key_indexed("board_item", 1), x: 500.0f32, y: 300.0 + dy, dx: 0.0f32, dy: dy, rel_x: 0.5f32, rel_y: 0.5f32, mods: 0u32)
-            let _ = workbench.app.handle_drag(mut rr, mut lst, live, card)
-        }
-    }
-    write_png(rr, out_dir, page_file(workbench.nav.PAGE_LISTS), 1040, 640, scale)?
-
-    // Every other page as it opens (Pass metrics with its table sorted by count), each in a
-    // file named after it.
+    // Every other page, each in a file named after it, most as they open. A few are caught
+    // in use: toasts stacked, a menu flipped up at the window's edge, a highlight moved by
+    // the keys, a card in mid drag, files selected, the metrics table sorted by count.
     for pg in workbench.nav.pages() {
-        if pg.id == workbench.nav.PAGE_OVERVIEW || pg.id == workbench.nav.PAGE_WIDGETS || pg.id == workbench.nav.PAGE_LISTS { continue }
-        let mut pst = workbench.app.initial_state()
-        workbench.app.apply_msg(mut pst, SelectPage(pg.id))
-        if pg.id == workbench.nav.PAGE_METRICS { workbench.app.apply_msg(mut pst, SortMetrics(1u32)) }
-        for _ in 0u64 .. 4 {
-            ui_core.root.set_view(mut rr, workbench.app.render(pst, fonts, live, workbench.app.settled_anim(pst)))
-            ui_core.root.redraw(mut rr)
-            workbench.app.snapshot(rr, pst, mut live)
-            let _ = workbench.app.sync_from_root(mut rr, mut pst, live)
-        }
+        if pg.id == workbench.nav.PAGE_OVERVIEW { continue }
+        let mut pst = page_state(fonts, pg.id, false)
+        stage_page(mut pst, pg.slug)
+        settle_page(mut rr, mut pst, mut live, fonts, pg.slug)
         write_png(rr, out_dir, page_file(pg.id), 1040, 640, scale)?
     }
 
-    // A small window: the sidebar with a category folded and the filter in use, then put away.
+    // The light theme, on a page of each kind.
+    let light: List[String] = ["overview", "markdown", "diff", "line_chart", "table", "rich_text_editor"]
+    for slug in light {
+        let mut pst = page_state(fonts, workbench.nav.page_of(slug), true)
+        stage_page(mut pst, slug)
+        settle_page(mut rr, mut pst, mut live, fonts, slug)
+        let mut name = "workbench_"
+        string.push(mut name, slug)
+        string.push(mut name, "_light.png")
+        write_png(rr, out_dir, take name, 1040, 640, scale)?
+    }
+
+    // A small window: the sidebar with a category folded, then its filter in use, then put
+    // away so the page has the whole width.
     let mut small: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg] = ui_core.root.root_new(720.0, 460.0, scale)
     let sfonts = load_fonts(mut small, fonts_root)
-    let mut sst = workbench.app.initial_state()
-    workbench.app.apply_msg(mut sst, SelectPage(workbench.nav.PAGE_CONTROLS))
-    workbench.app.apply_msg(mut sst, Nav(NavToggle(workbench.nav.page_category(workbench.nav.PAGE_OVERVIEW))))
-    settle_small(mut small, mut sst, sfonts, live)
+    let mut sst = page_state(sfonts, workbench.nav.page_of("tooltips"), false)
+    workbench.app.apply_msg(mut sst, Side(SideToggle(workbench.nav.section_id(workbench.nav.PAGE_OVERVIEW))))
+    settle_page(mut small, mut sst, mut live, sfonts, "tooltips")
     write_png(small, out_dir, "workbench_small.png", 720, 460, scale)?
-    let _ = workbench.app.handle_text_changed(mut sst, workbench.nav.filter_key(), "table")
-    settle_small(mut small, mut sst, sfonts, live)
+    let _ = workbench.app.handle_text_changed(mut sst, ui_widgets.shell_sidebar.filter_key(workbench.nav.side_key()), "table")
+    settle_page(mut small, mut sst, mut live, sfonts, "tooltips")
     write_png(small, out_dir, "workbench_small_filter.png", 720, 460, scale)?
-    let _ = workbench.app.handle_text_changed(mut sst, workbench.nav.filter_key(), string.new())
-    workbench.app.apply_msg(mut sst, ToggleSidebar)
-    settle_small(mut small, mut sst, sfonts, live)
+    let _ = workbench.app.handle_text_changed(mut sst, ui_widgets.shell_sidebar.filter_key(workbench.nav.side_key()), string.new())
+    workbench.app.apply_msg(mut sst, Shell(ShellToggle))
+    // The pane slides shut by the clock.
+    workbench.app.set_clock(mut sst, 4.0)
+    settle_page(mut small, mut sst, mut live, sfonts, "tooltips")
     write_png(small, out_dir, "workbench_small_no_sidebar.png", 720, 460, scale)?
     Ok(())
 }
 
-fn settle_small(
+// A fresh app on `page`, with the host's fonts and the clock a second in.
+fn page_state(fonts: workbench.app.FontSet, page: u32, light: bool) -> workbench.app.WorkbenchState {
+    let mut st = workbench.app.initial_state()
+    workbench.app.set_fonts(mut st, fonts)
+    workbench.app.set_clock(mut st, 1.0)
+    if light { workbench.app.apply_msg(mut st, ToggleTheme) }
+    workbench.app.apply_msg(mut st, SelectPage(page))
+    st
+}
+
+// Puts the page with `slug` in the state its picture shows it in.
+fn stage_page(mut st: workbench.app.WorkbenchState, slug: String) {
+    if slug == "pass_metrics" {
+        workbench.app.apply_msg(mut st, SortMetrics(1u32))
+    } else if slug == "toasts" {
+        workbench.app.apply_msg(mut st, PgFeedback(FbToast(0u32)))
+        workbench.app.apply_msg(mut st, PgFeedback(FbToast(2u32)))
+        workbench.app.apply_msg(mut st, PgFeedback(FbToast(1u32)))
+    } else if slug == "dialogs_and_popups" {
+        workbench.app.apply_msg(mut st, PgFeedback(FbOpenPopup(workbench.demo_feedback.POPUP_BOTTOM)))
+    } else if slug == "keyboard_list" {
+        for _ in 0u64 .. 6 {
+            let _ = workbench.app.handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0)
+        }
+    } else if slug == "tree" {
+        workbench.app.apply_msg(mut st, PgLists(FilePick(7u64)))
+        st.press_mods = ui_core.root.MOD_SHIFT
+        workbench.app.apply_msg(mut st, PgLists(FilePick(9u64)))
+        st.press_mods = 0
+    }
+}
+
+// Renders `st` until its layout has settled, moving the clock on so that what fades or
+// slides in has arrived. The Sortable board is caught with a card in mid drag.
+fn settle_page(
     mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg],
     mut st: workbench.app.WorkbenchState,
+    mut live: workbench.app.Live,
     fonts: workbench.app.FontSet,
-    live: workbench.app.Live,
+    slug: String,
 ) {
-    for _ in 0u64 .. 4 {
+    for step in 0u64 .. 6 {
+        if step == 3 { workbench.app.set_clock(mut st, st.now_s + 0.5) }
         ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
         ui_core.root.redraw(mut rr)
+        workbench.app.snapshot(rr, st, mut live)
         let _ = workbench.app.sync_from_root(mut rr, mut st, live)
+        let _ = workbench.app.tick(mut st, 0.016)
+        if slug == "sortable_board" && (step == 1 || step == 2) {
+            // The press on the second card, then 70 points down: past the card below it.
+            match ui_core.root.rect_of_key(rr, workbench.demo_lists.board_item_key(0, 1)) {
+                Some(r) => {
+                    let dy = if step == 1 { 0.0f32 } else { 70.0f32 }
+                    let card = ui_core.root.PointerDrag(key: workbench.demo_lists.board_item_key(0, 1), x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 + dy, dx: 0.0f32, dy: dy, rel_x: 0.5f32, rel_y: 0.5f32, mods: 0u32)
+                    let _ = workbench.app.handle_drag(mut rr, mut st, live, card)
+                },
+                None => {},
+            }
+        }
     }
 }
 
@@ -230,7 +250,8 @@ pub fn main(
     ui_core.root.bind_key(mut sess.root, ui_core.keymap.context_id("Workbench"), 82u32, ui_core.root.MOD_CTRL, workbench.app.ACTION_RUN_SUITE)
     let fonts = load_fonts(mut sess.root, fonts_root)
     let mut st = workbench.app.initial_state()
-    // The workbench draws its own title bar; `chrome` tells it what the system still draws.
+    workbench.app.set_fonts(mut st, fonts)
+    // The workbench's toolbar is the title bar; `chrome` tells it what the system still draws.
     ui_host_linux.host.set_integrated_titlebar(win, true)
     let mut live = workbench.app.live_new()
     let anim0 = workbench.app.animate(mut sess.root, st)
@@ -322,7 +343,7 @@ pub fn main(
     Ok(())
 }
 
-// Carries out what a title bar button of the workbench asked of the window.
+// Carries out what a window button of the workbench's shell asked of the window.
 fn apply_window_request(mut win: ui_host_linux.host.LinuxWindow, req: u32) waits {
     if req == workbench.app.WINDOW_REQ_MINIMIZE {
         ui_host_linux.host.minimize(win)
@@ -337,7 +358,7 @@ fn apply_window_request(mut win: ui_host_linux.host.LinuxWindow, req: u32) waits
 fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
     let emblem = workbench.app.register_studio_emblem(mut rr)
-    let fonts = workbench.app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem)
+    let fonts = workbench.app.FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem, italic: 0u32)
     let mut st = workbench.app.initial_state()
     let mut live = workbench.app.live_new()
     ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
@@ -347,7 +368,7 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     workbench.app.snapshot(rr, st, mut live)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 40)
 
-    // Re-rendering after a package switch skips the memoized sidebar and title bar.
+    // Re-rendering after a package switch skips the memoized pipeline rows.
     st.selected_pkg = 1
     ui_core.root.set_view(mut rr, workbench.app.render(st, fonts, live, workbench.app.settled_anim(st)))
     assert(rr.tree.memo_skips >= 1)
