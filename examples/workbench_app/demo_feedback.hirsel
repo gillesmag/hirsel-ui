@@ -1,4 +1,5 @@
-// The feedback pages of the workbench: toasts, and popups with a modal dialog.
+// The feedback pages of the workbench: toasts, popups with a modal dialog, and the
+// system's notifications.
 //
 // The toast stack is the app's (one stack for the whole window): the Toasts page asks for
 // toasts through `take_asks`, which the app drains after each `update`.
@@ -6,6 +7,11 @@
 // The page a call of `demo_view` draws.
 pub const PART_TOASTS: u32 = 1
 pub const PART_POPUPS: u32 = 2
+pub const PART_NOTIFY: u32 = 3
+
+// The notification buttons: a plain one, then one with two buttons of its own.
+pub const NOTE_PLAIN: u32 = 0
+pub const NOTE_ACTIONS: u32 = 1
 
 // The rows of the demo menus.
 pub const MENU_RENAME: u32 = 1
@@ -36,6 +42,11 @@ pub type DemoMsg: key =
     | FbToggleChoice
     | FbCloseChoice
     | FbChoose(u32)
+    // Post a system notification of this kind, take them all back, ask whether posting
+    // is allowed.
+    | FbNotify(u32)
+    | FbNotifyClear
+    | FbNotifyAsk
 
 // What the page asks of the app's toast stack.
 pub type ToastAsk =
@@ -60,6 +71,15 @@ pub type Demo {
     choice: u32,
     choice_sel: ui_widgets.select.SelectState,
     focus_key: u64,
+    // System notifications: what waits to go to the host at the next `sync`, the ids
+    // posted so far, what the host said about permission, and the last click.
+    note_out: List[ui_core.notify.Notification],
+    note_clear: bool,
+    note_ask: bool,
+    note_ids: List[String],
+    note_count: u64,
+    note_permission: Option[ui_core.notify.Permission],
+    note_click: String,
 }
 
 // The rows of the three demo menus: two actions, a submenu and a dangerous one.
@@ -90,6 +110,13 @@ pub fn demo_new() -> Demo {
         choice: 0u32,
         choice_sel: ui_widgets.select.select_new(),
         focus_key: 0u64,
+        note_out: list.new(),
+        note_clear: false,
+        note_ask: false,
+        note_ids: list.new(),
+        note_count: 0u64,
+        note_permission: None,
+        note_click: string.new(),
     )
 }
 
@@ -103,6 +130,9 @@ pub fn take_asks(mut d: Demo) -> List[ToastAsk] {
 pub fn menu_key(id: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_menu", int.widen(id)) }
 pub fn popup_button_key(id: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_pop", int.widen(id)) }
 pub fn toast_button_key(kind: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_toast", int.widen(kind)) }
+pub fn notify_button_key(kind: u32) -> u64 noalloc { ui_core.vnode.key_indexed("feedback_notify", int.widen(kind)) }
+pub fn notify_clear_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_notify_clear") }
+pub fn notify_ask_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_notify_ask") }
 pub fn clear_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_toast_clear") }
 pub fn open_modal_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_open_modal") }
 pub fn modal_key() -> u64 noalloc { ui_core.vnode.key_str("feedback_modal") }
@@ -216,7 +246,54 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
             d.choice = i
             ui_widgets.select.close_select(mut d.choice_sel)
         },
+        FbNotify(kind) => {
+            d.note_count += 1
+            let mut id = "workbench-"
+            string.push_u64(mut id, d.note_count)
+            let mut n = if kind == NOTE_ACTIONS {
+                ui_core.notify.new(id, "Review requested")
+            } else {
+                ui_core.notify.new(id, "Build finished")
+            }
+            if kind == NOTE_ACTIONS {
+                ui_core.notify.set_body(mut n, "Mara asked you to look at the layout change")
+                ui_core.notify.add_action(mut n, "open", "Open")
+                ui_core.notify.add_action(mut n, "later", "Later")
+                ui_core.notify.set_sound(mut n, true)
+            } else {
+                ui_core.notify.set_body(mut n, "All 412 tests passed")
+            }
+            let mut number = string.new()
+            string.push_u64(mut number, d.note_count)
+            ui_core.notify.add_info(mut n, "number", number)
+            list.push(mut d.note_ids, take id)
+            list.push(mut d.note_out, take n)
+        },
+        FbNotifyClear => { d.note_clear = true },
+        FbNotifyAsk => { d.note_ask = true },
     }
+}
+
+// From the host: the user clicked a notification this page posted. The token to bring
+// the window forward with.
+pub fn notify_clicked(mut d: Demo, c: ui_core.notify.Click) -> String {
+    let mut line = "Clicked notification "
+    match ui_core.notify.click_get(c, "number") {
+        Some(n) => { string.push(mut line, n) },
+        None => { string.push(mut line, c.id) },
+    }
+    if string.byte_len(c.action) > 0 {
+        string.push(mut line, ", button \"")
+        string.push(mut line, c.action)
+        string.push(mut line, "\"")
+    }
+    d.note_click = take line
+    string.from(c.token)
+}
+
+// From the host: whether notifications may be posted.
+pub fn notify_permission_is(mut d: Demo, p: ui_core.notify.Permission) {
+    d.note_permission = Some(p)
 }
 
 // An open menu takes the keys: arrows, Home, End, Right and Left for its submenu, Enter,
@@ -259,6 +336,18 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         if ui_widgets.menu.sync(d.menu_model, mut d.menu_st, mut rr, menu_key(d.menu_shown), now) { changed = true }
     }
     if d.modal && ui_widgets.select.sync(mut d.choice_sel, mut rr, choice_key(), now) { changed = true }
+    // What the notification buttons asked for goes to the host through the root.
+    let posts = replace(mut d.note_out, list.new())
+    for take n in take posts { ui_core.root.notify_post(mut rr, take n) }
+    if d.note_clear {
+        d.note_clear = false
+        let ids = replace(mut d.note_ids, list.new())
+        if list.len(ids) > 0 { ui_core.root.notify_remove(mut rr, take ids) }
+    }
+    if d.note_ask {
+        d.note_ask = false
+        ui_core.root.notify_permission(mut rr, true)
+    }
     changed
 }
 
@@ -382,6 +471,37 @@ fn toasts_page(th: ui_widgets.theme.Theme, w: f32) -> ui_core.vnode.View[DemoMsg
     )
 }
 
+fn permission_label(p: Option[ui_core.notify.Permission]) -> String {
+    match p {
+        None => "Permission: not asked yet",
+        Some(Allowed) => "Permission: allowed",
+        Some(Provisional) => "Permission: allowed quietly",
+        Some(NotDetermined) => "Permission: not decided",
+        Some(Denied) => "Permission: denied",
+        Some(Unavailable) => "Permission: no notification service here",
+    }
+}
+
+fn notify_page(th: ui_widgets.theme.Theme, d: Demo, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    let buttons = ui_core.vnode.row([Gap(8.0), Wrap], [
+        push_button(th, notify_button_key(NOTE_PLAIN), "Notify", FbNotify(NOTE_PLAIN)),
+        push_button(th, notify_button_key(NOTE_ACTIONS), "Notify with buttons", FbNotify(NOTE_ACTIONS)),
+        push_button(th, notify_clear_key(), "Take back all", FbNotifyClear),
+        push_button(th, notify_ask_key(), "Ask permission", FbNotifyAsk),
+    ])
+    let clicked = if string.byte_len(d.note_click) == 0 { "No notification clicked yet" } else { string.from(d.note_click) }
+    card(
+        th, std.float.min_f32(w, 560.0f32),
+        "System notifications",
+        "Posted to the desktop's notification centre, outside the window. A click on one comes back here with the button pressed and brings the window forward.",
+        [
+            take buttons,
+            ui_core.vnode.box_v([SemRole(RoleStatus)], [text(th, permission_label(d.note_permission), 12.0, th.text_muted)]),
+            ui_core.vnode.box_v([SemRole(RoleStatus)], [text(th, take clicked, 12.0, th.accent)]),
+        ],
+    )
+}
+
 fn popups_page(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     let status = if d.menu_last == 0 { "Nothing chosen yet" } else { "Last chosen: \(menu_label(d.menu_last))" }
     let popups = card(
@@ -412,6 +532,9 @@ fn popups_page(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.v
 pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, part: u32, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     if part == PART_TOASTS {
         return ui_core.vnode.col([W(w), H(h)], [toasts_page(th, w)])
+    }
+    if part == PART_NOTIFY {
+        return ui_core.vnode.col([W(w), H(h)], [notify_page(th, d, w)])
     }
     popups_page(th, d, w, h)
 }

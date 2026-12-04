@@ -203,6 +203,93 @@ fn a_picker_follows_the_keyboard() -> Result[(), ()] {
     Ok(())
 }
 
+// Sends "hello" in the open thread and lets the reply arrive, the window focused or not.
+// What the app handed the host on the way.
+fn reply_signals(mut a: App, focused: bool) -> List[ui_core.root.RenderRootSignal[chat.Msg]] {
+    let _ = click_key(mut a, chat.composer_key())
+    type_text(mut a, "hello")
+    press(mut a, ui_core.root.KEY_ENTER)
+    ui_core.root.handle_window_focus(mut a.rr, focused)
+    let mut out: List[ui_core.root.RenderRootSignal[chat.Msg]] = list.new()
+    for _ in 0u64 .. 4 {
+        a.now += 1.0
+        let _ = chat.sync(mut a.st, mut a.rr, a.now)
+        let sigs = ui_core.root.drain_signals(mut a.rr)
+        for take s in take sigs {
+            match chat.on_signal(mut a.st, mut a.rr, take s, a.now) {
+                Some(take host) => { list.push(mut out, take host) },
+                None => {},
+            }
+        }
+    }
+    out
+}
+
+fn posted_note(sigs: List[ui_core.root.RenderRootSignal[chat.Msg]]) -> Option[ui_core.notify.Notification] {
+    for s in sigs {
+        match s {
+            SigNotifyPost(n) => {
+                let mut dup = ui_core.notify.new(n.id, n.title)
+                ui_core.notify.set_body(mut dup, n.body)
+                for p in n.info { ui_core.notify.add_info(mut dup, p.key, p.value) }
+                return Some(dup)
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+@test
+fn reply_in_a_focused_window_posts_no_notification() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    let sigs = reply_signals(mut a, true)
+    assert(!a.st.streaming)
+    let Some(_) = posted_note(sigs) else { return Ok(()) }
+    Error(())
+}
+
+@test
+fn reply_behind_other_windows_is_announced_and_its_click_opens_the_thread() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    let home = a.st.active
+    let sigs = reply_signals(mut a, false)
+    assert(!a.st.streaming)
+    let Some(n) = posted_note(sigs) else { return Error(()) }
+    assert(string.byte_len(n.title) > 0)
+    assert(string.byte_len(n.body) > 0 && string.byte_len(n.body) <= 140)
+    assert(list.len(n.info) == 1 && n.info[0].key == "thread")
+
+    // The user reads another thread, then clicks the notification.
+    let mut other = home
+    for t in a.st.threads {
+        if t.uid != home { other = t.uid }
+    }
+    assert(other != home)
+    chat.update(mut a.st, SelectThread(other), a.now)
+    assert(a.st.active == other)
+    ui_core.root.handle_notify_click(mut a.rr, ui_core.notify.Click(
+        id: string.from(n.id),
+        action: string.new(),
+        input: string.new(),
+        token: "tok-3",
+        info: [ui_core.notify.Pair(key: "thread", value: string.from(n.info[0].value))],
+    ))
+    let mut token = string.new()
+    for _ in 0u64 .. 2 {
+        let got = ui_core.root.drain_signals(mut a.rr)
+        for take s in take got {
+            match chat.on_signal(mut a.st, mut a.rr, take s, a.now) {
+                Some(SigWindowActivate(token: take t)) => { token = take t },
+                _ => {},
+            }
+        }
+    }
+    assert(a.st.active == home)
+    assert(token == "tok-3")
+    Ok(())
+}
+
 @test
 fn enter_sends_the_draft_and_the_demo_replies() -> Result[(), ()] {
     let mut a = app_new(chat.SEED_TURNS)

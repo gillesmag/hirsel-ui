@@ -2026,6 +2026,16 @@ pub fn on_signal(
                 RoutedApp(changed: false)
             }
         },
+        // A click on a notification the workbench posted: note it, and come forward.
+        SigNotifyClick(c) => {
+            let token = demo_feedback.notify_clicked(mut st.pg_feedback, c)
+            ui_core.root.window_activate(mut rr, token)
+            RoutedApp(changed: true)
+        },
+        SigNotifyPermissionIs(p) => {
+            demo_feedback.notify_permission_is(mut st.pg_feedback, p)
+            RoutedApp(changed: true)
+        },
         other => RoutedHost(other),
     }
 }
@@ -4025,6 +4035,68 @@ fn toasts_page_stacks_what_its_buttons_ask_for_and_escape_clears_the_stack() -> 
     assert(ui_widgets.toast.live_count(st.toasts) == 1)
     tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ESCAPE, 0)
     assert(ui_widgets.toast.live_count(st.toasts) == 0)
+    Ok(())
+}
+
+// Runs the queued signals through `on_signal` and settles, twice over. The notifications
+// that came out for the host to post, and the token of a window activation, if any.
+fn route_notes(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, fonts: FontSet, live: Live, mut token: String) -> List[ui_core.notify.Notification] {
+    let mut posted: List[ui_core.notify.Notification] = list.new()
+    for _ in 0u64 .. 2 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match on_signal(mut rr, mut st, live, take s) {
+                RoutedHost(SigNotifyPost(take n)) => { list.push(mut posted, take n) },
+                RoutedHost(SigWindowActivate(token: take t)) => { token = take t },
+                _ => {},
+            }
+        }
+        settle(mut rr, mut st, fonts, live)
+    }
+    posted
+}
+
+@test
+fn notifications_page_posts_through_the_host_and_a_click_brings_the_window_forward() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32, italic: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    set_clock(mut st, 1.0)
+    apply_msg(mut st, SelectPage(nav.page_of("system_notifications")))
+    settle(mut rr, mut st, fonts, live)
+    let _ = ui_core.root.drain_signals(mut rr)
+
+    let r = rect_of(rr, demo_feedback.notify_button_key(demo_feedback.NOTE_ACTIONS))
+    press(mut rr, mid_x(r), mid_y(r), 0)
+    release(mut rr, mid_x(r), mid_y(r))
+    let mut token = string.new()
+    let posted = route_notes(mut rr, mut st, fonts, live, mut token)
+    assert(list.len(posted) == 1)
+    assert(posted[0].id == "workbench-1")
+    assert(list.len(posted[0].actions) == 2)
+    assert(posted[0].sound)
+
+    // The host reports a press on its "Open" button.
+    ui_core.root.handle_notify_click(mut rr, ui_core.notify.Click(
+        id: "workbench-1",
+        action: "open",
+        input: string.new(),
+        token: "tok-7",
+        info: [ui_core.notify.Pair(key: "number", value: "1")],
+    ))
+    let none = route_notes(mut rr, mut st, fonts, live, mut token)
+    assert(list.len(none) == 0)
+    assert(token == "tok-7")
+    assert(st.pg_feedback.note_click == "Clicked notification 1, button \"open\"")
+
+    ui_core.root.handle_notify_permission(mut rr, Denied)
+    let _ = route_notes(mut rr, mut st, fonts, live, mut token)
+    let answer = match st.pg_feedback.note_permission {
+        Some(p) => ui_core.notify.permission_code(p),
+        None => 99,
+    }
+    assert(answer == ui_core.notify.permission_code(Denied))
     Ok(())
 }
 

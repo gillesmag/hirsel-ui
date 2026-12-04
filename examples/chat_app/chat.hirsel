@@ -2240,8 +2240,53 @@ pub fn on_signal(
             }
             None
         },
+        // A click on a reply's notification opens its thread and brings the window forward.
+        SigNotifyClick(c) => {
+            match clicked_thread(st, c) {
+                Some(uid) => { go_to(mut st, uid) },
+                None => {},
+            }
+            ui_core.root.window_activate(mut rr, c.token)
+            None
+        },
         other => Some(other),
     }
+}
+
+fn thread_tag(uid: u64) -> String {
+    let mut tag = string.new()
+    string.push_u64(mut tag, uid)
+    tag
+}
+
+// Posts a system notification for the reply that has just arrived whole: the thread's title
+// over the start of the reply. One per thread; a later reply takes the place of the last.
+fn announce_reply(st: State, mut rr: ui_core.root.RenderRoot[Msg]) {
+    let Some(ti) = thread_index(st, st.stream_thread) else { return }
+    if st.stream_sent < string.byte_len(st.stream_text) { return }
+    let tag = thread_tag(st.stream_thread)
+    let mut id = "reply-"
+    string.push(mut id, tag)
+    let mut n = ui_core.notify.new(id, st.threads[ti].title)
+    let start = if string.byte_len(st.stream_text) > 140 {
+        let mut h = head_of(st.stream_text, 137)
+        string.push(mut h, "...")
+        h
+    } else {
+        string.from(st.stream_text)
+    }
+    ui_core.notify.set_body(mut n, start)
+    ui_core.notify.add_info(mut n, "thread", tag)
+    ui_core.root.notify_post(mut rr, take n)
+}
+
+// The thread a click on a reply's notification names, if it is still there.
+fn clicked_thread(st: State, c: ui_core.notify.Click) -> Option[u64] {
+    let Some(tag) = ui_core.notify.click_get(c, "thread") else { return None }
+    for t in st.threads {
+        if thread_tag(t.uid) == tag { return Some(t.uid) }
+    }
+    None
 }
 
 // Reads the offset of the scroll view with `key` into `at`. True when it changed.
@@ -2268,7 +2313,10 @@ pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bo
         again = true
     }
 
+    let arriving = st.streaming
     if step_stream(mut st, now) { again = true }
+    // A reply that ended while the window was behind others is announced.
+    if arriving && !st.streaming && !ui_core.root.window_focused(rr) { announce_reply(st, mut rr) }
     // Matches and the selection are of one thread: another one is searched afresh.
     if st.marked_thread != st.active {
         ui_widgets.md_select.clear(mut st.sel)
