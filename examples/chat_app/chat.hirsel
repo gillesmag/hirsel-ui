@@ -297,13 +297,28 @@ fn seed_turn(i: u64) -> Turn {
     markdown("Default is DeepSeek V4 Flash. Keep Opus for long diffs. Hide GPT-5.4 behind the picker.")
 }
 
-// Height a turn is taken to have until it has been laid out.
-fn estimate_row_height() -> f32 noalloc {
-    72.0
+// Height a turn is taken to have until it has been laid out, in the widest column: 8 above
+// and below, and what it shows. A body says how tall it is; a user turn is its bubble, a
+// line for every stretch of text that fits it.
+fn estimate_turn_height(t: Turn) -> f32 noalloc {
+    match t {
+        TurnUser(s) => {
+            let chars: f32 = float.from_int(string.byte_len(s))
+            let lines = float.ceil(chars * 7.0 / (540.0 - 24.0))
+            16.0 + 16.0 + 17.0 * std.float.max_f32(lines, 1.0f32)
+        },
+        TurnFold(_) => 16.0 + 24.0,
+        TurnBody(b) => 16.0 + content.body_height_estimate(b, CONTENT_MAX_W),
+    }
 }
 
-fn rows_for(count: u64) -> ui_widgets.vrows.Rows {
-    ui_widgets.vrows.rows_new(count, estimate_row_height(), 2)
+// A list for `rows`, each row at its estimate.
+fn rows_for(rows: List[Row]) -> ui_widgets.vrows.Rows {
+    let mut out = ui_widgets.vrows.rows_new(list.len(rows), 72.0, 2)
+    for i in 0 .. list.len(rows) {
+        ui_widgets.vrows.estimate_height(mut out, i, estimate_turn_height(rows[i].turn))
+    }
+    out
 }
 
 fn push_row(mut st: State, mut rows: List[Row], take turn: Turn) {
@@ -312,7 +327,7 @@ fn push_row(mut st: State, mut rows: List[Row], take turn: Turn) {
 }
 
 fn push_thread(mut st: State, title: String, group: String, project: String, time: String, take rows: List[Row]) {
-    let n = list.len(rows)
+    let rows_list = rows_for(rows)
     let uid = st.next_uid
     st.next_uid += 1
     list.push(mut st.threads, Thread(
@@ -322,7 +337,7 @@ fn push_thread(mut st: State, title: String, group: String, project: String, tim
         project: string.from(project),
         time: string.from(time),
         rows: take rows,
-        list: rows_for(n),
+        list: take rows_list,
         copied: false,
         feedback: FEEDBACK_NONE,
         note: string.new(),
@@ -1468,7 +1483,12 @@ fn push_reply(mut st: State, ti: u64, said: String) {
 // the next `sync` scroll to the last of them.
 fn rows_changed(mut st: State, ti: u64) {
     let n = list.len(st.threads[ti].rows)
+    let had = ui_widgets.vrows.row_count(st.threads[ti].list)
     ui_widgets.vrows.set_count(mut st.threads[ti].list, n)
+    for i in had .. n {
+        let h = estimate_turn_height(st.threads[ti].rows[i].turn)
+        ui_widgets.vrows.estimate_height(mut st.threads[ti].list, i, h)
+    }
     st.threads[ti].copied = false
     st.threads[ti].feedback = FEEDBACK_NONE
     st.threads[ti].note = string.new()
@@ -1562,7 +1582,7 @@ fn new_task(mut st: State) {
         project: take project,
         time: "now",
         rows: list.new(),
-        list: rows_for(0),
+        list: rows_for(list.new()),
         copied: false,
         feedback: FEEDBACK_NONE,
         note: string.new(),
