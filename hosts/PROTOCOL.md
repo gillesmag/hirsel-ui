@@ -94,7 +94,7 @@ Permission codes: `0` allowed, `1` allowed quietly, `2` not decided, `3` denied,
 
 - **Linux**: no library. `ui_host_linux/dbus.hirsel` is a D-Bus client written in Hirsel and `notify.hirsel` the state machine over it; the shim only opens the session bus socket (`/run/user/<uid>/bus`, or `/run/flatpak/bus` in a Flatpak sandbox) and adds it to the event wait. Outside a sandbox it calls `org.freedesktop.Notifications`; inside it asks `org.freedesktop.portal.Notification` first. Signals count only when they come from the bus name that owns the service. The window is raised with `xdg_activation_v1` and the token the server sent. There is no question to put to the user: a service that answers means allowed. A reply box is not sent. `ui_host_linux.host.notify_alone` posts from a program with no window.
 - **macOS**: `UNUserNotificationCenter`, loaded from the framework bundle at run time; it needs a bundled, signed app, and reports "no service" otherwise. The notification travels as `ui_core.notify.encode` bytes, the click comes back as the bytes `decode_click` reads. Buttons with a reply box are text input actions.
-- **Web**: the browser's `Notification`; see `ui_host_web/protocol.hirsel`.
+- **Web**: the browser's `Notification` (`ui_host_web/web/notify.js`). Posts, removals and the permission question leave in the `WebFrame` (`notify_posts`, `notify_removes`, `notify_permission`, `window_activate`); clicks and the answer come back as `EvNotifyClick` and `EvNotifyPermission`. A page cannot show buttons or a reply box without a service worker, so actions are not sent, and a click after the page is closed is not delivered.
 
 ## System library declarations per target (`FFI-3`)
 
