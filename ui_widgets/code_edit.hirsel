@@ -1,0 +1,401 @@
+// What a code editor does to its text beyond plain typing: indenting and outdenting the
+// lines of a selection, keeping the indent on Enter, closing brackets and quotes as they
+// are typed, turning lines into comments and back, and a Home key that stops at the first
+// character of the line before its start.
+//
+// Each function works on an editing buffer (`ui_edit.edit.TextEdit`) and is one undo step.
+// `code_editor` calls them from its keys; an app with keys of its own may call them too.
+//
+// Ported from Rune (MIT): crates/rune-kit/src/code_editor/edit.rs (the indent style, Tab
+// and Shift+Tab over a selection, Enter that keeps the indent) and
+// crates/rune-kit/src/code_editor/brackets.rs (closing pairs: wrapping a selection, typing
+// over a closer, when a quote or a bracket is closed, Backspace between a pair). The line
+// comment toggle and the Home key are this module's own.
+
+// What one level of indent is made of.
+pub type IndentStyle: key =
+    IndentSpaces(n: u64)
+    | IndentTabs
+
+// Columns one level takes: a tab counts as four.
+pub fn indent_width(style: IndentStyle) -> u64 noalloc {
+    match style {
+        IndentSpaces(n) => if n == 0 { 1 } else { n },
+        IndentTabs => 4,
+    }
+}
+
+// The text of one level.
+pub fn indent_unit(style: IndentStyle) -> String {
+    match style {
+        IndentSpaces(..) => spaces(indent_width(style)),
+        IndentTabs => "\t",
+    }
+}
+
+fn spaces(n: u64) -> String {
+    let mut out = string.new()
+    for _ in 0 .. n { string.push(mut out, " ") }
+    out
+}
+
+fn is_blank(c: u8) -> bool noalloc {
+    c == b' ' || c == 0x09
+}
+
+fn is_word(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+// The lines a selection touches. A line whose only selected part is the line break before
+// it is not one of them.
+fn touched_lines(ed: ui_edit.edit.TextEdit) -> (u64, u64) noalloc {
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    let first = ui_edit.edit.line_of(ed, lo)
+    let last = ui_edit.edit.line_of(ed, hi)
+    if last > first && hi == ui_edit.edit.line_start(ed, last) { (first, last - 1) } else { (first, last) }
+}
+
+// Bytes of white space line `line` starts with.
+fn leading_blanks(ed: ui_edit.edit.TextEdit, line: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let start = ui_edit.edit.line_start(ed, line)
+    let end = ui_edit.edit.line_end(ed, line)
+    let mut i = start
+    while i < end && is_blank(raw[i]) { i += 1 }
+    i - start
+}
+
+// A change to make at byte `at` of the text as it is before any of them: `remove` bytes
+// go and `insert` comes.
+type LineEdit {
+    at: u64,
+    remove: u64,
+    insert: String,
+}
+
+// Where byte `p` is once `edits` (ordered by place) are made. A place right at an
+// insertion moves past it when `edge_moves`.
+fn remap(p: u64, edits: List[LineEdit], edge_moves: bool) -> u64 noalloc {
+    let mut out = p
+    for e in edits {
+        if e.at > p { break }
+        let ins = string.byte_len(e.insert)
+        if e.remove > 0 {
+            let inside = p - e.at
+            out -= if inside < e.remove { inside } else { e.remove }
+        }
+        if ins > 0 && (p > e.at || edge_moves) { out += ins }
+    }
+    out
+}
+
+// Makes `edits` (ordered by place) as one undo step and puts the selection back round the
+// same text. False when there was nothing to do.
+fn apply_edits(mut ed: ui_edit.edit.TextEdit, edits: List[LineEdit]) -> bool {
+    if list.len(edits) == 0 || ed.read_only { return false }
+    let anchor = ed.anchor
+    let focus = ed.focus
+    let caret_only = anchor == focus
+    // A selection's start stays before text put in right at it; a lone caret goes after.
+    let lo_is_anchor = anchor <= focus
+    let next_anchor = remap(anchor, edits, caret_only || !lo_is_anchor)
+    let next_focus = remap(focus, edits, caret_only || lo_is_anchor)
+    ui_edit.edit.group_begin(mut ed)
+    let mut i = list.len(edits)
+    while i > 0 {
+        i -= 1
+        let at = edits[i].at
+        let end = at + edits[i].remove
+        let _ = ui_edit.edit.replace_range(mut ed, at, end, edits[i].insert, EkOther)
+    }
+    ui_edit.edit.group_end(mut ed)
+    ui_edit.edit.set_selection(mut ed, next_anchor, next_focus)
+    true
+}
+
+// The column the caret at `pos` stands in, a tab reaching to the next stop of `width`.
+fn visual_column(ed: ui_edit.edit.TextEdit, pos: u64, width: u64) -> u64 noalloc {
+    let raw = string.as_bytes(ed.text)
+    let start = ui_edit.edit.line_start(ed, ui_edit.edit.line_of(ed, pos))
+    let mut col: u64 = 0
+    for i in start .. pos {
+        let c = raw[i]
+        if c == 0x09 {
+            col += width - (col % width)
+        } else if c < 0x80 || c >= 0xC0 {
+            col += 1
+        }
+    }
+    col
+}
+
+// Tab. With nothing selected the caret goes to the next indent stop; with a selection
+// every line it touches is indented one level, and the selection stays round the same
+// text. True when the text changed.
+pub fn indent_selection(mut ed: ui_edit.edit.TextEdit, style: IndentStyle) -> bool {
+    if ed.read_only { return false }
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    if lo == hi {
+        let width = indent_width(style)
+        let ins = match style {
+            IndentSpaces(..) => spaces(width - (visual_column(ed, lo, width) % width)),
+            IndentTabs => "\t",
+        }
+        return ui_edit.edit.replace_range(mut ed, lo, lo, ins, EkOther)
+    }
+    let (first, last) = touched_lines(ed)
+    let mut edits: List[LineEdit] = list.with_capacity(last - first + 1)
+    for line in first .. last + 1 {
+        list.push(mut edits, LineEdit(at: ui_edit.edit.line_start(ed, line), remove: 0, insert: indent_unit(style)))
+    }
+    apply_edits(mut ed, edits)
+}
+
+// What Shift+Tab takes from the lines the selection touches.
+fn outdent_edits(ed: ui_edit.edit.TextEdit, style: IndentStyle) -> List[LineEdit] {
+    let width = indent_width(style)
+    let raw = string.as_bytes(ed.text)
+    let (first, last) = touched_lines(ed)
+    let mut edits: List[LineEdit] = list.new()
+    for line in first .. last + 1 {
+        let start = ui_edit.edit.line_start(ed, line)
+        let end = ui_edit.edit.line_end(ed, line)
+        let mut rm: u64 = 0
+        if start < end && raw[start] == 0x09 {
+            rm = 1
+        } else {
+            while rm < width && start + rm < end && raw[start + rm] == b' ' { rm += 1 }
+        }
+        if rm > 0 { list.push(mut edits, LineEdit(at: start, remove: rm, insert: string.new())) }
+    }
+    edits
+}
+
+// Shift+Tab: every line the selection touches, or the caret's, loses one level: a leading
+// tab, or up to a level's width of leading spaces. False when no line had any.
+pub fn outdent_selection(mut ed: ui_edit.edit.TextEdit, style: IndentStyle) -> bool {
+    if ed.read_only { return false }
+    let edits = outdent_edits(ed, style)
+    apply_edits(mut ed, edits)
+}
+
+fn closer_of(open: u8) -> u8 noalloc {
+    if open == b'(' { return b')' }
+    if open == b'[' { return b']' }
+    if open == b'{' { return b'}' }
+    if open == b'"' || open == b'\'' || open == b'`' { return open }
+    0
+}
+
+fn is_quote(c: u8) -> bool noalloc {
+    c == b'"' || c == b'\'' || c == b'`'
+}
+
+// What Enter puts in place of the selection, and where the caret goes when that is not
+// after it.
+type EnterPlan {
+    ins: String,
+    caret: Option[u64],
+}
+
+fn enter_plan(ed: ui_edit.edit.TextEdit, style: IndentStyle) -> EnterPlan {
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    let start = ui_edit.edit.line_start(ed, ui_edit.edit.line_of(ed, lo))
+    let mut lead_end = start
+    while lead_end < lo && is_blank(raw[lead_end]) { lead_end += 1 }
+    let indent = ui_edit.model.sub(ed.text, start, lead_end)
+    // The last character before the caret that is not white space.
+    let mut k = lo
+    while k > start && is_blank(raw[k - 1]) { k -= 1 }
+    let prev: u8 = if k > start { raw[k - 1] } else { 0 }
+    let opens = prev == b'{' || prev == b'(' || prev == b'[' || prev == b':'
+    let mut ins = "\n"
+    string.push(mut ins, indent)
+    if opens { string.push(mut ins, indent_unit(style)) }
+    let between = opens && prev != b':' && k == lo && hi < n && raw[hi] == closer_of(prev)
+    if !between { return EnterPlan(ins: take ins, caret: None) }
+    let caret = lo + string.byte_len(ins)
+    string.push(mut ins, "\n")
+    string.push(mut ins, indent)
+    EnterPlan(ins: take ins, caret: Some(caret))
+}
+
+// Enter. The new line starts with the white space the old one had before the caret, one
+// level deeper after an opening bracket or a colon. Between a pair of brackets the closer
+// goes to a line of its own and the caret to an indented line between the two.
+pub fn auto_indent_enter(mut ed: ui_edit.edit.TextEdit, style: IndentStyle) -> bool {
+    if ed.read_only { return false }
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    let plan = enter_plan(ed, style)
+    let done = ui_edit.edit.replace_range(mut ed, lo, hi, plan.ins, EkLineBreak)
+    match plan.caret {
+        Some(at) => { if done { ui_edit.edit.set_cursor(mut ed, at, false) } },
+        None => {},
+    }
+    done
+}
+
+// What a typed bracket or quote does.
+type PairPlan: key =
+    // Typed the plain way.
+    PairPlain
+    // The pair goes round the selection.
+    | PairWrap
+    // The caret steps over the same character already there.
+    | PairStep
+    // The character and its closer go in, the caret between them.
+    | PairBoth
+
+fn pair_plan(ed: ui_edit.edit.TextEdit, c: u8) -> PairPlan noalloc {
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    let raw = string.as_bytes(ed.text)
+    let n = list.len(raw)
+    let closer = closer_of(c)
+    let next: u8 = if hi < n { raw[hi] } else { 0 }
+    let prev: u8 = if lo > 0 { raw[lo - 1] } else { 0 }
+    if lo < hi { return if closer == 0 { PairPlain } else { PairWrap } }
+    let closes = c == b')' || c == b']' || c == b'}' || is_quote(c)
+    if closes && next == c { return PairStep }
+    if closer == 0 { return PairPlain }
+    if is_quote(c) {
+        if is_word(prev) || prev == c || is_word(next) { return PairPlain }
+        return PairBoth
+    }
+    let room = hi >= n || next == b' ' || next == 0x09 || next == 0x0A || next == b')' || next == b']' || next == b'}'
+        || next == b',' || next == b';' || next == b':'
+    if room { PairBoth } else { PairPlain }
+}
+
+// A typed bracket or quote, with pairs closed for the typist. Over a selection the pair
+// goes round it. A closer or a quote typed where the same one already stands steps over
+// it. Otherwise an opener gets its closer when what follows is white space, a closer or
+// the end; a quote also needs not to follow a word, a quote of its kind, or come before a
+// word. False when the character is to be typed the plain way.
+pub fn type_paired(mut ed: ui_edit.edit.TextEdit, codepoint: u32) -> bool {
+    if ed.read_only || codepoint > 126 { return false }
+    let c: u8 = int.narrow(codepoint)
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    match pair_plan(ed, c) {
+        PairPlain => false,
+        PairStep => {
+            ui_edit.edit.set_cursor(mut ed, lo + 1, false)
+            true
+        },
+        PairWrap => {
+            let mut wrapped = string.new()
+            push_byte(mut wrapped, c)
+            string.push(mut wrapped, ui_edit.model.sub(ed.text, lo, hi))
+            push_byte(mut wrapped, closer_of(c))
+            let backward = ed.focus < ed.anchor
+            if !ui_edit.edit.replace_range(mut ed, lo, hi, wrapped, EkOther) { return false }
+            if backward {
+                ui_edit.edit.set_selection(mut ed, hi + 1, lo + 1)
+            } else {
+                ui_edit.edit.set_selection(mut ed, lo + 1, hi + 1)
+            }
+            true
+        },
+        PairBoth => {
+            let mut pair = string.new()
+            push_byte(mut pair, c)
+            push_byte(mut pair, closer_of(c))
+            if !ui_edit.edit.replace_range(mut ed, lo, lo, pair, EkText) { return false }
+            ui_edit.edit.set_cursor(mut ed, lo + 1, false)
+            true
+        },
+    }
+}
+
+// One ASCII character onto a string.
+fn push_byte(mut s: String, c: u8) {
+    let cp: u32 = int.widen(c)
+    match char.from_u32(cp) {
+        Some(ch) => string.push_char(mut s, ch),
+        None => {},
+    }
+}
+
+fn between_pair(ed: ui_edit.edit.TextEdit) -> bool noalloc {
+    let raw = string.as_bytes(ed.text)
+    let at = ed.focus
+    if ed.anchor != at || at == 0 || at >= list.len(raw) { return false }
+    let closer = closer_of(raw[at - 1])
+    closer != 0 && raw[at] == closer
+}
+
+// Backspace between an empty pair takes both. False when the caret is not between one.
+pub fn backspace_pair(mut ed: ui_edit.edit.TextEdit) -> bool {
+    if ed.read_only || !between_pair(ed) { return false }
+    let at = ed.focus
+    ui_edit.edit.replace_range(mut ed, at - 1, at + 1, "", EkDelete)
+}
+
+// Whether `prefix` stands at byte `at`.
+fn has_prefix(raw: Bytes, at: u64, end: u64, prefix: String) -> bool noalloc {
+    let p = string.as_bytes(prefix)
+    let k = list.len(p)
+    if at + k > end { return false }
+    for i in 0 .. k {
+        if raw[at + i] != p[i] { return false }
+    }
+    true
+}
+
+fn comment_edits(ed: ui_edit.edit.TextEdit, prefix: String) -> List[LineEdit] {
+    let k = string.byte_len(prefix)
+    let raw = string.as_bytes(ed.text)
+    let (first, last) = touched_lines(ed)
+    let mut all = true
+    let mut any = false
+    let mut least: u64 = 0
+    for line in first .. last + 1 {
+        let start = ui_edit.edit.line_start(ed, line)
+        let end = ui_edit.edit.line_end(ed, line)
+        let lead = leading_blanks(ed, line)
+        if start + lead == end { continue }
+        if !any || lead < least { least = lead }
+        any = true
+        if !has_prefix(raw, start + lead, end, prefix) { all = false }
+    }
+    let mut edits: List[LineEdit] = list.new()
+    if !any { return edits }
+    for line in first .. last + 1 {
+        let start = ui_edit.edit.line_start(ed, line)
+        let end = ui_edit.edit.line_end(ed, line)
+        let lead = leading_blanks(ed, line)
+        if start + lead == end { continue }
+        if all {
+            // The prefix goes, and one space after it.
+            let after = start + lead + k
+            let rm = if after < end && raw[after] == b' ' { k + 1 } else { k }
+            list.push(mut edits, LineEdit(at: start + lead, remove: rm, insert: string.new()))
+        } else {
+            let mut ins = string.from(prefix)
+            string.push(mut ins, " ")
+            list.push(mut edits, LineEdit(at: start + least, remove: 0, insert: take ins))
+        }
+    }
+    edits
+}
+
+// Turns the lines the selection touches into comments that start with `prefix` (`//`,
+// `#`), or back when every one of them already is one. Blank lines are left alone. The
+// comments start in one column: the least indent among the lines. False when there is no
+// prefix or no line with text.
+pub fn toggle_line_comment(mut ed: ui_edit.edit.TextEdit, prefix: String) -> bool {
+    if ed.read_only || string.byte_len(prefix) == 0 { return false }
+    let edits = comment_edits(ed, prefix)
+    apply_edits(mut ed, edits)
+}
+
+// Home: to the first character of the line that is not white space, or from there to the
+// line's start. `extend`: Shift is held.
+pub fn smart_home(mut ed: ui_edit.edit.TextEdit, extend: bool) noalloc {
+    let line = ui_edit.edit.line_of(ed, ed.focus)
+    let start = ui_edit.edit.line_start(ed, line)
+    let text_at = start + leading_blanks(ed, line)
+    ui_edit.edit.set_cursor(mut ed, if ed.focus == text_at { start } else { text_at }, extend)
+}

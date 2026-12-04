@@ -1732,6 +1732,82 @@ fn an_app_taking_text_itself_gets_the_input_method_and_its_commits_as_keys() -> 
     Ok(())
 }
 
+// Tab keys that came as `SigKey`, as (plain, with Shift).
+fn count_tabs(sigs: List[root.RenderRootSignal[TestMsg]]) -> (u64, u64) {
+    let mut plain: u64 = 0
+    let mut shifted: u64 = 0
+    for s in sigs {
+        match s {
+            SigKey(codepoint: _, key_code: kc, mods: m) => {
+                if kc == root.KEY_TAB {
+                    if (m & root.MOD_SHIFT) != 0 { shifted += 1 } else { plain += 1 }
+                }
+            },
+            _ => {},
+        }
+    }
+    (plain, shifted)
+}
+
+@test
+fn tab_entry_hands_tab_to_the_app_only_while_it_takes_text() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 200.0, 1.0)
+    let none: List[vnode.View[TestMsg]] = list.new()
+    let pad: vnode.View[TestMsg] = vnode.focusable(vnode.key_str("pad"), 0, 0u64, vnode.keyed_box(vnode.key_str("pad_box"), [W(200.0), H(60.0)], take none))
+    let inp: vnode.View[TestMsg] = vnode.text_input(vnode.key_str("find"), string.new(), "Find", [W(240.0), H(36.0)], [], None)
+    root.set_view(mut rr, vnode.col([Grow], [take pad, take inp]))
+    root.redraw(mut rr)
+    assert(root.focus_key(mut rr, vnode.key_str("pad")))
+    let _ = root.drain_signals(mut rr)
+
+    // Asked for with typed text: Tab and Shift+Tab are keys, and the keyboard stays.
+    root.set_text_entry(mut rr, true)
+    root.set_tab_entry(mut rr, true)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: root.MOD_SHIFT))
+    assert(count_tabs(root.drain_signals(mut rr)) == (1u64, 1u64))
+    assert(root.focused_key(rr) == vnode.key_str("pad"))
+
+    // Without typed text the switch does nothing: Tab moves the keyboard on.
+    root.set_text_entry(mut rr, false)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(count_tabs(root.drain_signals(mut rr)) == (0u64, 0u64))
+    assert(root.focused_key(rr) == vnode.key_str("find"))
+
+    // Turned off, Tab leaves a widget that takes text.
+    assert(root.focus_key(mut rr, vnode.key_str("pad")))
+    root.set_text_entry(mut rr, true)
+    root.set_tab_entry(mut rr, false)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_TAB, mods: 0u32))
+    assert(count_tabs(root.drain_signals(mut rr)) == (0u64, 0u64))
+    assert(root.focused_key(rr) == vnode.key_str("find"))
+    Ok(())
+}
+
+// What is drawn for a line of two boxed spans in the colours `first` and `second`.
+fn boxed_pair_instances(first: geom.Color, second: geom.Color) -> u32 {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0, 100.0, 1.0)
+    let white = geom.hex(0xFFFFFF)
+    let v: vnode.View[TestMsg] = vnode.col([W(300.0), H(100.0)], [
+        vnode.rich_text([vnode.span_boxed("let", 0, 14.0, white, first), vnode.span_boxed(" x", 0, 14.0, white, second)], [NoWrap]),
+    ])
+    root.set_view(mut rr, take v)
+    root.redraw(mut rr)
+    scene.scene_instance_count(rr.scene)
+}
+
+@test
+fn boxed_spans_of_one_colour_that_touch_are_one_box() -> Result[(), ()] {
+    let blue = geom.Color(r: 0.2, g: 0.4, b: 0.9, a: 0.4)
+    let red = geom.Color(r: 0.9, g: 0.2, b: 0.2, a: 0.4)
+    // A selection across two spans is drawn once, so it does not darken where they meet;
+    // two colours side by side stay two boxes.
+    let joined = boxed_pair_instances(blue, blue)
+    assert(boxed_pair_instances(blue, red) == joined + 1)
+    assert(boxed_pair_instances(geom.transparent(), blue) == joined)
+    Ok(())
+}
+
 fn a11y_find(rr: root.RenderRoot[TestMsg], role: a11y.A11yRole, label: String) -> Option[u64] {
     for i in 0u64 .. list.len(rr.a11y.nodes) {
         if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
