@@ -1,0 +1,95 @@
+// What every host of the chat examples does the same way: choosing the app from the words it
+// was started with, and laying a frame out until it is at rest.
+
+// Window sizes, as the reference examples open.
+pub const CHAT_W: f32 = 1180.0
+pub const CHAT_H: f32 = 820.0
+pub const INFINITE_W: f32 = 920.0
+pub const INFINITE_H: f32 = 760.0
+
+// Which app to show and how long its history is; 0 turns is the app's own default.
+pub type Choice: key {
+    infinite: bool,
+    turns: u64,
+}
+
+pub fn choice_default() -> Choice noalloc {
+    Choice(infinite: false, turns: 0u64)
+}
+
+// Takes in one word a host was started with: "chat" or "infinite" picks the app, a number is
+// the turn count, anything else is not ours.
+pub fn choose(mut c: Choice, word: String) noalloc {
+    if word == "infinite" {
+        c.infinite = true
+    } else if word == "chat" {
+        c.infinite = false
+    } else {
+        let n: Result[u64, ParseError] = int.parse(word)
+        match n {
+            Ok(v) => { c.turns = v },
+            Error(_) => {},
+        }
+    }
+}
+
+// Turns of the chat window for a choice: the seed thread when none were asked for.
+pub fn chat_turns(c: Choice) -> u64 noalloc {
+    if c.turns == 0 { chat.SEED_TURNS } else { c.turns }
+}
+
+// A view pass can change what the next one shows: rows are measured, a list scrolls to a
+// row that has only now been laid out, a page lands. Passes repeat, at the same `now`, until
+// one changes nothing or lays nothing out, so what is presented is at rest and a landed page
+// never shows a frame of shift. This many at most.
+const PASSES: u64 = 4
+
+// Builds the chat window's view at `now` and lays it out until it is at rest. True when
+// another frame is wanted (something is in motion).
+pub fn chat_frame(mut sess: ui_core.app.AppSession[chat.Msg], mut st: chat.State, mono: u32, now: f64) -> bool {
+    let w = sess.root.viewport.w
+    let h = sess.root.viewport.h
+    ui_core.app.set_view(mut sess, mono, chat.render(st, w, h))
+    let mut again = false
+    for _ in 0 .. PASSES {
+        again = chat.sync(mut st, mut sess.root, now)
+        if !again { break }
+        ui_core.root.reset_stats(mut sess.root)
+        ui_core.app.set_view(mut sess, mono, chat.render(st, w, h))
+        // Nothing moved: what is still wanted is a later frame, not another pass.
+        if sess.root.stats.layout_nodes == 0 { break }
+    }
+    again
+}
+
+// The same for the infinite history.
+pub fn infinite_frame(mut sess: ui_core.app.AppSession[infinite.Msg], mut st: infinite.State, mono: u32, now: f64) -> bool {
+    let w = sess.root.viewport.w
+    let h = sess.root.viewport.h
+    ui_core.app.set_view(mut sess, mono, infinite.render(st, w, h))
+    let mut again = false
+    for _ in 0 .. PASSES {
+        again = infinite.sync(mut st, mut sess.root, now)
+        if !again { break }
+        ui_core.root.reset_stats(mut sess.root)
+        ui_core.app.set_view(mut sess, mono, infinite.render(st, w, h))
+        if sess.root.stats.layout_nodes == 0 { break }
+    }
+    again
+}
+
+// Takes one signal the root handed out for the infinite history at `now`. None when the app
+// took it; a signal that comes back is the host's to carry out.
+pub fn infinite_signal(
+    mut st: infinite.State,
+    take sig: ui_core.root.RenderRootSignal[infinite.Msg],
+    now: f64,
+) -> Option[ui_core.root.RenderRootSignal[infinite.Msg]] {
+    match take sig {
+        SigAction(m) => {
+            infinite.update(mut st, m, now)
+            None
+        },
+        other => Some(other),
+    }
+}
