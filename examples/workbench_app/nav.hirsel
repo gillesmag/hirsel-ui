@@ -1,0 +1,477 @@
+// The workbench's navigation: the table of pages grouped into categories of widgets, and the
+// sidebar that shows it as a tree with one tab stop, a filter field, sections that fold, and
+// type-ahead. It knows nothing of what a page draws; the app keeps the open page and asks this
+// module which code draws it (`module_of`).
+//
+// The app maps `NavMsg` into its own messages, sends the tree's keys to `on_key` while
+// `list_key()` holds the keyboard, and the filter field's text to `set_filter`.
+
+pub const PAGE_OVERVIEW: u32 = 0
+pub const PAGE_TREE: u32 = 1
+pub const PAGE_METRICS: u32 = 2
+pub const PAGE_WIDGETS: u32 = 3
+pub const PAGE_LISTS: u32 = 4
+pub const PAGE_MENUS: u32 = 5
+pub const PAGE_CONTROLS: u32 = 6
+pub const PAGE_INPUTS: u32 = 7
+pub const PAGE_DATA: u32 = 8
+pub const PAGE_VIEWS: u32 = 9
+pub const PAGE_COUNT: u32 = 10
+
+const CAT_STUDIO: u32 = 0
+const CAT_INPUTS: u32 = 1
+const CAT_MENUS: u32 = 2
+const CAT_OVERLAYS: u32 = 3
+const CAT_DATA: u32 = 4
+const CAT_VIEWS: u32 = 5
+const CAT_COUNT: u32 = 6
+
+pub const SIDEBAR_W: f32 = 228.0
+const PAD: f32 = 12.0
+const ROW_H: f32 = 30.0
+const ROW_GAP: f32 = 2.0
+const FILTER_H: f32 = 32.0
+
+// Which code draws a page: the app itself, or one of the demo modules. Every place the app
+// hands something to the open page is a `match` on this, so a new variant is flagged by the
+// compiler at each of them.
+pub type Module: key =
+    ModStudio
+    | ModMenus
+    | ModControls
+    | ModInputs
+    | ModData
+    | ModViews
+
+pub type Page {
+    id: u32,
+    category: u32,
+    title: String,
+    // The page's name in file names: a host's screenshot of it is `workbench_<slug>.png`.
+    slug: String,
+    module: Module,
+    // The widgets on the page, for the filter: "tooltip" finds the page that shows tooltips.
+    keywords: String,
+}
+
+fn entry(id: u32, category: u32, title: String, slug: String, module: Module, keywords: String) -> Page {
+    Page(id: id, category: category, title: string.from(title), slug: string.from(slug), module: module, keywords: string.from(keywords))
+}
+
+// Every page, in the order the sidebar lists them. A category shows when a page names it.
+pub fn pages() -> List[Page] {
+    [
+        entry(PAGE_OVERVIEW, CAT_STUDIO, "Overview", "overview", ModStudio, "kpi cards code editor text area split divider virtual list switches slider packages"),
+        entry(PAGE_TREE, CAT_STUDIO, "Scene tree", "scene_tree", ModStudio, "node tree inspector outline density select"),
+        entry(PAGE_METRICS, CAT_STUDIO, "Pass metrics", "pass_metrics", ModStudio, "counters frame graph table columns"),
+        entry(PAGE_INPUTS, CAT_INPUTS, "Fields", "fields", ModInputs, "number field date picker calendar range time field colour color picker"),
+        entry(PAGE_MENUS, CAT_MENUS, "Menus", "menus", ModMenus, "dropdown submenu context menu select combobox"),
+        entry(PAGE_CONTROLS, CAT_OVERLAYS, "Popovers and tabs", "popovers_and_tabs", ModControls, "tooltip popover hover card tabs radio group segmented control"),
+        entry(PAGE_WIDGETS, CAT_OVERLAYS, "Toasts and dialogs", "toasts_and_dialogs", ModStudio, "toast popup menu modal dialog select list box progress bar"),
+        entry(PAGE_DATA, CAT_DATA, "Log and table", "log_and_table", ModData, "virtual rows sticky headers table sort resize command palette"),
+        entry(PAGE_LISTS, CAT_DATA, "Lists and trees", "lists_and_trees", ModStudio, "reorder sortable board drag file tree filter"),
+        entry(PAGE_VIEWS, CAT_VIEWS, "Diff and zoom", "diff_and_zoom", ModViews, "theme palette diff split unified zoom pan image"),
+    ]
+}
+
+pub fn category_title(c: u32) -> String {
+    if c == CAT_STUDIO { "Studio" }
+    else if c == CAT_INPUTS { "Inputs" }
+    else if c == CAT_MENUS { "Menus and selection" }
+    else if c == CAT_OVERLAYS { "Overlays and controls" }
+    else if c == CAT_DATA { "Data" }
+    else { "Views" }
+}
+
+fn category_icon(c: u32) -> u32 noalloc {
+    if c == CAT_STUDIO { ui_text.outline.ICON_SPARKLE }
+    else if c == CAT_INPUTS { ui_text.outline.ICON_PENCIL }
+    else if c == CAT_MENUS { ui_text.outline.ICON_LIST }
+    else if c == CAT_OVERLAYS { ui_text.outline.ICON_COPY }
+    else if c == CAT_DATA { ui_text.outline.ICON_LIST_FILTER }
+    else { ui_text.outline.ICON_CODE }
+}
+
+fn find_page(id: u32) -> Page {
+    let all = pages()
+    for p in all {
+        if p.id == id { return clone(p) }
+    }
+    clone(all[0])
+}
+
+pub fn page_title(id: u32) -> String {
+    let Page(title: take t, ..) = find_page(id)
+    t
+}
+
+pub fn page_slug(id: u32) -> String {
+    let Page(slug: take g, ..) = find_page(id)
+    g
+}
+
+pub fn page_category(id: u32) -> u32 {
+    find_page(id).category
+}
+
+pub fn module_of(id: u32) -> Module {
+    find_page(id).module
+}
+
+// ---- state ----------------------------------------------------------------------------
+
+// One row of the tree: a category heading or a page under it.
+pub type NavRow: key = RowCat(u32) | RowPage(u32)
+
+pub type NavState {
+    // Per category: folded shut.
+    closed: List[bool],
+    filter: String,
+    // The row the keys act on.
+    cursor: NavRow,
+    typed: ui_widgets.list_nav.TypeAhead,
+    // The sidebar is put away; the title bar's button brings it back.
+    hidden: bool,
+    // The cursor moved by a key: the app scrolls its row into view after the next layout.
+    reveal: bool,
+    // Counts every change, for a memo hash.
+    gen: u64,
+}
+
+pub fn nav_new() -> NavState {
+    let mut closed: List[bool] = list.new()
+    for _ in 0 .. CAT_COUNT { list.push(mut closed, false) }
+    NavState(
+        closed: take closed,
+        filter: string.new(),
+        cursor: RowPage(PAGE_OVERVIEW),
+        typed: ui_widgets.list_nav.type_ahead_new(),
+        hidden: false,
+        reveal: false,
+        gen: 0,
+    )
+}
+
+fn lower_byte(b: u8) -> u8 noalloc {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Whether `text` has `needle` in it, ASCII case aside.
+fn contains_folded(text: String, needle: String) -> bool {
+    let hay = string.as_bytes(text)
+    let pat = string.as_bytes(needle)
+    let n = list.len(hay)
+    let m = list.len(pat)
+    if m == 0 { return true }
+    if m > n { return false }
+    for start in 0u64 .. n - m + 1 {
+        let mut same = true
+        for j in 0 .. m {
+            if lower_byte(hay[start + j]) != lower_byte(pat[j]) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+fn filtering(st: NavState) -> bool {
+    string.byte_len(st.filter) > 0
+}
+
+// A page shows under the filter when its title, its widgets or its category has the text.
+fn page_matches(st: NavState, p: Page) -> bool {
+    if !filtering(st) { return true }
+    contains_folded(p.title, st.filter) || contains_folded(p.keywords, st.filter) || contains_folded(category_title(p.category), st.filter)
+}
+
+// The rows on show, top to bottom: each category that has a page to show, then its pages
+// unless it is folded. A filter shows every match and ignores the folds.
+pub fn rows(st: NavState) -> List[NavRow] {
+    let all = pages()
+    let mut out: List[NavRow] = list.new()
+    for c in 0 .. CAT_COUNT {
+        let mut any = false
+        for p in all {
+            if p.category == c && page_matches(st, p) { any = true }
+        }
+        if !any { continue }
+        list.push(mut out, RowCat(c))
+        let ci: u64 = int.widen(c)
+        if st.closed[ci] && !filtering(st) { continue }
+        for p in all {
+            if p.category == c && page_matches(st, p) { list.push(mut out, RowPage(p.id)) }
+        }
+    }
+    out
+}
+
+fn row_index(shown: List[NavRow], row: NavRow) -> Option[u64] {
+    for i in 0 .. list.len(shown) {
+        if shown[i] == row { return Some(i) }
+    }
+    None
+}
+
+fn row_label(row: NavRow) -> String {
+    match row {
+        RowCat(c) => category_title(c),
+        RowPage(id) => page_title(id),
+    }
+}
+
+// Where the pill behind the open page sits in the tree, in pixels from its top; None while
+// that page's row is folded away or filtered out.
+pub fn pill_y(st: NavState, page: u32) -> Option[f32] {
+    match row_index(rows(st), RowPage(page)) {
+        Some(i) => {
+            let f: f32 = float.from_int(i)
+            Some(f * (ROW_H + ROW_GAP))
+        },
+        None => None,
+    }
+}
+
+// The first page the filter leaves on show: what Enter in the filter field opens.
+pub fn first_match(st: NavState) -> Option[u32] {
+    for r in rows(st) {
+        match r {
+            RowPage(id) => { return Some(id) },
+            RowCat(_) => {},
+        }
+    }
+    None
+}
+
+pub fn set_filter(mut st: NavState, take text: String) {
+    st.filter = take text
+    st.gen += 1
+    // The cursor stays on a row that shows.
+    let shown = rows(st)
+    if row_index(shown, st.cursor) == None && list.len(shown) > 0 {
+        st.cursor = shown[0]
+    }
+}
+
+pub fn toggle_category(mut st: NavState, c: u32) {
+    let ci: u64 = int.widen(c)
+    if ci >= list.len(st.closed) || filtering(st) { return }
+    st.closed[ci] = !st.closed[ci]
+    st.cursor = RowCat(c)
+    st.gen += 1
+}
+
+pub fn toggle_hidden(mut st: NavState) {
+    st.hidden = !st.hidden
+    st.gen += 1
+}
+
+// The page was opened, from here or from anywhere else: its category unfolds and the cursor
+// goes to its row.
+pub fn opened(mut st: NavState, page: u32) {
+    let ci: u64 = int.widen(page_category(page))
+    st.closed[ci] = false
+    st.cursor = RowPage(page)
+    st.reveal = true
+    st.gen += 1
+}
+
+// Whether the cursor's row should be scrolled into view, asked once.
+pub fn take_reveal(mut st: NavState) -> bool {
+    let r = st.reveal
+    st.reveal = false
+    r
+}
+
+pub type NavKey: key =
+    KeyIgnored
+    // The cursor moved or a category folded.
+    | KeyMoved
+    // Open this page.
+    | KeyGo(u32)
+
+fn move_to(mut st: NavState, row: NavRow) -> NavKey {
+    st.cursor = row
+    st.reveal = true
+    st.gen += 1
+    KeyMoved
+}
+
+// A key while the tree holds the keyboard: Up, Down, Home, End and the page keys move the
+// cursor; Right opens a category or steps into it, Left closes it or steps out to it; Enter
+// and Space open a page or fold a category; typing jumps to the row that starts so.
+pub fn on_key(mut st: NavState, codepoint: u32, key_code: u32, mods: u32, now: f64) -> NavKey {
+    let shown = rows(st)
+    let at = row_index(shown, st.cursor)
+    let cur = st.cursor
+    if key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_LEFT {
+        let right = key_code == ui_core.root.KEY_RIGHT
+        return match cur {
+            RowCat(c) => {
+                let ci: u64 = int.widen(c)
+                let open = !st.closed[ci] || filtering(st)
+                if right && open {
+                    match at {
+                        Some(i) => if i + 1 < list.len(shown) { move_to(mut st, shown[i + 1]) } else { KeyIgnored },
+                        None => KeyIgnored,
+                    }
+                } else if right != open {
+                    toggle_category(mut st, c)
+                    KeyMoved
+                } else {
+                    KeyIgnored
+                }
+            },
+            RowPage(id) => if right { KeyIgnored } else { move_to(mut st, RowCat(page_category(id))) },
+        }
+    }
+    let mut labels: List[String] = list.new()
+    for r in shown { list.push(mut labels, row_label(r)) }
+    let mut cfg = ui_widgets.list_nav.roving_menu()
+    cfg.wrap = false
+    let none_off: List[bool] = list.new()
+    match ui_widgets.list_nav.roving_key(cfg, mut st.typed, at, codepoint, key_code, mods, now, labels, none_off) {
+        RovingMoved(i) => move_to(mut st, shown[i]),
+        RovingActivate(i) => match shown[i] {
+            RowPage(id) => KeyGo(id),
+            RowCat(c) => {
+                toggle_category(mut st, c)
+                KeyMoved
+            },
+        },
+        RovingEscape => KeyIgnored,
+        RovingIgnored => KeyIgnored,
+    }
+}
+
+// ---- view -----------------------------------------------------------------------------
+
+pub type NavMsg: key =
+    NavGo(u32)
+    | NavToggle(u32)
+    // Enter in the filter field.
+    | NavSubmit
+
+pub fn list_key() -> u64 noalloc { ui_core.vnode.key_str("nav_tree") }
+pub fn scroll_key() -> u64 noalloc { ui_core.vnode.key_str("nav_scroll") }
+pub fn filter_key() -> u64 noalloc { ui_core.vnode.key_str("nav_filter") }
+
+pub fn row_key(row: NavRow) -> u64 noalloc {
+    match row {
+        RowCat(c) => ui_core.vnode.key_indexed("nav_cat", int.widen(c)),
+        RowPage(id) => ui_core.vnode.key_indexed("nav_page", int.widen(id)),
+    }
+}
+
+pub type NavLook {
+    th: ui_widgets.theme.Theme,
+    regular: u32,
+    bold: u32,
+    well: ui_core.geom.Color,
+}
+
+fn label[Msg](take s: String, size: f32, font: u32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(font), TextColor(color)])
+}
+
+fn row_view(look: NavLook, st: NavState, row: NavRow, current: u32, focused: bool, count: u32) -> ui_core.vnode.View[NavMsg] {
+    let th = look.th
+    let on_cursor = focused && row == st.cursor
+    let ring = if on_cursor { th.border_focus } else { ui_core.geom.transparent() }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, H(ROW_H), AlignItems(AlignCenter), Gap(8.0), Radius(7.0), Border(width: 1.5, color: ring),
+        SemRole(RoleTreeItem),
+    ]
+    if on_cursor { list.push(mut ops, SemActive) }
+    match row {
+        RowCat(c) => {
+            let ci: u64 = int.widen(c)
+            let open = !st.closed[ci] || filtering(st)
+            list.push(mut ops, PadXY(x: 6.0, y: 0.0))
+            list.push(mut ops, SemLevel(1))
+            list.push(mut ops, SemExpanded(open))
+            list.push(mut ops, SemPos(pos: c + 1, count: count))
+            let chevron = if open { ui_text.outline.ICON_CHEVRON_DOWN } else { ui_text.outline.ICON_CHEVRON_RIGHT }
+            let kids: List[ui_core.vnode.View[NavMsg]] = [
+                ui_core.vnode.icon(chevron, 10.0f32, th.text_muted),
+                ui_core.vnode.icon(category_icon(c), 12.0f32, th.text_muted),
+                label(category_title(c), 11.5, look.bold, th.text_muted),
+            ]
+            ui_core.vnode.clickable(row_key(row), take ops, [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.55))], NavToggle(c), take kids)
+        },
+        RowPage(id) => {
+            let is_open = id == current
+            // Under the category's icon, past its chevron.
+            list.push(mut ops, PadEdges(ui_core.geom.Edges(top: 0.0, right: 8.0, bottom: 0.0, left: 34.0)))
+            list.push(mut ops, SemLevel(2))
+            list.push(mut ops, SemSelected(is_open))
+            let kids: List[ui_core.vnode.View[NavMsg]] = [
+                label(page_title(id), 13.0, if is_open { look.bold } else { look.regular }, if is_open { th.text } else { th.text_muted }),
+            ]
+            ui_core.vnode.clickable(row_key(row), take ops, [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.55))], NavGo(id), take kids)
+        },
+    }
+}
+
+// The sidebar, `h` pixels tall. `current` is the open page, `focused` whether the tree holds
+// the keyboard, `pill` where the pill behind the open page has got to (`pill_y` at rest).
+pub fn nav_view(look: NavLook, st: NavState, current: u32, focused: bool, pill: f32, h: f32) -> ui_core.vnode.View[NavMsg] {
+    let th = look.th
+    let inner_w = SIDEBAR_W - PAD * 2.0
+    let filter = ui_core.vnode.named(
+        ui_core.vnode.text_input(
+            filter_key(),
+            string.from(st.filter),
+            "Filter pages...",
+            [
+                WGrow(1.0), H(FILTER_H), PadXY(x: 8.0, y: 6.0), Radius(7.0), Bg(look.well),
+                Border(width: 1.0, color: th.border), FontSize(12.0), FontId(look.regular), TextColor(th.text),
+            ],
+            [Border(width: 1.5, color: th.border_focus)],
+            Some(NavSubmit),
+        ),
+        "Filter pages",
+    )
+    let filter_kids: List[ui_core.vnode.View[NavMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_SEARCH, 14.0f32, th.text_muted), take filter]
+    let filter_row = ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take filter_kids)
+
+    let shown = rows(st)
+    let mut cats: u32 = 0
+    for r in shown {
+        match r {
+            RowCat(_) => { cats += 1 },
+            RowPage(_) => {},
+        }
+    }
+    let mut items: List[ui_core.vnode.View[NavMsg]] = list.new()
+    // The open page's row sits on a pill that slides between rows on a spring.
+    if let Some(_) = pill_y(st, current) {
+        let none: List[ui_core.vnode.View[NavMsg]] = list.new()
+        list.push(mut items, ui_core.vnode.overlay(
+            ui_core.vnode.key_str("nav_pill"),
+            ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0, pill),
+            [W(inner_w), H(ROW_H), Row, AlignItems(AlignCenter), Radius(7.0), Bg(ui_core.geom.color_scale_alpha(th.accent, 0.16)), SemHidden],
+            ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(th.accent)], take none),
+        ))
+    }
+    for r in shown {
+        list.push(mut items, row_view(look, st, r, current, focused, cats))
+    }
+    let body: ui_core.vnode.View[NavMsg] = if list.len(shown) == 0 {
+        label("No page matches.", 12.0, look.regular, th.text_muted)
+    } else {
+        ui_core.vnode.focusable(
+            list_key(),
+            0,
+            0,
+            ui_core.vnode.named(ui_core.vnode.col([W(inner_w), Gap(ROW_GAP), SemRole(RoleTree)], take items), "Pages"),
+        )
+    }
+    let list_h = std.float.max_f32(h - PAD * 2.0 - FILTER_H - 10.0, ROW_H)
+    ui_core.vnode.col(
+        [W(SIDEBAR_W), H(h), Pad(PAD), Gap(10.0), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        [take filter_row, ui_core.vnode.scroll_free(scroll_key(), [W(inner_w), H(list_h)], take body)],
+    )
+}
