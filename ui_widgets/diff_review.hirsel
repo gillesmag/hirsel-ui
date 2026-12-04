@@ -3,51 +3,72 @@
 //
 // Each file has a header with its name, what happened to it and how many lines were added
 // and removed; a press folds the file away, and the header of the file being read stays
-// pinned to the top. Under it are the file's lines, unified or split, with line numbers,
-// tinted backgrounds, the words that changed on a stronger background and the code coloured
-// by `code.highlight` in the language the file's name gives. Unchanged lines folded into a gap
-// open 20 at a time from either end, or all at once. Long lines either scroll sideways under
-// the line numbers (a bar lies along the bottom edge) or, with `set_wrap`, wrap inside the
-// view. Only the rows in view are built, and their heights are measured (`vrows`), so wrapped
-// lines and comments may be any height.
+// pinned to the top. Under it are the file's lines, unified or split, each with a bar in the
+// colour of what happened to it, its line numbers on a tinted gutter, the words that changed
+// on a stronger background and the code coloured in the language the file's name gives. The
+// colours of a line take in the lines before it on its side, so a comment or a string that
+// runs over several lines is coloured as one. Unchanged lines folded into a gap open 20 at a
+// time from either end, or all at once; the row that stands for them also says where the
+// next hunk starts. Long lines either scroll sideways under the line numbers (a bar lies
+// along the bottom edge) or, with `set_wrap`, wrap inside the view. In the split layout a
+// file that was added or deleted has one side and takes the whole width. Only the rows in
+// view are built, and their heights are measured (`vrows`), so wrapped lines and comments
+// may be any height.
 //
 // A press on a line number selects the line, a drag or a press with Shift a range of lines;
-// `selected_text` and `selected_patch` give those lines to copy. The app can put a view of
-// its own under any line (`add_note`): a review comment. With `allow_notes` the line under
-// the pointer shows a button that asks for one there.
+// `selected_text` and `selected_patch` give those lines to copy. A drag over the code itself
+// selects text, on the side of the line the press was on: a removed line's side is the old
+// file, any other line's the new one, and in the split layout each half is its own side.
+// Two presses in a row take a word, three a line; `picked_text` is what is selected. Either
+// drag scrolls the view while the pointer is held past its top or bottom edge.
+//
+// The app can put a view of its own under any line (`add_note`): a review comment. A comment
+// on a line that is folded away opens the gap or the file it is in. With `allow_notes` the
+// line under the pointer shows a button that asks for one there, and the `c` key asks for
+// one on the selected line.
 //
 // Keys, when the view has the focus (`focus_key`): `j` and `k` go to the next and previous
-// hunk, `]` and `[` to the next and previous file, Escape drops the selection, Ctrl+C copies
-// the selected lines and Ctrl+Shift+C copies them with their `+` and `-`.
+// hunk, `]` and `[` to the next and previous file, `c` asks for a comment, Escape drops the
+// selection, Ctrl+C copies the selected text or lines and Ctrl+Shift+C copies the lines with
+// their `+` and `-`.
 //
 // The app keeps a `Review` and hands it the layout after every frame (`sync`), the drags
-// (`on_drag`, `on_drag_end`), the keys (`on_key`) and what the view asked for (`apply`).
+// (`on_drag`, `on_drag_end`), the keys (`on_key`) and what the view asked
+// for (`apply`).
 //
-// The view cannot measure text, so the width of the longest line is its character count
-// times `Review.cell_w`, the advance of one monospace character. Set it from the font in use
-// when that is not 0.6 of the font size.
+// The width of the longest line is its character count times the advance of one monospace
+// character, which `sync` reads off the first line it finds laid out.
 //
-// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/diff/
-// state.rs, state/layout.rs, state/nav.rs, view.rs and view/*.rs, crates/rune-kit/src/
-// line_selection.rs and crates/rune-kit/examples/diff.rs. Rune tracks which side a native
-// text selection copies (diff/copy.rs); text here cannot be selected with the pointer, so
-// copying goes by the selected line numbers alone.
+// `patch_card` draws one file of a patch on a card, as a message shows it. `patch_card_with`
+// also paints stretches of the patch's text (`CardDraw`): search matches and a selection.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly), crates/rune-kit/src/diff/:
+// state.rs, state/layout.rs (rows, keys of lines, colours over a run of lines), state/nav.rs,
+// state/measure.rs (the gutter's width from the digits and the font's advance), copy.rs (the
+// side a text selection is on), view.rs, view/rows.rs, view/chrome.rs, view/look.rs,
+// view/spans.rs, view/labels.rs and view/actions.rs, with crates/rune-kit/src/
+// line_selection.rs and crates/rune-kit/examples/diff.rs. Not taken: view/line_info.rs (the
+// second way to draw a fold), the tab stops and break points of view/spans.rs, and the
+// measuring of every line in state/measure.rs.
 
 pub const LINE_H: f32 = 20.0
-pub const HEADER_H: f32 = 36.0
-const GAP_H: f32 = 28.0
-const NOTE_H: f32 = 32.0
-const HUNK_H: f32 = 24.0
-// Height assumed for a comment until it is laid out.
+pub const HEADER_H: f32 = 44.0
+const GAP_H: f32 = 32.0
+const NOTE_H: f32 = 40.0
+// Height assumed for a comment until the app says (`set_note_height`) or it is laid out.
 const COMMENT_H: f32 = 56.0
-const NUM_W: f32 = 40.0
-const SIGN_W: f32 = 16.0
+// Width of the bar that marks an added or removed line.
+const BAR_W: f32 = 3.0
+// Room between the line numbers and the code, where the comment button goes, and after the
+// end of the longest line when scrolled all the way.
+const PAD_L: f32 = 14.0
+const PAD_R: f32 = 24.0
 const FONT: f32 = 12.0
-// Room after the end of the longest line when scrolled all the way.
-const TEXT_END: f32 = 12.0
 // Width of the strip an unwrapped line's text is laid out on.
 const LINE_STRIP_W: f32 = 16000.0
 const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFF
+// How fast a drag held past an edge scrolls: rows a second for each row's height past it.
+const EDGE_SPEED: f32 = 12.0
 
 pub type Side: key = SideOld | SideNew
 
@@ -94,19 +115,48 @@ pub type Action: key =
 
 pub type Nav: key = NavNextHunk | NavPrevHunk | NavNextFile | NavPrevFile
 
-// What a key did: nothing, something, or asked for `0` to go on the clipboard.
-pub type Keyed = KeyIgnored | KeyHandled | KeyCopy(String)
+// What a key did: nothing, something, asked for `0` to go on the clipboard, or asked the app
+// for what a press in the view would (`ActAddNote`).
+pub type Keyed = KeyIgnored | KeyHandled | KeyCopy(String) | KeyAct(Action)
 
 // Where a press on a line number has got to: it may be about to drop the selection (a press
 // on the one selected line) or be dragging a range out.
 type Press: key = PressNone | PressUnselect | PressSelect
 
-// The colour classes of a file's lines: line `i` has the tokens `starts[i] .. starts[i + 1]`,
-// each ending at byte `ends[k]` of the line. Empty for a file in no known language.
-type Syntax {
+// The colour classes of the lines of one side of a file: line `i` has the tokens
+// `starts[i] .. starts[i + 1]`, each ending at byte `ends[k]` of the line. A line that is not
+// on the side has none.
+pub type SideSyntax {
     starts: List[u64],
     ends: List[u64],
     classes: List[code.TokenClass],
+}
+
+// The colours of a file's lines as each side of it reads. Empty for a file in no known
+// language.
+pub type Syntax {
+    old: SideSyntax,
+    new: SideSyntax,
+}
+
+// Text selected with the pointer: from byte `a_byte` of line `a_line`, where the press was,
+// to byte `b_byte` of line `b_line`, among the lines of `file` that are on `side`. Lines are
+// indices into the file's `diff.lines`.
+type Pick: key {
+    on: bool,
+    dragging: bool,
+    file: u64,
+    side: Side,
+    a_line: u64,
+    a_byte: u64,
+    b_line: u64,
+    b_byte: u64,
+}
+
+// How high the app's view `id` was last seen or said to be.
+type NoteSize {
+    id: u64,
+    h: f32,
 }
 
 pub type Review {
@@ -134,34 +184,166 @@ pub type Review {
     // The sideways scroll, the offset last read from the scroll view, and the bar.
     x: f32,
     seen_x: f32,
-    // Advance of one character of the monospace font at the view's size.
+    // Advance of one character of the monospace font at the view's size, and whether it has
+    // been read off a line that was laid out.
     cell_w: f32,
+    cell_known: bool,
+    // Digits the widest line number takes (three at least) and the width of a number cell.
+    digits: u64,
+    num_w: f32,
     bar: scrollbar.Bar,
-    // The view's width and its top edge in the window, from the last layout.
+    // The view's width, height and top edge in the window, from the last layout.
     w: f32,
+    h: f32,
     top: f32,
+    pick: Pick,
+    // Where the pointer last was in a drag that selects, and when the view last scrolled
+    // for it.
+    drag_x: f32,
+    drag_y: f32,
+    edge_at: f64,
+    // A press on the code of a line (`pend_row`, `pend_side`) at a point, a move and an end
+    // (1, or 2 for cancelled) of that drag, noted until the next layout is taken in: text
+    // is looked up in the layout.
+    pend_press: bool,
+    pend_move: bool,
+    pend_end: u8,
+    pend_row: u64,
+    pend_side: Side,
+    pend_x: f32,
+    pend_y: f32,
+    pend_shift: bool,
+    note_sizes: List[NoteSize],
     // The row under the pointer, when comments can be asked for.
     hover: u64,
     // The row the keys last went to, until the user scrolls.
     cursor: u64,
 }
 
-fn syntax_of(f: diff.DiffFile) -> Syntax {
-    let mut out = Syntax(starts: list.new(), ends: list.new(), classes: list.new())
-    let lang = diff.lang_of_path(diff.file_name(f))
-    if string.byte_len(lang) == 0 { return out }
-    for l in f.diff.lines {
+fn side_syntax_new() -> SideSyntax {
+    SideSyntax(starts: list.new(), ends: list.new(), classes: list.new())
+}
+
+fn on_side(l: diff.DiffLine, side: Side) -> bool noalloc {
+    if side == SideOld { l.kind != LineAdded } else { l.kind != LineRemoved }
+}
+
+fn number_on(l: diff.DiffLine, side: Side) -> u64 noalloc {
+    if side == SideOld { l.old_no } else { l.new_no }
+}
+
+// Colours the lines `run` of `d`, which follow one another on their side, as one text, and
+// files each line's tokens under its index in `per`.
+fn colour_run(lang: String, d: diff.FileDiff, run: List[u64], mut per: List[List[(u64, code.TokenClass)]]) {
+    let n = list.len(run)
+    if n == 0 { return }
+    let mut text = string.new()
+    for k in 0 .. n {
+        if k > 0 { string.push(mut text, "\n") }
+        string.push(mut text, d.lines[run[k]].text)
+    }
+    let c = code.highlight(lang, text)
+    let mut k: u64 = 0
+    // Bytes of the line `run[k]` passed so far.
+    let mut at: u64 = 0
+    for t in c.tokens {
+        let raw = string.as_bytes(t.text)
+        let mut seg: u64 = 0
+        for b in raw {
+            if b == 0x0A {
+                if seg > 0 && k < n { list.push(mut per[run[k]], (at, t.class)) }
+                k += 1
+                at = 0
+                seg = 0
+            } else {
+                at += 1
+                seg += 1
+            }
+        }
+        if seg > 0 && k < n { list.push(mut per[run[k]], (at, t.class)) }
+    }
+}
+
+// The colours of the lines of `d` on `side`. A stretch of lines whose numbers follow one
+// another is coloured as one text, so what a line opens the next ones are inside; where
+// lines are missing (between the hunks of a patch) the colours start afresh.
+fn side_syntax(lang: String, d: diff.FileDiff, side: Side) -> SideSyntax {
+    let total = list.len(d.lines)
+    let mut per: List[List[(u64, code.TokenClass)]] = list.with_capacity(total)
+    for _ in 0 .. total {
+        let none: List[(u64, code.TokenClass)] = list.new()
+        list.push(mut per, take none)
+    }
+    let mut run: List[u64] = list.new()
+    let mut last: u64 = 0
+    for i in 0 .. total {
+        let l = d.lines[i]
+        if !on_side(l, side) { continue }
+        let no = number_on(l, side)
+        if list.len(run) > 0 && no != last + 1 {
+            colour_run(lang, d, run, mut per)
+            list.clear(mut run)
+        }
+        list.push(mut run, i)
+        last = no
+    }
+    colour_run(lang, d, run, mut per)
+    let mut out = side_syntax_new()
+    for i in 0 .. total {
         list.push(mut out.starts, list.len(out.ends))
-        let c = code.highlight(lang, l.text)
-        let mut end: u64 = 0
-        for t in c.tokens {
-            end += string.byte_len(t.text)
+        for pair in per[i] {
+            let (end, class) = pair
             list.push(mut out.ends, end)
-            list.push(mut out.classes, t.class)
+            list.push(mut out.classes, class)
         }
     }
     list.push(mut out.starts, list.len(out.ends))
     out
+}
+
+fn syntax_of(f: diff.DiffFile) -> Syntax {
+    let lang = diff.lang_of_path(diff.file_name(f))
+    if string.byte_len(lang) == 0 { return Syntax(old: side_syntax_new(), new: side_syntax_new()) }
+    Syntax(old: side_syntax(lang, f.diff, SideOld), new: side_syntax(lang, f.diff, SideNew))
+}
+
+fn pick_none() -> Pick noalloc {
+    Pick(on: false, dragging: false, file: 0u64, side: SideNew, a_line: 0u64, a_byte: 0u64, b_line: 0u64, b_byte: 0u64)
+}
+
+// The largest line number of `d`.
+fn last_number(d: diff.FileDiff) -> u64 noalloc {
+    let mut most: u64 = 0
+    // The numbers rise, so the last lines hold the largest of each side.
+    let mut i = list.len(d.lines)
+    let mut seen_old = false
+    let mut seen_new = false
+    while i > 0 && !(seen_old && seen_new) {
+        i -= 1
+        let l = d.lines[i]
+        if l.old_no != 0 { seen_old = true }
+        if l.new_no != 0 { seen_new = true }
+        if l.old_no > most { most = l.old_no }
+        if l.new_no > most { most = l.new_no }
+    }
+    most
+}
+
+// Digits the number `most` takes, three at least.
+fn digits_of(most: u64) -> u64 noalloc {
+    let mut left = most
+    let mut digits: u64 = 1
+    while left >= 10 {
+        left /= 10
+        digits += 1
+    }
+    if digits < 3 { 3 } else { digits }
+}
+
+// Width of a line number cell for numbers of `digits` digits.
+fn number_width(digits: u64, cell_w: f32) -> f32 noalloc {
+    let n: f32 = float.from_int(digits)
+    float.ceil(n * cell_w + 16.0)
 }
 
 // A review of `files`, unified and unwrapped, every file open.
@@ -172,13 +354,23 @@ pub fn review_new(take files: List[diff.DiffFile]) -> Review {
         list.push(mut collapsed, false)
         list.push(mut syntax, syntax_of(f))
     }
+    let mut most: u64 = 0
+    for f in files {
+        let n = last_number(f.diff)
+        if n > most { most = n }
+    }
+    let digits = digits_of(most)
     let mut r = Review(
         files: take files, collapsed: take collapsed, split: false, wrap: false, can_note: false, notes: list.new(),
         selected: None, before: None, press: PressNone, sel_lo: NO_ROW, sel_hi: NO_ROW,
         rows: list.new(), file_rows: list.new(), hunk_rows: list.new(), syntax: take syntax, widest: 0u64,
         vr: vrows.rows_new(0, LINE_H, 6),
-        x: 0.0f32, seen_x: 0.0f32, cell_w: FONT * 0.6, bar: scrollbar.bar_new(true, 0.0),
-        w: 0.0f32, top: 0.0f32, hover: NO_ROW, cursor: NO_ROW,
+        x: 0.0f32, seen_x: 0.0f32, cell_w: FONT * 0.6, cell_known: false, digits: digits, num_w: number_width(digits, FONT * 0.6),
+        bar: scrollbar.bar_new(true, 0.0),
+        w: 0.0f32, h: 0.0f32, top: 0.0f32, pick: pick_none(), drag_x: 0.0f32, drag_y: 0.0f32, edge_at: -1.0f64,
+        pend_press: false, pend_move: false, pend_end: 0u8, pend_row: 0u64, pend_side: SideNew, pend_x: 0.0f32, pend_y: 0.0f32, pend_shift: false,
+        note_sizes: list.new(),
+        hover: NO_ROW, cursor: NO_ROW,
     )
     rebuild(mut r)
     r
@@ -188,18 +380,27 @@ pub fn review_new(take files: List[diff.DiffFile]) -> Review {
 // Rows
 // ============================================================================
 
-// Width a line's text has to itself in a view `w` wide: what the line numbers leave, halved
-// in the split layout.
-pub fn text_room(w: f32, split: bool) -> f32 noalloc {
-    let room = std.float.max_f32(w - 2.0 * NUM_W, 0.0f32)
-    if split { room / 2.0 } else { room }
+// The one side a file shows in the split layout, over the whole width: the new side of a
+// file that was added, the old side of one that was deleted.
+fn sole_side(f: diff.DiffFile) -> Option[Side] noalloc {
+    if f.status == FileAdded { return Some(SideNew) }
+    if f.status == FileDeleted { return Some(SideOld) }
+    None
+}
+
+// Width the code of a line has to itself in a view `w` wide: what the bar, the line numbers
+// and the room before the code leave, of half the view when it shows two sides.
+fn code_room(r: Review, w: f32, halves: bool) -> f32 noalloc {
+    if halves { return std.float.max_f32((w - 1.0) / 2.0 - BAR_W - r.num_w - PAD_L, 0.0f32) }
+    let nums = if r.split { r.num_w } else { 2.0 * r.num_w }
+    std.float.max_f32(w - BAR_W - nums - PAD_L, 0.0f32)
 }
 
 // How far the text can scroll sideways in a view `w` wide: nothing when lines wrap.
 pub fn max_scroll_x(r: Review, w: f32) -> f32 noalloc {
     if r.wrap { return 0.0 }
     let n: f32 = float.from_int(r.widest)
-    std.float.max_f32(SIGN_W + n * r.cell_w + TEXT_END - text_room(w, r.split), 0.0f32)
+    std.float.max_f32(n * r.cell_w + PAD_R - code_room(r, w, r.split), 0.0f32)
 }
 
 fn note_is_on(n: Annotation, l: diff.DiffLine) -> bool noalloc {
@@ -209,25 +410,31 @@ fn note_is_on(n: Annotation, l: diff.DiffLine) -> bool noalloc {
 
 // Rows a line of `chars` characters takes when wrapped into `room` pixels.
 fn wrapped_lines(chars: u64, room: f32, cell_w: f32) -> f32 noalloc {
-    let cols = std.float.max_f32(float.floor((room - SIGN_W - 4.0) / std.float.max_f32(cell_w, 1.0f32)), 1.0f32)
+    let cols = std.float.max_f32(float.floor((room - PAD_R) / std.float.max_f32(cell_w, 1.0f32)), 1.0f32)
     let n: f32 = float.from_int(chars)
     std.float.max_f32(float.ceil(n / cols), 1.0f32)
+}
+
+fn note_height(r: Review, id: u64) -> f32 noalloc {
+    for s in r.note_sizes { if s.id == id { return s.h } }
+    COMMENT_H
 }
 
 fn estimate(r: Review, row: Row) -> f32 noalloc {
     match row {
         RowFile(_) => HEADER_H,
         RowNote(_) => NOTE_H,
-        RowHunk(file: _, section: _) => HUNK_H,
+        RowHunk(file: _, section: _) => GAP_H,
         RowGap(file: _, gap: _, hidden: _) => GAP_H,
-        RowComment(file: _, id: _) => COMMENT_H,
+        RowComment(file: _, id) => note_height(r, id),
         RowLine(file, line) => {
             if !r.wrap || float.le(r.w, 0.0f32) { return LINE_H }
-            LINE_H * wrapped_lines(string.scalar_count(r.files[file].diff.lines[line].text), text_room(r.w, r.split), r.cell_w)
+            let halves = r.split && sole_side(r.files[file]) == None
+            LINE_H * wrapped_lines(string.scalar_count(r.files[file].diff.lines[line].text), code_room(r, r.w, halves), r.cell_w)
         },
         RowPair(file, del, add) => {
             if !r.wrap || float.le(r.w, 0.0f32) { return LINE_H }
-            let room = text_room(r.w, true)
+            let room = code_room(r, r.w, true)
             let a = wrapped_lines(string.scalar_count(r.files[file].diff.lines[del].text), room, r.cell_w)
             let b = wrapped_lines(string.scalar_count(r.files[file].diff.lines[add].text), room, r.cell_w)
             LINE_H * std.float.max_f32(a, b)
@@ -410,11 +617,73 @@ pub fn expand_all(mut r: Review, open: bool) {
     rebuild(mut r)
 }
 
+// The index of line `at` among the lines of `d`.
+fn line_index(d: diff.FileDiff, at: LineRef) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(d.lines) {
+        let l = d.lines[i]
+        if on_side(l, at.side) && number_on(l, at.side) == at.line { return Some(i) }
+    }
+    None
+}
+
+// Opens what hides line `at` of file `file`: the file when it is folded, and the gap the
+// line is in. True when something was opened.
+fn unfold_line(mut r: Review, file: u64, at: LineRef) -> bool noalloc {
+    if file >= list.len(r.files) { return false }
+    let mut opened = false
+    if r.collapsed[file] {
+        r.collapsed[file] = false
+        opened = true
+    }
+    let li = match line_index(r.files[file].diff, at) {
+        Some(i) => i,
+        None => { return opened },
+    }
+    for g in 0u64 .. list.len(r.files[file].diff.gaps) {
+        let gap = r.files[file].diff.gaps[g]
+        if li >= gap.start + gap.open_top && li + gap.open_bottom < gap.end {
+            if diff.expand(mut r.files[file].diff, g, ExpandAll) { opened = true }
+        }
+    }
+    opened
+}
+
 // Puts the app's view `id` under line `at` of file `file`. The view draws it with the
-// function the app gives `review_view`.
+// function the app gives `review_view`. A line that is folded away comes into view: its
+// file is opened, and so is the gap it is in.
 pub fn add_note(mut r: Review, file: u64, at: LineRef, id: u64) {
     list.push(mut r.notes, Annotation(id: id, file: file, at: at))
+    let _ = unfold_line(mut r, file, at)
     rebuild(mut r)
+}
+
+// Says how high the app's view `id` is, for the frames before it has been laid out. The
+// height it is then measured at replaces this.
+pub fn set_note_height(mut r: Review, id: u64, h: f32) {
+    let mut found = false
+    for i in 0u64 .. list.len(r.note_sizes) {
+        if r.note_sizes[i].id == id {
+            r.note_sizes[i].h = h
+            found = true
+        }
+    }
+    if !found { list.push(mut r.note_sizes, NoteSize(id: id, h: h)) }
+    rebuild(mut r)
+}
+
+// Scrolls to line `at` of file `file`, under the pinned header, opening its file and the
+// gap it is in when they hide it. False when the file has no such line.
+pub fn reveal_line(mut r: Review, file: u64, at: LineRef) -> bool {
+    if unfold_line(mut r, file, at) { rebuild(mut r) }
+    match row_of(r, file, at) {
+        Some(row) => {
+            vrows.set_lead(mut r.vr, HEADER_H)
+            vrows.scroll_to_row(mut r.vr, row, AlignRowStart)
+            r.cursor = row
+            true
+        },
+        None => false,
+    }
 }
 
 // Takes the app's view `id` out again. True when it was there.
@@ -423,6 +692,9 @@ pub fn remove_note(mut r: Review, id: u64) -> bool {
     for n in r.notes { if n.id != id { list.push(mut kept, n) } }
     let gone = list.len(kept) != list.len(r.notes)
     r.notes = take kept
+    let mut sizes: List[NoteSize] = list.new()
+    for z in r.note_sizes { if z.id != id { list.push(mut sizes, z) } }
+    r.note_sizes = take sizes
     if gone { rebuild(mut r) }
     gone
 }
@@ -463,6 +735,7 @@ pub fn selected_rows(r: Review) -> u64 noalloc {
 }
 
 pub fn clear_selection(mut r: Review) noalloc {
+    r.pick = pick_none()
     r.selected = None
     r.before = None
     r.press = PressNone
@@ -490,6 +763,7 @@ fn line_of_row(r: Review, i: u64, side: Side) -> Option[(u64, LineRef)] noalloc 
 // of the selection to the line; on the one selected line it is about to drop the selection;
 // otherwise it selects the line.
 fn press_line(mut r: Review, file: u64, at: LineRef, shift: bool) noalloc {
+    r.pick = pick_none()
     r.before = r.selected
     match r.selected {
         Some(s) => {
@@ -594,6 +868,196 @@ pub fn selected_patch(r: Review) -> String {
 }
 
 // ============================================================================
+// Selecting text
+// ============================================================================
+
+// The ends of the picked text in the order of the lines: (line, byte) of the first and of
+// the last.
+fn pick_ends(p: Pick) -> (u64, u64, u64, u64) noalloc {
+    if p.a_line < p.b_line || (p.a_line == p.b_line && p.a_byte <= p.b_byte) { (p.a_line, p.a_byte, p.b_line, p.b_byte) }
+    else { (p.b_line, p.b_byte, p.a_line, p.a_byte) }
+}
+
+fn pick_empty(p: Pick) -> bool noalloc {
+    !p.on || (p.a_line == p.b_line && p.a_byte == p.b_byte)
+}
+
+// The bytes of line `line` of file `file` that are picked on `side`: `lo >= hi` for none.
+fn picked_bytes(r: Review, file: u64, side: Side, line: u64) -> (u64, u64) noalloc {
+    let p = r.pick
+    if pick_empty(p) || p.file != file || p.side != side { return (0u64, 0u64) }
+    let (lo_line, lo_byte, hi_line, hi_byte) = pick_ends(p)
+    if line < lo_line || line > hi_line { return (0u64, 0u64) }
+    let len = string.byte_len(r.files[file].diff.lines[line].text)
+    (if line == lo_line { lo_byte } else { 0u64 }, if line == hi_line { hi_byte } else { len })
+}
+
+// Whether line `i` of `d` is folded away in a gap.
+fn line_hidden(d: diff.FileDiff, i: u64) -> bool noalloc {
+    for g in d.gaps {
+        if i >= g.start + g.open_top && i + g.open_bottom < g.end { return true }
+    }
+    false
+}
+
+// The side text selected with the pointer is on: the side of the line the press was on.
+// The new side while nothing is selected.
+pub fn copy_side(r: Review) -> Side noalloc {
+    if r.pick.on { r.pick.side } else { SideNew }
+}
+
+// The text selected with the pointer, as the file has it on the side the press was on:
+// lines of the other side and lines folded away are left out. Empty when none is.
+pub fn picked_text(r: Review) -> String {
+    let mut s = string.new()
+    let p = r.pick
+    if pick_empty(p) || p.file >= list.len(r.files) { return s }
+    let d = r.files[p.file].diff
+    let (lo_line, lo_byte, hi_line, hi_byte) = pick_ends(p)
+    let mut first = true
+    for i in lo_line .. hi_line + 1 {
+        if i >= list.len(d.lines) { break }
+        let l = d.lines[i]
+        if !on_side(l, p.side) || line_hidden(d, i) { continue }
+        let len = string.byte_len(l.text)
+        let a = if i == lo_line && lo_byte < len { lo_byte } else if i == lo_line { len } else { 0u64 }
+        let b = if i == hi_line && hi_byte < len { hi_byte } else { len }
+        if !first { string.push(mut s, "\n") }
+        first = false
+        if b > a { string.push(mut s, string.slice(l.text, a, b)) }
+    }
+    s
+}
+
+fn is_word_byte(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c >= 0x80
+}
+
+// The word around byte `at` of `text`: letters, digits and `_`; one character where `at` is
+// on none of those.
+fn word_around(text: String, at: u64) -> (u64, u64) noalloc {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n == 0 { return (0u64, 0u64) }
+    let mut i = if at >= n { n - 1 } else { at }
+    while i > 0 && raw[i] >= 0x80 && raw[i] < 0xC0 { i -= 1 }
+    if !is_word_byte(raw[i]) {
+        let mut j = i + 1
+        while j < n && raw[j] >= 0x80 && raw[j] < 0xC0 { j += 1 }
+        return (i, j)
+    }
+    let mut a = i
+    while a > 0 && is_word_byte(raw[a - 1]) { a -= 1 }
+    let mut b = i
+    while b < n && is_word_byte(raw[b]) { b += 1 }
+    (a, b)
+}
+
+// What a press at byte `byte` of line `line` of file `file` takes: the place itself, the word
+// around it for two presses in a row, the line for three.
+fn press_span(r: Review, file: u64, line: u64, byte: u64, clicks: u32) -> (u64, u64) noalloc {
+    let text = r.files[file].diff.lines[line].text
+    if clicks == 2 { word_around(text, byte) } else if clicks >= 3 { (0u64, string.byte_len(text)) } else { (byte, byte) }
+}
+
+// The side of the cell a row shows `side`'s line in: in the unified layout a row has one
+// cell, on the old side for a removed line and the new side for any other.
+fn cell_side(r: Review, i: u64, side: Side) -> Side noalloc {
+    match r.rows[i] {
+        RowLine(file, line) => {
+            let halves = r.split && sole_side(r.files[file]) == None
+            if halves { side } else if r.files[file].diff.lines[line].kind == LineRemoved { SideOld } else { SideNew }
+        },
+        _ => side,
+    }
+}
+
+// The line row `i` shows on `side`, as (file, index of the line), when it shows one there.
+fn line_at_row(r: Review, i: u64, side: Side) -> Option[(u64, u64)] noalloc {
+    if i >= list.len(r.rows) { return None }
+    match r.rows[i] {
+        RowLine(file, line) => if on_side(r.files[file].diff.lines[line], side) { Some((file, line)) } else { None },
+        RowPair(file, del, add) => Some((file, if side == SideOld { del } else { add })),
+        _ => None,
+    }
+}
+
+// Moves the end of the picked text to the line under the window point (`x`, `y`).
+fn pick_to[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64, x: f32, y: f32) -> bool {
+    let under = vrows.row_at(r.vr, y - r.top + vrows.scroll_y(r.vr)).index
+    let side = r.pick.side
+    let (file, line) = match line_at_row(r, under, side) {
+        Some(found) => found,
+        None => { return false },
+    }
+    if file != r.pick.file { return false }
+    // In one column an unchanged line is on both sides and its cell is keyed by the new one.
+    let byte = match ui_core.root.text_hit(rr, text_key(key, under, cell_side(r, under, side)), x, y) {
+        Some(b) => b,
+        None => { return false },
+    }
+    if r.pick.b_line == line && r.pick.b_byte == byte { return false }
+    r.pick.b_line = line
+    r.pick.b_byte = byte
+    true
+}
+
+// Takes in a press on the code of a line that `on_drag` noted: it starts a selection on the
+// side of that line. Two presses in a row take the word, three the line, and Shift keeps
+// where the selection began.
+fn begin_pick[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64) {
+    let i = r.pend_row
+    let side = r.pend_side
+    let (file, line) = match line_at_row(r, i, side) {
+        Some(found) => found,
+        None => { return },
+    }
+    let byte = match ui_core.root.text_hit(rr, text_key(key, i, side), r.pend_x, r.pend_y) {
+        Some(b) => b,
+        None => 0u64,
+    }
+    if r.pend_shift && r.pick.on && r.pick.file == file && r.pick.side == side {
+        r.pick.b_line = line
+        r.pick.b_byte = byte
+        r.pick.dragging = true
+        return
+    }
+    let (a, b) = press_span(r, file, line, byte, ui_core.root.press_clicks(rr))
+    r.pick = Pick(on: true, dragging: true, file: file, side: side, a_line: line, a_byte: a, b_line: line, b_byte: b)
+    // Text and lines are not selected together.
+    r.selected = None
+    r.before = None
+    r.press = PressNone
+    place_selection(mut r)
+}
+
+// Takes in what `on_drag` and `on_drag_end` noted of a drag over the code since the last
+// layout: where it began, where it has got to and whether it ended. True when the
+// selection changed.
+fn sync_pick[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    let was = r.pick
+    if r.pend_press {
+        r.pend_press = false
+        begin_pick(mut r, rr, key)
+    }
+    if r.pend_move {
+        r.pend_move = false
+        if r.pick.dragging {
+            let x = r.drag_x
+            let y = r.drag_y
+            let _ = pick_to(mut r, rr, key, x, y)
+        }
+    }
+    if r.pend_end != 0 {
+        let cancelled = r.pend_end == 2
+        r.pend_end = 0
+        r.pick.dragging = false
+        if cancelled || pick_empty(r.pick) { r.pick = pick_none() }
+    }
+    was != r.pick
+}
+
+// ============================================================================
 // Keys of the view's nodes
 // ============================================================================
 
@@ -624,6 +1088,18 @@ pub fn number_key(key: u64, row: u64, side: Side) -> u64 noalloc {
     ui_core.vnode.key_indexed("review_num", mixed(key, row, if side == SideOld { 0 } else { 1 }))
 }
 
+// Key of the code of the line row `row` shows on `side`: the node a drag selects text with
+// (`on_drag`). In the unified layout a removed line is on the old side and any other
+// on the new side.
+pub fn code_key(key: u64, row: u64, side: Side) -> u64 noalloc {
+    ui_core.vnode.key_indexed("review_code", mixed(key, row, if side == SideOld { 0 } else { 1 }))
+}
+
+// Key of the text node inside `code_key`'s node.
+fn text_key(key: u64, row: u64, side: Side) -> u64 noalloc {
+    ui_core.vnode.key_indexed("review_text", mixed(key, row, if side == SideOld { 0 } else { 1 }))
+}
+
 // Key of the button on the line under the pointer that asks for a comment.
 pub fn add_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("review_add", key)
@@ -642,8 +1118,21 @@ fn bar_pos(r: Review, w: f32) -> scrollbar.ScrollPos noalloc {
     scrollbar.scroll_pos(w, w + max_scroll_x(r, w), r.x)
 }
 
+// How far past the top (negative) or bottom (positive) edge of the lines a drag that selects
+// is held; 0 inside them or with no such drag.
+fn edge_pull(r: Review) -> f32 noalloc {
+    if r.press == PressNone && (!r.pick.dragging || r.pend_end != 0) { return 0.0 }
+    let top = r.top + (if float.gt(vrows.scroll_y(r.vr), 0.0f32) { HEADER_H } else { 0.0f32 })
+    let bottom = r.top + r.h
+    if float.lt(r.drag_y, top) { return r.drag_y - top }
+    if float.gt(r.drag_y, bottom) { return r.drag_y - bottom }
+    0.0
+}
+
+// True while the view changes by itself: the bar fading, or a drag held past an edge
+// scrolling the lines. The app then calls `sync` every frame.
 pub fn animating(r: Review, now: f64) -> bool noalloc {
-    scrollbar.animating(r.bar, now)
+    scrollbar.animating(r.bar, now) || float.gt(float.abs(edge_pull(r)), 0.0f32)
 }
 
 // Takes in the last layout of the view with `key`: its size, any scrolling the user did, the
@@ -662,12 +1151,60 @@ pub fn sync[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64, now:
     match ui_core.root.rect_of_key(rr, key) {
         Some(rect) => {
             r.top = rect.y
+            r.h = rect.h
             if float.gt(float.abs(rect.w - r.w), 0.01f32) {
                 r.w = rect.w
                 changed = true
             }
         },
         None => {},
+    }
+    let win = vrows.window(r.vr)
+    // The comments' heights as they were laid out, for when the rows are worked out again.
+    for i in win.start .. win.end {
+        match r.rows[i] {
+            RowComment(file: _, id) => {
+                if vrows.measured(r.vr, i) {
+                    let h = vrows.row_height(r.vr, i)
+                    let mut found = false
+                    for k in 0u64 .. list.len(r.note_sizes) {
+                        if r.note_sizes[k].id == id {
+                            r.note_sizes[k].h = h
+                            found = true
+                        }
+                    }
+                    if !found { list.push(mut r.note_sizes, NoteSize(id: id, h: h)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    if !r.cell_known && !r.wrap && read_cell_width(mut r, rr, key) { changed = true }
+    if sync_pick(mut r, rr, key) { changed = true }
+    // A drag held past the top or bottom edge scrolls the lines and takes the selection
+    // with it.
+    let pull = edge_pull(r)
+    if float.gt(float.abs(pull), 0.0f32) {
+        let dt: f32 = if float.lt(r.edge_at, 0.0f64) { 0.0 } else { std.float.clamp_f32(float.narrow(now - r.edge_at), 0.0f32, 0.05f32) }
+        r.edge_at = now
+        let reach = if float.lt(pull, 0.0f32) { std.float.min_f32(pull, 0.0 - LINE_H) } else { std.float.max_f32(pull, LINE_H) }
+        let end = std.float.max_f32(vrows.total_height(r.vr) - r.vr.viewport, 0.0f32)
+        let was = vrows.scroll_y(r.vr)
+        let to = std.float.clamp_f32(was + reach * EDGE_SPEED * dt, 0.0f32, end)
+        if float.gt(float.abs(to - was), 0.01f32) {
+            let at = vrows.row_at(r.vr, to)
+            vrows.hold_row(mut r.vr, at.index, at.inset)
+            let y = if float.lt(pull, 0.0f32) { r.top + HEADER_H + 1.0 } else { r.top + r.h - 1.0 }
+            if r.pick.dragging {
+                let x = r.drag_x
+                let _ = pick_to(mut r, rr, key, x, y)
+            } else {
+                drag_lines_to(mut r, y)
+            }
+            changed = true
+        }
+    } else {
+        r.edge_at = -1.0
     }
     let before_x = r.x
     if float.gt(float.abs(sc.offset_x - r.seen_x), 0.01f32) { r.x = sc.offset_x }
@@ -682,7 +1219,6 @@ pub fn sync[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64, now:
     }
     if bs.changed || float.gt(float.abs(r.x - before_x), 0.01f32) || float.gt(float.abs(sc.offset_x - r.x), 0.01f32) { changed = true }
     if r.can_note {
-        let win = vrows.window(r.vr)
         let mut hover = NO_ROW
         for i in win.start .. win.end {
             // A press on the row's button keeps it there until it is let go.
@@ -696,9 +1232,58 @@ pub fn sync[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64, now:
     changed
 }
 
+// Reads the advance of one character off a line of plain letters that is laid out. True
+// when it changed what the view knows.
+fn read_cell_width[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+    let win = vrows.window(r.vr)
+    for i in win.start .. win.end {
+        let (file, line) = match r.rows[i] {
+            RowLine(file, line) => (file, line),
+            _ => { continue },
+        }
+        let l = r.files[file].diff.lines[line]
+        let chars = string.byte_len(l.text)
+        if chars < 8 || l.no_newline || string.scalar_count(l.text) != chars { continue }
+        let mut plain = true
+        for b in string.as_bytes(l.text) { if b < 0x20 || b > 0x7E { plain = false } }
+        if !plain { continue }
+        let side = cell_side(r, i, if l.kind == LineRemoved { SideOld } else { SideNew })
+        match ui_core.root.rect_of_key(rr, text_key(key, i, side)) {
+            Some(rect) => {
+                if float.le(rect.w, 0.0f32) { continue }
+                let n: f32 = float.from_int(chars)
+                let cell = rect.w / n
+                // A text node that was not laid out to its text's width says nothing.
+                if float.lt(cell, FONT * 0.3) || float.gt(cell, FONT) { continue }
+                r.cell_known = true
+                if float.lt(float.abs(cell - r.cell_w), 0.005f32) { return false }
+                r.cell_w = cell
+                r.num_w = number_width(r.digits, cell)
+                return true
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+// Pulls the selection of lines to the row at window height `y`.
+fn drag_lines_to(mut r: Review, y: f32) noalloc {
+    let started = match r.selected {
+        Some(s) => s.start.side,
+        None => SideNew,
+    }
+    let under = vrows.row_at(r.vr, y - r.top + vrows.scroll_y(r.vr)).index
+    match line_of_row(r, under, started) {
+        Some((file, at)) => { drag_to_line(mut r, file, at) },
+        None => {},
+    }
+}
+
 // A drag step in the view with `key`. On a line number the first step is the press, which
 // selects the line (with Shift, up to it), and the steps after it pull the selection to the
-// line under the pointer. On the bar the thumb follows from where it was taken, a press on
+// line under the pointer. On the code of a line (`code_key`) the press starts a selection of
+// text and the steps after it move its end; `sync` works out which text that is. On the bar the thumb follows from where it was taken, a press on
 // the track pages, and with Alt held the thumb jumps to the press. True when the drag was
 // the view's.
 pub fn on_drag(mut r: Review, key: u64, drag: ui_core.root.PointerDrag, now: f64) -> bool {
@@ -712,10 +1297,38 @@ pub fn on_drag(mut r: Review, key: u64, drag: ui_core.root.PointerDrag, now: f64
         }
         return true
     }
+    // A drag that began on a line number goes on wherever the pointer is.
+    if r.press != PressNone {
+        r.drag_x = drag.x
+        r.drag_y = drag.y
+        drag_lines_to(mut r, drag.y)
+        return true
+    }
+    // So does one that began on the code: its text is looked up when the layout is next
+    // taken in.
+    if r.pick.dragging || r.pend_press {
+        r.drag_x = drag.x
+        r.drag_y = drag.y
+        r.pend_move = true
+        return true
+    }
     let win = vrows.window(r.vr)
     for i in win.start .. win.end {
         for side in [SideOld, SideNew] {
+            if drag.key == code_key(key, i, side) {
+                r.pend_press = true
+                r.pend_row = i
+                r.pend_side = side
+                r.pend_x = drag.x
+                r.pend_y = drag.y
+                r.pend_shift = (drag.mods & ui_core.root.MOD_SHIFT) != 0
+                r.drag_x = drag.x
+                r.drag_y = drag.y
+                return true
+            }
             if drag.key != number_key(key, i, side) { continue }
+            r.drag_x = drag.x
+            r.drag_y = drag.y
             if r.press == PressNone {
                 match line_of_row(r, i, side) {
                     Some((file, at)) => { press_line(mut r, file, at, (drag.mods & ui_core.root.MOD_SHIFT) != 0) },
@@ -723,15 +1336,7 @@ pub fn on_drag(mut r: Review, key: u64, drag: ui_core.root.PointerDrag, now: f64
                 }
                 return true
             }
-            let started = match r.selected {
-                Some(s) => s.start.side,
-                None => side,
-            }
-            let under = vrows.row_at(r.vr, drag.y - r.top + vrows.scroll_y(r.vr)).index
-            match line_of_row(r, under, started) {
-                Some((file, at)) => { drag_to_line(mut r, file, at) },
-                None => {},
-            }
+            drag_lines_to(mut r, drag.y)
             return true
         }
     }
@@ -743,6 +1348,10 @@ pub fn on_drag(mut r: Review, key: u64, drag: ui_core.root.PointerDrag, now: f64
 pub fn on_drag_end(mut r: Review, key: u64, drag_key: u64, cancelled: bool) -> bool noalloc {
     if drag_key == bar_key(key) {
         scrollbar.released(mut r.bar)
+        return true
+    }
+    if r.pick.dragging || r.pend_press {
+        r.pend_end = if cancelled { 2 } else { 1 }
         return true
     }
     if r.press == PressNone { return false }
@@ -774,18 +1383,47 @@ pub fn navigate(mut r: Review, nav: Nav) -> bool noalloc {
     true
 }
 
+// The line a comment asked for with the keyboard goes on: the end of the selected lines,
+// else the line the keys last went to, else the first line in view.
+fn note_target(r: Review) -> Option[(u64, LineRef)] noalloc {
+    match r.selected {
+        Some(s) => { return Some((s.file, s.end)) },
+        None => {},
+    }
+    let from = if r.cursor != NO_ROW { r.cursor } else { vrows.row_at(r.vr, vrows.scroll_y(r.vr) + r.vr.lead).index }
+    let n = list.len(r.rows)
+    let mut i = from
+    while i < n {
+        match line_of_row(r, i, SideNew) {
+            Some(found) => { return Some(found) },
+            None => {},
+        }
+        i += 1
+    }
+    None
+}
+
 // A key while the view has the focus.
 pub fn on_key(mut r: Review, codepoint: u32, key_code: u32, mods: u32) -> Keyed {
     let command = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0
     if command {
         if key_code != ui_core.root.KEY_C && codepoint != 0x63 && codepoint != 0x43 { return KeyIgnored }
+        let marked = (mods & ui_core.root.MOD_SHIFT) != 0
+        if !marked && !pick_empty(r.pick) { return KeyCopy(picked_text(r)) }
         if r.sel_lo == NO_ROW { return KeyIgnored }
-        return KeyCopy(copied(r, (mods & ui_core.root.MOD_SHIFT) != 0))
+        return KeyCopy(copied(r, marked))
     }
     if key_code == ui_core.root.KEY_ESCAPE {
-        if r.selected == None { return KeyIgnored }
+        if r.selected == None && !r.pick.on { return KeyIgnored }
         clear_selection(mut r)
         return KeyHandled
+    }
+    if codepoint == 0x63 {
+        if !r.can_note { return KeyIgnored }
+        return match note_target(r) {
+            Some((file, at)) => KeyAct(ActAddNote(file: file, at: at)),
+            None => KeyIgnored,
+        }
     }
     let nav = if codepoint == 0x6A { NavNextHunk } else if codepoint == 0x6B { NavPrevHunk }
         else if codepoint == 0x5D { NavNextFile } else if codepoint == 0x5B { NavPrevFile } else { return KeyIgnored }
@@ -797,39 +1435,96 @@ pub fn on_key(mut r: Review, codepoint: u32, key_code: u32, mods: u32) -> Keyed 
 // View
 // ============================================================================
 
-type Tints {
-    added_bg: ui_core.geom.Color,
-    added_mark: ui_core.geom.Color,
-    removed_bg: ui_core.geom.Color,
-    removed_mark: ui_core.geom.Color,
+// The colours of one kind of changed line: its background, its gutter's, the background of
+// the words that changed, and its line numbers.
+type Tint {
+    line: ui_core.geom.Color,
     gutter: ui_core.geom.Color,
-    blank: ui_core.geom.Color,
-    picked: ui_core.geom.Color,
+    word: ui_core.geom.Color,
+    number: ui_core.geom.Color,
+    bar: ui_core.geom.Color,
 }
 
-fn tints_of(th: theme.Theme) -> Tints noalloc {
-    Tints(
-        added_bg: palette.mix_oklab(th.surface, th.success, 0.16),
-        added_mark: palette.mix_oklab(th.surface, th.success, 0.40),
-        removed_bg: palette.mix_oklab(th.surface, th.danger, 0.16),
-        removed_mark: palette.mix_oklab(th.surface, th.danger, 0.40),
-        gutter: palette.mix_oklab(th.surface, th.surface_alt, 0.6),
-        blank: palette.mix_oklab(th.surface, th.surface_alt, 0.35),
-        picked: palette.mix_oklab(th.surface, th.accent, 0.38),
+type Tints {
+    added: Tint,
+    removed: Tint,
+    // A row of folded lines, the half of a split row with no line, the selected lines and
+    // their gutter, a file's header and selected text.
+    gap: ui_core.geom.Color,
+    blank: ui_core.geom.Color,
+    picked: ui_core.geom.Color,
+    picked_gutter: ui_core.geom.Color,
+    header: ui_core.geom.Color,
+    selection: ui_core.geom.Color,
+}
+
+fn tint_of(th: theme.Theme, hue: ui_core.geom.Color, dark: bool) -> Tint noalloc {
+    Tint(
+        line: palette.mix_oklab(th.surface, hue, if dark { 0.13 } else { 0.10 }),
+        gutter: palette.mix_oklab(th.surface, hue, if dark { 0.20 } else { 0.17 }),
+        word: palette.mix_oklab(th.surface, hue, if dark { 0.32 } else { 0.27 }),
+        number: palette.mix_oklab(th.text_muted, hue, 0.7),
+        bar: hue,
     )
 }
 
-// What a row is drawn with: the view's key, its layout and how far it is scrolled sideways.
+fn tints_of(th: theme.Theme) -> Tints noalloc {
+    let dark = float.gt(palette.luminance(th.text), palette.luminance(th.surface))
+    Tints(
+        added: tint_of(th, th.success, dark),
+        removed: tint_of(th, th.danger, dark),
+        gap: palette.mix_oklab(th.surface, th.accent, if dark { 0.10 } else { 0.06 }),
+        blank: palette.mix_oklab(th.surface, th.text, if dark { 0.03 } else { 0.025 }),
+        picked: palette.mix_oklab(th.surface, th.accent, if dark { 0.20 } else { 0.14 }),
+        picked_gutter: palette.mix_oklab(th.surface, th.accent, if dark { 0.32 } else { 0.26 }),
+        header: th.surface_alt,
+        selection: palette.mix_oklab(th.accent, th.surface, 0.55),
+    )
+}
+
+// What a row is drawn with: the view's key, its layout, how far it is scrolled sideways, its
+// width and the width of a line number.
 type Draw {
     key: u64,
     split: bool,
     wrap: bool,
     shift: f32,
     w: f32,
+    num_w: f32,
+}
+
+// A stretch of the text a patch card was made from (`card_of_patch`), drawn in colours of
+// its own: a search match. `lo .. hi` are bytes of that text.
+pub type SourcePaint {
+    lo: u64,
+    hi: u64,
+    bg: ui_core.geom.Color,
+    text: ui_core.geom.Color,
+}
+
+// What is drawn over the code of one line: the keys of its nodes (0 for none), the bytes of
+// it that are selected (`sel_lo >= sel_hi` for none), and the paints `pa .. pb`, which are in
+// bytes of a text the line starts at byte `base` of.
+type Deco: key {
+    code_key: u64,
+    text_key: u64,
+    sel_lo: u64,
+    sel_hi: u64,
+    pa: u64,
+    pb: u64,
+    base: u64,
+}
+
+fn deco_none() -> Deco noalloc {
+    Deco(code_key: 0u64, text_key: 0u64, sel_lo: 0u64, sel_hi: 0u64, pa: 0u64, pb: 0u64, base: 0u64)
 }
 
 fn mono[Msg](th: theme.Theme, take text: String, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.text_v(take text, [FontSize(FONT), FontId(th.font_mono), TextColor(color), SemHidden])
+}
+
+fn small[Msg](th: theme.Theme, take text: String, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take text, [FontSize(11.0), FontId(th.font_mono), TextColor(color)])
 }
 
 fn class_color(cl: code.Look, class: code.TokenClass) -> ui_core.geom.Color noalloc {
@@ -845,29 +1540,49 @@ fn class_color(cl: code.Look, class: code.TokenClass) -> ui_core.geom.Color noal
     }
 }
 
-// A line's text as runs of one colour: cut where a token of the language ends and where the
-// stretch that changed begins and ends, which is on a stronger background.
-fn line_spans(th: theme.Theme, t: Tints, cl: code.Look, l: diff.DiffLine, syn: Syntax, line: u64) -> List[ui_core.vnode.RichSpan] {
+fn tint_for(t: Tints, kind: diff.LineKind) -> Tint noalloc {
+    if kind == LineRemoved { t.removed } else { t.added }
+}
+
+// A line's text as runs of one colour: cut where a token of the language ends, where the
+// stretch that changed begins and ends (it is on a stronger background), and where a paint
+// does.
+fn line_spans(th: theme.Theme, t: Tints, cl: code.Look, l: diff.DiffLine, ss: SideSyntax, line: u64, paints: List[SourcePaint], deco: Deco) -> List[ui_core.vnode.RichSpan] {
     let mut out: List[ui_core.vnode.RichSpan] = list.new()
     let n = string.byte_len(l.text)
-    let mark = if l.kind == LineAdded { t.added_mark } else { t.removed_mark }
+    let mark = tint_for(t, l.kind).word
     let (c_start, c_end) = match l.change {
         Some(c) => (c.start, c.end),
         None => (n, n),
     }
-    let coloured = line + 1 < list.len(syn.starts)
-    let mut tok = if coloured { syn.starts[line] } else { 0u64 }
-    let tok_stop = if coloured { syn.starts[line + 1] } else { 0u64 }
+    let coloured = line + 1 < list.len(ss.starts)
+    let mut tok = if coloured { ss.starts[line] } else { 0u64 }
+    let tok_stop = if coloured { ss.starts[line + 1] } else { 0u64 }
+    let mut pi = deco.pa
     let mut at: u64 = 0
     while at < n {
-        while tok < tok_stop && syn.ends[tok] <= at { tok += 1 }
-        let tok_end = if tok < tok_stop && syn.ends[tok] < n { syn.ends[tok] } else { n }
-        let color = if tok < tok_stop { class_color(cl, syn.classes[tok]) } else { th.text }
+        while tok < tok_stop && ss.ends[tok] <= at { tok += 1 }
+        let tok_end = if tok < tok_stop && ss.ends[tok] < n { ss.ends[tok] } else { n }
+        let color = if tok < tok_stop { class_color(cl, ss.classes[tok]) } else { th.text }
         let inside = at >= c_start && at < c_end
         let edge = if at < c_start { c_start } else if inside { c_end } else { n }
-        let next = if edge < tok_end { edge } else { tok_end }
+        let mut next = if edge < tok_end { edge } else { tok_end }
+        while pi < deco.pb && paints[pi].hi <= deco.base + at { pi += 1 }
+        let mut painted = false
+        if pi < deco.pb {
+            let lo = if paints[pi].lo > deco.base { paints[pi].lo - deco.base } else { 0u64 }
+            let hi = paints[pi].hi - deco.base
+            if lo <= at {
+                painted = true
+                if hi < next { next = hi }
+            } else if lo < next {
+                next = lo
+            }
+        }
         let text = string.from(string.slice(l.text, at, next))
-        if inside {
+        if painted {
+            list.push(mut out, ui_core.vnode.span_boxed(take text, th.font_mono, FONT, paints[pi].text, paints[pi].bg))
+        } else if inside {
             list.push(mut out, ui_core.vnode.span_boxed(take text, th.font_mono, FONT, color, mark))
         } else {
             list.push(mut out, ui_core.vnode.span(take text, th.font_mono, FONT, color, false))
@@ -881,30 +1596,46 @@ fn line_spans(th: theme.Theme, t: Tints, cl: code.Look, l: diff.DiffLine, syn: S
     out
 }
 
-// A line number. With a key it is the node a press or drag selects lines with.
-fn number_cell[Msg](th: theme.Theme, t: Tints, key: u64, n: u64, picked: bool) -> ui_core.vnode.View[Msg] {
+// The background of a line of `kind`, and of its gutter.
+fn line_fill(t: Tints, kind: diff.LineKind, picked: bool) -> ui_core.geom.Color noalloc {
+    if picked { t.picked } else if kind == LineContext { ui_core.geom.transparent() } else { tint_for(t, kind).line }
+}
+
+fn gutter_fill(t: Tints, kind: diff.LineKind, picked: bool) -> ui_core.geom.Color noalloc {
+    if picked { t.picked_gutter } else if kind == LineContext { ui_core.geom.transparent() } else { tint_for(t, kind).gutter }
+}
+
+// The bar at the left of a line: the colour of what happened to it.
+fn bar_cell[Msg](t: Tints, kind: diff.LineKind, picked: bool) -> ui_core.vnode.View[Msg] {
+    let bg = if kind == LineContext { gutter_fill(t, kind, picked) } else { tint_for(t, kind).bar }
+    ui_core.vnode.box_v([W(BAR_W), MinH(LINE_H), Shrink(0.0), Bg(bg)], [])
+}
+
+// A line number on its gutter. With a key it is the node a press or drag selects lines with.
+fn number_cell[Msg](th: theme.Theme, t: Tints, dr: Draw, key: u64, n: u64, kind: diff.LineKind, picked: bool) -> ui_core.vnode.View[Msg] {
     let mut s = string.new()
     if n != 0 { string.push_u64(mut s, n) }
     let mut ops: List[ui_core.style.StyleOp] = [
-        Row, W(NUM_W), MinH(LINE_H), Shrink(0.0), JustifyContent(JustifyEnd), AlignItems(AlignStart), PadXY(x: 6.0, y: 0.0),
-        Bg(if picked { t.picked } else { t.gutter }),
+        Row, W(dr.num_w), MinH(LINE_H), Shrink(0.0), JustifyContent(JustifyEnd), AlignItems(AlignStart), PadXY(x: 8.0, y: 0.0),
+        Bg(gutter_fill(t, kind, picked)),
     ]
     if key != 0 {
         list.push(mut ops, Draggable)
         list.push(mut ops, Cursor(CursorPointer))
     }
-    let inner: ui_core.vnode.View[Msg] = ui_core.vnode.row([H(LINE_H), AlignItems(AlignCenter)], [mono(th, take s, if picked { th.text } else { th.text_muted })])
+    let color = if picked { th.text } else if kind == LineContext { th.text_muted } else { tint_for(t, kind).number }
+    let inner: ui_core.vnode.View[Msg] = ui_core.vnode.row([H(LINE_H), AlignItems(AlignCenter)], [mono(th, take s, color)])
     ui_core.vnode.keyed_box(key, take ops, [take inner])
 }
 
-// The button that asks for a comment on a line, in place of the line's sign.
+// The button that asks for a comment on a line, between its number and its code.
 fn add_button[Msg](th: theme.Theme, key: u64, n: u64, take msg: Msg) -> ui_core.vnode.View[Msg] {
-    let mut name = "Add a comment on line "
+    let mut name = "Comment on line "
     string.push_u64(mut name, n)
     ui_core.vnode.named(
         ui_core.vnode.clickable(
             add_key(key),
-            [Row, W(SIGN_W), H(LINE_H - 2.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(4.0), Bg(th.accent), Cursor(CursorPointer)],
+            [Row, W(PAD_L), H(16.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(4.0), Bg(th.accent), Cursor(CursorPointer)],
             [Bg(th.accent_hover)],
             take msg,
             [mono(th, "+", th.text_inverse)],
@@ -913,48 +1644,58 @@ fn add_button[Msg](th: theme.Theme, key: u64, n: u64, take msg: Msg) -> ui_core.
     )
 }
 
-// The text of one side of a row: the line's sign (or `lead`, the comment button) and its
-// text on the line's tint; an empty cell for a side the row has no line on.
-fn text_cell[Msg](
+// The room between a line's numbers and its code, with the comment button in it when the
+// line has one.
+fn pad_cell[Msg](t: Tints, kind: diff.LineKind, picked: bool, take lead: Option[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    match take lead {
+        // On the first line of a line that wraps.
+        Some(take b) => { list.push(mut kids, ui_core.vnode.row([H(LINE_H), AlignItems(AlignCenter)], [take b])) },
+        None => {},
+    }
+    ui_core.vnode.row([W(PAD_L), MinH(LINE_H), Shrink(0.0), AlignItems(AlignStart), Bg(line_fill(t, kind, picked))], take kids)
+}
+
+// The code of a line on its tint, `room` wide when it wraps. Its node takes the drags that
+// select text and its text node is the one they are looked up in.
+fn code_cell[Msg](
     th: theme.Theme,
     t: Tints,
     cl: code.Look,
     dr: Draw,
-    d: diff.FileDiff,
+    l: diff.DiffLine,
     syn: Syntax,
-    line: Option[u64],
-    take lead: Option[ui_core.vnode.View[Msg]],
+    old: bool,
+    line: u64,
+    picked: bool,
+    room: f32,
+    paints: List[SourcePaint],
+    deco: Deco,
 ) -> ui_core.vnode.View[Msg] {
-    let li = match line {
-        Some(i) => i,
-        None => {
-            let none: List[ui_core.vnode.View[Msg]] = list.new()
-            return ui_core.vnode.row([WGrow(1.0), MinH(LINE_H), Bg(t.blank)], take none)
-        },
+    // A line is coloured as its own side reads.
+    let spans = if old { line_spans(th, t, cl, l, syn.old, line, paints, deco) } else { line_spans(th, t, cl, l, syn.new, line, paints, deco) }
+    let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(LINE_H), SemHidden]
+    if deco.sel_hi > deco.sel_lo { list.push(mut text_ops, TextSel(lo: deco.sel_lo, hi: deco.sel_hi, color: t.selection)) }
+    let mut ops: List[ui_core.style.StyleOp] = [Row, WGrow(1.0), MinH(LINE_H), Bg(line_fill(t, l.kind, picked))]
+    if deco.code_key != 0 {
+        list.push(mut ops, Draggable)
+        list.push(mut ops, Cursor(CursorText))
     }
-    let l = d.lines[li]
-    let bg = if l.kind == LineAdded { t.added_bg } else if l.kind == LineRemoved { t.removed_bg } else { ui_core.geom.transparent() }
-    let sign = if l.kind == LineAdded { "+" } else if l.kind == LineRemoved { "-" } else { " " }
-    let sign_col = if l.kind == LineAdded { th.success } else { th.danger }
-    let first: ui_core.vnode.View[Msg] = match take lead {
-        Some(take b) => ui_core.vnode.row([W(SIGN_W), H(LINE_H), Shrink(0.0), AlignItems(AlignCenter)], [take b]),
-        None => ui_core.vnode.row([W(SIGN_W), H(LINE_H), Shrink(0.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter)], [mono(th, string.from(sign), sign_col)]),
-    }
-    let spans = line_spans(th, t, cl, l, syn, li)
     if dr.wrap {
-        let room = std.float.max_f32(text_room(dr.w, dr.split) - SIGN_W - 4.0, 20.0f32)
-        return ui_core.vnode.row(
-            [WGrow(1.0), MinH(LINE_H), AlignItems(AlignStart), Bg(bg)],
-            [take first, ui_core.vnode.rich_text(take spans, [W(room), LineHeight(LINE_H), SemHidden])],
-        )
+        list.push(mut ops, AlignItems(AlignStart))
+        list.push(mut text_ops, W(std.float.max_f32(room - PAD_R, 20.0f32)))
+        return ui_core.vnode.keyed_box(deco.code_key, take ops, [ui_core.vnode.rich_text_keyed(deco.text_key, take spans, text_ops)])
     }
     // An unwrapped line sits on a strip wider than any pane, slid left by the sideways
     // scroll, and its cell clips what does not fit.
+    list.push(mut text_ops, NoWrap)
     let strip: ui_core.vnode.View[Msg] = ui_core.vnode.row(
         [W(LINE_STRIP_W), H(LINE_H), Shrink(0.0), AlignItems(AlignCenter), Offset(x: 0.0 - dr.shift, y: 0.0f32)],
-        [take first, ui_core.vnode.rich_text(take spans, [LineHeight(LINE_H), NoWrap, SemHidden])],
+        [ui_core.vnode.rich_text_keyed(deco.text_key, take spans, text_ops)],
     )
-    ui_core.vnode.row([WGrow(1.0), H(LINE_H), Clip, Bg(bg)], [take strip])
+    list.push(mut ops, H(LINE_H))
+    list.push(mut ops, Clip)
+    ui_core.vnode.keyed_box(deco.code_key, take ops, [take strip])
 }
 
 // How a line is read out: what happened to it, its number on the side it is on, its text.
@@ -967,56 +1708,76 @@ fn push_spoken(mut s: String, l: diff.DiffLine) {
         string.push(mut s, "removed line ")
         string.push_u64(mut s, l.old_no)
     } else {
-        string.push(mut s, "line ")
+        string.push(mut s, "unchanged line ")
         string.push_u64(mut s, l.new_no)
     }
     string.push(mut s, ": ")
     string.push(mut s, l.text)
 }
 
-// The cells of a row of lines: `old` and `new` are the lines on each side, the same line on
-// both in the unified layout. `row` keys its line numbers; `NO_ROW` leaves them inert.
-fn line_cells[Msg](
+// The cells of a line in one column with both its numbers: the bar, the old and the new
+// number, the room for the comment button and the code. `row` keys the numbers and the
+// code; `NO_ROW` leaves them inert.
+fn unified_cells[Msg](
     th: theme.Theme,
     t: Tints,
     cl: code.Look,
     dr: Draw,
     d: diff.FileDiff,
     syn: Syntax,
-    old: Option[u64],
-    new: Option[u64],
+    line: u64,
     row: u64,
     picked: bool,
-    picked_side: Side,
+    room: f32,
+    paints: List[SourcePaint],
+    deco: Deco,
     take lead: Option[ui_core.vnode.View[Msg]],
 ) -> List[ui_core.vnode.View[Msg]] {
-    let old_no = match old { Some(i) => d.lines[i].old_no, None => 0u64 }
-    let new_no = match new { Some(i) => d.lines[i].new_no, None => 0u64 }
+    let l = d.lines[line]
     let old_key = if row == NO_ROW { 0u64 } else { number_key(dr.key, row, SideOld) }
     let new_key = if row == NO_ROW { 0u64 } else { number_key(dr.key, row, SideNew) }
-    let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
-    if dr.split {
-        // Only the side the selection is on shows it.
-        let none: Option[ui_core.vnode.View[Msg]] = None
-        list.push(mut cells, number_cell(th, t, old_key, old_no, picked && picked_side == SideOld && old_no != 0))
-        match new {
-            Some(_) => {
-                list.push(mut cells, text_cell(th, t, cl, dr, d, syn, old, take none))
-                list.push(mut cells, number_cell(th, t, new_key, new_no, picked && picked_side == SideNew && new_no != 0))
-                list.push(mut cells, text_cell(th, t, cl, dr, d, syn, new, take lead))
-            },
-            None => {
-                list.push(mut cells, text_cell(th, t, cl, dr, d, syn, old, take lead))
-                list.push(mut cells, number_cell(th, t, new_key, new_no, false))
-                list.push(mut cells, text_cell(th, t, cl, dr, d, syn, new, take none))
-            },
-        }
-    } else {
-        list.push(mut cells, number_cell(th, t, old_key, old_no, picked))
-        list.push(mut cells, number_cell(th, t, new_key, new_no, picked))
-        list.push(mut cells, text_cell(th, t, cl, dr, d, syn, if new == None { old } else { new }, take lead))
+    [
+        bar_cell(t, l.kind, picked),
+        number_cell(th, t, dr, old_key, l.old_no, l.kind, picked),
+        number_cell(th, t, dr, new_key, l.new_no, l.kind, picked),
+        pad_cell(t, l.kind, picked, take lead),
+        code_cell(th, t, cl, dr, l, syn, l.kind == LineRemoved, line, picked, room, paints, deco),
+    ]
+}
+
+// One side of a row with its own number, `w` wide: the bar, the number, the room for the
+// comment button and the code; an empty stretch for a side the row has no line on.
+fn half_cells[Msg](
+    th: theme.Theme,
+    t: Tints,
+    cl: code.Look,
+    dr: Draw,
+    d: diff.FileDiff,
+    syn: Syntax,
+    line: Option[u64],
+    side: Side,
+    row: u64,
+    picked: bool,
+    w: f32,
+    paints: List[SourcePaint],
+    deco: Deco,
+    take lead: Option[ui_core.vnode.View[Msg]],
+) -> ui_core.vnode.View[Msg] {
+    let li = match line {
+        Some(i) => i,
+        None => {
+            let none: List[ui_core.vnode.View[Msg]] = list.new()
+            return ui_core.vnode.row([W(w), MinH(LINE_H), Shrink(0.0), Bg(t.blank)], take none)
+        },
     }
-    cells
+    let l = d.lines[li]
+    let room = std.float.max_f32(w - BAR_W - dr.num_w - PAD_L, 0.0f32)
+    ui_core.vnode.row([W(w), MinH(LINE_H), Shrink(0.0), AlignItems(AlignStretch)], [
+        bar_cell(t, l.kind, picked),
+        number_cell(th, t, dr, number_key(dr.key, row, side), number_on(l, side), l.kind, picked),
+        pad_cell(t, l.kind, picked, take lead),
+        code_cell(th, t, cl, dr, l, syn, side == SideOld, li, picked, room, paints, deco),
+    ])
 }
 
 fn status_word(f: diff.DiffFile) -> String {
@@ -1030,36 +1791,54 @@ fn status_word(f: diff.DiffFile) -> String {
     string.from(word)
 }
 
-// The strip over a file's lines: a chevron when it folds, the name (both names of a rename),
-// what happened to the file, and how many lines were added and removed.
-fn file_header[Msg](th: theme.Theme, t: Tints, f: diff.DiffFile, folds: Option[bool]) -> List[ui_core.vnode.View[Msg]] {
+fn status_shown(f: diff.DiffFile) -> String {
+    let word = match f.status {
+        FileModified => "Modified",
+        FileAdded => "Added",
+        FileDeleted => "Deleted",
+        FileRenamed => "Renamed",
+        FileCopied => "Copied",
+    }
+    string.from(word)
+}
+
+// What a file's header holds: a triangle when it folds, the name (both names of a rename),
+// what happened to the file and to its mode, and how many lines were added and removed.
+fn file_header[Msg](th: theme.Theme, f: diff.DiffFile, folds: Option[bool]) -> List[ui_core.vnode.View[Msg]] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     match folds {
         Some(collapsed) => {
-            list.push(mut kids, ui_core.vnode.icon(if collapsed { ui_text.outline.ICON_CHEVRON_RIGHT } else { ui_text.outline.ICON_CHEVRON_DOWN }, 10.0f32, th.text_muted))
+            list.push(mut kids, ui_core.vnode.row(
+                [W(24.0), H(24.0), Shrink(0.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter)],
+                [ui_core.vnode.icon(if collapsed { ui_text.outline.ICON_CHEVRON_RIGHT } else { ui_text.outline.ICON_CHEVRON_DOWN }, 11.0f32, th.text_muted)],
+            ))
         },
         None => {},
     }
-    let moved = f.status == FileRenamed || f.status == FileCopied
-    if moved {
-        list.push(mut kids, mono(th, string.from(f.old_path), th.text_muted))
+    if f.status == FileRenamed || f.status == FileCopied {
+        list.push(mut kids, ui_core.vnode.text_v(string.from(f.old_path), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text_muted), SemHidden]))
         list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_ARROW_RIGHT, 10.0f32, th.text_muted))
     }
-    list.push(mut kids, mono(th, diff.file_name(f), th.text))
+    list.push(mut kids, ui_core.vnode.text_v(diff.file_name(f), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text), SemHidden]))
     if f.status != FileModified {
         let col = if f.status == FileAdded { th.success } else if f.status == FileDeleted { th.danger } else { th.text_muted }
-        list.push(mut kids, ui_core.vnode.row(
-            [PadXY(x: 6.0, y: 1.0), Radius(4.0), Bg(t.blank)],
-            [ui_core.vnode.text_v(status_word(f), [FontSize(10.5), FontId(th.font_ui), TextColor(col), SemHidden])],
-        ))
+        list.push(mut kids, ui_core.vnode.text_v(status_shown(f), [FontSize(11.0), FontId(th.font_mono), TextColor(col), SemHidden]))
+    }
+    if f.old_mode != f.new_mode && string.byte_len(f.old_mode) > 0 && string.byte_len(f.new_mode) > 0 {
+        let mut modes = string.from(f.old_mode)
+        string.push(mut modes, " → ")
+        string.push(mut modes, f.new_mode)
+        list.push(mut kids, ui_core.vnode.text_v(take modes, [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted), SemHidden]))
     }
     list.push(mut kids, ui_core.vnode.box_v([WGrow(1.0)], []))
-    if !f.binary {
+    if f.diff.additions > 0 {
         let mut added = "+"
         string.push_u64(mut added, f.diff.additions)
-        let mut removed = "-"
-        string.push_u64(mut removed, f.diff.deletions)
         list.push(mut kids, mono(th, take added, th.success))
+    }
+    if f.diff.deletions > 0 {
+        let mut removed = "−"
+        string.push_u64(mut removed, f.diff.deletions)
         list.push(mut kids, mono(th, take removed, th.danger))
     }
     kids
@@ -1087,63 +1866,170 @@ fn file_spoken(f: diff.DiffFile) -> String {
 }
 
 fn header_ops(t: Tints, w: f32) -> List[ui_core.style.StyleOp] {
-    [Row, W(w), H(HEADER_H), PadXY(x: 12.0, y: 0.0), Gap(8.0), AlignItems(AlignCenter), Bg(t.gutter), Cursor(CursorPointer)]
+    [Col, W(w), H(HEADER_H), AlignItems(AlignStretch), Bg(t.header), Cursor(CursorPointer)]
+}
+
+// A header's parts between its rules: the upper one shows only where a file follows another.
+fn header_body[Msg](th: theme.Theme, t: Tints, f: diff.DiffFile, folds: Option[bool], ruled: bool) -> List[ui_core.vnode.View[Msg]] {
+    [
+        ui_core.vnode.box_v([H(1.0), Bg(if ruled { th.border } else { t.header })], []),
+        ui_core.vnode.row([H(HEADER_H - 2.0), PadXY(x: 10.0, y: 0.0), Gap(8.0), AlignItems(AlignCenter)], file_header(th, f, folds)),
+        ui_core.vnode.box_v([H(1.0), Bg(th.border)], []),
+    ]
 }
 
 // What a file with no lines says instead of them.
 fn note_text(f: diff.DiffFile) -> String {
     if f.binary { return "Binary file not shown" }
-    if f.old_mode != f.new_mode && string.byte_len(f.old_mode) > 0 && string.byte_len(f.new_mode) > 0 {
-        let mut s = "Mode changed from "
-        string.push(mut s, f.old_mode)
-        string.push(mut s, " to ")
-        string.push(mut s, f.new_mode)
-        return s
-    }
-    if f.status == FileRenamed { return "Renamed without changes" }
-    if f.status == FileCopied { return "Copied without changes" }
-    "No lines changed"
+    if f.status == FileRenamed || f.status == FileCopied { return "File moved without changes" }
+    if f.status == FileAdded || f.status == FileDeleted { return "Empty file" }
+    if f.old_mode != f.new_mode && string.byte_len(f.old_mode) > 0 && string.byte_len(f.new_mode) > 0 { return "File mode changed" }
+    "No changes"
 }
 
-fn step_button[Msg](th: theme.Theme, key: u64, icon_id: u32, name: String, take msg: Msg) -> ui_core.vnode.View[Msg] {
+// A round button in the gutter of a row of folded lines. `icons` are drawn one over the
+// other.
+fn step_button[Msg](th: theme.Theme, key: u64, icons: List[u32], take name: String, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let size: f32 = if list.len(icons) > 1 { 8.0 } else { 11.0 }
+    for id in icons { list.push(mut kids, ui_core.vnode.icon(id, size, th.text_muted)) }
     ui_core.vnode.named(
         ui_core.vnode.clickable(
             key,
-            [Row, W(24.0), H(20.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(4.0), Cursor(CursorPointer)],
+            [Col, W(24.0), H(24.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(6.0), Cursor(CursorPointer)],
             [Bg(th.surface_raised)],
             take msg,
-            [ui_core.vnode.icon(icon_id, 10.0f32, th.text_muted)],
+            take kids,
         ),
-        string.from(name),
+        take name,
     )
 }
 
-// The row that stands for folded lines: a button for the lines that follow what is above
-// it, one for the lines that lead up to what is below it, and one that says how many lines
-// are hidden and shows them all. A gap at an end of the file opens only from the other end,
-// and one of a single step or less only whole.
-fn gap_row[Msg](th: theme.Theme, t: Tints, key: u64, d: diff.FileDiff, file: u64, gap: u64, hidden: u64, on: fn(Action) -> Msg) -> ui_core.vnode.View[Msg] {
+fn lines_word(mut s: String, n: u64) {
+    string.push_u64(mut s, n)
+    string.push(mut s, if n == 1 { " unchanged line" } else { " unchanged lines" })
+}
+
+// The header of the lines that follow gap `gap` of `d` as a patch would write it, when
+// lines do follow it.
+fn header_after(d: diff.FileDiff, gap: u64) -> Option[String] {
     let g = d.gaps[gap]
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    if hidden > diff.EXPAND_STEP {
-        if g.start > 0 {
-            list.push(mut kids, step_button(th, gap_key(key, file, gap, ExpandDown), ui_text.outline.ICON_CHEVRON_DOWN, "Show the next 20 lines", on(ActExpand(file: file, gap: gap, how: ExpandDown))))
+    let total = list.len(d.lines)
+    if g.end >= total { return None }
+    let stop = if gap + 1 < list.len(d.gaps) { d.gaps[gap + 1].start } else { total }
+    let mut h = diff.Hunk(old_start: 0u64, old_count: 0u64, new_start: 0u64, new_count: 0u64)
+    // A side with no lines starts after the last line before it.
+    if g.end > 0 {
+        h.old_start = d.lines[g.end - 1].old_no
+        h.new_start = d.lines[g.end - 1].new_no
+    }
+    for i in g.end .. stop {
+        let l = d.lines[i]
+        if l.old_no != 0 {
+            if h.old_count == 0 { h.old_start = l.old_no }
+            h.old_count += 1
         }
-        if g.end < list.len(d.lines) {
-            list.push(mut kids, step_button(th, gap_key(key, file, gap, ExpandUp), ui_text.outline.ICON_CHEVRON_UP, "Show the previous 20 lines", on(ActExpand(file: file, gap: gap, how: ExpandUp))))
+        if l.new_no != 0 {
+            if h.new_count == 0 { h.new_start = l.new_no }
+            h.new_count += 1
         }
     }
-    let mut s = string.new()
-    string.push_u64(mut s, hidden)
-    string.push(mut s, if hidden == 1 { " unchanged line" } else { " unchanged lines" })
-    list.push(mut kids, ui_core.vnode.clickable(
-        gap_key(key, file, gap, ExpandAll),
-        [Row, WGrow(1.0), H(GAP_H), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0), Cursor(CursorPointer)],
-        [Bg(th.surface_raised)],
-        on(ActExpand(file: file, gap: gap, how: ExpandAll)),
-        [ui_core.vnode.text_v(take s, [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted)])],
-    ))
-    ui_core.vnode.row([H(GAP_H), AlignItems(AlignCenter), Gap(2.0), PadXY(x: 8.0, y: 0.0), Bg(t.gutter)], take kids)
+    Some(diff.hunk_header(h))
+}
+
+fn gutter_width(dr: Draw, halves: bool) -> f32 noalloc {
+    BAR_W + (if dr.split || halves { dr.num_w } else { 2.0 * dr.num_w })
+}
+
+// The row that stands for folded lines. In the gutter are round buttons: one that shows
+// them all when they are a single step or fewer, else one for the lines that follow what is
+// above and one for the lines that lead up to what is below (a gap at an end of the file
+// opens only from the other end). After them it says how many lines are hidden, which is a
+// button that shows them all when there is more than a step of them, and where the lines
+// after it start.
+fn gap_row[Msg](th: theme.Theme, t: Tints, dr: Draw, d: diff.FileDiff, file: u64, gap: u64, hidden: u64, on: fn(Action) -> Msg) -> ui_core.vnode.View[Msg] {
+    let key = dr.key
+    let g = d.gaps[gap]
+    let mut buttons: List[ui_core.vnode.View[Msg]] = list.new()
+    let step = diff.EXPAND_STEP
+    if hidden <= step {
+        let mut name = "Show "
+        string.push_u64(mut name, hidden)
+        string.push(mut name, if hidden == 1 { " hidden line" } else { " hidden lines" })
+        list.push(mut buttons, step_button(th, gap_key(key, file, gap, ExpandAll), [ui_text.outline.ICON_CHEVRON_UP, ui_text.outline.ICON_CHEVRON_DOWN], take name, on(ActExpand(file: file, gap: gap, how: ExpandAll))))
+    } else {
+        if g.start > 0 {
+            list.push(mut buttons, step_button(th, gap_key(key, file, gap, ExpandDown), [ui_text.outline.ICON_CHEVRON_DOWN], "Show \(step) more lines below", on(ActExpand(file: file, gap: gap, how: ExpandDown))))
+        }
+        if g.end < list.len(d.lines) {
+            list.push(mut buttons, step_button(th, gap_key(key, file, gap, ExpandUp), [ui_text.outline.ICON_CHEVRON_UP], "Show \(step) more lines above", on(ActExpand(file: file, gap: gap, how: ExpandUp))))
+        }
+    }
+    let mut kids: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.row([W(gutter_width(dr, false)), H(GAP_H), Shrink(0.0), JustifyContent(JustifyCenter), AlignItems(AlignCenter), Gap(2.0)], take buttons),
+    ]
+    let mut count = string.new()
+    lines_word(mut count, hidden)
+    if hidden > step {
+        let mut name = "Show all "
+        string.push_u64(mut name, hidden)
+        string.push(mut name, " lines")
+        list.push(mut kids, ui_core.vnode.named(
+            ui_core.vnode.clickable(
+                gap_key(key, file, gap, ExpandAll),
+                [Row, H(24.0), Shrink(0.0), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0), Radius(6.0), Cursor(CursorPointer)],
+                [Bg(th.surface_raised)],
+                on(ActExpand(file: file, gap: gap, how: ExpandAll)),
+                [small(th, take count, th.text_muted)],
+            ),
+            take name,
+        ))
+    } else {
+        list.push(mut kids, ui_core.vnode.row([H(24.0), Shrink(0.0), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0)], [small(th, take count, th.text_muted)]))
+    }
+    match header_after(d, gap) {
+        Some(take header) => { list.push(mut kids, small(th, take header, palette.mix_oklab(th.text_muted, th.surface, 0.3))) },
+        None => {},
+    }
+    ui_core.vnode.row([WGrow(1.0), H(GAP_H), AlignItems(AlignCenter), Gap(12.0), Bg(t.gap), Clip], take kids)
+}
+
+// Lines the patch left out before its hunk `section`, by the numbers either side of it.
+fn hidden_before(d: diff.FileDiff, section: u64) -> u64 noalloc {
+    let at = d.sections[section].line
+    if at >= list.len(d.lines) { return 0 }
+    let first = d.lines[at]
+    let side = if first.old_no != 0 { SideOld } else { SideNew }
+    let no = number_on(first, side)
+    let mut i = at
+    while i > 0 {
+        i -= 1
+        let before = number_on(d.lines[i], side)
+        if before != 0 { return if no > before + 1 { no - before - 1 } else { 0 } }
+    }
+    if no > 1 { no - 1 } else { 0 }
+}
+
+// The row over a hunk of a patch: how many lines the patch left out before it, which cannot
+// be shown, and the hunk's header.
+fn hunk_row[Msg](th: theme.Theme, t: Tints, dr: Draw, d: diff.FileDiff, section: u64) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([W(gutter_width(dr, false)), H(GAP_H), Shrink(0.0)], take none)]
+    let hidden = hidden_before(d, section)
+    if hidden > 0 {
+        let mut count = string.new()
+        lines_word(mut count, hidden)
+        list.push(mut kids, ui_core.vnode.row([H(24.0), Shrink(0.0), AlignItems(AlignCenter), PadXY(x: 6.0, y: 0.0)], [small(th, take count, th.text_muted)]))
+    }
+    list.push(mut kids, small(th, string.from(d.sections[section].header), palette.mix_oklab(th.text_muted, th.surface, 0.3)))
+    ui_core.vnode.row([WGrow(1.0), H(GAP_H), AlignItems(AlignCenter), Gap(12.0), Bg(t.gap), Clip], take kids)
+}
+
+// What is drawn over the code of the line row `i` shows on `side`: its keys and the bytes
+// of it that are selected.
+fn deco_of(r: Review, dr: Draw, i: u64, file: u64, line: u64, side: Side) -> Deco noalloc {
+    let (lo, hi) = picked_bytes(r, file, side, line)
+    Deco(code_key: code_key(dr.key, i, side), text_key: text_key(dr.key, i, side), sel_lo: lo, sel_hi: hi, pa: 0u64, pb: 0u64, base: 0u64)
 }
 
 // One row of the list. A row of lines is read out as what happened to them; the others say
@@ -1155,16 +2041,19 @@ fn row_view[Msg](
     dr: Draw,
     r: Review,
     i: u64,
+    paints: List[SourcePaint],
     on: fn(Action) -> Msg,
     note: fn(theme.Theme, u64) -> ui_core.vnode.View[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let count: u32 = if list.len(r.rows) > 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(list.len(r.rows)) }
     let pos: u32 = if i >= 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(i + 1) }
     let picked = row_selected(r, i)
-    let picked_side = match r.selected {
-        Some(s) => s.start.side,
-        None => SideNew,
+    // In the split layout the sides the selection starts and ends on show it.
+    let (picked_old, picked_new) = match r.selected {
+        Some(s) => (picked && (s.start.side == SideOld || s.end.side == SideOld), picked && (s.start.side == SideNew || s.end.side == SideNew)),
+        None => (false, false),
     }
+    let half_w = float.floor((dr.w - 1.0) / 2.0)
     let mut ops: List[ui_core.style.StyleOp] = [Row, W(dr.w), Offset(x: dr.shift, y: 0.0f32), AlignItems(AlignStretch), SemRole(RoleListItem), SemPos(pos: pos, count: count)]
     let mut spoken = string.new()
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -1179,28 +2068,37 @@ fn row_view[Msg](
                     take head,
                     [Bg(th.surface_raised)],
                     on(ActToggleFile(f)),
-                    file_header(th, t, file, Some(r.collapsed[f])),
+                    header_body(th, t, file, Some(r.collapsed[f]), f > 0),
                 ),
                 file_spoken(file),
             ))
         },
         RowNote(f) => {
             list.push(mut kids, ui_core.vnode.row(
-                [WGrow(1.0), H(NOTE_H), PadXY(x: 12.0, y: 0.0), AlignItems(AlignCenter)],
-                [ui_core.vnode.text_v(note_text(r.files[f]), [FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted)])],
+                [WGrow(1.0), H(NOTE_H), PadXY(x: gutter_width(dr, false) + PAD_L, y: 0.0), AlignItems(AlignCenter)],
+                [small(th, note_text(r.files[f]), th.text_muted)],
             ))
         },
         RowHunk(file, section) => {
-            list.push(mut kids, ui_core.vnode.row(
-                [WGrow(1.0), H(HUNK_H), PadXY(x: 12.0, y: 0.0), AlignItems(AlignCenter), Bg(t.blank), Clip],
-                [ui_core.vnode.text_v(string.from(r.files[file].diff.sections[section].header), [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)])],
-            ))
+            list.push(mut kids, hunk_row(th, t, dr, r.files[file].diff, section))
         },
         RowGap(file, gap, hidden) => {
-            list.push(mut kids, ui_core.vnode.box_v([WGrow(1.0), Col, AlignItems(AlignStretch)], [gap_row(th, t, dr.key, r.files[file].diff, file, gap, hidden, on)]))
+            list.push(mut kids, gap_row(th, t, dr, r.files[file].diff, file, gap, hidden, on))
         },
-        RowComment(file: _, id) => {
-            list.push(mut kids, ui_core.vnode.box_v([WGrow(1.0), Col, AlignItems(AlignStretch)], [note(th, id)]))
+        RowComment(file, id) => {
+            let mut side = SideNew
+            for n in r.notes { if n.id == id { side = n.at.side } }
+            let halves = dr.split && sole_side(r.files[file]) == None
+            if halves {
+                // Under the half its line is in.
+                let none: List[ui_core.vnode.View[Msg]] = list.new()
+                let blank: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(half_w), Shrink(0.0)], take none)
+                let mine: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(half_w), Shrink(0.0), Col, AlignItems(AlignStretch)], [note(th, id)])
+                let rule: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(1.0), Shrink(0.0), Bg(th.border)], [])
+                if side == SideOld { kids = [take mine, take rule, take blank] } else { kids = [take blank, take rule, take mine] }
+            } else {
+                list.push(mut kids, ui_core.vnode.box_v([WGrow(1.0), Col, AlignItems(AlignStretch)], [note(th, id)]))
+            }
         },
         RowLine(file, line) => {
             let d = r.files[file].diff
@@ -1210,9 +2108,36 @@ fn row_view[Msg](
                 let at = if l.new_no != 0 { LineRef(side: SideNew, line: l.new_no) } else { LineRef(side: SideOld, line: l.old_no) }
                 Some(add_button(th, dr.key, at.line, on(ActAddNote(file: file, at: at))))
             } else { None }
-            let old: Option[u64] = if l.kind == LineAdded { None } else { Some(line) }
-            let new: Option[u64] = if l.kind == LineRemoved { None } else { Some(line) }
-            kids = line_cells(th, t, cl, dr, d, r.syntax[file], old, new, i, picked, picked_side, take lead)
+            let own = if l.kind == LineRemoved { SideOld } else { SideNew }
+            if !dr.split {
+                kids = unified_cells(th, t, cl, dr, d, r.syntax[file], line, i, picked, code_room(r, dr.w, false), paints, deco_of(r, dr, i, file, line, own), take lead)
+            } else {
+                match sole_side(r.files[file]) {
+                    Some(side) => {
+                        kids = [half_cells(th, t, cl, dr, d, r.syntax[file], Some(line), side, i, picked, dr.w, paints, deco_of(r, dr, i, file, line, side), take lead)]
+                    },
+                    None => {
+                        // An unchanged line shows on both sides.
+                        let old: Option[u64] = if l.kind == LineAdded { None } else { Some(line) }
+                        let new: Option[u64] = if l.kind == LineRemoved { None } else { Some(line) }
+                        let none: Option[ui_core.vnode.View[Msg]] = None
+                        let rule: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(1.0), Shrink(0.0), Bg(th.border)], [])
+                        if l.kind == LineRemoved {
+                            kids = [
+                                half_cells(th, t, cl, dr, d, r.syntax[file], old, SideOld, i, picked_old, half_w, paints, deco_of(r, dr, i, file, line, SideOld), take lead),
+                                take rule,
+                                half_cells(th, t, cl, dr, d, r.syntax[file], new, SideNew, i, picked_new, half_w, paints, deco_none(), take none),
+                            ]
+                        } else {
+                            kids = [
+                                half_cells(th, t, cl, dr, d, r.syntax[file], old, SideOld, i, picked_old, half_w, paints, deco_of(r, dr, i, file, line, SideOld), take none),
+                                take rule,
+                                half_cells(th, t, cl, dr, d, r.syntax[file], new, SideNew, i, picked_new, half_w, paints, deco_of(r, dr, i, file, line, SideNew), take lead),
+                            ]
+                        }
+                    },
+                }
+            }
         },
         RowPair(file, del, add) => {
             let d = r.files[file].diff
@@ -1222,7 +2147,12 @@ fn row_view[Msg](
                 let at = LineRef(side: SideNew, line: d.lines[add].new_no)
                 Some(add_button(th, dr.key, at.line, on(ActAddNote(file: file, at: at))))
             } else { None }
-            kids = line_cells(th, t, cl, dr, d, r.syntax[file], Some(del), Some(add), i, picked, picked_side, take lead)
+            let none: Option[ui_core.vnode.View[Msg]] = None
+            kids = [
+                half_cells(th, t, cl, dr, d, r.syntax[file], Some(del), SideOld, i, picked_old, half_w, paints, deco_of(r, dr, i, file, del, SideOld), take none),
+                ui_core.vnode.box_v([W(1.0), Shrink(0.0), Bg(th.border)], []),
+                half_cells(th, t, cl, dr, d, r.syntax[file], Some(add), SideNew, i, picked_new, half_w, paints, deco_of(r, dr, i, file, add, SideNew), take lead),
+            ]
         },
     }
     if picked { list.push(mut ops, SemSelected(true)) }
@@ -1235,6 +2165,7 @@ fn row_view[Msg](
 // `apply` does; the button on the line under the pointer sends `on(ActAddNote(..))`. `note`
 // draws the app's view `id` under its line, in the theme. Assistive technology is told a list called
 // `name` whose items read "added line 12: ..." and the like, with the selected ones marked.
+// The code is coloured for a light or a dark theme by which `th` is (`code.look_for`).
 //
 // The scroll view's content is wider than the view by what the text can scroll, so a
 // sideways wheel moves it; each row is slid back by the same amount to stay in place, and
@@ -1250,16 +2181,17 @@ pub fn review_view[Msg](
     note: fn(theme.Theme, u64) -> ui_core.vnode.View[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let max_x = max_scroll_x(r, w)
-    let dr = Draw(key: key, split: r.split, wrap: r.wrap, shift: std.float.clamp_f32(r.x, 0.0f32, max_x), w: w)
+    let dr = Draw(key: key, split: r.split, wrap: r.wrap, shift: std.float.clamp_f32(r.x, 0.0f32, max_x), w: w, num_w: r.num_w)
     let t = tints_of(th)
-    let cl = code.look_dark(th)
+    let cl = code.look_for(th)
+    let paints: List[SourcePaint] = list.new()
     let win = vrows.window(r.vr)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(win.end - win.start + 2)
     if float.gt(win.top_spacer, 0.0f32) {
         let none: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("review_top", key), [H(win.top_spacer)], take none))
     }
-    for i in win.start .. win.end { list.push(mut kids, row_view(th, t, cl, dr, r, i, on, note)) }
+    for i in win.start .. win.end { list.push(mut kids, row_view(th, t, cl, dr, r, i, paints, on, note)) }
     if float.gt(win.bottom_spacer, 0.0f32) {
         let none: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut kids, ui_core.vnode.keyed_box(ui_core.vnode.key_indexed("review_bot", key), [H(win.bottom_spacer)], take none))
@@ -1284,7 +2216,7 @@ pub fn review_view[Msg](
                 header_ops(t, w),
                 [Bg(th.surface_raised)],
                 on(ActToggleFile(f)),
-                file_header(th, t, r.files[f], Some(r.collapsed[f])),
+                header_body(th, t, r.files[f], Some(r.collapsed[f]), false),
             )
         },
         None => ui_core.vnode.box_v([], []),
@@ -1309,17 +2241,134 @@ pub fn review_view[Msg](
 pub type PatchCard {
     file: diff.DiffFile,
     syntax: Syntax,
+    // Where each line's text starts in the text the card was made from; empty when it was
+    // made from a file (`card_new`).
+    starts: List[u64],
 }
 
 pub fn card_new(take file: diff.DiffFile) -> PatchCard {
     let syntax = syntax_of(file)
-    PatchCard(file: take file, syntax: take syntax)
+    PatchCard(file: take file, syntax: take syntax, starts: list.new())
 }
 
-// Height of `patch_card`: the header, its rule, every line and the border.
+// The number that starts at byte `at` of `raw`, and the byte after it.
+fn read_number(raw: Bytes, at: u64) -> (u64, u64) noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    let mut v: u64 = 0
+    while i < n && raw[i] >= b'0' && raw[i] <= b'9' && v < 0xFFFFFFFFFFFF {
+        v = v * 10 + int.widen(raw[i] - b'0')
+        i += 1
+    }
+    (v, i)
+}
+
+// How many old and new lines the hunk header at byte `at` of `raw` (`@@ -1,4 +1,5 @@`) says
+// follow it.
+fn hunk_counts(raw: Bytes, at: u64, eol: u64) -> (u64, u64) noalloc {
+    let mut old: u64 = 1
+    let mut new: u64 = 1
+    let mut i = at + 2
+    for k in 0u64 .. 2 {
+        let sign: u8 = if k == 0 { b'-' } else { b'+' }
+        while i < eol && raw[i] != sign { i += 1 }
+        if i >= eol { return (0u64, 0u64) }
+        let (_, after) = read_number(raw, i + 1)
+        i = after
+        if i < eol && raw[i] == b',' {
+            let (count, end) = read_number(raw, i + 1)
+            if k == 0 { old = count } else { new = count }
+            i = end
+        }
+    }
+    (old, new)
+}
+
+// Where the text of each line of `d` starts in `source`, the patch it was read from: the
+// lines after each `@@` header, as many as the header counts, in order. Empty when the two
+// do not agree.
+fn source_starts(source: String, d: diff.FileDiff) -> List[u64] {
+    let raw = string.as_bytes(source)
+    let n = list.len(raw)
+    let total = list.len(d.lines)
+    let mut out: List[u64] = list.with_capacity(total)
+    let mut old_left: u64 = 0
+    let mut new_left: u64 = 0
+    let mut pos: u64 = 0
+    while pos < n && list.len(out) < total {
+        let mut eol = pos
+        while eol < n && raw[eol] != 0x0A { eol += 1 }
+        let next = eol + 1
+        let end = if eol > pos && raw[eol - 1] == 0x0D { eol - 1 } else { eol }
+        let c: u8 = if end > pos { raw[pos] } else { b' ' }
+        if (old_left > 0 || new_left > 0) && (c == b' ' || c == b'+' || c == b'-') {
+            if c != b'+' && old_left > 0 { old_left -= 1 }
+            if c != b'-' && new_left > 0 { new_left -= 1 }
+            let start = if end > pos { pos + 1 } else { pos }
+            let li = list.len(out)
+            if string.slice(source, start, end) != d.lines[li].text {
+                let none: List[u64] = list.new()
+                return none
+            }
+            list.push(mut out, start)
+        } else if c == b'@' && pos + 1 < end && raw[pos + 1] == b'@' {
+            let (old, new) = hunk_counts(raw, pos, end)
+            old_left = old
+            new_left = new
+        } else if c != b'\\' {
+            old_left = 0
+            new_left = 0
+        }
+        pos = next
+    }
+    if list.len(out) != total {
+        let none: List[u64] = list.new()
+        return none
+    }
+    out
+}
+
+// The card of the one file `source`, a unified diff, changes; None when it is not one. A
+// card made this way can paint stretches of `source` (`patch_card_with`).
+pub fn card_of_patch(source: String) -> Option[PatchCard] {
+    match diff.parse_patch(source) {
+        Some(take file) => {
+            let starts = source_starts(source, file.diff)
+            let syntax = syntax_of(file)
+            Some(PatchCard(file: take file, syntax: take syntax, starts: take starts))
+        },
+        None => None,
+    }
+}
+
+// What `patch_card_with` draws over a card's lines, in bytes of the text the card was made
+// from: `paints`, in order and apart, and a selection from `sel_lo` to `sel_hi` (none when
+// they are equal) in `sel_color`.
+pub type CardDraw {
+    paints: List[SourcePaint],
+    sel_lo: u64,
+    sel_hi: u64,
+    sel_color: ui_core.geom.Color,
+}
+
+pub fn card_draw_none() -> CardDraw {
+    CardDraw(paints: list.new(), sel_lo: 0u64, sel_hi: 0u64, sel_color: ui_core.geom.transparent())
+}
+
+// The line of the card that byte `at` of its source text is in or before: for scrolling a
+// match into view. None for a card that does not know its source.
+pub fn card_line_of(c: PatchCard, at: u64) -> Option[u64] noalloc {
+    let n = list.len(c.starts)
+    if n == 0 { return None }
+    let mut i: u64 = 0
+    while i + 1 < n && c.starts[i + 1] <= at { i += 1 }
+    Some(i)
+}
+
+// Height of `patch_card`: the header, every line and the border.
 pub fn patch_card_height(c: PatchCard) -> f32 noalloc {
     let n: f32 = float.from_int(list.len(c.file.diff.lines))
-    HEADER_H + 1.0 + n * LINE_H + 2.0
+    HEADER_H + n * LINE_H + 2.0
 }
 
 // The key of the part of `patch_card` that scrolls sideways.
@@ -1332,20 +2381,46 @@ pub fn patch_scroll_key(key: u64) -> u64 noalloc {
 // and as tall as its lines (`patch_card_height`); lines longer than that scroll sideways
 // under the wheel and the view keeps its own place, so the app holds nothing for it.
 pub fn patch_card[Msg](th: theme.Theme, key: u64, c: PatchCard, w: f32) -> ui_core.vnode.View[Msg] {
-    let t = tints_of(th)
-    let cl = code.look_dark(th)
+    patch_card_with(th, key, c, w, card_draw_none())
+}
+
+// `patch_card` with search matches and a selection drawn over its lines (`CardDraw`). They
+// show on a card that knows the text it was made from (`card_of_patch`).
+pub fn patch_card_with[Msg](th: theme.Theme, key: u64, c: PatchCard, w: f32, draw: CardDraw) -> ui_core.vnode.View[Msg] {
+    let t0 = tints_of(th)
+    let mut t = t0
+    if draw.sel_hi > draw.sel_lo { t.selection = draw.sel_color }
+    let cl = code.look_for(th)
     let inner_w = std.float.max_f32(w - 2.0, 0.0f32)
     let n: f32 = float.from_int(c.file.diff.widest)
-    let content_w = std.float.max_f32(inner_w, 2.0 * NUM_W + SIGN_W + n * FONT * 0.6 + TEXT_END)
-    let dr = Draw(key: key, split: false, wrap: false, shift: 0.0f32, w: content_w)
+    let cell_w = FONT * 0.6
+    let num_w = number_width(digits_of(last_number(c.file.diff)), cell_w)
+    let content_w = std.float.max_f32(inner_w, BAR_W + 2.0 * num_w + PAD_L + n * cell_w + PAD_R)
+    let dr = Draw(key: key, split: false, wrap: false, shift: 0.0f32, w: content_w, num_w: num_w)
     let total = list.len(c.file.diff.lines)
+    let mapped = list.len(c.starts) == total
     let count: u32 = if total > 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(total) }
     let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(total)
+    let pn = list.len(draw.paints)
+    let mut pi: u64 = 0
     for i in 0 .. total {
         let l = c.file.diff.lines[i]
-        let old: Option[u64] = if l.kind == LineAdded { None } else { Some(i) }
-        let new: Option[u64] = if l.kind == LineRemoved { None } else { Some(i) }
         let none: Option[ui_core.vnode.View[Msg]] = None
+        let mut deco = deco_none()
+        if mapped {
+            let start = c.starts[i]
+            let stop = start + string.byte_len(l.text)
+            while pi < pn && draw.paints[pi].hi <= start { pi += 1 }
+            let mut pb = pi
+            while pb < pn && draw.paints[pb].lo < stop { pb += 1 }
+            deco.pa = pi
+            deco.pb = pb
+            deco.base = start
+            if draw.sel_hi > start && draw.sel_lo < stop {
+                deco.sel_lo = if draw.sel_lo > start { draw.sel_lo - start } else { 0 }
+                deco.sel_hi = if draw.sel_hi < stop { draw.sel_hi - start } else { stop - start }
+            }
+        }
         let mut spoken = string.new()
         push_spoken(mut spoken, l)
         let pos: u32 = if i >= 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(i + 1) }
@@ -1353,7 +2428,7 @@ pub fn patch_card[Msg](th: theme.Theme, key: u64, c: PatchCard, w: f32) -> ui_co
             ui_core.vnode.keyed_box(
                 ui_core.vnode.key_indexed("patch_row", mixed(key, i, 0)),
                 [Row, W(content_w), H(LINE_H), SemRole(RoleListItem), SemPos(pos: pos, count: count)],
-                line_cells(th, t, cl, dr, c.file.diff, c.syntax, old, new, NO_ROW, false, SideNew, take none),
+                unified_cells(th, t, cl, dr, c.file.diff, c.syntax, i, NO_ROW, false, 0.0f32, draw.paints, deco, take none),
             ),
             take spoken,
         ))
@@ -1369,13 +2444,10 @@ pub fn patch_card[Msg](th: theme.Theme, key: u64, c: PatchCard, w: f32) -> ui_co
         ),
         take name,
     )
-    let header: ui_core.vnode.View[Msg] = ui_core.vnode.row(
-        [H(HEADER_H), PadXY(x: 12.0, y: 0.0), Gap(8.0), AlignItems(AlignCenter), Bg(t.gutter)],
-        file_header(th, t, c.file, None),
-    )
+    let header: ui_core.vnode.View[Msg] = ui_core.vnode.col([H(HEADER_H), AlignItems(AlignStretch), Bg(t.header)], header_body(th, t, c.file, None, false))
     ui_core.vnode.keyed_box(
         key,
         [Col, W(w), Pad(1.0), AlignItems(AlignStretch), Radius(10.0), Border(width: 1.0, color: th.border), Clip],
-        [take header, ui_core.vnode.box_v([H(1.0), Bg(th.border)], []), take lines],
+        [take header, take lines],
     )
 }
