@@ -949,6 +949,95 @@ pub fn selection_rects(lay: TextLayout, text: String, sel_lo: u64, sel_hi: u64) 
     out
 }
 
+// The byte where line `li` starts, from the glyphs alone. A line without glyphs is an empty
+// line of the text: it starts one byte (its line feed) before the line after it, counted
+// back from the next line that has glyphs, or from `total` (the length of the text).
+pub fn line_start_byte(lay: TextLayout, total: u64, li: u64) -> u64 noalloc {
+    let n_lines = list.len(lay.lines)
+    let mut j = li
+    while j < n_lines {
+        let ln = lay.lines[j]
+        if ln.glyph_count > 0 {
+            let b = lay.glyphs[int.widen(ln.glyph_start)].byte_index
+            let back = j - li
+            return if b > back { b - back } else { 0 }
+        }
+        j += 1
+    }
+    let back = n_lines - 1 - li
+    if total > back { total - back } else { 0 }
+}
+
+// The byte boundary nearest the point (`local_x`, `local_y`) of a layout, read from the
+// glyphs alone: for text whose characters are not at hand (a rich text node holds spans).
+// `total` is the length of the text in bytes. The flag says the point is past the end of a
+// line that is not the last: the byte is then where the next line starts, and the caller,
+// who has the characters, steps back over the space or line feed that ended the line.
+pub fn hit_test_glyphs(lay: TextLayout, total: u64, local_x: f32, local_y: f32) -> (u64, bool) noalloc {
+    let n_lines = list.len(lay.lines)
+    if n_lines == 0 { return (0u64, false) }
+    let mut li: u64 = n_lines - 1
+    if float.le(local_y, 0.0f32) {
+        li = 0
+    } else {
+        let mut y_acc: f32 = 0.0
+        for k in 0 .. n_lines {
+            y_acc += lay.lines[k].height
+            if float.lt(local_y, y_acc) {
+                li = k
+                break
+            }
+        }
+    }
+    let ln = lay.lines[li]
+    let gs: u64 = int.widen(ln.glyph_start)
+    let gc: u64 = int.widen(ln.glyph_count)
+    let start = line_start_byte(lay, total, li)
+    if gc == 0 || float.le(local_x, 0.0f32) { return (start, false) }
+    for k in 0 .. gc {
+        let g = lay.glyphs[gs + k]
+        if float.lt(local_x, g.x + g.advance * 0.5) { return (g.byte_index, false) }
+    }
+    if li + 1 >= n_lines { return (total, false) }
+    (line_start_byte(lay, total, li + 1), true)
+}
+
+// One rectangle per line for the bytes `lo .. hi`, read from the glyphs alone. A line the
+// range runs past the end of is 5 px wider, which shows the line break as selected.
+pub fn range_rects(lay: TextLayout, total: u64, lo: u64, hi: u64) -> List[SelectionRect] {
+    let mut out: List[SelectionRect] = list.new()
+    if lo >= hi { return out }
+    let n_lines = list.len(lay.lines)
+    let mut y_acc: f32 = 0.0
+    for li in 0 .. n_lines {
+        let ln = lay.lines[li]
+        let sb = line_start_byte(lay, total, li)
+        let eb = if li + 1 < n_lines { line_start_byte(lay, total, li + 1) } else { total }
+        if hi > sb && lo < eb {
+            let gs: u64 = int.widen(ln.glyph_start)
+            let gc: u64 = int.widen(ln.glyph_count)
+            let mut x0: f32 = 0.0
+            let mut x1: f32 = ln.width
+            let mut cut = false
+            for k in 0 .. gc {
+                let g = lay.glyphs[gs + k]
+                if g.byte_index < lo { x0 = g.x + g.advance }
+                if g.byte_index >= hi {
+                    x1 = g.x
+                    cut = true
+                    break
+                }
+            }
+            if !cut && hi >= eb && li + 1 < n_lines { x1 = ln.width + 5.0 }
+            if float.gt(x1, x0) {
+                list.push(mut out, SelectionRect(x: x0, y: y_acc, w: x1 - x0, h: ln.height))
+            }
+        }
+        y_acc += ln.height
+    }
+    out
+}
+
 // Returns the horizontal X offset in pixels for a UTF-8 byte index in a single-line TextLayout.
 pub fn caret_x_for_byte(lay: TextLayout, byte_idx: u64) -> f32 noalloc {
     let n = list.len(lay.glyphs)

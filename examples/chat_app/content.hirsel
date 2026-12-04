@@ -14,6 +14,10 @@ pub type BodyKind: key = BodyMarkdown | BodyCode | BodyPatch
 
 type Prepared =
     PrepDoc(doc: ui_widgets.markdown.Doc)
+    // Markdown that is still arriving: `body_push` adds to it.
+    | PrepStream(stream: ui_widgets.md_stream.Stream)
+    // What a body holds for the moment its stream is taken out to be added to.
+    | PrepNone
     | PrepCode(code: ui_widgets.code.Code)
     | PrepPatch(patch: ui_widgets.diff.Patch)
 
@@ -35,6 +39,38 @@ pub fn body_code(take lang: String, take src: String) -> Body {
     Body(kind: BodyCode, lang: take lang, text: take src, prepared: PrepCode(code: take c))
 }
 
+// A Markdown body with nothing in it yet, for a reply that arrives over time: `body_push`
+// adds what came and `body_finish` says no more will.
+pub fn body_stream() -> Body {
+    Body(kind: BodyMarkdown, lang: string.new(), text: string.new(), prepared: PrepStream(stream: ui_widgets.md_stream.stream_new(ui_widgets.markdown.dialect_default())))
+}
+
+// Adds `piece` to the end of a body made by `body_stream`. Only the end of the text is read
+// again; other bodies are left as they are.
+pub fn body_push(mut b: Body, piece: String) {
+    match replace(mut b.prepared, PrepNone) {
+        PrepStream(stream: take was) => {
+            let mut stream = take was
+            ui_widgets.md_stream.push(mut stream, piece)
+            string.push(mut b.text, piece)
+            b.prepared = PrepStream(stream: take stream)
+        },
+        take other => { b.prepared = take other },
+    }
+}
+
+// The text of a body made by `body_stream` is whole.
+pub fn body_finish(mut b: Body) {
+    match replace(mut b.prepared, PrepNone) {
+        PrepStream(stream: take was) => {
+            let mut stream = take was
+            ui_widgets.md_stream.finish(mut stream)
+            b.prepared = PrepStream(stream: take stream)
+        },
+        take other => { b.prepared = take other },
+    }
+}
+
 // `patch`: a unified diff of one file. A text that is not one is shown as it is, as code.
 pub fn body_patch(take patch: String) -> Body {
     let prepared = match ui_widgets.diff.parse_patch(patch) {
@@ -52,24 +88,41 @@ fn with_fonts(th: ui_widgets.theme.Theme, fonts: Fonts) -> ui_widgets.theme.Them
     out
 }
 
-fn draw[Msg: plain](th: ui_widgets.theme.Theme, fonts: Fonts, key: u64, b: Body, width: f32, links: List[Msg]) -> ui_core.vnode.View[Msg] {
+fn draw[Msg: plain](th: ui_widgets.theme.Theme, fonts: Fonts, key: u64, b: Body, width: f32, shown: ui_widgets.md_view.Draw, links: List[Msg]) -> ui_core.vnode.View[Msg] {
     let t = with_fonts(th, fonts)
     let inner: ui_core.vnode.View[Msg] = match b.prepared {
         PrepDoc(doc) => {
-            ui_widgets.markdown.doc_view(ui_widgets.markdown.look_dark(t, fonts.bold, fonts.italic), key, doc, links)
+            ui_widgets.md_view.doc_view_with(ui_widgets.md_view.look_dark(t, fonts.bold, fonts.italic), key, doc, shown, links)
+        },
+        PrepStream(stream) => {
+            ui_widgets.md_view.doc_view_with(ui_widgets.md_view.look_dark(t, fonts.bold, fonts.italic), key, stream.doc, shown, links)
         },
         PrepCode(code) => {
             let none: Option[Msg] = None
             ui_widgets.code.code_block(ui_widgets.code.look_dark(t), key, code, false, take none)
         },
         PrepPatch(patch) => ui_widgets.diff.patch_card(t, key, patch, width),
+        PrepNone => ui_core.vnode.box_v([], []),
     }
     ui_core.vnode.col([W(width), AlignItems(AlignStretch)], [take inner])
 }
 
 // The body laid out `width` pixels wide. `key` must be unique among the bodies on screen.
 pub fn body_view[Msg: plain](th: ui_widgets.theme.Theme, fonts: Fonts, key: u64, b: Body, width: f32) -> ui_core.vnode.View[Msg] {
-    draw(th, fonts, key, b, width, list.new())
+    draw(th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), list.new())
+}
+
+// The same with its text open to the pointer: `shown` says what of it is selected and which
+// search matches are marked (`ui_widgets.md_view.Draw`). Code and patches are drawn as ever.
+pub fn body_view_shown[Msg: plain](
+    th: ui_widgets.theme.Theme,
+    fonts: Fonts,
+    key: u64,
+    b: Body,
+    width: f32,
+    shown: ui_widgets.md_view.Draw,
+) -> ui_core.vnode.View[Msg] {
+    draw(th, fonts, key, b, width, shown, list.new())
 }
 
 // The same with links that can be pressed: `links` holds the message each one sends, the
@@ -82,17 +135,19 @@ pub fn body_view_linked[Msg: plain](
     width: f32,
     links: List[Msg],
 ) -> ui_core.vnode.View[Msg] {
-    draw(th, fonts, key, b, width, links)
+    draw(th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), links)
 }
 
 // Roughly how tall the body is at `width`, before it has been laid out: exact for code and
 // patches, a guess from the amount of text for Markdown. For a virtual list's first pass.
 pub fn body_height_estimate(b: Body, width: f32) -> f32 noalloc {
-    let sizes = ui_widgets.markdown.sizes_default()
+    let sizes = ui_widgets.md_view.sizes_default()
     match b.prepared {
-        PrepDoc(doc) => ui_widgets.markdown.height_estimate(sizes, doc, width),
+        PrepDoc(doc) => ui_widgets.md_view.height_estimate(sizes, doc, width),
+        PrepStream(stream) => ui_widgets.md_view.height_estimate(sizes, stream.doc, width),
         PrepCode(code) => ui_widgets.code.block_height(code, sizes.code_line),
         PrepPatch(patch) => ui_widgets.diff.patch_card_height(patch),
+        PrepNone => 0.0,
     }
 }
 
@@ -100,6 +155,87 @@ pub fn body_height_estimate(b: Body, width: f32) -> f32 noalloc {
 pub fn body_link(b: Body, link: u32) -> String {
     match b.prepared {
         PrepDoc(doc) => ui_widgets.markdown.link_url(doc, link),
+        PrepStream(stream) => ui_widgets.markdown.link_url(stream.doc, link),
         _ => string.new(),
+    }
+}
+
+// ============================================================================
+// Searching and selecting
+// ============================================================================
+//
+// A list of bodies is searched and selected as one text: each body is a document of
+// `ui_widgets.md_find` and `ui_widgets.md_select`, numbered by its place in the list. Only
+// Markdown has text to find and select; code and patches take no part.
+
+// Adds the matches of the search `f` in the body numbered `index`. Call it for the bodies
+// in their order, after `ui_widgets.md_find.search_begin`.
+pub fn body_search(b: Body, mut f: ui_widgets.md_find.Find, index: u64) {
+    match b.prepared {
+        PrepDoc(doc) => { ui_widgets.md_find.search_doc(mut f, index, doc) },
+        PrepStream(stream) => { ui_widgets.md_find.search_doc(mut f, index, stream.doc) },
+        _ => {},
+    }
+}
+
+// The place of the body drawn with `key` and numbered `index` nearest the window point
+// (`x`, `y`). None for a body that is not Markdown or not laid out.
+pub fn body_locate[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64, b: Body, index: u64, x: f32, y: f32) -> Option[ui_widgets.md_select.Pos] {
+    match b.prepared {
+        PrepDoc(doc) => ui_widgets.md_select.locate(rr, key, doc, index, x, y),
+        PrepStream(stream) => ui_widgets.md_select.locate(rr, key, stream.doc, index, x, y),
+        _ => None,
+    }
+}
+
+// The pointer went down at `p`, a place of `b`: see `ui_widgets.md_select.press`.
+pub fn body_press(b: Body, mut s: ui_widgets.md_select.Selection, p: ui_widgets.md_select.Pos, clicks: u32, shift: bool) {
+    match b.prepared {
+        PrepDoc(doc) => { ui_widgets.md_select.press(mut s, doc, p, clicks, shift) },
+        PrepStream(stream) => { ui_widgets.md_select.press(mut s, stream.doc, p, clicks, shift) },
+        _ => {},
+    }
+}
+
+// The held pointer moved to `p`, a place of `b`.
+pub fn body_drag(b: Body, mut s: ui_widgets.md_select.Selection, p: ui_widgets.md_select.Pos) {
+    match b.prepared {
+        PrepDoc(doc) => { ui_widgets.md_select.drag(mut s, doc, p) },
+        PrepStream(stream) => { ui_widgets.md_select.drag(mut s, stream.doc, p) },
+        _ => {},
+    }
+}
+
+// Selects from the start of the body numbered `first` to the end of `b`, numbered `last`.
+// False when `b` is not Markdown and cannot end a selection.
+pub fn body_select_to_end(b: Body, mut s: ui_widgets.md_select.Selection, first: u64, last: u64) -> bool {
+    match b.prepared {
+        PrepDoc(doc) => {
+            ui_widgets.md_select.select_all(mut s, first, last, doc)
+            true
+        },
+        PrepStream(stream) => {
+            ui_widgets.md_select.select_all(mut s, first, last, stream.doc)
+            true
+        },
+        _ => false,
+    }
+}
+
+// Adds what `s` selects of the body numbered `index` to the copy `c`.
+pub fn body_copy(b: Body, mut c: ui_widgets.md_select.Copy, s: ui_widgets.md_select.Selection, index: u64) {
+    match b.prepared {
+        PrepDoc(doc) => { ui_widgets.md_select.copy_doc(mut c, s, index, doc) },
+        PrepStream(stream) => { ui_widgets.md_select.copy_doc(mut c, s, index, stream.doc) },
+        _ => {},
+    }
+}
+
+// Whether the body has text that can be found and selected.
+pub fn body_has_text(b: Body) -> bool noalloc {
+    match b.prepared {
+        PrepDoc(..) => true,
+        PrepStream(..) => true,
+        _ => false,
     }
 }

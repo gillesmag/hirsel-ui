@@ -1,0 +1,453 @@
+// Selecting the text of Markdown documents with the pointer and copying it: across the
+// paragraphs, lists, tables and code of one document, and across the documents of a list
+// (the turns of a chat).
+//
+// Ported from Rune (MIT): crates/rune/src/runtime/selection (selectable.rs, click.rs,
+// select_all.rs, copy_join.rs) and, for what a copy holds, crates/rune-kit/src/markdown/
+// plain.rs and render/source_copy.rs.
+//
+// A place in the text is a document, a text of it (`markdown.leaves`) and a byte of that
+// text. The app holds a `Selection`, tells it of presses and drags on the documents
+// (`md_view.doc_view_with` in its `selectable` mode makes the document `Draggable`), and
+// hands `span_in` to the view, which paints it. `locate` turns a pointer position into a
+// place; it finds the text nearest the pointer, so a drag that leaves a text for the gap
+// between two, or for the margin, still selects to the nearest end.
+//
+// A double press selects the word under it and a triple press the whole text; a drag after
+// either grows the selection by words or by texts. A press with Shift held moves the end of
+// the selection and keeps where it began.
+//
+// Copying joins the selected texts as a reader expects (Rune's `CopyJoin`): a blank line
+// between paragraphs, one line break between the items of a list, a tab between the cells
+// of a table row, a list item's marker before it when the copy takes the item from its
+// start. A single text copied in part is copied bare. `copy_markdown` writes the marks
+// back (`**`, `*`, `~~`, `` ` ``, `[..](..)`, `#`, code fences): it is rebuilt from what
+// was read, so it is Markdown that draws the same and not the source byte for byte.
+//
+// While the pointer is held the view does not scroll by itself when it nears an edge; the
+// wheel scrolls it and the drag goes on.
+
+pub type Pos: key {
+    doc: u64,
+    leaf: u64,
+    byte: u64,
+}
+
+// How a drag grows the selection: by characters, words or whole texts.
+pub type Grain: key = GrainChar | GrainWord | GrainText
+
+pub type Selection {
+    on: bool,
+    // Where the selection began and where it ends now; the end may come before the start.
+    anchor: Pos,
+    head: Pos,
+    // What the press that began it selected by itself: a word or a text. A drag never
+    // selects less.
+    unit_lo: Pos,
+    unit_hi: Pos,
+    grain: Grain,
+    // The pointer is held, and whether it moved since it went down.
+    dragging: bool,
+    moved: bool,
+}
+
+fn pos_zero() -> Pos noalloc {
+    Pos(doc: 0u64, leaf: 0u64, byte: 0u64)
+}
+
+pub fn selection_new() -> Selection noalloc {
+    Selection(on: false, anchor: pos_zero(), head: pos_zero(), unit_lo: pos_zero(), unit_hi: pos_zero(), grain: GrainChar, dragging: false, moved: false)
+}
+
+fn before(a: Pos, b: Pos) -> bool noalloc {
+    a.doc < b.doc || (a.doc == b.doc && (a.leaf < b.leaf || (a.leaf == b.leaf && a.byte < b.byte)))
+}
+
+// The start of the selection, in the order of the text.
+pub fn lo(s: Selection) -> Pos noalloc {
+    if before(s.head, s.anchor) { s.head } else { s.anchor }
+}
+
+// The end of the selection, in the order of the text.
+pub fn hi(s: Selection) -> Pos noalloc {
+    if before(s.head, s.anchor) { s.anchor } else { s.head }
+}
+
+// Nothing is selected: there is no selection, or it is empty.
+pub fn is_empty(s: Selection) -> bool noalloc {
+    !s.on || s.anchor == s.head
+}
+
+pub fn clear(mut s: Selection) noalloc {
+    s.on = false
+    s.dragging = false
+    s.moved = false
+}
+
+// What of the document numbered `doc` is selected, for `md_view.Draw.sel`.
+pub fn span_in(s: Selection, doc: u64) -> markdown.Span noalloc {
+    if is_empty(s) { return markdown.span_none() }
+    let a = lo(s)
+    let b = hi(s)
+    if doc < a.doc || doc > b.doc { return markdown.span_none() }
+    let far: u64 = 0xFFFFFFFFFFFF
+    markdown.Span(
+        on: true,
+        lo_leaf: if doc == a.doc { a.leaf } else { 0u64 },
+        lo_byte: if doc == a.doc { a.byte } else { 0u64 },
+        hi_leaf: if doc == b.doc { b.leaf } else { far },
+        hi_byte: if doc == b.doc { b.byte } else { far },
+    )
+}
+
+// A number that changes when what is drawn of the selection in the document `doc` does:
+// for a row kept by a hash.
+pub fn stamp_of(s: Selection, doc: u64) -> u64 noalloc {
+    let sp = span_in(s, doc)
+    if !sp.on { return 0 }
+    int.wrapping_mul(sp.lo_leaf * 31 + sp.lo_byte, 0x9E3779B97F4A7C15u64) ^ int.wrapping_mul(sp.hi_leaf * 17 + sp.hi_byte + 1, 0xBF58476D1CE4E5B9u64)
+}
+
+// ============================================================================
+// The pointer
+// ============================================================================
+
+// Which text of the document drawn with `doc_key`, of `leaf_count` texts, the node `key` is.
+pub fn leaf_of_key(doc_key: u64, leaf_count: u64, key: u64) -> Option[u64] noalloc {
+    for i in 0 .. leaf_count {
+        if md_view.leaf_key(doc_key, i) == key { return Some(i) }
+    }
+    None
+}
+
+// The place of the document `doc`, drawn with `doc_key` and numbered `doc_index`, nearest
+// the window point (`x`, `y`). None while the document is not laid out.
+pub fn locate[Msg](rr: ui_core.root.RenderRoot[Msg], doc_key: u64, doc: markdown.Doc, doc_index: u64, x: f32, y: f32) -> Option[Pos] {
+    let key = ui_core.root.text_key_at(rr, doc_key, x, y)
+    if key == 0 { return None }
+    let leaf = match leaf_of_key(doc_key, markdown.leaf_count(doc), key) {
+        Some(found) => found,
+        None => return None,
+    }
+    match ui_core.root.text_hit(rr, key, x, y) {
+        Some(byte) => Some(Pos(doc: doc_index, leaf: leaf, byte: byte)),
+        None => None,
+    }
+}
+
+// One step of a drag on the document `doc`, drawn with `doc_key` and numbered `doc_index`
+// (`SigPointerDrag` with the document's key): the first step is the press, the rest move
+// the end of the selection. True when the selection changed.
+pub fn on_drag[Msg](mut s: Selection, rr: ui_core.root.RenderRoot[Msg], doc_key: u64, doc: markdown.Doc, doc_index: u64, d: ui_core.root.PointerDrag) -> bool {
+    let p = match locate(rr, doc_key, doc, doc_index, d.x, d.y) {
+        Some(found) => found,
+        None => return false,
+    }
+    let was_a = s.anchor
+    let was_h = s.head
+    let was_on = s.on
+    if s.dragging {
+        drag(mut s, doc, p)
+    } else {
+        press(mut s, doc, p, ui_core.root.press_clicks(rr), (d.mods & ui_core.root.MOD_SHIFT) != 0)
+    }
+    was_on != s.on || was_a != s.anchor || was_h != s.head
+}
+
+fn is_word(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c >= 0x80
+}
+
+// The word around the byte `at` of `text`: letters, digits and `_`; one character where
+// `at` is on none of those.
+fn word_bounds(text: String, at: u64) -> (u64, u64) noalloc {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n == 0 { return (0u64, 0u64) }
+    let mut i = if at >= n { n - 1 } else { at }
+    while i > 0 && raw[i] >= 0x80 && raw[i] < 0xC0 { i -= 1 }
+    if !is_word(raw[i]) {
+        // On the space after a word, the word; else the one character.
+        if i > 0 && at >= n && is_word(raw[i - 1]) {
+            i -= 1
+        } else {
+            let mut j = i + 1
+            while j < n && raw[j] >= 0x80 && raw[j] < 0xC0 { j += 1 }
+            return (i, j)
+        }
+    }
+    let mut a = i
+    while a > 0 && is_word(raw[a - 1]) { a -= 1 }
+    let mut b = i
+    while b < n && is_word(raw[b]) { b += 1 }
+    (a, b)
+}
+
+// The unit of `grain` around `p` in `doc`: the place itself, its word, or its text.
+fn unit_at(doc: markdown.Doc, p: Pos, grain: Grain) -> (Pos, Pos) {
+    if grain == GrainChar { return (p, p) }
+    let ls = markdown.leaves(doc)
+    if p.leaf >= list.len(ls) { return (p, p) }
+    if grain == GrainText {
+        return (Pos(doc: p.doc, leaf: p.leaf, byte: 0u64), Pos(doc: p.doc, leaf: p.leaf, byte: string.byte_len(ls[p.leaf].text)))
+    }
+    let (a, b) = word_bounds(ls[p.leaf].text, p.byte)
+    (Pos(doc: p.doc, leaf: p.leaf, byte: a), Pos(doc: p.doc, leaf: p.leaf, byte: b))
+}
+
+// The pointer went down at `p`, a place of `doc`. `clicks` is how many presses in a row it
+// was (`ui_core.root.press_clicks`): two select the word, three the text. With `shift` the
+// selection keeps where it began and ends at `p`.
+pub fn press(mut s: Selection, doc: markdown.Doc, p: Pos, clicks: u32, shift: bool) {
+    s.dragging = true
+    s.moved = false
+    if shift && s.on {
+        s.grain = GrainChar
+        s.head = p
+        s.moved = true
+        return
+    }
+    s.on = true
+    s.grain = if clicks >= 3 { GrainText } else if clicks == 2 { GrainWord } else { GrainChar }
+    let (a, b) = unit_at(doc, p, s.grain)
+    s.unit_lo = a
+    s.unit_hi = b
+    s.anchor = a
+    s.head = b
+    if s.grain != GrainChar { s.moved = true }
+}
+
+// The held pointer moved to `p`, a place of `doc`.
+pub fn drag(mut s: Selection, doc: markdown.Doc, p: Pos) {
+    if !s.dragging || !s.on { return }
+    if s.grain == GrainChar {
+        if p != s.head { s.moved = true }
+        s.head = p
+        return
+    }
+    // By words or texts: from the unit first pressed to the unit now under the pointer.
+    let (a, b) = unit_at(doc, p, s.grain)
+    if before(a, s.unit_lo) {
+        s.anchor = s.unit_hi
+        s.head = a
+    } else {
+        s.anchor = s.unit_lo
+        s.head = if before(b, s.unit_hi) { s.unit_hi } else { b }
+    }
+}
+
+// The pointer went up. True for a press that selected nothing: a click, which the app may
+// follow a link with (`link_at`). The empty selection is dropped.
+pub fn release(mut s: Selection) -> bool noalloc {
+    let was = s.dragging
+    s.dragging = false
+    if was && !s.moved && s.anchor == s.head {
+        s.on = false
+        return true
+    }
+    false
+}
+
+// Selects everything from the first text of the document numbered `first` to the end of
+// `last_doc`, the document numbered `last`: one document, or a list of them.
+pub fn select_all(mut s: Selection, first: u64, last: u64, last_doc: markdown.Doc) {
+    let ls = markdown.leaves(last_doc)
+    let n = list.len(ls)
+    s.on = true
+    s.grain = GrainChar
+    s.dragging = false
+    s.moved = true
+    s.anchor = Pos(doc: first, leaf: 0u64, byte: 0u64)
+    s.head = if n == 0 { Pos(doc: last, leaf: 0u64, byte: 0u64) } else { Pos(doc: last, leaf: n - 1, byte: string.byte_len(ls[n - 1].text)) }
+}
+
+// The number of the link the byte `byte` of the text `leaf` of `doc` belongs to
+// (`markdown.link_url` says where it goes); 0 for none.
+pub fn link_at(doc: markdown.Doc, leaf: u64, byte: u64) -> u32 {
+    let ls = markdown.leaves(doc)
+    if leaf >= list.len(ls) { return 0 }
+    let mut at: u64 = 0
+    for r in ls[leaf].runs {
+        let end = at + string.byte_len(r.text)
+        if byte >= at && byte < end { return r.link }
+        at = end
+    }
+    0
+}
+
+// ============================================================================
+// Copying
+// ============================================================================
+
+// Copied text, built a selected text at a time.
+pub type Copy {
+    out: String,
+    // Line breaks the last piece wants after it.
+    after: u8,
+    pieces: u64,
+    // The first piece's marker, in bytes: dropped when one text alone is copied in part.
+    first_prefix: u64,
+    first_whole: bool,
+    // The marks of Markdown are written back.
+    markdown: bool,
+    // The table row being written, in Markdown: its cells so far; and, when it is a
+    // header's, how many columns the delimiter row under it has.
+    row_open: bool,
+    delim: u64,
+}
+
+// A copy of plain text, or of Markdown when `as_markdown`.
+pub fn copy_new(as_markdown: bool) -> Copy {
+    Copy(out: string.new(), after: 0u8, pieces: 0u64, first_prefix: 0u64, first_whole: false, markdown: as_markdown, row_open: false, delim: 0u64)
+}
+
+fn trailing_breaks(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let mut n: u64 = 0
+    let mut i = list.len(raw)
+    while i > 0 && raw[i - 1] == 0x0A {
+        n += 1
+        i -= 1
+    }
+    n
+}
+
+// The runs of `leaf` between its bytes `a` and `b` with their marks written back.
+fn push_marked(mut out: String, doc: markdown.Doc, leaf: markdown.Leaf, a: u64, b: u64) {
+    let mut at: u64 = 0
+    let mut link: u32 = 0
+    for r in leaf.runs {
+        let len = string.byte_len(r.text)
+        if at + len > a && at < b {
+            let from = if a > at { a - at } else { 0u64 }
+            let to = if b < at + len { b - at } else { len }
+            if r.link != link {
+                if link != 0 { close_link(mut out, doc, link) }
+                if r.link != 0 { string.push(mut out, "[") }
+                link = r.link
+            }
+            // A title is bold as a whole; its marks would be noise.
+            let bold = r.bold && leaf.kind != LeafTitle && leaf.kind != LeafHeading
+            let mark = if r.code { "`" } else if bold && r.em { "***" } else if bold { "**" } else if r.em { "*" } else { "" }
+            if r.strike { string.push(mut out, "~~") }
+            string.push(mut out, mark)
+            string.push(mut out, string.slice(r.text, from, to))
+            string.push(mut out, mark)
+            if r.strike { string.push(mut out, "~~") }
+        }
+        at += len
+    }
+    if link != 0 { close_link(mut out, doc, link) }
+}
+
+fn close_link(mut out: String, doc: markdown.Doc, link: u32) {
+    string.push(mut out, "](")
+    string.push(mut out, markdown.link_url(doc, link))
+    string.push(mut out, ")")
+}
+
+// Ends the table row being written in Markdown, with the delimiter row under a header.
+fn close_row(mut out: String, open: bool, delim: u64) {
+    if !open { return }
+    string.push(mut out, " |")
+    if delim == 0 { return }
+    string.push(mut out, "\n|")
+    for _ in 0 .. delim { string.push(mut out, "---|") }
+}
+
+// Adds bytes `a .. b` of `leaf`, a text of `doc`, to the copy.
+fn copy_piece(mut c: Copy, doc: markdown.Doc, leaf: markdown.Leaf, a: u64, b: u64) {
+    let len = string.byte_len(leaf.text)
+    let whole = a == 0 && b >= len
+    if c.pieces > 0 {
+        if leaf.beside && c.after <= 1 {
+            string.push(mut c.out, if c.markdown { " | " } else { "\t" })
+        } else {
+            close_row(mut c.out, c.row_open, c.delim)
+            c.row_open = false
+            c.delim = 0
+            let mut want: u64 = int.widen(if c.after > leaf.before { c.after } else { leaf.before })
+            if want == 0 { want = 1 }
+            let have = trailing_breaks(c.out)
+            for _ in have .. want { string.push(mut c.out, "\n") }
+        }
+    }
+    let starts = b > a && a == 0
+    let mut prefix = string.new()
+    if starts {
+        string.push(mut prefix, leaf.prefix)
+        if c.markdown && leaf.kind == LeafHeading {
+            for _ in 0 .. leaf.level { string.push(mut prefix, "#") }
+            string.push(mut prefix, " ")
+        }
+        if c.markdown && leaf.kind == LeafCell && !leaf.beside { string.push(mut prefix, "| ") }
+    }
+    if c.pieces == 0 {
+        c.first_prefix = string.byte_len(prefix)
+        c.first_whole = whole
+    }
+    string.push(mut c.out, prefix)
+    if c.markdown && leaf.kind == LeafCell {
+        c.row_open = true
+        if leaf.head_cols > 0 { c.delim = leaf.head_cols }
+    }
+    if c.markdown && leaf.kind == LeafCode && whole {
+        string.push(mut c.out, "```")
+        string.push(mut c.out, leaf.lang)
+        string.push(mut c.out, "\n")
+        string.push(mut c.out, leaf.text)
+        string.push(mut c.out, "\n```")
+    } else if c.markdown && leaf.kind != LeafCode {
+        push_marked(mut c.out, doc, leaf, a, if b > len { len } else { b })
+    } else {
+        string.push(mut c.out, string.slice(leaf.text, a, if b > len { len } else { b }))
+    }
+    c.pieces += 1
+    c.after = leaf.after
+}
+
+// Adds what `s` selects of `doc`, the document numbered `doc_index`. Call it for each
+// document of the selection, in their order.
+pub fn copy_doc(mut c: Copy, s: Selection, doc_index: u64, doc: markdown.Doc) {
+    let sp = span_in(s, doc_index)
+    if !sp.on { return }
+    let ls = markdown.leaves(doc)
+    let n = list.len(ls)
+    // Documents are apart like paragraphs.
+    if c.pieces > 0 && c.after < 2 { c.after = 2 }
+    let mut i = sp.lo_leaf
+    while i < n && i <= sp.hi_leaf {
+        let len = string.byte_len(ls[i].text)
+        let a = if i == sp.lo_leaf { sp.lo_byte } else { 0u64 }
+        let b = if i == sp.hi_leaf && sp.hi_byte < len { sp.hi_byte } else { len }
+        // A text the selection only touches the edge of is not part of the copy.
+        if b > a || (len == 0 && i > sp.lo_leaf && i < sp.hi_leaf) { copy_piece(mut c, doc, ls[i], a, b) }
+        i += 1
+    }
+}
+
+// The copied text. One text alone copied in part comes without its marker; copied whole it
+// keeps it.
+pub fn copy_finish(take c: Copy) -> String {
+    let Copy(out: take out, after: _, pieces, first_prefix, first_whole, markdown: _, row_open, delim) = take c
+    let mut text = take out
+    close_row(mut text, row_open, delim)
+    if pieces == 1 && first_prefix > 0 && !first_whole {
+        return string.from(string.slice(text, first_prefix, string.byte_len(text)))
+    }
+    text
+}
+
+// What `s` selects of the one document `doc`, numbered `doc_index`, as plain text.
+pub fn copy_text(s: Selection, doc_index: u64, doc: markdown.Doc) -> String {
+    let mut c = copy_new(false)
+    copy_doc(mut c, s, doc_index, doc)
+    copy_finish(take c)
+}
+
+// What `s` selects of the one document `doc`, numbered `doc_index`, as Markdown.
+pub fn copy_markdown(s: Selection, doc_index: u64, doc: markdown.Doc) -> String {
+    let mut c = copy_new(true)
+    copy_doc(mut c, s, doc_index, doc)
+    copy_finish(take c)
+}

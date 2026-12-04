@@ -145,6 +145,11 @@ pub type Msg =
     | PickOption(picker: u32, index: u64)
     | ToggleMode
     | CycleFrameOverlay
+    // The find bar over the transcript.
+    | OpenFind
+    | CloseFind
+    | FindNext
+    | FindPrevious
 
 pub type State {
     fonts: content.Fonts,
@@ -191,7 +196,32 @@ pub type State {
     // (the macOS traffic lights).
     own_titlebar: bool,
     lights: f32,
+    // The find bar is open over the transcript; what it looks for, and what it found in
+    // the open thread. A match's document is the index of its turn.
+    find_open: bool,
+    find_query: String,
+    find: ui_widgets.md_find.Find,
+    // The active match is to be scrolled to, and how often that was tried.
+    find_jump: bool,
+    find_tries: u32,
+    // Text selected in the open thread, turns numbered the same way.
+    sel: ui_widgets.md_select.Selection,
+    // Uid of the thread the matches and the selection belong to.
+    marked_thread: u64,
+    // What was last copied.
+    copied_text: String,
+    // The demo reply arrives over time: the thread and the row it goes to, all of it, how
+    // many bytes of it have arrived and when it began.
+    streaming: bool,
+    stream_thread: u64,
+    stream_row: u64,
+    stream_text: String,
+    stream_sent: u64,
+    stream_started: f64,
 }
+
+// Bytes of a demo reply that arrive in a second.
+const STREAM_RATE: f64 = 400.0
 
 // ---- seed data --------------------------------------------------------------
 
@@ -390,6 +420,20 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
         now: 0.0f64,
         own_titlebar: false,
         lights: 0.0f32,
+        find_open: false,
+        find_query: string.new(),
+        find: ui_widgets.md_find.find_new(),
+        find_jump: false,
+        find_tries: 0u32,
+        sel: ui_widgets.md_select.selection_new(),
+        marked_thread: 0u64,
+        copied_text: string.new(),
+        streaming: false,
+        stream_thread: 0u64,
+        stream_row: 0u64,
+        stream_text: string.new(),
+        stream_sent: 0u64,
+        stream_started: 0.0f64,
     )
     for _ in 0 .. PICKERS {
         list.push(mut st.sels, ui_widgets.select.select_new())
@@ -816,6 +860,12 @@ pub fn attach_key() -> u64 noalloc { ui_core.vnode.key_str("chat_attach") }
 pub fn retry_key() -> u64 noalloc { ui_core.vnode.key_str("chat_retry") }
 pub fn mode_key() -> u64 noalloc { ui_core.vnode.key_str("chat_mode") }
 pub fn dialog_close_key() -> u64 noalloc { ui_core.vnode.key_str("chat_dialog_close") }
+pub fn find_input_key() -> u64 noalloc { ui_core.vnode.key_str("chat_find_input") }
+pub fn find_next_key() -> u64 noalloc { ui_core.vnode.key_str("chat_find_next") }
+pub fn find_previous_key() -> u64 noalloc { ui_core.vnode.key_str("chat_find_previous") }
+pub fn find_close_key() -> u64 noalloc { ui_core.vnode.key_str("chat_find_close") }
+// The body of the turn with this uid.
+pub fn body_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_body", uid) }
 fn sidebar_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("chat_sidebar_scroll") }
 fn hits_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("chat_search_hits") }
 
@@ -1040,6 +1090,13 @@ fn turn_hash(st: State, t: Thread, index: u64, width: f32, row_w: f32) -> u64 no
     h = hash_mix(h, int.widen(float.to_bits32(row_w)))
     h = hash_mix(h, if row.open { 1 } else { 0 })
     h = hash_mix(h, if index == 0 { 1 } else { 0 })
+    // What is found and selected in it, and how much of it has arrived.
+    h = hash_mix(h, ui_widgets.md_find.stamp_of(st.find, index))
+    h = hash_mix(h, ui_widgets.md_select.stamp_of(st.sel, index))
+    match row.turn {
+        TurnBody(b) => { h = hash_mix(h, string.byte_len(b.text)) },
+        _ => {},
+    }
     if last {
         // The last turn carries the action bar.
         h = hash_mix(h, 2)
@@ -1062,7 +1119,17 @@ fn turn_view(st: State, th: ui_widgets.theme.Theme, t: Thread, index: u64, width
             list.push(mut kids, user_turn(st, s, width))
         },
         TurnFold(d) => { list.push(mut kids, fold_turn(st, row, index, d, width)) },
-        TurnBody(b) => { list.push(mut kids, content.body_view(th, st.fonts, ui_core.vnode.key_indexed("chat_body", row.uid), b, width)) },
+        TurnBody(b) => {
+            if content.body_has_text(b) {
+                let mut shown = ui_widgets.md_view.draw_plain()
+                shown.selectable = true
+                shown.sel = ui_widgets.md_select.span_in(st.sel, index)
+                shown.marks = ui_widgets.md_find.marks_of(st.find, index)
+                list.push(mut kids, content.body_view_shown(th, st.fonts, body_key(row.uid), b, width, shown))
+            } else {
+                list.push(mut kids, content.body_view(th, st.fonts, body_key(row.uid), b, width))
+            }
+        },
     }
     if last && !is_user {
         list.push(mut kids, action_bar(st, t))
@@ -1112,6 +1179,48 @@ fn with_thousands(n: u64) -> String {
         Ok(take s) => take s,
         Error(_) => string.new(),
     }
+}
+
+// "3 of 12", "No matches", or nothing while nothing is looked for.
+pub fn find_status(st: State) -> String {
+    if string.byte_len(st.find_query) == 0 { return string.new() }
+    let n = ui_widgets.md_find.count(st.find)
+    if n == 0 { return "No matches" }
+    "\(ui_widgets.md_find.active_number(st.find)) of \(with_thousands(n))"
+}
+
+// The bar under the header that looks for text in the open thread.
+fn find_bar(st: State, pane_w: f32) -> ui_core.vnode.View[Msg] {
+    let none = ui_widgets.md_find.count(st.find) == 0
+    let field = ui_core.vnode.named(
+        ui_core.vnode.text_input(
+            find_input_key(),
+            string.from(st.find_query),
+            "Find in thread",
+            [W(220.0), H(28.0), FontSize(13.0), FontId(st.fonts.regular), TextColor(c_text()), Bg(c_composer()), Radius(7.0), PadXY(x: 9.0, y: 6.0)],
+            [],
+            Some(FindNext),
+        ),
+        "Find in thread",
+    )
+    // A status with nothing to say would be a control without a name.
+    let said = find_status(st)
+    let mut status_ops: List[ui_core.style.StyleOp] = [FontSize(12.0), FontId(st.fonts.regular), TextColor(c_tertiary()), MinW(72.0)]
+    if string.byte_len(said) > 0 { list.push(mut status_ops, SemRole(RoleStatus)) }
+    let status: ui_core.vnode.View[Msg] = ui_core.vnode.text_v(take said, status_ops)
+    ui_core.vnode.named(
+        ui_core.vnode.row(
+            [W(pane_w), H(40.0), AlignItems(AlignCenter), JustifyContent(JustifyEnd), Gap(6.0), PadXY(x: 14.0, y: 0.0), Bg(c_raised()), SemRole(RoleToolbar)],
+            [
+                take field,
+                take status,
+                icon_button(find_previous_key(), "Previous match", ui_text.outline.ICON_CHEVRON_UP, 14.0, none, FindPrevious),
+                icon_button(find_next_key(), "Next match", ui_text.outline.ICON_CHEVRON_DOWN, 14.0, none, FindNext),
+                icon_button(find_close_key(), "Close find", ui_text.outline.ICON_CLOSE, 13.0, false, CloseFind),
+            ],
+        ),
+        "Find",
+    )
 }
 
 fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.View[Msg] {
@@ -1427,12 +1536,14 @@ pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.View[Msg] {
         list.push(mut side, ui_core.vnode.box_v([W(1.0), H(h), Bg(c_sidebar_border())], []))
     }
     list.push(mut kids, ui_core.vnode.row([W(side_w), H(h), Clip], take side))
-    list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], [
-        header(st, t, pane_w),
-        transcript(st, t, pane_w),
-        composer(st, pane_w),
-        footer(st, pane_w),
-    ]))
+    let mut pane: List[ui_core.vnode.View[Msg]] = list.with_capacity(5)
+    list.push(mut pane, header(st, t, pane_w))
+    // Closed, the bar is an empty box, so that what follows keeps its place and its nodes.
+    list.push(mut pane, if st.find_open { find_bar(st, pane_w) } else { ui_core.vnode.box_v([W(pane_w)], []) })
+    list.push(mut pane, transcript(st, t, pane_w))
+    list.push(mut pane, composer(st, pane_w))
+    list.push(mut pane, footer(st, pane_w))
+    list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], take pane))
     if st.inspector {
         list.push(mut kids, inspector(st, t, h))
     }
@@ -1541,7 +1652,214 @@ fn push_reply(mut st: State, ti: u64, said: String) {
     let uid = st.next_uid
     st.next_uid += 2
     list.push(mut st.threads[ti].rows, Row(uid: uid, turn: TurnFold("Worked for 2 seconds"), open: false))
-    list.push(mut st.threads[ti].rows, Row(uid: uid + 1, turn: TurnBody(content.body_markdown(take reply)), open: false))
+    // The reply starts empty and arrives in `sync`, a little at a time.
+    list.push(mut st.threads[ti].rows, Row(uid: uid + 1, turn: TurnBody(content.body_stream()), open: false))
+    st.streaming = true
+    st.stream_thread = st.threads[ti].uid
+    st.stream_row = uid + 1
+    st.stream_text = take reply
+    st.stream_sent = 0
+    st.stream_started = st.now
+}
+
+// The byte of `s` at or after `at` where a character begins.
+fn char_start(s: String, at: u64) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = if at > n { n } else { at }
+    while i < n && raw[i] >= 0x80 && raw[i] < 0xC0 { i += 1 }
+    i
+}
+
+// Adds `piece` to the body of `row`, a reply that is arriving; `whole`: it is all there.
+fn add_to_body(mut row: Row, piece: String, whole: bool) {
+    match replace(mut row.turn, TurnFold(string.new())) {
+        TurnBody(take was) => {
+            let mut b = take was
+            if string.byte_len(piece) > 0 { content.body_push(mut b, piece) }
+            if whole { content.body_finish(mut b) }
+            row.turn = TurnBody(take b)
+        },
+        take other => { row.turn = take other },
+    }
+}
+
+// Hands the reply that is arriving what has come by `now`. True while more is to come.
+fn step_stream(mut st: State, now: f64) -> bool {
+    if !st.streaming { return false }
+    let Some(ti) = thread_index(st, st.stream_thread) else {
+        st.streaming = false
+        return false
+    }
+    let n = list.len(st.threads[ti].rows)
+    if n == 0 || st.threads[ti].rows[n - 1].uid != st.stream_row {
+        st.streaming = false
+        return false
+    }
+    let total = string.byte_len(st.stream_text)
+    let elapsed = (now - st.stream_started) * STREAM_RATE
+    let due_f: f64 = if float.gt(elapsed, 0.0f64) { elapsed } else { 0.0 }
+    let due_res: Result[u64, FloatError] = float.to_int(float.floor(due_f))
+    let due: u64 = match due_res {
+        Ok(v) => if v >= total { total } else { char_start(st.stream_text, v) },
+        Error(_) => total,
+    }
+    if due > st.stream_sent {
+        let piece = string.from(string.slice(st.stream_text, st.stream_sent, due))
+        st.stream_sent = due
+        let at_end = ui_widgets.vrows.at_end(st.threads[ti].list)
+        add_to_body(mut st.threads[ti].rows[n - 1], piece, false)
+        if at_end { st.tail = true }
+    }
+    if st.stream_sent >= total {
+        add_to_body(mut st.threads[ti].rows[n - 1], "", true)
+        st.streaming = false
+        // The reply can be found now that it is whole.
+        if st.find_open && st.threads[ti].uid == st.active { run_find(mut st, false) }
+        return false
+    }
+    true
+}
+
+// ---- finding and selecting ---------------------------------------------------
+
+fn search_rows(rows: List[Row], mut f: ui_widgets.md_find.Find) {
+    for i in 0 .. list.len(rows) {
+        match rows[i].turn {
+            TurnBody(b) => { content.body_search(b, mut f, i) },
+            _ => {},
+        }
+    }
+}
+
+// Looks for the find bar's text in the open thread. `jump`: the first match is scrolled to.
+fn run_find(mut st: State, jump: bool) {
+    let ti = active_index(st)
+    let mut f = replace(mut st.find, ui_widgets.md_find.find_new())
+    ui_widgets.md_find.search_begin(mut f, st.find_query, CaseInsensitive)
+    search_rows(st.threads[ti].rows, mut f)
+    st.find = take f
+    st.marked_thread = st.active
+    if jump {
+        st.find_jump = true
+        st.find_tries = 0
+    }
+}
+
+fn close_find(mut st: State) {
+    st.find_open = false
+    st.find_query = string.new()
+    ui_widgets.md_find.clear(mut st.find)
+    st.find_jump = false
+}
+
+// What is selected, as plain text or as Markdown.
+pub fn selected_text(st: State, as_markdown: bool) -> String {
+    let mut c = ui_widgets.md_select.copy_new(as_markdown)
+    if st.sel.on && st.marked_thread == st.active {
+        let ti = active_index(st)
+        let from = ui_widgets.md_select.lo(st.sel).doc
+        let to = ui_widgets.md_select.hi(st.sel).doc
+        let n = list.len(st.threads[ti].rows)
+        let mut i = from
+        while i <= to && i < n {
+            match st.threads[ti].rows[i].turn {
+                TurnBody(b) => { content.body_copy(b, mut c, st.sel, i) },
+                _ => {},
+            }
+            i += 1
+        }
+    }
+    ui_widgets.md_select.copy_finish(take c)
+}
+
+// Selects every text of the open thread. False when it has none.
+fn select_thread(mut st: State) -> bool {
+    let ti = active_index(st)
+    let n = list.len(st.threads[ti].rows)
+    let mut first = n
+    let mut last = n
+    for i in 0 .. n {
+        match st.threads[ti].rows[i].turn {
+            TurnBody(b) => {
+                if content.body_has_text(b) {
+                    if first == n { first = i }
+                    last = i
+                }
+            },
+            _ => {},
+        }
+    }
+    if first == n { return false }
+    let mut s = st.sel
+    let done = match st.threads[ti].rows[last].turn {
+        TurnBody(b) => content.body_select_to_end(b, mut s, first, last),
+        _ => false,
+    }
+    st.sel = s
+    st.marked_thread = st.active
+    done
+}
+
+// The turn of the open thread whose body is nearest the window height `y`, among the
+// turns in the view: its index. `only`: a body's key, to take that one and no other.
+fn body_near(st: State, rr: ui_core.root.RenderRoot[Msg], y: f32, only: u64) -> Option[u64] {
+    let ti = active_index(st)
+    let win = ui_widgets.vrows.window(st.threads[ti].list)
+    let mut best: Option[u64] = None
+    let mut best_d: f32 = 0.0
+    for i in win.start .. win.end {
+        if i >= list.len(st.threads[ti].rows) { break }
+        let has = match st.threads[ti].rows[i].turn {
+            TurnBody(b) => content.body_has_text(b),
+            _ => false,
+        }
+        if !has { continue }
+        let key = body_key(st.threads[ti].rows[i].uid)
+        if only != 0 && key != only { continue }
+        let Some(r) = ui_core.root.rect_of_key(rr, key) else { continue }
+        let d = if float.lt(y, r.y) { r.y - y } else if float.gt(y, r.y + r.h) { y - (r.y + r.h) } else { 0.0f32 }
+        let nearer = match best {
+            Some(_) => float.lt(d, best_d),
+            None => true,
+        }
+        if nearer {
+            best = Some(i)
+            best_d = d
+        }
+    }
+    best
+}
+
+// One step of a drag that began on a body: the press starts a selection in it and the
+// moves take its end to the text under the pointer, in whichever turn that is.
+fn drag_selection(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], d: ui_core.root.PointerDrag) {
+    let pressing = !st.sel.dragging
+    let Some(i) = body_near(st, rr, d.y, if pressing { d.key } else { 0 }) else { return }
+    let ti = active_index(st)
+    let key = body_key(st.threads[ti].rows[i].uid)
+    let mut s = st.sel
+    match st.threads[ti].rows[i].turn {
+        TurnBody(b) => {
+            if let Some(p) = content.body_locate(rr, key, b, i, d.x, d.y) {
+                if pressing {
+                    // A selection of another thread is not one to extend.
+                    if st.marked_thread != st.active { ui_widgets.md_select.clear(mut s) }
+                    content.body_press(b, mut s, p, ui_core.root.press_clicks(rr), (d.mods & ui_core.root.MOD_SHIFT) != 0)
+                } else {
+                    content.body_drag(b, mut s, p)
+                }
+            }
+        },
+        _ => {},
+    }
+    st.sel = s
+    st.marked_thread = st.active
+    if pressing {
+        // The keyboard leaves the composer, so that copying and selecting all are the
+        // transcript's.
+        ui_core.root.set_focus(mut rr, ui_core.arena.NONE_NODE)
+    }
 }
 
 // Brings a thread's list in step with its rows after turns were added at its end, and has
@@ -1558,6 +1876,9 @@ fn rows_changed(mut st: State, ti: u64) {
     st.threads[ti].feedback = FEEDBACK_NONE
     st.threads[ti].note = string.new()
     st.tail = true
+    // Turns went or came: what was selected may be gone, and the matches are counted again.
+    ui_widgets.md_select.clear(mut st.sel)
+    if st.find_open && st.threads[ti].uid == st.active { run_find(mut st, false) }
 }
 
 fn send(mut st: State) {
@@ -1765,6 +2086,26 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
         },
         ToggleMode => { st.plan = !st.plan },
         CycleFrameOverlay => { st.frame_overlay = (st.frame_overlay + 1) % 3 },
+        OpenFind => {
+            close_pickers(mut st)
+            st.find_open = true
+            st.focus_want = Some(find_input_key())
+            st.focus_tries = 0
+        },
+        CloseFind => {
+            close_find(mut st)
+            focus_composer(mut st)
+        },
+        FindNext => {
+            ui_widgets.md_find.next(mut st.find)
+            st.find_jump = true
+            st.find_tries = 0
+        },
+        FindPrevious => {
+            ui_widgets.md_find.previous(mut st.find)
+            st.find_jump = true
+            st.find_tries = 0
+        },
     }
 }
 
@@ -1819,28 +2160,64 @@ pub fn on_signal(
             None
         },
         // Escape closes whatever is open through its own dismissal; the key itself is spent.
-        SigEscape => None,
-        SigKey(codepoint: cp, key_code: kc, mods: m) => {
-            if kc != ui_core.root.KEY_ESCAPE {
-                st.focus_key = ui_core.root.focused_key(rr)
-                if st.focus_key == composer_key() && st.open_picker == NO_PICKER {
-                    composer_key_pressed(mut st, mut rr, cp, kc, m)
+        // With nothing else open it closes the find bar, and then drops the selection.
+        SigEscape => {
+            if st.dialog == DialogNone && st.open_picker == NO_PICKER {
+                if st.find_open {
+                    update(mut st, CloseFind, now)
                 } else {
-                    let _ = handle_key(mut st, cp, kc, m)
+                    ui_widgets.md_select.clear(mut st.sel)
                 }
+            }
+            None
+        },
+        SigKey(codepoint: cp, key_code: kc, mods: m) => {
+            if kc == ui_core.root.KEY_ESCAPE { return None }
+            let command = (m & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 && (m & ui_core.root.MOD_ALT) == 0
+            // In the composer copy and select-all are the composer's own.
+            let in_composer = ui_core.root.focused_key(rr) == composer_key()
+            if command && st.dialog == DialogNone && (kc == ui_core.root.KEY_F || kc == 102) {
+                update(mut st, OpenFind, now)
+                return None
+            }
+            if command && st.dialog == DialogNone && !in_composer {
+                // Copying takes the selection as text; with Shift, as Markdown.
+                if (kc == ui_core.root.KEY_C || kc == 99) && st.sel.on {
+                    let copied = selected_text(st, (m & ui_core.root.MOD_SHIFT) != 0)
+                    if string.byte_len(copied) == 0 { return None }
+                    st.copied_text = string.from(copied)
+                    return Some(SigClipboardStore(take copied))
+                }
+                if kc == ui_core.root.KEY_A || kc == 97 {
+                    let _ = select_thread(mut st)
+                    return None
+                }
+            }
+            st.focus_key = ui_core.root.focused_key(rr)
+            if st.focus_key == composer_key() && st.open_picker == NO_PICKER {
+                composer_key_pressed(mut st, mut rr, cp, kc, m)
+            } else {
+                let _ = handle_key(mut st, cp, kc, m)
             }
             None
         },
         SigTextChanged(key: k, value: take v) => {
             if k == search_input_key() {
                 st.query = take v
+            } else if k == find_input_key() {
+                st.find_query = take v
+                run_find(mut st, true)
             }
             None
         },
         // A press on the composer puts the caret down (Shift held extends from where it
-        // was); each move after it stretches the selection.
+        // was); each move after it stretches the selection. Anywhere else a drag selects
+        // text in the transcript.
         SigPointerDrag(d) => {
-            if d.key != composer_key() { return Some(SigPointerDrag(d)) }
+            if d.key != composer_key() && !st.composer_dragging {
+                drag_selection(mut st, mut rr, d)
+                return None
+            }
             let extend = st.composer_dragging || (d.mods & ui_core.root.MOD_SHIFT) != 0
             let look = composer_look(st)
             ui_widgets.textarea.area_press(mut rr, mut st.composer, composer_key(), look, d.x, d.y, extend)
@@ -1848,8 +2225,12 @@ pub fn on_signal(
             None
         },
         SigPointerDragEnd(key: k, cancelled: c) => {
-            if k != composer_key() { return Some(SigPointerDragEnd(key: k, cancelled: c)) }
-            st.composer_dragging = false
+            let _ = c
+            if k == composer_key() || st.composer_dragging {
+                st.composer_dragging = false
+            } else {
+                let _ = ui_widgets.md_select.release(mut st.sel)
+            }
             None
         },
         // Clipboard text for the composer: the answer to its paste request.
@@ -1887,9 +2268,44 @@ pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bo
         again = true
     }
 
+    if step_stream(mut st, now) { again = true }
+    // Matches and the selection are of one thread: another one is searched afresh.
+    if st.marked_thread != st.active {
+        ui_widgets.md_select.clear(mut st.sel)
+        if st.find_open {
+            run_find(mut st, false)
+        } else {
+            st.marked_thread = st.active
+        }
+        again = true
+    }
+
     let ti = active_index(st)
     let key = transcript_key(st.threads[ti].uid)
     if ui_widgets.vrows.sync(mut st.threads[ti].list, rr, key) { again = true }
+    if st.find_jump {
+        // The turn of the active match is brought into the view first; its text can be
+        // scrolled to once it is laid out.
+        match ui_widgets.md_find.active_hit(st.find) {
+            Some(hit) => {
+                if hit.doc < list.len(st.threads[ti].rows) && st.find_tries < 4 {
+                    let uid = st.threads[ti].rows[hit.doc].uid
+                    let leaf = ui_widgets.md_view.leaf_key(body_key(uid), hit.leaf)
+                    if ui_core.root.node_of_key(rr, leaf) == ui_core.arena.NONE_NODE {
+                        ui_widgets.vrows.scroll_to_row(mut st.threads[ti].list, hit.doc, AlignRowStart)
+                        st.find_tries += 1
+                    } else {
+                        let _ = ui_core.root.scroll_into_view(mut rr, key, leaf)
+                        st.find_jump = false
+                    }
+                    again = true
+                } else {
+                    st.find_jump = false
+                }
+            },
+            None => { st.find_jump = false },
+        }
+    }
     if st.tail && ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE {
         st.tail = false
         let n = ui_widgets.vrows.row_count(st.threads[ti].list)

@@ -1,0 +1,468 @@
+// Markdown that is searched, selected, copied and streamed, as it is drawn: `md_find`,
+// `md_select` and `md_stream` on `md_view`, driven by pointer events. The cases follow
+// Rune's tests (MIT): crates/rune-kit/src/markdown/tests.rs (find, highlights, selection)
+// and crates/rune/src/runtime/selection/selection_extend_tests.rs.
+
+type MMsg: key = Quiet | Loud
+
+fn mkey() -> u64 { ui_core.vnode.key_str("mt_doc") }
+
+fn sample() -> markdown.Doc {
+    markdown.parse("First paragraph with a [link](https://l.test) here.\n\n- item one\n- item two\n\n| a | b |\n|---|---|\n| c | d |\n\n```rust\nlet x = 1;\n```\n\nLast words.")
+}
+
+fn page(d: markdown.Doc, draw: md_view.Draw) -> ui_core.vnode.View[MMsg] {
+    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let none: List[MMsg] = list.new()
+    ui_core.vnode.col([AlignItems(AlignStart)], [
+        ui_core.vnode.scroll_free(ui_core.vnode.key_str("mt_scroll"), [W(520.0), H(300.0)], ui_core.vnode.col([W(500.0), AlignItems(AlignStretch)], [
+            md_view.doc_view_with(look, mkey(), d, draw, none),
+        ])),
+    ])
+}
+
+fn drawn(s: md_select.Selection, f: md_find.Find) -> md_view.Draw {
+    let mut draw = md_view.draw_plain()
+    draw.selectable = true
+    draw.sel = md_select.span_in(s, 0)
+    draw.marks = md_find.marks_of(f, 0)
+    draw
+}
+
+fn show(mut rr: ui_core.root.RenderRoot[MMsg], d: markdown.Doc, s: md_select.Selection, f: md_find.Find) {
+    ui_core.root.set_view(mut rr, page(d, drawn(s, f)))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+fn leaf_rect(rr: ui_core.root.RenderRoot[MMsg], leaf: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, md_view.leaf_key(mkey(), leaf)) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+// Hands the root's drag signals to the selection, as an app does. True when a press ended
+// that selected nothing.
+fn pump(mut rr: ui_core.root.RenderRoot[MMsg], d: markdown.Doc, mut s: md_select.Selection) -> bool {
+    let mut clicked = false
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for sig in sigs {
+        match sig {
+            SigPointerDrag(drag) => {
+                if drag.key == mkey() { let _ = md_select.on_drag(mut s, rr, mkey(), d, 0u64, drag) }
+            },
+            SigPointerDragEnd(key, cancelled: _) => {
+                if key == mkey() && md_select.release(mut s) { clicked = true }
+            },
+            _ => {},
+        }
+    }
+    clicked
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[MMsg], d: markdown.Doc, mut s: md_select.Selection, x: f32, y: f32, clicks: u32, mods: u32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: mods, clicks: clicks))
+    let _ = pump(mut rr, d, mut s)
+}
+
+fn move_to(mut rr: ui_core.root.RenderRoot[MMsg], d: markdown.Doc, mut s: md_select.Selection, x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    let _ = pump(mut rr, d, mut s)
+}
+
+fn lift(mut rr: ui_core.root.RenderRoot[MMsg], d: markdown.Doc, mut s: md_select.Selection, x: f32, y: f32) -> bool {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+    pump(mut rr, d, mut s)
+}
+
+fn rects(rr: ui_core.root.RenderRoot[MMsg]) -> u32 {
+    let mut n: u32 = 0
+    for i in 0u64 .. int.widen(ui_core.scene.scene_instance_count(rr.scene)) {
+        if rr.scene.words[i * ui_core.scene.INSTANCE_WORDS + 17] == ui_core.scene.KIND_RECT { n += 1 }
+    }
+    n
+}
+
+fn span_count(rr: ui_core.root.RenderRoot[MMsg], node: u64) -> u64 {
+    list.len(rr.tree.rich_spans[node])
+}
+
+fn span_text(rr: ui_core.root.RenderRoot[MMsg], node: u64, i: u64) -> String {
+    string.from(rr.tree.rich_spans[node][i].text)
+}
+
+fn span_bg(rr: ui_core.root.RenderRoot[MMsg], node: u64, i: u64) -> ui_core.geom.Color {
+    rr.tree.rich_spans[node][i].bg
+}
+
+// ============================================================================
+// Find
+// ============================================================================
+
+@test
+fn matches_keep_to_one_text_do_not_overlap_and_ignore_case_by_folding() -> Result[(), ()] {
+    let d = markdown.parse("Hello **wor**ld, hello World.\n\nworld\n\n- aaa aaaa\n\n```\nlet World = 1;\n```\n\nStraße und ΟΔΟΣ. End hello")
+    let mut f = md_find.find_new()
+    md_find.search(mut f, d, "WORLD", CaseInsensitive)
+    // Across the bold run of the first paragraph, in the second, and in the code.
+    assert(md_find.count(f) == 4)
+    assert(f.hits[0] == md_find.Hit(doc: 0u64, leaf: 0u64, lo: 6u64, hi: 11u64))
+    assert(f.hits[1].leaf == 0 && f.hits[1].lo == 19 && f.hits[2].leaf == 1 && f.hits[3].leaf == 3 && f.hits[3].lo == 4)
+    md_find.search(mut f, d, "World", CaseSensitive)
+    assert(md_find.count(f) == 2 && f.hits[0].lo == 19 && f.hits[1].leaf == 3)
+    // A match never runs from one text into the next, and matches do not overlap.
+    md_find.search(mut f, d, "world\nworld", CaseInsensitive)
+    assert(md_find.count(f) == 0)
+    md_find.search(mut f, d, "aa", CaseInsensitive)
+    assert(md_find.count(f) == 3 && f.hits[0].lo == 0 && f.hits[1].lo == 4 && f.hits[2].lo == 6)
+    // Folding: `ß` is `ss`, a final sigma is a sigma; the match is whole characters of the text.
+    md_find.search(mut f, d, "STRASSE", CaseInsensitive)
+    assert(md_find.count(f) == 1 && f.hits[0].lo == 0 && f.hits[0].hi == 7)
+    md_find.search(mut f, d, "οδος", CaseInsensitive)
+    assert(md_find.count(f) == 1)
+    md_find.search(mut f, d, "s", CaseInsensitive)
+    for h in f.hits { assert(h.leaf != 4 || h.lo != 4) }
+    // Nothing for an empty query; the next and the one before go round.
+    md_find.search(mut f, d, "", CaseInsensitive)
+    assert(md_find.count(f) == 0 && md_find.active_number(f) == 0 && md_find.active_hit(f) == None)
+    md_find.search(mut f, d, "hello", CaseInsensitive)
+    assert(md_find.count(f) == 3 && md_find.active_number(f) == 1)
+    md_find.previous(mut f)
+    assert(md_find.active_number(f) == 3 && md_find.active_hit(f) == Some(f.hits[2]))
+    md_find.next(mut f)
+    md_find.next(mut f)
+    assert(md_find.active_number(f) == 2)
+    md_find.clear(mut f)
+    assert(md_find.count(f) == 0 && f.query == "")
+    Ok(())
+}
+
+@test
+fn a_search_over_several_documents_knows_which_one_each_match_is_in() -> Result[(), ()] {
+    let docs: List[markdown.Doc] = [markdown.parse("alpha beta"), markdown.parse("no match"), markdown.parse("# Beta\n\nbeta and beta")]
+    let mut f = md_find.find_new()
+    md_find.search_begin(mut f, "beta", CaseInsensitive)
+    for i in 0 .. list.len(docs) { md_find.search_doc(mut f, i, docs[i]) }
+    assert(md_find.count(f) == 4)
+    assert(f.hits[0].doc == 0 && f.hits[1].doc == 2 && f.hits[1].leaf == 0 && f.hits[3].doc == 2 && f.hits[3].leaf == 1 && f.hits[3].lo == 9)
+    assert(list.len(md_find.marks_of(f, 0)) == 1 && list.len(md_find.marks_of(f, 1)) == 0)
+    let last = md_find.marks_of(f, 2)
+    assert(list.len(last) == 3 && !last[0].active && last[2].lo == 9)
+    assert(md_find.marks_of(f, 0)[0].active)
+    // Where a search begins when the reader is past the first documents.
+    md_find.stand_at(mut f, 1, 0)
+    assert(md_find.active_number(f) == 2)
+    md_find.stand_at(mut f, 2, 1)
+    assert(md_find.active_number(f) == 3)
+    md_find.stand_at(mut f, 9, 0)
+    assert(md_find.active_number(f) == 1)
+    // The stamp of a document changes with its matches and with the one stood on.
+    let before = md_find.stamp_of(f, 2)
+    assert(md_find.stamp_of(f, 1) == 0 && before != 0)
+    md_find.next(mut f)
+    assert(md_find.stamp_of(f, 2) != before)
+    Ok(())
+}
+
+@test
+fn matches_are_painted_in_text_and_code_and_the_active_one_can_be_scrolled_to() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let d = markdown.parse("# Title\n\nSome words and more words here.\n\n```rust\nlet words = 1;\n```\n\n- one\n- two\n- three\n- four\n- five\n- six\n- seven\n- eight\n\nThe last words.")
+    let s = md_select.selection_new()
+    let mut f = md_find.find_new()
+    show(mut rr, d, s, f)
+    let bare = rects(rr)
+    md_find.search(mut f, d, "words", CaseInsensitive)
+    assert(md_find.count(f) == 4)
+    show(mut rr, d, s, f)
+    // One fill behind each match that is on screen: two in the paragraph, one in the code.
+    assert(rects(rr) >= bare + 3)
+    // The node of the paragraph is cut into spans at the matches; the active one differs.
+    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let para: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 1)))
+    assert(span_count(rr, para) == 5 && span_text(rr, para, 1) == "words" && span_text(rr, para, 3) == "words")
+    assert(float.eq(span_bg(rr, para, 1).r, look.found_active.r) && float.eq(span_bg(rr, para, 3).r, look.found.r) && float.eq(span_bg(rr, para, 0).a, 0.0f32))
+    let code_node: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 2)))
+    let mut painted: u64 = 0
+    for i in 0 .. span_count(rr, code_node) {
+        if span_text(rr, code_node, i) == "words" && float.eq(span_bg(rr, code_node, i).r, look.found.r) { painted += 1 }
+    }
+    assert(painted == 1)
+    // The last match is below the fold; stepping back to it and asking brings it in.
+    md_find.previous(mut f)
+    let hit = option.unwrap(md_find.active_hit(f))
+    assert(hit.leaf == 11)
+    show(mut rr, d, s, f)
+    let key = md_view.leaf_key(mkey(), hit.leaf)
+    let below = leaf_rect(rr, hit.leaf)
+    assert(float.gt(below.y + below.h, 300.0f32))
+    assert(ui_core.root.scroll_into_view(mut rr, ui_core.vnode.key_str("mt_scroll"), key))
+    ui_core.root.redraw(mut rr)
+    let shown = leaf_rect(rr, hit.leaf)
+    assert(float.le(shown.y + shown.h, 300.5f32) && float.ge(shown.y, 0.0f32))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+// ============================================================================
+// Selection
+// ============================================================================
+
+@test
+fn a_drag_selects_across_paragraphs_lists_tables_and_code_and_copies_them() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let d = sample()
+    let mut s = md_select.selection_new()
+    let f = md_find.find_new()
+    show(mut rr, d, s, f)
+    assert(markdown.leaf_count(d) == 9)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    let bare = rects(rr)
+
+    // From the start of the first paragraph down into the code block.
+    let first = leaf_rect(rr, 0)
+    let code_r = leaf_rect(rr, 7)
+    press_at(mut rr, d, mut s, first.x + 1.0, first.y + 4.0, 1, 0)
+    assert(s.dragging && md_select.is_empty(s))
+    move_to(mut rr, d, mut s, first.x + 60.0, first.y + 30.0)
+    move_to(mut rr, d, mut s, code_r.x + 400.0, code_r.y + 4.0)
+    assert(!lift(mut rr, d, mut s, code_r.x + 400.0, code_r.y + 4.0))
+    assert(!s.dragging && md_select.lo(s) == md_select.Pos(doc: 0u64, leaf: 0u64, byte: 0u64))
+    assert(md_select.hi(s) == md_select.Pos(doc: 0u64, leaf: 7u64, byte: 10u64))
+    assert(md_select.copy_text(s, 0, d) == "First paragraph with a link here.\n\n- item one\n- item two\n\na\tb\nc\td\n\nlet x = 1;")
+    assert(md_select.copy_markdown(s, 0, d) == "First paragraph with a [link](https://l.test) here.\n\n- item one\n- item two\n\n| a | b |\n|---|---|\n| c | d |\n\n```rust\nlet x = 1;\n```")
+    // Every text from the first to the code has a fill behind it now.
+    show(mut rr, d, s, f)
+    assert(rects(rr) >= bare + 8)
+
+    // A drag upwards selects the same way round; the gap between two texts goes to the nearest.
+    let last = leaf_rect(rr, 8)
+    let item = leaf_rect(rr, 2)
+    press_at(mut rr, d, mut s, last.x + 300.0, last.y + 4.0, 1, 0)
+    move_to(mut rr, d, mut s, item.x - 30.0, item.y + 4.0)
+    let _ = lift(mut rr, d, mut s, item.x - 30.0, item.y + 4.0)
+    assert(md_select.lo(s) == md_select.Pos(doc: 0u64, leaf: 2u64, byte: 0u64) && md_select.hi(s).leaf == 8)
+    assert(md_select.copy_text(s, 0, d) == "- item two\n\na\tb\nc\td\n\nlet x = 1;\n\nLast words.")
+
+    // One cell to the next, in one row: a tab; part of one text alone: bare.
+    let c = leaf_rect(rr, 5)
+    let dd = leaf_rect(rr, 6)
+    press_at(mut rr, d, mut s, c.x + 1.0, c.y + 4.0, 1, 0)
+    move_to(mut rr, d, mut s, dd.x + 60.0, dd.y + 4.0)
+    let _ = lift(mut rr, d, mut s, dd.x + 60.0, dd.y + 4.0)
+    assert(md_select.copy_text(s, 0, d) == "c\td")
+    let one = leaf_rect(rr, 1)
+    press_at(mut rr, d, mut s, one.x + 1.0, one.y + 4.0, 2, 0)
+    let _ = lift(mut rr, d, mut s, one.x + 1.0, one.y + 4.0)
+    // A double press took the word, without its item's marker.
+    assert(md_select.copy_text(s, 0, d) == "item")
+    // A triple press takes the text, marker and all.
+    press_at(mut rr, d, mut s, one.x + 1.0, one.y + 4.0, 3, 0)
+    let _ = lift(mut rr, d, mut s, one.x + 1.0, one.y + 4.0)
+    assert(md_select.copy_text(s, 0, d) == "- item one")
+    Ok(())
+}
+
+@test
+fn words_texts_shift_and_select_all_grow_the_selection_and_a_click_finds_a_link() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let d = sample()
+    let mut s = md_select.selection_new()
+    let f = md_find.find_new()
+    show(mut rr, d, s, f)
+    let first = leaf_rect(rr, 0)
+    let last = leaf_rect(rr, 8)
+
+    // A double press and a drag grow by words: from "First" to the word under the pointer.
+    press_at(mut rr, d, mut s, first.x + 3.0, first.y + 4.0, 2, 0)
+    assert(md_select.copy_text(s, 0, d) == "First")
+    move_to(mut rr, d, mut s, first.x + 60.0, first.y + 4.0)
+    let _ = lift(mut rr, d, mut s, first.x + 60.0, first.y + 4.0)
+    assert(md_select.copy_text(s, 0, d) == "First paragraph")
+    // A triple press and a drag grow by texts.
+    press_at(mut rr, d, mut s, last.x + 3.0, last.y + 4.0, 3, 0)
+    let item = leaf_rect(rr, 2)
+    move_to(mut rr, d, mut s, item.x + 30.0, item.y + 4.0)
+    let _ = lift(mut rr, d, mut s, item.x + 30.0, item.y + 4.0)
+    assert(md_select.copy_text(s, 0, d) == "- item two\n\na\tb\nc\td\n\nlet x = 1;\n\nLast words.")
+
+    // A press, then a press with Shift held elsewhere: from the first to the second.
+    press_at(mut rr, d, mut s, first.x + 1.0, first.y + 4.0, 1, 0)
+    assert(lift(mut rr, d, mut s, first.x + 1.0, first.y + 4.0))
+    assert(!s.on)
+    press_at(mut rr, d, mut s, first.x + 3.0, first.y + 4.0, 2, 0)
+    let _ = lift(mut rr, d, mut s, first.x + 3.0, first.y + 4.0)
+    press_at(mut rr, d, mut s, last.x + 300.0, last.y + 4.0, 1, ui_core.root.MOD_SHIFT)
+    let _ = lift(mut rr, d, mut s, last.x + 300.0, last.y + 4.0)
+    assert(md_select.lo(s).byte == 0 && md_select.hi(s) == md_select.Pos(doc: 0u64, leaf: 8u64, byte: 11u64))
+
+    // Everything.
+    md_select.select_all(mut s, 0, 0, d)
+    assert(md_select.copy_text(s, 0, d) == "First paragraph with a link here.\n\n- item one\n- item two\n\na\tb\nc\td\n\nlet x = 1;\n\nLast words.")
+    assert(md_select.stamp_of(s, 0) != 0 && md_select.stamp_of(s, 1) == 0)
+    md_select.clear(mut s)
+    assert(md_select.is_empty(s) && md_select.copy_text(s, 0, d) == "")
+
+    // A press that selects nothing is a click: on the link it says which.
+    let p = option.unwrap(md_select.locate(rr, mkey(), d, 0u64, first.x + 160.0, first.y + 4.0))
+    let on_link = md_select.link_at(d, p.leaf, p.byte)
+    // Somewhere along the first line the pointer is on the word "link".
+    let mut found: u32 = on_link
+    let mut x: f32 = first.x + 100.0
+    while found == 0 && float.lt(x, first.x + 260.0) {
+        let q = option.unwrap(md_select.locate(rr, mkey(), d, 0u64, x, first.y + 4.0))
+        found = md_select.link_at(d, q.leaf, q.byte)
+        x += 4.0
+    }
+    assert(found == 1 && markdown.link_url(d, found) == "https://l.test")
+    assert(md_select.link_at(d, 0, 0) == 0 && md_select.link_at(d, 99, 0) == 0)
+    Ok(())
+}
+
+@test
+fn a_selection_over_several_documents_copies_each_with_a_blank_line_between() -> Result[(), ()] {
+    let docs: List[markdown.Doc] = [markdown.parse("One **bold** end."), markdown.parse("- a\n- b"), markdown.parse("Three ~~old~~ `code`.")]
+    let mut s = md_select.selection_new()
+    md_select.press(mut s, docs[0], md_select.Pos(doc: 0u64, leaf: 0u64, byte: 4u64), 1, false)
+    md_select.drag(mut s, docs[2], md_select.Pos(doc: 2u64, leaf: 0u64, byte: 9u64))
+    assert(!md_select.release(mut s))
+    assert(md_select.span_in(s, 1).on && md_select.span_in(s, 1).lo_leaf == 0 && md_select.span_in(s, 3).on == false)
+    let mut c = md_select.copy_new(false)
+    let mut m = md_select.copy_new(true)
+    for i in 0 .. list.len(docs) {
+        md_select.copy_doc(mut c, s, i, docs[i])
+        md_select.copy_doc(mut m, s, i, docs[i])
+    }
+    assert(md_select.copy_finish(take c) == "bold end.\n\n- a\n- b\n\nThree old")
+    assert(md_select.copy_finish(take m) == "**bold** end.\n\n- a\n- b\n\nThree ~~old~~")
+    // From the first document to the end of the last.
+    md_select.select_all(mut s, 0, 2, docs[2])
+    assert(md_select.lo(s).doc == 0 && md_select.hi(s) == md_select.Pos(doc: 2u64, leaf: 0u64, byte: 15u64))
+    assert(md_select.leaf_of_key(mkey(), 3, md_view.leaf_key(mkey(), 2)) == Some(2u64))
+    assert(md_select.leaf_of_key(mkey(), 3, 7) == None)
+    Ok(())
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+@test
+fn a_growing_document_keeps_the_nodes_and_layouts_of_its_settled_blocks() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    // The cache check measures again on every hit; it is a debugging rail and would be counted here.
+    rr.verify_cache_purity = false
+    let sel = md_select.selection_new()
+    let f = md_find.find_new()
+    let mut st = md_stream.stream_new(markdown.dialect_default())
+    md_stream.push(mut st, "# Title\n\nA first paragraph that is done.\n\nA second one that is still\n")
+    show(mut rr, st.doc, sel, f)
+    assert(st.settled_blocks == 2)
+    let skips = rr.tree.memo_skips
+    let shapes = rr.tree.text_shapes
+    let s0 = st.doc.stamps[0]
+    let s1 = st.doc.stamps[1]
+    md_stream.push(mut st, "arriving **in pie")
+    assert(st.doc.stamps[0] == s0)
+    assert(st.doc.stamps[1] == s1)
+    assert(st.settled_blocks == 2)
+    ui_core.root.set_view(mut rr, page(st.doc, drawn(sel, f)))
+    // The two settled blocks were not compared again, and their texts keep their layouts.
+    assert(rr.tree.memo_skips == skips + 2)
+    let tail: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 2)))
+    ui_core.root.redraw(mut rr)
+    // Only the text that grew was shaped again: as often after forty settled blocks as after two.
+    let mut long_rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 400.0f32, 1.0f32)
+    long_rr.verify_cache_purity = false
+    let mut long = md_stream.stream_new(markdown.dialect_default())
+    for _ in 0u64 .. 20 {
+        md_stream.push(mut long, "# Title\n\nA first paragraph that is done.\n\n")
+    }
+    md_stream.push(mut long, "A second one that is still\n")
+    show(mut long_rr, long.doc, sel, f)
+    assert(long.settled_blocks == 40)
+    let long_shapes = long_rr.tree.text_shapes
+    md_stream.push(mut long, "arriving **in pie")
+    show(mut long_rr, long.doc, sel, f)
+    assert(rr.tree.text_shapes - shapes == long_rr.tree.text_shapes - long_shapes)
+    assert(rr.tree.text_shapes > shapes)
+    // The open span is drawn as bold already.
+    assert(span_count(rr, tail) == 2 && span_text(rr, tail, 1) == "in pie")
+    // A selection in the last block leaves the settled ones alone too.
+    let mut s2 = md_select.selection_new()
+    md_select.select_all(mut s2, 0, 0, st.doc)
+    s2.anchor = md_select.Pos(doc: 0u64, leaf: 2u64, byte: 2u64)
+    let before = rr.tree.memo_skips
+    let shaped = rr.tree.text_shapes
+    ui_core.root.set_view(mut rr, page(st.doc, drawn(s2, f)))
+    ui_core.root.redraw(mut rr)
+    assert(rr.tree.memo_skips == before + 2 && rr.tree.text_shapes == shaped)
+    Ok(())
+}
+
+@test
+fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 900.0f32, 1.0f32)
+    let d = markdown.parse("Intro\n\n![A chart](chart.png)\n\n- [~] begun\n- [x] done\n\n---\n\n## Next\n\n```diff\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n```")
+    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let none: List[MMsg] = list.new()
+    let mut draw = md_view.draw_plain()
+
+    // An image that was not given: its alternative text after a small frame, the text
+    // alone, or nothing.
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], [md_view.doc_view_with(look, mkey(), d, draw, none)]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    let mut pictures: u64 = 0
+    let mut mixed: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == RoleImage && node.label == "A chart" { pictures += 1 }
+        if node.role == RoleListItem && node.sem.checked == SemMixedState { mixed += 1 }
+    }
+    assert(pictures == 1 && mixed == 1)
+    let plain_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
+    // Without a width the patch is drawn as code, and can be pointed at.
+    assert(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 4)) != ui_core.arena.NONE_NODE)
+
+    draw.missing = MissingNothing
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], [md_view.doc_view_with(look, mkey(), d, draw, none)]))
+    ui_core.root.redraw(mut rr)
+    let gone_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
+    assert(float.lt(gone_h, plain_h - 21.0))
+
+    // Given, it is drawn at its size, fitted to the width; with a width the patch is a card.
+    draw.missing = MissingAlt
+    draw.width = 400.0
+    list.push(mut draw.images, md_view.Picture(url: "chart.png", image: 7u32, w: 800.0f32, h: 300.0f32))
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], [md_view.doc_view_with(look, mkey(), d, draw, none)]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    let mut image_w: f32 = 0.0
+    let mut image_h: f32 = 0.0
+    for node in rr.a11y.nodes {
+        if node.role == RoleImage && node.label == "A chart" {
+            image_w = node.bounds.w
+            image_h = node.bounds.h
+        }
+    }
+    assert(float.lt(float.abs(image_w - 400.0), 0.51f32) && float.lt(float.abs(image_h - 150.0), 0.51f32))
+    // The card stands where the text was, to be scrolled to, and is no text to point at.
+    let card_node: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 4)))
+    assert(rr.tree.links[card_node].kind == KindBox)
+    let card_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
+    let guess = md_view.height_estimate(look.sizes, d, 400.0)
+    assert(float.lt(float.abs(card_h - 150.0 + 22.0 - guess), 30.0f32))
+
+    // The page sizes stand headings and rules off from their neighbours.
+    let mut roomy = md_view.look_dark(theme.theme_dark(), 0, 0)
+    roomy.sizes = md_view.sizes_page()
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], [md_view.doc_view_with(roomy, mkey(), d, draw, none)]))
+    ui_core.root.redraw(mut rr)
+    let roomy_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
+    assert(float.lt(float.abs(roomy_h - card_h - 10.0 - 36.0 - 4.0), 0.6f32))
+    Ok(())
+}

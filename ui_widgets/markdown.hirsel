@@ -1,22 +1,29 @@
-// Markdown: `parse` reads a text once into blocks of styled runs, `doc_view` draws them.
+// Markdown: `parse` reads a text once into blocks of styled runs; `md_view` draws them,
+// `md_stream` reads a text that is still arriving, `md_find` searches it and `md_select`
+// selects and copies it.
+//
+// Ported from Rune's Markdown widget (MIT), crates/rune-kit/src/markdown: parser.rs and
+// parser/, dialect.rs, autolink.rs, task.rs, interrupt.rs, links.rs, plain.rs, and the copy
+// rules of crates/rune/src/runtime/selection/copy_join.rs.
 //
 // What is read: paragraphs (a line break inside one is a space; two trailing spaces or a
-// backslash make it a real break), `#` headings, `>` quotes, bullet, numbered and nested
-// lists, GFM task items and tables, fenced code (drawn by `code`), thematic breaks, and the
-// `<Callout title="..">..</Callout>` block chat messages use. Inside text: `**strong**`,
-// `*emphasis*`, `~~struck~~`, `` `code` ``, `[links](url)`, `<https://auto.links>`, images
-// (their alternative text), backslash escapes and the common entities.
+// backslash make it a real break), `#` and underlined (setext) headings, `>` quotes, bullet,
+// numbered and nested lists, GFM task items (`[ ]`, `[~]`, `[x]`) and tables, fenced and
+// indented code (drawn by `code`; a `diff` fence that is a patch is drawn by `diff`),
+// thematic breaks, an image on a line of its own, and the `<Callout title="..">..</Callout>`
+// block chat messages use. Inside text: `**strong**`, `*emphasis*`, `~~struck~~`,
+// `` `code` ``, `[links](url "title")`, reference links (`[text][label]`, `[label]` with
+// `[label]: url` anywhere in the text), `<https://auto.links>`, `<mail@addresses>`, bare
+// `https://`, `http://` and `www.` addresses, images (their alternative text), backslash
+// escapes, named and numeric entities. Raw HTML tags are left out, or kept as text
+// (`Dialect.html_as_text`); `<br>` is a line break.
 //
-// It is a reader for messages, not a CommonMark implementation: there are no setext
-// headings, reference links, raw HTML or indented code blocks, and emphasis is matched by
-// the nearest closing mark instead of the full delimiter rules.
+// It is a reader for messages, not a CommonMark implementation: emphasis is matched by the
+// nearest closing mark instead of the full delimiter rules, and a list item's text is not
+// distinguished into tight and loose.
 //
-// A paragraph is one rich text node, wrapped by the layout. Where links can be pressed
-// (`doc_view` is given their messages), a paragraph that has links is laid out word by word in a
-// wrapping row instead, so each link is a node of its own that takes the press.
-//
-// A view cannot measure text, so a table's column is as wide as its longest cell is
-// estimated to be from its characters; text heights in `height_estimate` are estimates too.
+// A numbered line inside a paragraph (`4. next`) starts a list whatever its number, as
+// models write them, unless the paragraph has an emphasis, code span or link open there.
 
 // A stretch of text in one style.
 pub type Run {
@@ -31,7 +38,8 @@ pub type Run {
 
 pub type CellAlign: key = CellLeft | CellCenter | CellRight
 
-pub type Task: key = TaskNone | TaskOpen | TaskDone
+// `TaskDoing` is `[~]`: begun and not finished.
+pub type Task: key = TaskNone | TaskOpen | TaskDoing | TaskDone
 
 pub type Item {
     task: Task,
@@ -48,11 +56,52 @@ pub type Block =
     | MdTable(aligns: List[CellAlign], widths: List[u64], head: List[List[Run]], rows: List[List[List[Run]]])
     | MdRule
     | MdCallout(title: String, blocks: List[Block])
+    // An image on a line of its own. `title` is empty when the source gives none.
+    | MdImage(alt: String, url: String, title: String)
+    // A `diff` fence that reads as a patch; `code` is the same text for where it is drawn
+    // as code and for copying.
+    | MdDiff(patch: diff.Patch, code: code.Code)
 
 pub type Doc {
     blocks: List[Block],
     // Where each link goes.
     links: List[String],
+    // The source line each block of `blocks` starts on.
+    starts: List[u64],
+    // The link definitions (`[label]: url`) of the text: each label, lower case with single
+    // spaces, and where it goes.
+    def_names: List[String],
+    def_urls: List[String],
+    // Per block, a number that changes when the block's source or the definitions it may
+    // use do: what a view keeps its nodes by.
+    stamps: List[u64],
+}
+
+// Where Markdown dialects differ.
+pub type Dialect {
+    // Bare `https://`, `http://` and `www.` addresses are links.
+    autolink: bool,
+    // A line break inside a paragraph is drawn as one instead of as a space.
+    hard_breaks: bool,
+    // Raw HTML tags are drawn as the text they are instead of left out.
+    html_as_text: bool,
+}
+
+// Addresses are links, line breaks are spaces, HTML is left out.
+pub fn dialect_default() -> Dialect noalloc {
+    Dialect(autolink: true, hard_breaks: false, html_as_text: false)
+}
+
+// What a parse carries through the text.
+type Cx {
+    links: List[String],
+    // Link definitions: the label, lower case with single spaces, and where it goes.
+    def_names: List[String],
+    def_urls: List[String],
+    dialect: Dialect,
+    // 0 while reading the document's own blocks, more inside a quote, list or callout.
+    depth: u64,
+    starts: List[u64],
 }
 
 // ============================================================================
@@ -222,11 +271,173 @@ fn is_marker(s: String) -> bool noalloc {
     }
 }
 
-// A line that begins a block other than a paragraph, and so ends the paragraph before it.
-fn starts_block(s: String) -> bool noalloc {
+// A line that begins a block other than a paragraph or a list.
+fn starts_other_block(s: String) -> bool noalloc {
     let a = text_start(s)
-    fence_len(s) > 0 || heading_level(s) > 0 || is_rule(s) || starts_with(s, a, ">") || is_marker(s)
+    fence_len(s) > 0 || heading_level(s) > 0 || is_rule(s) || starts_with(s, a, ">")
         || starts_with(s, a, "<Callout") || starts_with(s, a, "</Callout>")
+}
+
+// A line that begins a block other than a paragraph.
+fn starts_block(s: String) -> bool noalloc {
+    starts_other_block(s) || is_marker(s)
+}
+
+// Whether a list marker line has text after its marker.
+fn marker_has_text(s: String) -> bool noalloc {
+    match list_marker(s) {
+        Some(m) => m.text_at < text_end(s),
+        None => false,
+    }
+}
+
+// Whether the paragraph text `text` ends inside an emphasis, a code span or a link's
+// brackets: a numbered line that follows is then part of it and no list.
+fn span_open(text: String) -> bool noalloc {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut strong = false
+    let mut under = false
+    let mut ticks = false
+    let mut depth: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == b'\\' {
+            i += 2
+            continue
+        }
+        if c == b'`' {
+            ticks = !ticks
+        } else if !ticks {
+            if c == b'*' && i + 1 < n && raw[i + 1] == b'*' {
+                strong = !strong
+                i += 1
+            } else if c == b'_' && i + 1 < n && raw[i + 1] == b'_' {
+                under = !under
+                i += 1
+            } else if c == b'[' {
+                depth += 1
+            } else if c == b']' && depth > 0 {
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    strong || under || ticks || depth > 0
+}
+
+// Whether `line` ends the paragraph whose text so far is `text`. A list marker does when
+// text follows it (a bare `4.` or `-` is the paragraph's own) and no span is open.
+fn ends_para(line: String, text: String) -> bool noalloc {
+    if starts_other_block(line) { return true }
+    if !marker_has_text(line) { return false }
+    !span_open(text)
+}
+
+// The level of a setext underline (`===` is 1, `---` is 2), 0 for any other line.
+fn setext_level(s: String) -> u32 noalloc {
+    let raw = string.as_bytes(s)
+    let a = text_start(s)
+    let end = text_end(s)
+    if a >= end || indent_of(s) >= 4 { return 0 }
+    let mark = raw[a]
+    if mark != b'=' && mark != b'-' { return 0 }
+    for i in a .. end {
+        if raw[i] != mark { return 0 }
+    }
+    if mark == b'=' { 1 } else { 2 }
+}
+
+// A link definition line, `[label]: url "title"`, however it is indented or quoted.
+type RefDef {
+    name: String,
+    url: String,
+}
+
+// A label as it is looked up: lower case, single spaces, no space around it.
+fn label_key(text: String, a: u64, b: u64) -> String {
+    let mut out = string.new()
+    let mut gap = false
+    let mut at = a
+    while at < b {
+        let (c, next) = match string.next_scalar(text, at) {
+            Some(found) => found,
+            None => break,
+        }
+        at = next
+        let cp = char.to_u32(c)
+        if cp == 0x20 || cp == 0x09 || cp == 0x0A {
+            gap = string.byte_len(out) > 0
+            continue
+        }
+        if gap { string.push(mut out, " ") }
+        gap = false
+        push_char(mut out, if cp >= 0x41 && cp <= 0x5A { cp + 32 } else { cp })
+    }
+    out
+}
+
+fn ref_def(s: String) -> Option[RefDef] {
+    let raw = string.as_bytes(s)
+    let n = text_end(s)
+    let mut i: u64 = 0
+    while i < n && (raw[i] == b' ' || raw[i] == 0x09 || raw[i] == b'>') { i += 1 }
+    if i >= n || raw[i] != b'[' { return None }
+    let open = i
+    i += 1
+    while i < n && raw[i] != b']' && raw[i] != b'[' {
+        if raw[i] == b'\\' { i += 1 }
+        i += 1
+    }
+    if i + 1 >= n || raw[i] != b']' || raw[i + 1] != b':' || i == open + 1 { return None }
+    // `[^note]:` is a footnote, not a link.
+    if raw[open + 1] == b'^' { return None }
+    let name = label_key(s, open + 1, i)
+    if string.byte_len(name) == 0 { return None }
+    let mut from = i + 2
+    while from < n && (raw[from] == b' ' || raw[from] == 0x09) { from += 1 }
+    if from >= n { return None }
+    let url = destination(s, from, n)
+    if string.byte_len(url) == 0 { return None }
+    Some(RefDef(name: take name, url: take url))
+}
+
+fn def_index(cx: Cx, name: String) -> Option[u64] noalloc {
+    for i in 0 .. list.len(cx.def_names) {
+        if cx.def_names[i] == name { return Some(i) }
+    }
+    None
+}
+
+// Reads every link definition of `lines` that is not inside a code fence.
+fn collect_defs(lines: List[String], mut cx: Cx) {
+    let n = list.len(lines)
+    let mut fence: u64 = 0
+    let mut mark: u8 = 0
+    for i in 0 .. n {
+        let f = fence_len(lines[i])
+        if fence > 0 {
+            if f >= fence && string.as_bytes(lines[i])[text_start(lines[i])] == mark { fence = 0 }
+            continue
+        }
+        if f > 0 {
+            fence = f
+            mark = string.as_bytes(lines[i])[text_start(lines[i])]
+            continue
+        }
+        if let Some(d) = ref_def(lines[i]) {
+            let known = match def_index(cx, d.name) {
+                Some(_) => true,
+                None => false,
+            }
+            // The first definition of a label is the one that counts.
+            if !known {
+                list.push(mut cx.def_names, string.from(d.name))
+                list.push(mut cx.def_urls, string.from(d.url))
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -426,11 +637,295 @@ fn entity_at(text: String, at: u64) -> Option[Entity] {
     if starts_with(text, at, "&quot;") { return Some(Entity(len: 6u64, text: "\"")) }
     if starts_with(text, at, "&#39;") { return Some(Entity(len: 5u64, text: "'")) }
     if starts_with(text, at, "&nbsp;") { return Some(Entity(len: 6u64, text: "\u{00A0}")) }
+    if starts_with(text, at, "&apos;") { return Some(Entity(len: 6u64, text: "'")) }
+    if starts_with(text, at, "&copy;") { return Some(Entity(len: 6u64, text: "\u{00A9}")) }
+    if starts_with(text, at, "&reg;") { return Some(Entity(len: 5u64, text: "\u{00AE}")) }
+    if starts_with(text, at, "&trade;") { return Some(Entity(len: 7u64, text: "\u{2122}")) }
+    if starts_with(text, at, "&hellip;") { return Some(Entity(len: 8u64, text: "\u{2026}")) }
+    if starts_with(text, at, "&mdash;") { return Some(Entity(len: 7u64, text: "\u{2014}")) }
+    if starts_with(text, at, "&ndash;") { return Some(Entity(len: 7u64, text: "\u{2013}")) }
+    if starts_with(text, at, "&lsquo;") { return Some(Entity(len: 7u64, text: "\u{2018}")) }
+    if starts_with(text, at, "&rsquo;") { return Some(Entity(len: 7u64, text: "\u{2019}")) }
+    if starts_with(text, at, "&ldquo;") { return Some(Entity(len: 7u64, text: "\u{201C}")) }
+    if starts_with(text, at, "&rdquo;") { return Some(Entity(len: 7u64, text: "\u{201D}")) }
+    if starts_with(text, at, "&laquo;") { return Some(Entity(len: 7u64, text: "\u{00AB}")) }
+    if starts_with(text, at, "&raquo;") { return Some(Entity(len: 7u64, text: "\u{00BB}")) }
+    if starts_with(text, at, "&larr;") { return Some(Entity(len: 6u64, text: "\u{2190}")) }
+    if starts_with(text, at, "&rarr;") { return Some(Entity(len: 6u64, text: "\u{2192}")) }
+    if starts_with(text, at, "&uarr;") { return Some(Entity(len: 6u64, text: "\u{2191}")) }
+    if starts_with(text, at, "&darr;") { return Some(Entity(len: 6u64, text: "\u{2193}")) }
+    if starts_with(text, at, "&times;") { return Some(Entity(len: 7u64, text: "\u{00D7}")) }
+    if starts_with(text, at, "&divide;") { return Some(Entity(len: 8u64, text: "\u{00F7}")) }
+    if starts_with(text, at, "&deg;") { return Some(Entity(len: 5u64, text: "\u{00B0}")) }
+    if starts_with(text, at, "&middot;") { return Some(Entity(len: 8u64, text: "\u{00B7}")) }
+    if starts_with(text, at, "&bull;") { return Some(Entity(len: 6u64, text: "\u{2022}")) }
+    if starts_with(text, at, "&le;") { return Some(Entity(len: 4u64, text: "\u{2264}")) }
+    if starts_with(text, at, "&ge;") { return Some(Entity(len: 4u64, text: "\u{2265}")) }
+    if starts_with(text, at, "&ne;") { return Some(Entity(len: 4u64, text: "\u{2260}")) }
+    numeric_entity(text, at)
+}
+
+// `&#65;` and `&#x41;`: the character with that number.
+fn numeric_entity(text: String, at: u64) -> Option[Entity] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if at + 3 >= n || raw[at + 1] != b'#' { return None }
+    let hex = raw[at + 2] == b'x' || raw[at + 2] == b'X'
+    let mut i = if hex { at + 3 } else { at + 2 }
+    let first = i
+    let mut value: u32 = 0
+    while i < n && i - first < 7 {
+        let c = raw[i]
+        let mut digit: u32 = 0
+        if c >= b'0' && c <= b'9' {
+            digit = int.widen(c - b'0')
+        } else if hex && c >= b'a' && c <= b'f' {
+            digit = int.widen(c - b'a' + 10)
+        } else if hex && c >= b'A' && c <= b'F' {
+            digit = int.widen(c - b'A' + 10)
+        } else {
+            break
+        }
+        value = value * (if hex { 16u32 } else { 10u32 }) + digit
+        i += 1
+    }
+    if i == first || i >= n || raw[i] != b';' { return None }
+    // Zero, surrogates and numbers past the last character are the replacement character.
+    let ok = value != 0 && value <= 0x10FFFF && (value < 0xD800 || value > 0xDFFF)
+    let mut out = string.new()
+    push_char(mut out, if ok { value } else { 0xFFFD })
+    Some(Entity(len: i + 1 - at, text: take out))
+}
+
+// Appends the character numbered `c`.
+fn push_char(mut out: String, c: u32) {
+    if let Some(ch) = char.from_u32(c) { string.push_char(mut out, ch) }
+}
+
+// ---- Bare addresses (Rune autolink.rs) ----
+
+fn is_alnum(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+}
+
+fn lower(c: u8) -> u8 noalloc {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+// `word` at `at`, whatever the case of the text's letters. `word` is lower case.
+fn starts_with_nocase(raw: Bytes, at: u64, end: u64, word: String) -> bool noalloc {
+    let w = string.as_bytes(word)
+    if at + list.len(w) > end { return false }
+    for i in 0 .. list.len(w) {
+        if lower(raw[at + i]) != w[i] { return false }
+    }
+    true
+}
+
+// The character that starts at `at` and how many bytes it takes.
+fn char_at(raw: Bytes, at: u64, end: u64) -> (u32, u64) noalloc {
+    let c: u32 = int.widen(raw[at])
+    if c < 0x80 { return (c, 1u64) }
+    if c >= 0xF0 && at + 3 < end {
+        let a: u32 = int.widen(raw[at + 1])
+        let b: u32 = int.widen(raw[at + 2])
+        let d: u32 = int.widen(raw[at + 3])
+        return (((c & 0x07) << 18) | ((a & 0x3F) << 12) | ((b & 0x3F) << 6) | (d & 0x3F), 4u64)
+    }
+    if c >= 0xE0 && at + 2 < end {
+        let a: u32 = int.widen(raw[at + 1])
+        let b: u32 = int.widen(raw[at + 2])
+        return (((c & 0x0F) << 12) | ((a & 0x3F) << 6) | (b & 0x3F), 3u64)
+    }
+    if c >= 0xC0 && at + 1 < end {
+        let a: u32 = int.widen(raw[at + 1])
+        return (((c & 0x1F) << 6) | (a & 0x3F), 2u64)
+    }
+    (c, 1u64)
+}
+
+// A character a bare address cannot hold: white space and controls, `<`, `>`, `"`, CJK
+// and full-width punctuation, typographic quotes, guillemets, the ellipsis and the em dash.
+fn ends_url(c: u32) -> bool noalloc {
+    if c <= 0x20 || c == 0x7F || c == 0x3C || c == 0x3E || c == 0x22 { return true }
+    if c < 0xA0 { return c >= 0x80 }
+    if c == 0xA0 || c == 0xAB || c == 0xBB { return true }
+    if c == 0x200B || c == 0x2014 || c == 0x2018 || c == 0x2019 || c == 0x201A || c == 0x201C || c == 0x201D || c == 0x201E { return true }
+    if c == 0x2026 || c == 0x2039 || c == 0x203A || c == 0x2028 || c == 0x2029 || c == 0x3000 { return true }
+    if c == 0x3001 || c == 0x3002 || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301F) { return true }
+    if c == 0xFF01 || c == 0xFF02 || c == 0xFF07 || c == 0xFF08 || c == 0xFF09 || c == 0xFF0C || c == 0xFF0E { return true }
+    if c == 0xFF1A || c == 0xFF1B || c == 0xFF1C || c == 0xFF1E || c == 0xFF1F || c == 0xFF3B || c == 0xFF3D { return true }
+    c == 0xFF5B || c == 0xFF5D || c == 0xFF5E || c == 0xFF5F || c == 0xFF60 || (c >= 0xFF61 && c <= 0xFF64)
+}
+
+fn count_byte(raw: Bytes, a: u64, b: u64, c: u8) -> u64 noalloc {
+    let mut n: u64 = 0
+    for i in a .. b {
+        if raw[i] == c { n += 1 }
+    }
+    n
+}
+
+// Where the address that starts at `start` ends once the punctuation after it is left to
+// the sentence (GFM 6.9): `?!.,:*_~'"`, a closing bracket without its opening one, and an
+// entity.
+fn trim_url(raw: Bytes, start: u64, prefix: u64, stop: u64) -> u64 noalloc {
+    let mut end = stop
+    while end > start + prefix {
+        let last = raw[end - 1]
+        if last == b'?' || last == b'!' || last == b'.' || last == b',' || last == b':' || last == b'*' || last == b'_' || last == b'~' || last == b'\'' || last == b'"' {
+            end -= 1
+            continue
+        }
+        if last == b')' || last == b']' || last == b'}' {
+            let open: u8 = if last == b')' { b'(' } else if last == b']' { b'[' } else { b'{' }
+            if count_byte(raw, start + prefix, end, last) > count_byte(raw, start + prefix, end, open) {
+                end -= 1
+                continue
+            }
+            break
+        }
+        if last == b';' {
+            let mut amp = end - 1
+            while amp > start + prefix && is_alnum(raw[amp - 1]) { amp -= 1 }
+            if amp > start + prefix && amp < end - 1 && raw[amp - 1] == b'&' {
+                end = amp - 1
+            } else {
+                end -= 1
+            }
+            continue
+        }
+        break
+    }
+    end
+}
+
+// Whether `raw[a..b]`, what follows `https://`, `http://` or `www.`, starts with a domain.
+fn domain_ok(raw: Bytes, a: u64, b: u64, www: bool) -> bool noalloc {
+    let mut host_end = a
+    while host_end < b && raw[host_end] != b'/' && raw[host_end] != b'?' && raw[host_end] != b'#' { host_end += 1 }
+    // A port is no part of the name.
+    let mut colon = host_end
+    while colon > a && raw[colon - 1] >= b'0' && raw[colon - 1] <= b'9' { colon -= 1 }
+    if colon > a && colon < host_end && raw[colon - 1] == b':' { host_end = colon - 1 }
+    if host_end == a || !is_alnum(raw[a]) || raw[host_end - 1] == b'.' || raw[host_end - 1] == b'-' { return false }
+    let mut dots: u64 = 0
+    let mut last_dot = a
+    let mut prev_dot = a
+    for i in a .. host_end {
+        let c = raw[i]
+        if c == b'.' {
+            if i > a && raw[i - 1] == b'.' { return false }
+            dots += 1
+            prev_dot = last_dot
+            last_dot = i
+        } else if !is_alnum(c) && c != b'-' && c != b'_' {
+            return false
+        }
+    }
+    if www && dots == 0 { return false }
+    // The last two parts of the name hold no underscore.
+    if dots >= 1 {
+        let from = if dots >= 2 { prev_dot } else { a }
+        if count_byte(raw, from, host_end, b'_') > 0 { return false }
+    }
+    true
+}
+
+// The end of the bare address that starts at `i`, or None where there is none.
+fn bare_url_end(raw: Bytes, a: u64, i: u64, end: u64) -> Option[u64] noalloc {
+    let mut prefix: u64 = 0
+    let mut www = false
+    if starts_with_nocase(raw, i, end, "https://") {
+        prefix = 8
+    } else if starts_with_nocase(raw, i, end, "http://") {
+        prefix = 7
+    } else if i + 4 <= end && raw[i] == b'w' && raw[i + 1] == b'w' && raw[i + 2] == b'w' && raw[i + 3] == b'.' {
+        prefix = 4
+        www = true
+    } else {
+        return None
+    }
+    if i > a {
+        let prev = raw[i - 1]
+        // The address of a link still being written is not a bare one.
+        if prev == b'(' && i >= a + 2 && raw[i - 2] == b']' { return None }
+        if prev == b'<' && i >= a + 3 && raw[i - 2] == b'(' && raw[i - 3] == b']' { return None }
+        if is_alnum(prev) { return None }
+        if www && (prev == b'_' || prev == b'.' || prev == b'@' || prev == b'/') { return None }
+    }
+    let mut stop = i
+    while stop < end {
+        let (c, len) = char_at(raw, stop, end)
+        if ends_url(c) { break }
+        stop += len
+    }
+    let trimmed_end = trim_url(raw, i, prefix, stop)
+    if !domain_ok(raw, i + prefix, trimmed_end, www) { return None }
+    Some(trimmed_end)
+}
+
+// The end of the HTML tag or comment that starts at the `<` at `i`, or None.
+fn html_end(raw: Bytes, i: u64, end: u64) -> Option[u64] noalloc {
+    if i + 3 < end && raw[i + 1] == b'!' && raw[i + 2] == b'-' && raw[i + 3] == b'-' {
+        let mut j = i + 4
+        while j + 2 < end {
+            if raw[j] == b'-' && raw[j + 1] == b'-' && raw[j + 2] == b'>' { return Some(j + 3) }
+            j += 1
+        }
+        return None
+    }
+    let mut j = i + 1
+    if j < end && raw[j] == b'/' { j += 1 }
+    if j >= end || !((raw[j] >= b'a' && raw[j] <= b'z') || (raw[j] >= b'A' && raw[j] <= b'Z')) { return None }
+    while j < end && (is_alnum(raw[j]) || raw[j] == b'-') { j += 1 }
+    // After the name: the end, or white space and attributes.
+    if j < end && raw[j] != b'>' && raw[j] != b'/' && raw[j] != b' ' && raw[j] != 0x0A { return None }
+    let mut quote: u8 = 0
+    while j < end {
+        let c = raw[j]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == b'"' || c == b'\'' {
+            quote = c
+        } else if c == b'>' {
+            return Some(j + 1)
+        } else if c == b'<' {
+            return None
+        }
+        j += 1
+    }
     None
 }
 
+// Whether the tag at `i` is `<br>`, `<br/>` or `<br />`.
+fn is_br(raw: Bytes, i: u64, stop: u64) -> bool noalloc {
+    if stop < i + 4 || lower(raw[i + 1]) != b'b' || lower(raw[i + 2]) != b'r' { return false }
+    let c = raw[i + 3]
+    c == b'>' || c == b'/' || c == b' '
+}
+
+// The end of the address in `<name@host>` that starts at the `<` at `i`, or None.
+fn email_end(raw: Bytes, i: u64, end: u64) -> Option[u64] noalloc {
+    let mut j = i + 1
+    let mut at: u64 = 0
+    while j < end && raw[j] != b'>' {
+        let c = raw[j]
+        if c == b'@' {
+            if at != 0 || j == i + 1 { return None }
+            at = j
+        } else if !is_alnum(c) && c != b'.' && c != b'-' && c != b'_' && c != b'+' {
+            return None
+        }
+        j += 1
+    }
+    if j >= end || at == 0 || at + 1 >= j { return None }
+    if count_byte(raw, at, j, b'.') == 0 || raw[j - 1] == b'.' { return None }
+    Some(j)
+}
+
 // Reads `text[a..end]` into runs, starting in the style `base`.
-fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run], mut links: List[String]) {
+fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run], mut cx: Cx) {
     let raw = string.as_bytes(text)
     let mut m = base
     let mut buf = string.new()
@@ -516,21 +1011,42 @@ fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run],
             let open = if c == b'!' { i + 1 } else { i }
             let mut done = false
             if let Some(close) = bracket_end(raw, open, end) {
+                // Where the link goes and where it ends in the text.
+                let mut url: Option[String] = None
+                let mut stop = close
                 if close + 1 < end && raw[close + 1] == b'(' {
-                    if let Some(stop) = paren_end(raw, close + 1, end) {
-                        string.push(mut buf, string.slice(text, seg, i))
-                        flush(mut runs, mut buf, m)
-                        let mut inner = m
-                        if c == b'[' {
-                            list.push(mut links, destination(text, close + 2, stop))
-                            inner.link = int.narrow(list.len(links))
-                        }
-                        // An image is drawn as its alternative text.
-                        inline_into(text, open + 1, close, inner, mut runs, mut links)
-                        i = stop + 1
-                        seg = i
-                        done = true
+                    if let Some(paren) = paren_end(raw, close + 1, end) {
+                        url = Some(destination(text, close + 2, paren))
+                        stop = paren
                     }
+                } else if close + 1 < end && raw[close + 1] == b'[' {
+                    // `[text][label]`; `[text][]` names itself.
+                    if let Some(second) = bracket_end(raw, close + 1, end) {
+                        let name = if second == close + 2 { label_key(text, open + 1, close) } else { label_key(text, close + 2, second) }
+                        if let Some(at) = def_index(cx, name) {
+                            url = Some(string.from(cx.def_urls[at]))
+                            stop = second
+                        }
+                    }
+                } else if close > open + 1 {
+                    // `[label]` alone, when it is defined.
+                    if let Some(at) = def_index(cx, label_key(text, open + 1, close)) {
+                        url = Some(string.from(cx.def_urls[at]))
+                    }
+                }
+                if let Some(dest) = take url {
+                    string.push(mut buf, string.slice(text, seg, i))
+                    flush(mut runs, mut buf, m)
+                    let mut inner = m
+                    if c == b'[' && m.link == 0 {
+                        list.push(mut cx.links, take dest)
+                        inner.link = int.narrow(list.len(cx.links))
+                    }
+                    // An image is drawn as its alternative text.
+                    inline_into(text, open + 1, close, inner, mut runs, mut cx)
+                    i = stop + 1
+                    seg = i
+                    done = true
                 }
             }
             if !done { i += 1 }
@@ -542,12 +1058,57 @@ fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run],
             if j < end && raw[j] == b'>' {
                 string.push(mut buf, string.slice(text, seg, i))
                 flush(mut runs, mut buf, m)
-                list.push(mut links, string.from(string.slice(text, i + 1, j)))
-                let link: u32 = int.narrow(list.len(links))
+                list.push(mut cx.links, string.from(string.slice(text, i + 1, j)))
+                let link: u32 = int.narrow(list.len(cx.links))
                 list.push(mut runs, Run(
                     text: string.from(string.slice(text, i + 1, j)), bold: m.bold, em: m.em, strike: m.strike, code: false, link: link,
                 ))
                 i = j + 1
+                seg = i
+                continue
+            }
+        }
+        if c == b'<' {
+            if let Some(j) = email_end(raw, i, end) {
+                string.push(mut buf, string.slice(text, seg, i))
+                flush(mut runs, mut buf, m)
+                let mut dest = "mailto:"
+                string.push(mut dest, string.slice(text, i + 1, j))
+                list.push(mut cx.links, take dest)
+                let link: u32 = int.narrow(list.len(cx.links))
+                list.push(mut runs, Run(
+                    text: string.from(string.slice(text, i + 1, j)), bold: m.bold, em: m.em, strike: m.strike, code: false, link: link,
+                ))
+                i = j + 1
+                seg = i
+                continue
+            }
+            if let Some(stop) = html_end(raw, i, end) {
+                if cx.dialect.html_as_text {
+                    // The tag is text as it stands: nothing in it is a mark.
+                    i = stop
+                } else {
+                    string.push(mut buf, string.slice(text, seg, i))
+                    if is_br(raw, i, stop) { string.push(mut buf, "\n") }
+                    i = stop
+                    seg = i
+                }
+                continue
+            }
+        }
+        if cx.dialect.autolink && m.link == 0 && (c == b'h' || c == b'H' || c == b'w') {
+            if let Some(stop) = bare_url_end(raw, a, i, end) {
+                string.push(mut buf, string.slice(text, seg, i))
+                flush(mut runs, mut buf, m)
+                let mut dest = string.new()
+                if c == b'w' { string.push(mut dest, "http://") }
+                string.push(mut dest, string.slice(text, i, stop))
+                list.push(mut cx.links, take dest)
+                let link: u32 = int.narrow(list.len(cx.links))
+                list.push(mut runs, Run(
+                    text: string.from(string.slice(text, i, stop)), bold: m.bold, em: m.em, strike: m.strike, code: false, link: link,
+                ))
+                i = stop
                 seg = i
                 continue
             }
@@ -567,10 +1128,53 @@ fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run],
     flush(mut runs, mut buf, m)
 }
 
-fn inline_runs(text: String, mut links: List[String]) -> List[Run] {
+fn inline_runs(text: String, mut cx: Cx) -> List[Run] {
     let mut runs: List[Run] = list.new()
-    inline_into(text, 0, string.byte_len(text), Marks(bold: false, em: false, strike: false, link: 0u32), mut runs, mut links)
+    inline_into(text, 0, string.byte_len(text), Marks(bold: false, em: false, strike: false, link: 0u32), mut runs, mut cx)
     runs
+}
+
+// What a paragraph that is one image and nothing else shows.
+type Picture {
+    alt: String,
+    url: String,
+    title: String,
+}
+
+// The quoted title after a link's address, between the parentheses `text[a..b]`.
+fn link_title(text: String, a: u64, b: u64) -> String {
+    let raw = string.as_bytes(text)
+    let mut from = a
+    while from < b && raw[from] == b' ' { from += 1 }
+    while from < b && raw[from] != b' ' { from += 1 }
+    while from < b && raw[from] == b' ' { from += 1 }
+    if from + 1 >= b { return string.new() }
+    let q = raw[from]
+    let close: u8 = if q == b'(' { b')' } else { q }
+    if (q != b'"' && q != b'\'' && q != b'(') || raw[b - 1] != close { return string.new() }
+    string.from(string.slice(text, from + 1, b - 1))
+}
+
+// `![alt](url "title")` when that is all of `text`.
+fn sole_image(text: String) -> Option[Picture] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n < 5 || raw[0] != b'!' || raw[1] != b'[' { return None }
+    let close = match bracket_end(raw, 1, n) {
+        Some(at) => at,
+        None => return None,
+    }
+    if close + 1 >= n || raw[close + 1] != b'(' { return None }
+    let stop = match paren_end(raw, close + 1, n) {
+        Some(at) => at,
+        None => return None,
+    }
+    if stop + 1 != n { return None }
+    Some(Picture(
+        alt: string.from(string.slice(text, 2u64, close)),
+        url: destination(text, close + 2, stop),
+        title: link_title(text, close + 2, stop),
+    ))
 }
 
 // ============================================================================
@@ -632,7 +1236,15 @@ fn heading_text(whole: String) -> String {
     string.from(whole)
 }
 
-fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
+// The blocks of a quote, list item or callout.
+fn parse_inner(lines: List[String], mut cx: Cx) -> List[Block] {
+    cx.depth += 1
+    let out = parse_lines(lines, mut cx)
+    cx.depth -= 1
+    out
+}
+
+fn parse_lines(lines: List[String], mut cx: Cx) -> List[Block] {
     let mut out: List[Block] = list.new()
     let n = list.len(lines)
     let mut i: u64 = 0
@@ -641,7 +1253,34 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
             i += 1
             continue
         }
+        // A link definition is no block of its own.
+        if let Some(_) = ref_def(lines[i]) {
+            i += 1
+            continue
+        }
+        if cx.depth == 0 { list.push(mut cx.starts, i) }
         let a = text_start(lines[i])
+
+        // Four columns of indent where no paragraph is open: code as it stands.
+        if indent_of(lines[i]) >= 4 {
+            let mut body = string.new()
+            let mut pending: u64 = 0
+            while i < n && (is_blank(lines[i]) || indent_of(lines[i]) >= 4) {
+                if is_blank(lines[i]) {
+                    pending += 1
+                } else {
+                    // Blank lines count only between lines of code.
+                    if string.byte_len(body) > 0 {
+                        for _ in 0 .. pending + 1 { string.push(mut body, "\n") }
+                    }
+                    pending = 0
+                    string.push(mut body, dedent(lines[i], 4))
+                }
+                i += 1
+            }
+            list.push(mut out, MdCode(code: code.highlight("", body)))
+            continue
+        }
 
         let fence = fence_len(lines[i])
         if fence > 0 {
@@ -664,6 +1303,12 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                 i += 1
             }
             i += 1
+            if lang == "diff" || lang == "patch" {
+                if let Some(patch) = diff.parse_patch(body) {
+                    list.push(mut out, MdDiff(patch: take patch, code: code.highlight(lang, body)))
+                    continue
+                }
+            }
             list.push(mut out, MdCode(code: code.highlight(lang, body)))
             continue
         }
@@ -695,14 +1340,14 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                 }
                 i += 1
             }
-            list.push(mut out, MdCallout(title: take title, blocks: parse_lines(inner, mut links)))
+            list.push(mut out, MdCallout(title: take title, blocks: parse_inner(inner, mut cx)))
             continue
         }
 
         let level = heading_level(lines[i])
         if level > 0 {
             let whole = trimmed(lines[i], a + int.widen(level))
-            list.push(mut out, MdHeading(level: level, runs: inline_runs(heading_text(whole), mut links)))
+            list.push(mut out, MdHeading(level: level, runs: inline_runs(heading_text(whole), mut cx)))
             i += 1
             continue
         }
@@ -722,7 +1367,7 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                 list.push(mut inner, string.from(string.slice(lines[i], from, list.len(raw))))
                 i += 1
             }
-            list.push(mut out, MdQuote(blocks: parse_lines(inner, mut links)))
+            list.push(mut out, MdQuote(blocks: parse_inner(inner, mut cx)))
             continue
         }
 
@@ -767,16 +1412,21 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                     }
                 }
                 let mut task = TaskNone
-                if starts_with(inner[0], 0, "[ ] ") {
+                // `[ ]`, `[~]`, `[x]` and then a space, or nothing more on the line.
+                let bare = string.byte_len(inner[0]) == 3
+                if starts_with(inner[0], 0, "[ ] ") || (bare && starts_with(inner[0], 0, "[ ]")) {
                     task = TaskOpen
-                } else if starts_with(inner[0], 0, "[x] ") || starts_with(inner[0], 0, "[X] ") {
+                } else if starts_with(inner[0], 0, "[~] ") || (bare && starts_with(inner[0], 0, "[~]")) {
+                    task = TaskDoing
+                } else if starts_with(inner[0], 0, "[x] ") || starts_with(inner[0], 0, "[X] ") || (bare && (starts_with(inner[0], 0, "[x]") || starts_with(inner[0], 0, "[X]"))) {
                     task = TaskDone
                 }
                 if task != TaskNone {
-                    let rest = string.from(string.slice(inner[0], 4u64, string.byte_len(inner[0])))
+                    let from: u64 = if bare { 3 } else { 4 }
+                    let rest = string.from(string.slice(inner[0], from, string.byte_len(inner[0])))
                     inner[0] = take rest
                 }
-                list.push(mut items, Item(task: task, blocks: parse_lines(inner, mut links)))
+                list.push(mut items, Item(task: task, blocks: parse_inner(inner, mut cx)))
             }
             list.push(mut out, MdList(ordered: first.ordered, start: first.start, items: take items))
             continue
@@ -789,7 +1439,7 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                 let mut widths: List[u64] = list.new()
                 let head_cells = split_cells(lines[i])
                 for c in 0 .. cols {
-                    let runs = if c < list.len(head_cells) { inline_runs(head_cells[c], mut links) } else { list.new() }
+                    let runs = if c < list.len(head_cells) { inline_runs(head_cells[c], mut cx) } else { list.new() }
                     list.push(mut widths, runs_width(runs, true))
                     list.push(mut head, take runs)
                 }
@@ -799,7 +1449,7 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
                     let cells = split_cells(lines[i])
                     let mut row: List[List[Run]] = list.new()
                     for c in 0 .. cols {
-                        let runs = if c < list.len(cells) { inline_runs(cells[c], mut links) } else { list.new() }
+                        let runs = if c < list.len(cells) { inline_runs(cells[c], mut cx) } else { list.new() }
                         let w = runs_width(runs, false)
                         if w > widths[c] { widths[c] = w }
                         list.push(mut row, take runs)
@@ -814,8 +1464,8 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
 
         // A paragraph: this line and those after it up to a blank line or another block.
         let mut text = string.new()
-        let mut first_line = true
-        while i < n && !is_blank(lines[i]) && (first_line || !starts_block(lines[i])) {
+        let mut setext: u32 = 0
+        loop {
             let raw = string.as_bytes(lines[i])
             let from = text_start(lines[i])
             let mut end = text_end(lines[i])
@@ -827,21 +1477,103 @@ fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
             }
             string.push(mut text, string.slice(lines[i], from, end))
             i += 1
-            first_line = false
-            if i < n && !is_blank(lines[i]) && !starts_block(lines[i]) {
-                string.push(mut text, if hard { "\n" } else { " " })
+            if i >= n || is_blank(lines[i]) { break }
+            // A line of `=` or `-` under the text makes it a heading.
+            setext = setext_level(lines[i])
+            if setext > 0 {
+                i += 1
+                break
             }
+            if ends_para(lines[i], text) { break }
+            string.push(mut text, if hard || cx.dialect.hard_breaks { "\n" } else { " " })
         }
-        list.push(mut out, MdPara(runs: inline_runs(text, mut links)))
+        if setext > 0 {
+            list.push(mut out, MdHeading(level: setext, runs: inline_runs(text, mut cx)))
+        } else if let Some(pic) = sole_image(text) {
+            list.push(mut out, MdImage(alt: string.from(pic.alt), url: string.from(pic.url), title: string.from(pic.title)))
+        } else {
+            list.push(mut out, MdPara(runs: inline_runs(text, mut cx)))
+        }
     }
     out
 }
 
 // `src` read into blocks. Do it once and keep the result: drawing never reads the text again.
 pub fn parse(src: String) -> Doc {
-    let mut links: List[String] = list.new()
-    let blocks = parse_lines(split_lines(src), mut links)
-    Doc(blocks: take blocks, links: take links)
+    parse_with(src, dialect_default())
+}
+
+// `parse` in another dialect.
+pub fn parse_with(src: String, dialect: Dialect) -> Doc {
+    let mut doc = Doc(blocks: list.new(), links: list.new(), starts: list.new(), def_names: list.new(), def_urls: list.new(), stamps: list.new())
+    let _ = parse_more(mut doc, src, dialect, 0, 0, 0)
+    doc
+}
+
+// Reads `tail`, the end of a text whose start `doc` holds already: `doc` keeps its first
+// `keep_blocks` blocks and `keep_links` links and gains the blocks of `tail`, which starts
+// on the source line `line_base`. The link definitions `doc` knows are known to the tail.
+// True when the tail defines a link `doc` did not know: a block before the tail may use
+// it, so the caller reads the whole text again. This is what `md_stream` grows a document
+// by; `parse` is the same from nothing.
+pub fn parse_more(mut doc: Doc, tail: String, dialect: Dialect, keep_blocks: u64, keep_links: u64, line_base: u64) -> bool {
+    list.truncate(mut doc.blocks, keep_blocks)
+    list.truncate(mut doc.starts, keep_blocks)
+    list.truncate(mut doc.stamps, keep_blocks)
+    list.truncate(mut doc.links, keep_links)
+    let lines = split_lines(tail)
+    let known = list.len(doc.def_names)
+    let mut cx = Cx(
+        links: replace(mut doc.links, list.new()),
+        def_names: replace(mut doc.def_names, list.new()),
+        def_urls: replace(mut doc.def_urls, list.new()),
+        dialect: dialect,
+        depth: 0u64,
+        starts: list.new(),
+    )
+    collect_defs(lines, mut cx)
+    let mut blocks = parse_lines(lines, mut cx)
+    let Cx(links: take links, def_names: take names, def_urls: take urls, dialect: _, depth: _, starts: take starts) = take cx
+    let defs = list.len(names)
+    let stamps = block_stamps(lines, starts, defs)
+    doc.links = take links
+    doc.def_names = take names
+    doc.def_urls = take urls
+    // The blocks are moved over in their order: off the end into a pile, and off the pile.
+    let mut pile: List[Block] = list.with_capacity(list.len(blocks))
+    while let Some(b) = list.pop(mut blocks) { list.push(mut pile, take b) }
+    while let Some(b) = list.pop(mut pile) { list.push(mut doc.blocks, take b) }
+    for i in 0 .. list.len(starts) {
+        list.push(mut doc.starts, starts[i] + line_base)
+        list.push(mut doc.stamps, stamps[i])
+    }
+    defs > known
+}
+
+// A stamp per block from the bytes of its lines (FNV-1a) and the number of definitions.
+fn block_stamps(lines: List[String], starts: List[u64], defs: u64) -> List[u64] {
+    let n = list.len(starts)
+    let mut out: List[u64] = list.with_capacity(n)
+    for b in 0 .. n {
+        let stop = if b + 1 < n { starts[b + 1] } else { list.len(lines) }
+        let mut h: u64 = 0xCBF29CE484222325 ^ defs
+        for li in starts[b] .. stop {
+            let raw = string.as_bytes(lines[li])
+            for c in raw {
+                h = int.wrapping_mul(h ^ int.widen(c), 0x100000001B3u64)
+            }
+            h = int.wrapping_mul(h ^ 0x0A, 0x100000001B3u64)
+        }
+        list.push(mut out, h)
+    }
+    out
+}
+
+// Where the link numbered `link` goes, or nothing when the document has no such link.
+pub fn link_url(doc: Doc, link: u32) -> String {
+    let at: u64 = int.widen(link)
+    if at == 0 || at > list.len(doc.links) { return string.new() }
+    string.from(doc.links[at - 1])
 }
 
 // The text of runs without its marks.
@@ -851,452 +1583,202 @@ pub fn plain_text(runs: List[Run]) -> String {
     out
 }
 
+
 // ============================================================================
-// Views
+// Texts
 // ============================================================================
 
-// Fonts, colours and sizes a document is drawn in.
-pub type Look {
-    regular: u32,
-    bold: u32,
-    // 0 where there is no italic font: emphasis is then drawn in `muted`.
-    italic: u32,
-    mono: u32,
-    text: ui_core.geom.Color,
-    // Quotes, list markers and emphasis without an italic font.
-    muted: ui_core.geom.Color,
-    // Struck text.
-    faint: ui_core.geom.Color,
-    // Links, the quote bar and a callout's title.
-    accent: ui_core.geom.Color,
-    border: ui_core.geom.Color,
-    // Behind inline code, and a callout's card.
-    raised: ui_core.geom.Color,
-    // Behind table cells.
-    cell: ui_core.geom.Color,
-    // The colour of inline code.
-    code_text: ui_core.geom.Color,
-    sizes: Sizes,
-    code: code.Look,
+// A found stretch of a text of a document: bytes `lo .. hi` of the leaf numbered `leaf`.
+// `active` is the one a search stands on.
+pub type Mark {
+    leaf: u64,
+    lo: u64,
+    hi: u64,
+    active: bool,
 }
 
-// Text sizes and spacing.
-pub type Sizes {
-    size: f32,
-    line_h: f32,
-    // Space between blocks.
-    gap: f32,
-    // Size and line height of headings of level 1, 2, 3, and 4 and deeper.
-    h1: f32,
-    h1_line: f32,
-    h2: f32,
-    h2_line: f32,
-    h3: f32,
-    h3_line: f32,
-    h4: f32,
-    h4_line: f32,
-    // Line height of fenced code.
-    code_line: f32,
+// What of one document is selected: from byte `lo_byte` of the leaf `lo_leaf` to byte
+// `hi_byte` of the leaf `hi_leaf`. `on` is false for none of it.
+pub type Span {
+    on: bool,
+    lo_leaf: u64,
+    lo_byte: u64,
+    hi_leaf: u64,
+    hi_byte: u64,
 }
 
-// 14 px text on 22 px lines, blocks 14 px apart, headings of 20, 16, 14 and 14 px.
-pub fn sizes_default() -> Sizes noalloc {
-    Sizes(
-        size: 14.0, line_h: 22.0, gap: 14.0, h1: 20.0, h1_line: 28.0, h2: 16.0, h2_line: 24.0, h3: 14.0, h3_line: 22.0,
-        h4: 14.0, h4_line: 22.0, code_line: 20.0,
-    )
+pub fn span_none() -> Span noalloc {
+    Span(on: false, lo_leaf: 0u64, lo_byte: 0u64, hi_leaf: 0u64, hi_byte: 0u64)
 }
 
-// The look on a dark surface in `sizes_default`. `bold` and `italic` are the theme font's
-// other faces; pass 0 for a face there is none of.
-pub fn look_dark(th: theme.Theme, bold: u32, italic: u32) -> Look noalloc {
-    Look(
-        regular: th.font_ui,
-        bold: if bold == 0 { th.font_ui } else { bold },
-        italic: italic,
-        mono: th.font_mono,
-        text: th.text,
-        muted: th.text_muted,
-        faint: palette.mix_oklab(th.text_muted, th.bg, 0.45),
-        accent: th.accent,
-        border: th.border,
-        raised: th.surface_raised,
-        cell: th.bg,
-        code_text: ui_core.geom.hex(0xE0A882),
-        sizes: sizes_default(),
-        code: code.look_dark(th),
-    )
+pub type LeafKind: key = LeafPara | LeafHeading | LeafCell | LeafCode | LeafTitle
+
+// One text of a document, as it is drawn: a paragraph, a heading, a table cell, a code
+// block or a callout's title. Leaves are numbered in the order they are drawn, which is the
+// order `leaves` lists them in; searching, selecting and copying speak of a text by that
+// number.
+pub type Leaf {
+    kind: LeafKind,
+    // A heading's level; 0 for the rest.
+    level: u32,
+    text: String,
+    // The styled runs of the text; empty for code.
+    runs: List[Run],
+    // What a copy puts before the text when it takes it from its start: a list item's
+    // marker and the indent of the list it is in.
+    prefix: String,
+    // Line breaks a copy puts before and after the text when another text is there.
+    before: u8,
+    after: u8,
+    // It sits beside the leaf before it, as a table row's next cell does: a copy joins the
+    // two with a tab.
+    beside: bool,
+    // The block of `Doc.blocks` it is in.
+    block: u64,
+    // A code block's language.
+    lang: String,
+    // On the last cell of a table's header: how many columns the table has. 0 for the rest.
+    head_cols: u64,
 }
 
-// How runs are drawn: the size and colour of plain text, and whether all of it is bold.
-type Ink {
-    size: f32,
-    line_h: f32,
-    color: ui_core.geom.Color,
-    bold: bool,
+type Lead {
+    // The marker the next paragraph takes, or nothing.
+    marker: String,
+    before: u8,
+    // Columns the texts are indented by.
+    cols: u64,
+    // Lists around the text.
+    lists: u64,
 }
 
-fn span_of(look: Look, ink: Ink, r: Run, take text: String) -> ui_core.vnode.RichSpan {
-    let mut font = look.regular
-    let mut color = ink.color
-    let mut size = ink.size
-    if r.em {
-        if look.italic == 0 { color = look.muted } else { font = look.italic }
-    }
-    if r.bold || ink.bold { font = look.bold }
-    if r.strike { color = look.faint }
-    if r.link != 0 { color = look.accent }
-    if r.code {
-        font = look.mono
-        size = ink.size - 1.0
-        if r.link == 0 { color = look.code_text }
-    }
-    ui_core.vnode.RichSpan(
-        text: take text,
-        font_id: font,
-        size_px: size,
-        color: color,
-        underline: r.link != 0,
-        strike: r.strike,
-        bg: if r.code { look.raised } else { ui_core.geom.transparent() },
-    )
-}
-
-fn has_links(runs: List[Run]) -> bool noalloc {
+fn copy_runs(runs: List[Run]) -> List[Run] {
+    let mut out: List[Run] = list.with_capacity(list.len(runs))
     for r in runs {
-        if r.link != 0 { return true }
+        list.push(mut out, Run(text: string.from(r.text), bold: r.bold, em: r.em, strike: r.strike, code: r.code, link: r.link))
     }
-    false
+    out
 }
 
-// Runs as one wrapping rich text node.
-fn runs_text[Msg](look: Look, ink: Ink, runs: List[Run], ops: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
-    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(runs))
-    for r in runs {
-        list.push(mut spans, span_of(look, ink, r, string.from(r.text)))
-    }
-    let mut all: List[ui_core.style.StyleOp] = [LineHeight(ink.line_h)]
-    for op in ops { list.push(mut all, op) }
-    ui_core.vnode.rich_text(take spans, all)
+fn spaces(n: u64) -> String {
+    let mut out = string.new()
+    for _ in 0 .. n { string.push(mut out, " ") }
+    out
 }
 
-// Runs laid out a word at a time in a wrapping row, each link that has a message one node
-// that takes a press.
-// Words are read out through the row's name; only the links are listed inside it.
-fn runs_flow[Msg: plain](look: Look, ink: Ink, runs: List[Run], links: List[Msg]) -> ui_core.vnode.View[Msg] {
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    let n = list.len(runs)
-    let mut i: u64 = 0
-    while i < n {
-        let r = runs[i]
-        let nth: u64 = int.widen(r.link)
-        if nth != 0 && nth <= list.len(links) {
-            // The runs of one link stay together, with the space that follows them.
-            let mut spans: List[ui_core.vnode.RichSpan] = list.new()
-            let link = r.link
-            let mut name = string.new()
-            while i < n && runs[i].link == link {
-                string.push(mut name, runs[i].text)
-                list.push(mut spans, span_of(look, ink, runs[i], string.from(runs[i].text)))
-                i += 1
-            }
-            list.push(mut kids, ui_core.vnode.named(
-                ui_core.vnode.clickable(
-                    0u64,
-                    [Cursor(CursorPointer), SemRole(RoleLink)],
-                    [],
-                    links[nth - 1],
-                    [ui_core.vnode.rich_text(take spans, [LineHeight(ink.line_h), SemHidden])],
-                ),
-                take name,
-            ))
-            continue
-        }
-        // Words keep the space after them, so the row needs no gap and a space is as wide
-        // as the font makes it.
-        let raw = string.as_bytes(r.text)
-        let len = list.len(raw)
-        let mut a: u64 = 0
-        while a < len {
-            let mut b = a
-            while b < len && raw[b] != b' ' && raw[b] != 0x0A { b += 1 }
-            let broke = b < len && raw[b] == 0x0A
-            while b < len && raw[b] == b' ' { b += 1 }
-            if b > a {
-                let one: List[ui_core.vnode.RichSpan] = [span_of(look, ink, r, string.from(string.slice(r.text, a, b)))]
-                list.push(mut kids, ui_core.vnode.rich_text(take one, [LineHeight(ink.line_h), SemHidden]))
-            }
-            if broke {
-                // A line break: a full-width item of no height ends the row.
-                list.push(mut kids, ui_core.vnode.box_v([WPct(100.0), H(0.0)], []))
-                b += 1
-            }
-            a = b
-        }
-        i += 1
-    }
-    ui_core.vnode.named(
-        ui_core.vnode.row([Wrap, AlignItems(AlignStart), SemRole(RoleGroup)], take kids),
-        plain_text(runs),
+fn text_leaf(kind: LeafKind, level: u32, runs: List[Run], mut lead: Lead, block: u64) -> Leaf {
+    let marked = string.byte_len(lead.marker) > 0
+    let prefix = if marked { replace(mut lead.marker, string.new()) } else { string.new() }
+    Leaf(
+        kind: kind, level: level, text: plain_text(runs), runs: copy_runs(runs), prefix: take prefix,
+        before: if marked { lead.before } else { 2u8 }, after: if marked { 1u8 } else { 2u8 }, beside: false, block: block, lang: string.new(), head_cols: 0u64,
     )
 }
 
-fn runs_view[Msg: plain](look: Look, ink: Ink, runs: List[Run], links: List[Msg]) -> ui_core.vnode.View[Msg] {
-    if has_links(runs) && list.len(links) > 0 {
-        return runs_flow(look, ink, runs, links)
-    }
-    runs_text(look, ink, runs, [])
-}
-
-fn heading_size(z: Sizes, level: u32) -> f32 noalloc {
-    if level <= 1 { z.h1 } else if level == 2 { z.h2 } else if level == 3 { z.h3 } else { z.h4 }
-}
-
-fn heading_line(z: Sizes, level: u32) -> f32 noalloc {
-    if level <= 1 { z.h1_line } else if level == 2 { z.h2_line } else if level == 3 { z.h3_line } else { z.h4_line }
-}
-
-fn heading_ink(look: Look, level: u32) -> Ink noalloc {
-    Ink(size: heading_size(look.sizes, level), line_h: heading_line(look.sizes, level), color: look.text, bold: true)
-}
-
-const CELL_PAD: f32 = 8.0
-const CELL_MIN_W: f32 = 96.0
-
-fn column_width(z: Sizes, units: u64) -> f32 noalloc {
-    let u: f32 = float.from_int(units)
-    std.float.max_f32(CELL_MIN_W, float.ceil(u * z.size / 100.0) + 2.0 * CELL_PAD)
-}
-
-fn row_height(z: Sizes) -> f32 noalloc {
-    z.line_h + 2.0 * CELL_PAD
-}
-
-fn cell_view[Msg: plain](look: Look, runs: List[Run], w: f32, align: CellAlign, header: bool, links: List[Msg]) -> ui_core.vnode.View[Msg] {
-    let ink = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: look.text, bold: header)
-    let justify: ui_core.style.Justify = match align {
-        CellLeft => JustifyStart,
-        CellCenter => JustifyCenter,
-        CellRight => JustifyEnd,
-    }
-    ui_core.vnode.row(
-        [
-            W(w), H(row_height(look.sizes)), Shrink(0.0), Pad(CELL_PAD), JustifyContent(justify), AlignItems(AlignCenter), Bg(look.cell),
-            SemRole(if header { RoleColumnHeader } else { RoleCell }),
-        ],
-        [runs_view(look, ink, runs, links)],
-    )
-}
-
-// What `doc_view` threads through the blocks: the scrolling parts need keys of their own.
-type Walk {
-    key: u64,
-    next: u64,
-}
-
-fn next_key(mut w: Walk) -> u64 noalloc {
-    w.next += 1
-    ui_core.vnode.key_indexed("md_part", w.key ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
-}
-
-fn table_view[Msg: plain](
-    look: Look,
-    mut walk: Walk,
-    aligns: List[CellAlign],
-    widths: List[u64],
-    head: List[List[Run]],
-    rows: List[List[List[Run]]],
-    links: List[Msg],
-) -> ui_core.vnode.View[Msg] {
-    let cols = list.len(aligns)
-    let mut name = "Table"
-    let mut head_cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
-    let mut total: f32 = 0.0
-    for c in 0 .. cols {
-        let w = column_width(look.sizes, widths[c])
-        total += w
-        string.push(mut name, if c == 0 { ": " } else { ", " })
-        string.push(mut name, plain_text(head[c]))
-        list.push(mut head_cells, cell_view(look, head[c], w, aligns[c], true, links))
-    }
-    if cols > 1 {
-        let gaps: f32 = float.from_int(cols - 1)
-        total += gaps
-    }
-    let mut lines: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take head_cells)]
-    for r in rows {
-        let mut cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
-        for c in 0 .. cols {
-            list.push(mut cells, cell_view(look, r[c], column_width(look.sizes, widths[c]), aligns[c], false, links))
-        }
-        list.push(mut lines, ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take cells))
-    }
-    let count: f32 = float.from_int(list.len(rows) + 1)
-    let h = count * row_height(look.sizes) + (count - 1.0)
-    // The gaps between the cells show the grid's background: the rules of the table.
-    let grid: ui_core.vnode.View[Msg] = ui_core.vnode.named(
-        ui_core.vnode.col([W(total), H(h), Shrink(0.0), Gap(1.0), Bg(look.border), SemRole(RoleTable)], take lines),
-        take name,
-    )
-    ui_core.vnode.scroll_free(next_key(mut walk), [H(h), ScrollXY], take grid)
-}
-
-fn task_box[Msg](look: Look, done: bool) -> ui_core.vnode.View[Msg] {
-    let mark: List[ui_core.vnode.View[Msg]] = if done {
-        [ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 9.0f32, look.text)]
-    } else {
-        []
-    }
-    // The item says whether it is done; the box is only its picture.
-    let square: ui_core.vnode.View[Msg] = ui_core.vnode.row(
-        [W(13.0), H(13.0), Radius(3.5), Border(width: 1.0, color: look.muted), JustifyContent(JustifyCenter), AlignItems(AlignCenter), SemHidden],
-        take mark,
-    )
-    ui_core.vnode.row([H(look.sizes.line_h), Shrink(0.0), AlignItems(AlignCenter)], [take square])
-}
-
-fn blocks_into[Msg: plain](
-    look: Look,
-    mut walk: Walk,
-    blocks: List[Block],
-    color: ui_core.geom.Color,
-    links: List[Msg],
-    mut out: List[ui_core.vnode.View[Msg]],
-) {
-    let body = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: color, bold: false)
-    for b in blocks {
-        match b {
-            MdPara(runs) => { list.push(mut out, runs_view(look, body, runs, links)) },
-            MdHeading(level, runs) => {
-                list.push(mut out, runs_text(look, heading_ink(look, level), runs, [SemRole(RoleHeading), SemLevel(level)]))
-            },
-            MdQuote(blocks: inner) => {
-                let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-                blocks_into(look, mut walk, inner, look.muted, links, mut kids)
-                list.push(mut out, ui_core.vnode.row([Gap(12.0), AlignItems(AlignStretch)], [
-                    ui_core.vnode.box_v([W(3.0), Shrink(0.0), Bg(look.accent), SemHidden], []),
-                    ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(6.0), AlignItems(AlignStretch)], take kids),
-                ]))
-            },
+fn leaves_into(blocks: List[Block], top: bool, block: u64, mut lead: Lead, mut out: List[Leaf]) {
+    for bi in 0 .. list.len(blocks) {
+        let at = if top { bi } else { block }
+        match blocks[bi] {
+            MdPara(runs) => { list.push(mut out, text_leaf(LeafPara, 0, runs, mut lead, at)) },
+            MdHeading(level, runs) => { list.push(mut out, text_leaf(LeafHeading, level, runs, mut lead, at)) },
+            MdQuote(blocks: inner) => { leaves_into(inner, false, at, mut lead, mut out) },
             MdList(ordered, start, items) => {
-                let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(items))
-                let mut number = start
-                for it in items {
-                    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-                    blocks_into(look, mut walk, it.blocks, color, links, mut kids)
-                    let marker: ui_core.vnode.View[Msg] = if it.task != TaskNone {
-                        task_box(look, it.task == TaskDone)
+                let cols = lead.cols
+                let lists = lead.lists
+                for k in 0 .. list.len(items) {
+                    let mut marker = spaces(cols)
+                    let mut width: u64 = 2
+                    if items[k].task != TaskNone {
+                        string.push(mut marker, if items[k].task == TaskDone { "- [x] " } else if items[k].task == TaskDoing { "- [~] " } else { "- [ ] " })
+                    } else if ordered {
+                        let from = string.byte_len(marker)
+                        string.push_u64(mut marker, start + k)
+                        string.push(mut marker, ". ")
+                        width = string.byte_len(marker) - from
                     } else {
-                        let mut label = string.new()
-                        if ordered {
-                            string.push_u64(mut label, number)
-                            string.push(mut label, ".")
-                        } else {
-                            string.push(mut label, "\u{2022}")
-                        }
-                        ui_core.vnode.text_v(take label, [
-                            FontId(look.regular), FontSize(look.sizes.size), LineHeight(look.sizes.line_h), TextColor(look.muted), Shrink(0.0), SemHidden,
-                        ])
+                        string.push(mut marker, "- ")
                     }
-                    number += 1
-                    let mut ops: List[ui_core.style.StyleOp] = [Gap(9.0), AlignItems(AlignStart), SemRole(RoleListItem)]
-                    if it.task != TaskNone { list.push(mut ops, SemChecked(it.task == TaskDone)) }
-                    list.push(mut rows, ui_core.vnode.row(ops, [
-                        take marker,
-                        ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(6.0), AlignItems(AlignStretch)], take kids),
-                    ]))
+                    let mut inner = Lead(marker: take marker, before: if k == 0 && lists == 0 { 2u8 } else { 1u8 }, cols: cols + width, lists: lists + 1)
+                    leaves_into(items[k].blocks, false, at, mut inner, mut out)
                 }
-                list.push(mut out, ui_core.vnode.col([Gap(4.0), AlignItems(AlignStretch), SemRole(RoleList)], take rows))
             },
             MdCode(code: c) => {
-                let none: Option[Msg] = None
-                list.push(mut out, code.code_block(look.code, next_key(mut walk), c, true, take none))
-            },
-            MdTable(aligns, widths, head, rows) => {
-                list.push(mut out, table_view(look, mut walk, aligns, widths, head, rows, links))
-            },
-            MdRule => { list.push(mut out, ui_core.vnode.box_v([H(1.0), Bg(look.border), SemRole(RoleSeparator)], [])) },
-            MdCallout(title, blocks: inner) => {
-                let mut kids: List[ui_core.vnode.View[Msg]] = [
-                    ui_core.vnode.text_v(string.from(title), [FontId(look.bold), FontSize(13.0), TextColor(look.accent), SemHidden]),
-                ]
-                blocks_into(look, mut walk, inner, color, links, mut kids)
-                list.push(mut out, ui_core.vnode.named(
-                    ui_core.vnode.col(
-                        [Gap(6.0), Pad(12.0), AlignItems(AlignStretch), Bg(look.raised), Radius(10.0), Border(width: 1.0, color: look.border), SemRole(RoleGroup)],
-                        take kids,
-                    ),
-                    string.from(title),
+                list.push(mut out, Leaf(
+                    kind: LeafCode, level: 0u32, text: code.text_of(c), runs: list.new(), prefix: string.new(), before: 2u8, after: 2u8,
+                    beside: false, block: at, lang: string.from(c.lang), head_cols: 0u64,
                 ))
             },
-        }
-    }
-}
-
-// The document as a column of blocks that takes the width it is given. `key` must be unique
-// among the documents on screen. `links` holds the message a
-// press on each link sends, the document's first link first; a link past its end, and every
-// link when it is empty, is text like the rest. `link_url` says where a link goes. (A
-// message holds no text, so the address stays in the document.)
-pub fn doc_view[Msg: plain](look: Look, key: u64, doc: Doc, links: List[Msg]) -> ui_core.vnode.View[Msg] {
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(doc.blocks))
-    let mut walk = Walk(key: key, next: 0u64)
-    blocks_into(look, mut walk, doc.blocks, look.text, links, mut kids)
-    ui_core.vnode.keyed_box(key, [Col, Gap(look.sizes.gap), AlignItems(AlignStretch)], take kids)
-}
-
-// ============================================================================
-// Height estimate
-// ============================================================================
-
-// Lines runs take in `width`, guessing half an em per character.
-fn runs_lines(runs: List[Run], size: f32, width: f32) -> f32 noalloc {
-    let mut count: u64 = 0
-    for r in runs { count += string.byte_len(r.text) }
-    let chars: f32 = float.from_int(count)
-    let per_line = std.float.max_f32(1.0f32, float.floor(std.float.max_f32(width, 1.0f32) / (size * 0.5)))
-    std.float.max_f32(1.0f32, float.ceil(chars / per_line))
-}
-
-fn blocks_height(z: Sizes, blocks: List[Block], width: f32, gap: f32) -> f32 noalloc {
-    let mut total: f32 = 0.0
-    let mut first = true
-    for b in blocks {
-        if !first { total += gap }
-        first = false
-        match b {
-            MdPara(runs) => { total += runs_lines(runs, z.size, width) * z.line_h },
-            MdHeading(level, runs) => { total += runs_lines(runs, heading_size(z, level), width) * heading_line(z, level) },
-            MdQuote(blocks: inner) => { total += blocks_height(z, inner, width - 15.0, 6.0) },
-            MdList(ordered: _, start: _, items) => {
-                let mut rows: f32 = 0.0
-                for it in items {
-                    if float.gt(rows, 0.0f32) { rows += 4.0 }
-                    rows += blocks_height(z, it.blocks, width - 22.0, 6.0)
+            MdDiff(patch: _, code: c) => {
+                list.push(mut out, Leaf(
+                    kind: LeafCode, level: 0u32, text: code.text_of(c), runs: list.new(), prefix: string.new(), before: 2u8, after: 2u8,
+                    beside: false, block: at, lang: string.from(c.lang), head_cols: 0u64,
+                ))
+            },
+            MdTable(aligns: _, widths: _, head, rows) => {
+                // A table stands apart like a paragraph; its rows are a line break apart.
+                let cols = list.len(head)
+                for c in 0 .. cols {
+                    list.push(mut out, Leaf(
+                        kind: LeafCell, level: 0u32, text: plain_text(head[c]), runs: copy_runs(head[c]), prefix: string.new(),
+                        before: if c == 0 { 2u8 } else { 1u8 }, after: if list.len(rows) == 0 && c + 1 == cols { 2u8 } else { 1u8 },
+                        beside: c > 0, block: at, lang: string.new(), head_cols: if c + 1 == cols { cols } else { 0u64 },
+                    ))
                 }
-                total += rows
+                for ri in 0 .. list.len(rows) {
+                    let width = list.len(rows[ri])
+                    for c in 0 .. width {
+                        list.push(mut out, Leaf(
+                            kind: LeafCell, level: 0u32, text: plain_text(rows[ri][c]), runs: copy_runs(rows[ri][c]), prefix: string.new(),
+                            before: 1u8, after: if ri + 1 == list.len(rows) && c + 1 == width { 2u8 } else { 1u8 },
+                            beside: c > 0, block: at, lang: string.new(), head_cols: 0u64,
+                        ))
+                    }
+                }
             },
-            MdCode(code: c) => { total += code.block_height(c, z.code_line) },
-            MdTable(aligns: _, widths: _, head: _, rows) => {
-                let count: f32 = float.from_int(list.len(rows) + 1)
-                total += count * row_height(z) + (count - 1.0)
+            MdRule => {},
+            MdImage(..) => {},
+            MdCallout(title, blocks: inner) => {
+                let name: List[Run] = [Run(text: string.from(title), bold: true, em: false, strike: false, code: false, link: 0u32)]
+                list.push(mut out, Leaf(
+                    kind: LeafTitle, level: 0u32, text: string.from(title), runs: take name, prefix: string.new(), before: 2u8, after: 1u8,
+                    beside: false, block: at, lang: string.new(), head_cols: 0u64,
+                ))
+                leaves_into(inner, false, at, mut lead, mut out)
             },
-            MdRule => { total += 1.0 },
-            MdCallout(title: _, blocks: inner) => { total += 26.0 + 19.0 + 6.0 + blocks_height(z, inner, width - 26.0, 6.0) },
         }
     }
-    total
 }
 
-// Roughly how tall `doc_view` is at `width`: exact for code, tables and rules, a guess from
-// the number of characters for wrapped text. For a virtual list's first layout.
-pub fn height_estimate(z: Sizes, doc: Doc, width: f32) -> f32 noalloc {
-    blocks_height(z, doc.blocks, width, z.gap)
+// The texts of `doc` in the order they are drawn. Made when asked for (a search, a
+// selection, a copy), not kept: a document at rest holds its text once.
+pub fn leaves(doc: Doc) -> List[Leaf] {
+    let mut out: List[Leaf] = list.new()
+    let mut lead = Lead(marker: string.new(), before: 2u8, cols: 0u64, lists: 0u64)
+    leaves_into(doc.blocks, true, 0, mut lead, mut out)
+    out
 }
 
-// Where the link numbered `link` goes, or nothing when the document has no such link.
-pub fn link_url(doc: Doc, link: u32) -> String {
-    let at: u64 = int.widen(link)
-    if at == 0 || at > list.len(doc.links) { return string.new() }
-    string.from(doc.links[at - 1])
+fn count_leaves(blocks: List[Block]) -> u64 noalloc {
+    let mut n: u64 = 0
+    for b in blocks {
+        match b {
+            MdPara(..) => { n += 1 },
+            MdHeading(..) => { n += 1 },
+            MdQuote(blocks: inner) => { n += count_leaves(inner) },
+            MdList(ordered: _, start: _, items) => {
+                for it in items { n += count_leaves(it.blocks) }
+            },
+            MdCode(..) => { n += 1 },
+            MdDiff(..) => { n += 1 },
+            MdTable(aligns: _, widths: _, head, rows) => { n += list.len(head) * (list.len(rows) + 1) },
+            MdRule => {},
+            MdImage(..) => {},
+            MdCallout(title: _, blocks: inner) => { n += 1 + count_leaves(inner) },
+        }
+    }
+    n
+}
+
+// How many texts `doc` has: `list.len(leaves(doc))` without making them.
+pub fn leaf_count(doc: Doc) -> u64 noalloc {
+    count_leaves(doc.blocks)
 }

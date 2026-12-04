@@ -212,6 +212,15 @@ fn enter_sends_the_draft_and_the_demo_replies() -> Result[(), ()] {
     press(mut a, ui_core.root.KEY_ENTER)
     assert(chat.draft(a.st) == "")
     assert(chat.turn_count(a.st) == chat.SEED_TURNS + 3)
+    // The reply arrives over time: nothing of it yet, then its start, then all of it.
+    assert(a.st.streaming && !shows(mut a, "This is the GPUIX chat demo."))
+    a.now += 0.1
+    settle(mut a)
+    assert(a.st.streaming)
+    assert(shows(mut a, "This is the GPUIX chat demo."))
+    assert(!shows(mut a, "You wrote \"hello\""))
+    wait(mut a)
+    assert(!a.st.streaming)
     // The transcript went to its end, where the reply is.
     assert(shows(mut a, "You wrote \"hello\""))
     assert(shows(mut a, "Worked for 2 seconds"))
@@ -299,6 +308,7 @@ fn a_new_task_is_blank_and_takes_its_title_from_the_first_message() -> Result[()
     press(mut a, ui_core.root.KEY_ENTER)
     assert(chat.active_title(a.st) == "ping")
     assert(chat.turn_count(a.st) == 3)
+    wait(mut a)
     assert(shows(mut a, "You wrote \"ping\""))
     Ok(())
 }
@@ -429,7 +439,7 @@ fn a_fold_opens_and_retry_answers_again() -> Result[(), ()] {
     assert(shows(mut a, "Demo reasoning."))
 
     chat.update(mut a.st, Retry, a.now)
-    settle(mut a)
+    wait(mut a)
     // The last message keeps its place; a fold and a reply follow it.
     assert(chat.turn_count(a.st) == chat.SEED_TURNS)
     assert(shows(mut a, "Ran the demo reply again."))
@@ -501,5 +511,177 @@ fn a_thousand_turns_mount_only_the_ones_on_screen() -> Result[(), ()] {
     assert(chat.turn_count(a.st) == 1005)
     assert(in_view(a, chat.turn_key(chat.turn_uid(a.st, 1004))))
     assert(mounted_turns(a) < 40)
+    Ok(())
+}
+
+// ============================================================================
+// Finding, selecting, copying
+// ============================================================================
+
+fn chord(mut a: App, codepoint: u32, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+    settle(mut a)
+}
+
+// The same, and what the app handed back for the clipboard.
+fn chord_copies(mut a: App, mods: u32) -> String {
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: 99u32, key_code: ui_core.root.KEY_C, mods: mods))
+    let mut copied = string.new()
+    let sigs = ui_core.root.drain_signals(mut a.rr)
+    for take s in take sigs {
+        match chat.on_signal(mut a.st, mut a.rr, take s, a.now) {
+            Some(SigClipboardStore(text)) => { copied = string.from(text) },
+            _ => {},
+        }
+    }
+    settle(mut a)
+    copied
+}
+
+// The node of text `leaf` of the body of turn `index`; NONE_NODE while it is not in the view.
+fn leaf_node(a: App, index: u64, leaf: u64) -> u32 {
+    ui_core.root.node_of_key(a.rr, ui_widgets.md_view.leaf_key(chat.body_key(chat.turn_uid(a.st, index)), leaf))
+}
+
+fn leaf_rect(a: App, index: u64, leaf: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(a.rr, ui_widgets.md_view.leaf_key(chat.body_key(chat.turn_uid(a.st, index)), leaf)) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+// Whether text `leaf` of turn `index` lies inside the transcript's box.
+fn leaf_on_screen(a: App, index: u64, leaf: u64) -> bool {
+    let r = leaf_rect(a, index, leaf)
+    match ui_core.root.rect_of_key(a.rr, chat.transcript_key(a.st.active)) {
+        Some(v) => float.ge(r.y, v.y - 0.5) && float.le(r.y + r.h, v.y + v.h + 0.5) && float.gt(r.h, 0.0f32),
+        None => false,
+    }
+}
+
+@test
+fn the_shortcut_opens_find_which_marks_matches_and_walks_to_turns_out_of_view() -> Result[(), ()] {
+    let mut a = app_new(1000)
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    assert(!in_view(a, chat.find_input_key()))
+    chord(mut a, 102, ui_core.root.KEY_F, ui_core.root.MOD_CTRL)
+    assert(a.st.find_open)
+    assert(ui_core.root.focused_key(a.rr) == chat.find_input_key())
+    assert(chat.find_status(a.st) == "")
+    assert(audit_clean(mut a))
+
+    // "accent bar" is in one reply of each round of the seed thread: turn 12 of 23, after
+    // the two turns that head the long thread.
+    type_text(mut a, "Accent Bar")
+    let n = ui_widgets.md_find.count(a.st.find)
+    assert(n == 43)
+    assert(chat.find_status(a.st) == "1 of 43")
+    assert(shows(mut a, "1 of 43"))
+    let first = option.unwrap(ui_widgets.md_find.active_hit(a.st.find))
+    assert(first.doc == 14 && first.leaf == 0)
+    // The first match is scrolled to and drawn apart from the text around it.
+    assert(leaf_on_screen(a, 14, 0))
+    assert(list.len(a.rr.tree.rich_spans[int.widen(leaf_node(a, 14, 0))]) == 3)
+    assert(audit_clean(mut a))
+
+    // The match before the first is the last one, 980 turns on: its turn is not in the
+    // view, and is brought there.
+    assert(leaf_node(a, 980, 0) == ui_core.arena.NONE_NODE)
+    assert(click_key(mut a, chat.find_previous_key()))
+    assert(chat.find_status(a.st) == "43 of 43")
+    let last = option.unwrap(ui_widgets.md_find.active_hit(a.st.find))
+    assert(last.doc == 980)
+    assert(leaf_on_screen(a, 980, 0))
+    assert(leaf_node(a, 14, 0) == ui_core.arena.NONE_NODE)
+    assert(mounted_turns(a) < 40)
+    // Enter in the field goes on to the next, round to the first again.
+    assert(click_key(mut a, chat.find_input_key()))
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.find_status(a.st) == "1 of 43")
+    assert(leaf_on_screen(a, 14, 0))
+    assert(click_key(mut a, chat.find_next_key()))
+    assert(option.unwrap(ui_widgets.md_find.active_hit(a.st.find)).doc == 37)
+    assert(leaf_on_screen(a, 37, 0))
+
+    // A text nothing has: no matches, and the arrows take no press.
+    assert(click_key(mut a, chat.find_input_key()))
+    type_text(mut a, "zzz")
+    assert(chat.find_status(a.st) == "No matches")
+    assert(list.len(a.rr.tree.rich_spans[int.widen(leaf_node(a, 37, 0))]) <= 1)
+
+    // Escape closes the bar and gives the keyboard back to the composer.
+    press(mut a, ui_core.root.KEY_ESCAPE)
+    assert(!a.st.find_open && !in_view(a, chat.find_input_key()))
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    assert(audit_clean(mut a))
+    Ok(())
+}
+
+@test
+fn matches_follow_the_thread_and_a_reply_is_found_once_it_is_whole() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    chord(mut a, 102, ui_core.root.KEY_F, ui_core.root.MOD_META)
+    type_text(mut a, "gpui")
+    let here = ui_widgets.md_find.count(a.st.find)
+    assert(here > 0)
+    // Another thread is searched afresh.
+    let other = chat.thread_uid(a.st, 1)
+    chat.update(mut a.st, SelectThread(other), a.now)
+    settle(mut a)
+    assert(chat.find_status(a.st) == "1 of 3")
+    // A reply that mentions the text counts once it has arrived.
+    assert(click_key(mut a, chat.composer_key()))
+    type_text(mut a, "more")
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(ui_widgets.md_find.count(a.st.find) == 3)
+    wait(mut a)
+    assert(ui_widgets.md_find.count(a.st.find) == 4)
+    Ok(())
+}
+
+@test
+fn a_drag_selects_text_across_turns_and_the_shortcuts_copy_it() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    let from = leaf_rect(a, 2, 0)
+    let to = leaf_rect(a, 5, 0)
+    assert(float.gt(from.h, 0.0f32) && float.gt(to.y, from.y))
+    // From inside the first reply to inside the second, past a message and a fold.
+    ui_core.root.handle_pointer_event(mut a.rr, PointerMove(x: from.x + 60.0, y: from.y + 6.0))
+    ui_core.root.handle_pointer_event(mut a.rr, PointerDown(x: from.x + 60.0, y: from.y + 6.0, button: 0, mods: 0u32, clicks: 1u32))
+    settle(mut a)
+    // The keyboard left the composer for the transcript.
+    assert(ui_core.root.focused_key(a.rr) != chat.composer_key())
+    ui_core.root.handle_pointer_event(mut a.rr, PointerMove(x: to.x + 80.0, y: to.y + 6.0))
+    settle(mut a)
+    ui_core.root.handle_pointer_event(mut a.rr, PointerUp(x: to.x + 80.0, y: to.y + 6.0, button: 0, mods: 0u32))
+    settle(mut a)
+    assert(a.st.sel.on && !a.st.sel.dragging)
+    assert(ui_widgets.md_select.lo(a.st.sel).doc == 2 && ui_widgets.md_select.hi(a.st.sel).doc == 5)
+    let picked = chat.selected_text(a.st, false)
+    assert(contains(picked, "No Electron or web view.\n\nReact s"))
+    assert(!contains(picked, "GPUIX is a React") && !contains(picked, "for each frame"))
+    // Both turns paint their part of it.
+    assert(a.rr.tree.visuals[int.widen(leaf_node(a, 2, 0))].sel_hi > a.rr.tree.visuals[int.widen(leaf_node(a, 2, 0))].sel_lo)
+    assert(a.rr.tree.visuals[int.widen(leaf_node(a, 5, 0))].sel_hi > 0)
+    assert(audit_clean(mut a))
+
+    // Ctrl+C hands the text to the host for the clipboard; with Shift, as Markdown.
+    let copied = chord_copies(mut a, ui_core.root.MOD_CTRL)
+    assert(copied == picked && a.st.copied_text == picked)
+
+    // Ctrl+A takes the whole thread: its replies, not its code or its patch.
+    chord(mut a, 97, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    let all = chord_copies(mut a, ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT)
+    assert(contains(all, "**GPUIX** is a React renderer"))
+    assert(contains(all, "Hide GPT-5.4 behind the picker."))
+    assert(!contains(all, "@@"))
+
+    // A press that selects nothing drops the selection, and Escape does too.
+    click_at(mut a, from.x + 60.0, from.y + 6.0)
+    assert(!a.st.sel.on)
+    chord(mut a, 97, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    assert(a.st.sel.on)
+    press(mut a, ui_core.root.KEY_ESCAPE)
+    assert(!a.st.sel.on)
     Ok(())
 }

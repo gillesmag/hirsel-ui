@@ -2148,3 +2148,64 @@ fn text_input_shows_a_composition_at_the_caret() -> Result[(), ()] {
     assert(root.text_input_value(rr, rr.focused_node) == "a日本b" && caret_of(rr) == 7)
     Ok(())
 }
+
+fn sel_probe(lo: u64, hi: u64) -> vnode.View[TestMsg] {
+    let ink = geom.hex(0xCDD6F4)
+    let spans: List[vnode.RichSpan] = [vnode.span("aaaa bbbb ", 0, 14.0, ink, false), vnode.span("cccc dddd", 0, 14.0, ink, false)]
+    vnode.col([AlignItems(AlignStart)], [
+        vnode.keyed_box(vnode.key_str("holder"), [Col, W(80.0), AlignItems(AlignStretch)], [
+            vnode.rich_text_keyed(vnode.key_str("sel_rich"), take spans, [LineHeight(20.0), TextSel(lo: lo, hi: hi, color: geom.hex(0x3355AA))]),
+        ]),
+        vnode.text_keyed(vnode.key_str("sel_plain"), "one\n\nthree", [LineHeight(20.0), TextSel(lo: lo, hi: hi, color: geom.hex(0x3355AA))]),
+    ])
+}
+
+@test
+fn a_point_in_text_is_a_byte_of_it_and_a_selection_is_painted_without_a_new_layout() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 300.0f32, 1.0f32)
+    root.set_view(mut rr, sel_probe(0, 0))
+    root.redraw(mut rr)
+    let bare = rect_count(rr)
+    let r = match root.rect_of_key(rr, vnode.key_str("sel_rich")) {
+        Some(found) => found,
+        None => geom.rect(0.0, 0.0, 0.0, 0.0),
+    }
+    // The text wraps to several lines in its 80 px.
+    assert(float.ge(r.h, 39.99f32))
+    // The start, the end, and a point in the second line.
+    assert(root.text_hit(rr, vnode.key_str("sel_rich"), r.x - 5.0, r.y + 2.0) == Some(0u64))
+    assert(root.text_hit(rr, vnode.key_str("sel_rich"), r.x + 500.0, r.y + r.h + 50.0) == Some(19u64))
+    let second = match root.text_hit(rr, vnode.key_str("sel_rich"), r.x - 5.0, r.y + 30.0) {
+        Some(b) => b,
+        None => 99u64,
+    }
+    assert(second == 5 || second == 10)
+    // Past the end of the first line is before the space that wrapped it.
+    assert(root.text_hit(rr, vnode.key_str("sel_rich"), r.x + 500.0, r.y + 2.0) == Some(second - 1))
+    // An empty line of plain text is a byte of its own.
+    let p = match root.rect_of_key(rr, vnode.key_str("sel_plain")) {
+        Some(found) => found,
+        None => geom.rect(0.0, 0.0, 0.0, 0.0),
+    }
+    assert(root.text_hit(rr, vnode.key_str("sel_plain"), p.x + 1.0, p.y + 30.0) == Some(4u64))
+    assert(root.text_hit(rr, vnode.key_str("sel_plain"), p.x - 1.0, p.y + 50.0) == Some(5u64))
+    assert(root.text_hit(rr, vnode.key_str("holder"), r.x, r.y) == None)
+    // The text nearest a point: the one it is level with, else the nearest above or below.
+    assert(root.text_key_at(rr, vnode.key_str("holder"), r.x + 300.0, r.y + 5.0) == vnode.key_str("sel_rich"))
+    assert(root.text_key_at(rr, vnode.key_str("holder"), r.x, r.y + 900.0) == vnode.key_str("sel_rich"))
+    assert(root.text_key_at(rr, vnode.key_str("sel_plain"), p.x, p.y - 400.0) == vnode.key_str("sel_plain"))
+    assert(root.text_key_at(rr, vnode.key_str("absent"), r.x, r.y) == 0)
+    assert(root.text_hit(rr, vnode.key_str("absent"), r.x, r.y) == None)
+
+    // A selection over both lines of the rich text and all three of the plain one adds
+    // fills and lays nothing out.
+    let shapes = rr.tree.text_shapes
+    root.set_view(mut rr, sel_probe(2, 14))
+    root.redraw(mut rr)
+    assert(rr.tree.text_shapes == shapes)
+    assert(rect_count(rr) >= bare + 4)
+    // A press says how many it was in a row.
+    root.handle_pointer_event(mut rr, PointerDown(x: r.x + 2.0, y: r.y + 2.0, button: 0, mods: 0u32, clicks: 3u32))
+    assert(root.press_clicks(rr) == 3)
+    Ok(())
+}

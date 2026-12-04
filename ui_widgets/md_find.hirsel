@@ -1,0 +1,216 @@
+// Searching Markdown documents as they are drawn: one document, or a list of them (the
+// turns of a chat), with the match the search stands on and the way to the next and the
+// one before.
+//
+// Ported from Rune's Markdown widget (MIT), crates/rune-kit/src/markdown: find.rs (what
+// matches) and highlight.rs (how a match is drawn; the colours are `md_view.Look`'s).
+//
+// A match is a stretch of one text of a document (`markdown.leaves`): it never runs from
+// one text into the next, matches do not overlap, and they are listed in the order the
+// texts are drawn. Unlike Rune's, a match is given in the bytes of the text as drawn, not of
+// the source: that is what `md_view` paints by.
+//
+// Without regard to case, each character is compared by its case folding (`ß` finds `SS`,
+// a final `ς` finds `σ`). The folding of a character may be longer or shorter than it is;
+// a match still starts and ends on a character of the text.
+
+pub type Case: key = CaseInsensitive | CaseSensitive
+
+// A match: bytes `lo .. hi` of the text numbered `leaf` of the document numbered `doc`.
+pub type Hit: key {
+    doc: u64,
+    leaf: u64,
+    lo: u64,
+    hi: u64,
+}
+
+pub type Find {
+    query: String,
+    case: Case,
+    hits: List[Hit],
+    // The match the search stands on: its place in `hits`. Meaningless while there is none.
+    active: u64,
+}
+
+pub fn find_new() -> Find {
+    Find(query: string.new(), case: CaseInsensitive, hits: list.new(), active: 0u64)
+}
+
+// A text as the characters it is compared by, each with the bytes of the text it came from.
+type Folded {
+    chars: List[u32],
+    from: List[u64],
+    to: List[u64],
+}
+
+fn fold_into(text: String, case: Case, mut out: Folded) {
+    let mut at: u64 = 0
+    let mut one = string.new()
+    let mut low = string.new()
+    while let Some((c, after_c)) = string.next_scalar(text, at) {
+        let cp = char.to_u32(c)
+        if case == CaseSensitive || cp < 0x41 || (cp > 0x5A && cp < 0x80) {
+            list.push(mut out.chars, cp)
+            list.push(mut out.from, at)
+            list.push(mut out.to, after_c)
+        } else if cp < 0x80 {
+            list.push(mut out.chars, cp + 32)
+            list.push(mut out.from, at)
+            list.push(mut out.to, after_c)
+        } else {
+            // Any other character by its full case folding, which may be several.
+            string.truncate(mut one, 0)
+            string.truncate(mut low, 0)
+            string.push_char(mut one, c)
+            std.string.push_case_fold(mut low, one)
+            let mut k: u64 = 0
+            while let Some((f, after)) = string.next_scalar(low, k) {
+                list.push(mut out.chars, char.to_u32(f))
+                list.push(mut out.from, at)
+                list.push(mut out.to, after_c)
+                k = after
+            }
+        }
+        at = after_c
+    }
+}
+
+fn folded(text: String, case: Case) -> Folded {
+    let mut out = Folded(chars: list.new(), from: list.new(), to: list.new())
+    fold_into(text, case, mut out)
+    out
+}
+
+// The matches of the folded query `q` in `text`, added to `out` for the text `leaf` of `doc`.
+fn find_in(text: String, q: Folded, case: Case, doc: u64, leaf: u64, mut out: List[Hit]) {
+    let m = list.len(q.chars)
+    if m == 0 || string.byte_len(text) == 0 { return }
+    let t = folded(text, case)
+    let n = list.len(t.chars)
+    let mut i: u64 = 0
+    while i + m <= n {
+        let mut k: u64 = 0
+        while k < m && t.chars[i + k] == q.chars[k] { k += 1 }
+        // A match starts and ends on a character of the text, not inside one's folding.
+        if k == m && (i == 0 || t.from[i] != t.from[i - 1]) && (i + m == n || t.to[i + m - 1] != t.to[i + m]) {
+            list.push(mut out, Hit(doc: doc, leaf: leaf, lo: t.from[i], hi: t.to[i + m - 1]))
+            i += m
+        } else {
+            i += 1
+        }
+    }
+}
+
+// The matches of `query` in the texts of `doc`, in order, as matches of the document
+// numbered `doc_index`. An empty query matches nothing.
+pub fn find_doc(doc: markdown.Doc, doc_index: u64, query: String, case: Case, mut out: List[Hit]) {
+    let q = folded(query, case)
+    if list.len(q.chars) == 0 { return }
+    let ls = markdown.leaves(doc)
+    for i in 0 .. list.len(ls) {
+        find_in(ls[i].text, q, case, doc_index, i, mut out)
+    }
+}
+
+// Starts a search: the query is kept and the matches are forgotten. Follow it with
+// `search_doc` for each document, in their order.
+pub fn search_begin(mut f: Find, query: String, case: Case) {
+    f.query = string.from(query)
+    f.case = case
+    list.clear(mut f.hits)
+    f.active = 0
+}
+
+// Adds the matches of the search's query in `doc`, the document numbered `doc_index`.
+pub fn search_doc(mut f: Find, doc_index: u64, doc: markdown.Doc) {
+    find_doc(doc, doc_index, f.query, f.case, mut f.hits)
+}
+
+// Searches one document: `search_begin` and `search_doc` in one.
+pub fn search(mut f: Find, doc: markdown.Doc, query: String, case: Case) {
+    search_begin(mut f, query, case)
+    search_doc(mut f, 0, doc)
+}
+
+// Forgets the query and its matches.
+pub fn clear(mut f: Find) {
+    let case = f.case
+    search_begin(mut f, "", case)
+}
+
+pub fn count(f: Find) -> u64 noalloc {
+    list.len(f.hits)
+}
+
+// Which match the search stands on, counted from 1; 0 when there is none.
+pub fn active_number(f: Find) -> u64 noalloc {
+    if list.len(f.hits) == 0 { 0 } else { f.active + 1 }
+}
+
+// The match the search stands on.
+pub fn active_hit(f: Find) -> Option[Hit] noalloc {
+    if f.active < list.len(f.hits) { Some(f.hits[f.active]) } else { None }
+}
+
+// Steps to the next match, from the last to the first.
+pub fn next(mut f: Find) noalloc {
+    let n = list.len(f.hits)
+    if n > 0 { f.active = (f.active + 1) % n }
+}
+
+// Steps to the match before, from the first to the last.
+pub fn previous(mut f: Find) noalloc {
+    let n = list.len(f.hits)
+    if n > 0 { f.active = (f.active + n - 1) % n }
+}
+
+// Stands on the first match at or after the text `leaf` of the document `doc`: where a
+// search begins when the reader is in the middle of the documents.
+pub fn stand_at(mut f: Find, doc: u64, leaf: u64) noalloc {
+    let n = list.len(f.hits)
+    for i in 0 .. n {
+        let h = f.hits[i]
+        if h.doc > doc || (h.doc == doc && h.leaf >= leaf) {
+            f.active = i
+            return
+        }
+    }
+    f.active = 0
+}
+
+// The first match of the document numbered `doc`: matches are in the order of their
+// documents, so it is found by halving.
+fn first_of(f: Find, doc: u64) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(f.hits)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.hits[mid].doc < doc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// The matches in the document numbered `doc`, as `md_view.Draw.marks` wants them.
+pub fn marks_of(f: Find, doc: u64) -> List[markdown.Mark] {
+    let mut out: List[markdown.Mark] = list.new()
+    let mut i = first_of(f, doc)
+    while i < list.len(f.hits) && f.hits[i].doc == doc {
+        let h = f.hits[i]
+        list.push(mut out, markdown.Mark(leaf: h.leaf, lo: h.lo, hi: h.hi, active: i == f.active))
+        i += 1
+    }
+    out
+}
+
+// A number that changes when what is drawn of the search in the document `doc` does: for a
+// row kept by a hash.
+pub fn stamp_of(f: Find, doc: u64) -> u64 noalloc {
+    let mut i = first_of(f, doc)
+    let mut h: u64 = 0
+    while i < list.len(f.hits) && f.hits[i].doc == doc {
+        let x = f.hits[i]
+        h = int.wrapping_mul(h ^ (x.leaf * 31 + x.lo * 7 + x.hi + (if i == f.active { 0x9E37u64 } else { 0u64 })), 0x100000001B3u64) + 1
+        i += 1
+    }
+    h
+}
