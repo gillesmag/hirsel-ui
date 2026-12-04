@@ -714,28 +714,37 @@ pub fn scrub_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_sc
 pub fn dec_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_dec", key) }
 pub fn inc_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("number_inc", key) }
 
-fn step_button[Msg](th: theme.Theme, key: u64, sign: String, dimmed: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+fn step_button[Msg](th: theme.Theme, key: u64, sign: String, take name: String, dimmed: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.text_v(
         string.from(sign),
         [FontSize(14.0), FontId(th.font_mono), TextColor(if dimmed { th.text_muted } else { th.text })],
     ))
-    ui_core.vnode.clickable(
-        key,
-        [
-            W(26.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border),
-            AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
-            Opacity(if dimmed { 0.55 } else { 1.0 }),
-        ],
-        [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
-        take msg,
-        take kids,
+    let mut ops: List[ui_core.style.StyleOp] = [
+        W(26.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt), Border(width: 1.0, color: th.border),
+        AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
+        Opacity(if dimmed { 0.55 } else { 1.0 }),
+    ]
+    if dimmed {
+        // At the limit: the press does nothing.
+        list.push(mut ops, SemDisabled)
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            key,
+            ops,
+            [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
+            take msg,
+            take kids,
+        ),
+        take name,
     )
 }
 
 // The field: a label that scrubs, a minus button, the text input and a plus button. The input
 // has `key` and sends `on_submit` on Enter; the label is `Draggable` with `scrub_key(key)`.
-// `width` is the input's width.
+// `width` is the input's width. To a screen reader the input is a spin button named by
+// `label`, with its limits when the spec has both.
 pub fn number_field_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -750,6 +759,9 @@ pub fn number_field_view[Msg](
     let bad = is_invalid(nf)
     let scrubbing = is_scrubbing(nf)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let less = controls.phrase("Decrease", label)
+    let more = controls.phrase("Increase", label)
+    let field_name = string.from(label)
     let mut label_kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut label_kids, ui_core.vnode.text_v(
         take label,
@@ -760,19 +772,31 @@ pub fn number_field_view[Msg](
         [H(28.0), PadXY(x: 4.0, y: 0.0), Row, AlignItems(AlignCenter), Cursor(CursorColResize), Draggable],
         take label_kids,
     ))
-    list.push(mut kids, step_button(th, dec_key(key), "-", at_min(nf, spec), take on_dec))
+    list.push(mut kids, step_button(th, dec_key(key), "-", take less, at_min(nf, spec), take on_dec))
     let edge = if bad { th.danger } else { th.border }
-    list.push(mut kids, ui_core.vnode.text_input(
-        key,
-        string.from(nf.text),
-        string.new(),
-        [
-            W(width), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
-            Border(width: 1.0, color: edge), FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
-        ],
-        [Border(width: 1.5, color: if bad { th.danger } else { th.border_focus })],
-        Some(take on_submit),
+    let mut input_ops: List[ui_core.style.StyleOp] = [
+        W(width), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
+        Border(width: 1.0, color: edge), FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
+        SemRole(RoleSpinButton),
+    ]
+    if let Some(lo) = spec.min {
+        if let Some(hi) = spec.max {
+            if let Some(v) = effective(nf) {
+                list.push(mut input_ops, SemRange(now: float.narrow(v), min: float.narrow(lo), max: float.narrow(hi)))
+            }
+        }
+    }
+    list.push(mut kids, ui_core.vnode.named(
+        ui_core.vnode.text_input(
+            key,
+            string.from(nf.text),
+            string.new(),
+            input_ops,
+            [Border(width: 1.5, color: if bad { th.danger } else { th.border_focus })],
+            Some(take on_submit),
+        ),
+        take field_name,
     ))
-    list.push(mut kids, step_button(th, inc_key(key), "+", at_max(nf, spec), take on_inc))
+    list.push(mut kids, step_button(th, inc_key(key), "+", take more, at_max(nf, spec), take on_inc))
     ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take kids)
 }

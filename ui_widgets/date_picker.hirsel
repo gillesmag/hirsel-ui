@@ -357,6 +357,22 @@ pub fn weekday_short(day: u32) -> String {
     string.from(names[int.widen(day % 7u32)])
 }
 
+// A weekday's name, 0 for Sunday.
+pub fn weekday_name(day: u32) -> String {
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    string.from(names[int.widen(day % 7u32)])
+}
+
+// A day as it is read out: "Thursday 12 March 2026". `weekday` is 0 for Sunday.
+pub fn spoken_date(d: Date, weekday_index: u32) -> String {
+    let mut s = weekday_name(weekday_index)
+    string.push(mut s, " ")
+    string.push_u64(mut s, int.widen(d.day))
+    string.push(mut s, " ")
+    string.push(mut s, month_title(month_of(d)))
+    s
+}
+
 pub type Month: key {
     year: i32,
     month: u32,
@@ -848,21 +864,22 @@ pub fn nav_key(key: u64, which: u64) -> u64 noalloc {
 const CELL: f32 = 30.0f32
 const CELL_GAP: f32 = 2.0f32
 
-fn nav_button[Msg](th: theme.Theme, key: u64, sign: String, enabled: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+fn nav_button[Msg](th: theme.Theme, key: u64, sign: String, name: String, enabled: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.text_v(
         string.from(sign),
         [FontSize(12.0), FontId(th.font_mono), TextColor(if enabled { th.text } else { th.text_muted })],
     ))
-    ui_core.vnode.clickable(
-        key,
-        [
-            W(26.0), H(24.0), Radius(th.radius_sm), AlignItems(AlignCenter), JustifyContent(JustifyCenter),
-            Cursor(CursorPointer), Opacity(if enabled { 1.0 } else { 0.45 }),
-        ],
-        [Bg(th.surface_raised)],
-        take msg,
-        take kids,
+    let mut ops: List[ui_core.style.StyleOp] = [
+        W(26.0), H(24.0), Radius(th.radius_sm), AlignItems(AlignCenter), JustifyContent(JustifyCenter),
+        Cursor(CursorPointer), Opacity(if enabled { 1.0 } else { 0.45 }),
+    ]
+    if !enabled {
+        list.push(mut ops, SemDisabled)
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(key, ops, [Bg(th.surface_raised)], take msg, take kids),
+        string.from(name),
     )
 }
 
@@ -878,13 +895,13 @@ pub fn calendar_view[Msg: plain](
 ) -> ui_core.vnode.View[Msg] {
     let width = CELL * 7.0f32 + CELL_GAP * 6.0f32
     let mut head: List[ui_core.vnode.View[Msg]] = list.new()
-    list.push(mut head, nav_button(th, nav_key(key, 0u64), "<<", can_go_prev_year(l, c.shown), msgs.prev_year))
-    list.push(mut head, nav_button(th, nav_key(key, 1u64), "<", can_go_prev_month(l, c.shown), msgs.prev_month))
+    list.push(mut head, nav_button(th, nav_key(key, 0u64), "<<", "Previous year", can_go_prev_year(l, c.shown), msgs.prev_year))
+    list.push(mut head, nav_button(th, nav_key(key, 1u64), "<", "Previous month", can_go_prev_month(l, c.shown), msgs.prev_month))
     let mut title_kids: List[ui_core.vnode.View[Msg]] = list.new()
-    list.push(mut title_kids, ui_core.vnode.text_v(month_title(c.shown), [FontSize(13.0), FontId(th.font_ui), TextColor(th.text)]))
+    list.push(mut title_kids, ui_core.vnode.text_v(month_title(c.shown), [FontSize(13.0), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)]))
     list.push(mut head, ui_core.vnode.box_v([WGrow(1.0), Row, JustifyContent(JustifyCenter), AlignItems(AlignCenter)], take title_kids))
-    list.push(mut head, nav_button(th, nav_key(key, 2u64), ">", can_go_next_month(l, c.shown), msgs.next_month))
-    list.push(mut head, nav_button(th, nav_key(key, 3u64), ">>", can_go_next_year(l, c.shown), msgs.next_year))
+    list.push(mut head, nav_button(th, nav_key(key, 2u64), ">", "Next month", can_go_next_month(l, c.shown), msgs.next_month))
+    list.push(mut head, nav_button(th, nav_key(key, 3u64), ">>", "Next year", can_go_next_year(l, c.shown), msgs.next_year))
 
     let mut names: List[ui_core.vnode.View[Msg]] = list.new()
     for i in 0u32 .. 7u32 {
@@ -901,6 +918,7 @@ pub fn calendar_view[Msg: plain](
     for w in 0u64 .. 6u64 {
         let mut days: List[ui_core.vnode.View[Msg]] = list.new()
         for i in 0u64 .. 7u64 {
+            let column: u32 = int.narrow(i)
             match cells[w * 7u64 + i] {
                 None => {
                     let none: List[ui_core.vnode.View[Msg]] = list.new()
@@ -934,27 +952,46 @@ pub fn calendar_view[Msg: plain](
                     string.push_u64(mut text, int.widen(cell.date.day))
                     list.push(mut one, ui_core.vnode.text_v(take text, [FontSize(12.0), FontId(th.font_ui), TextColor(fg)]))
                     let dim: f32 = if look.disabled { 0.4f32 } else if cell.in_month { 1.0f32 } else { 0.6f32 }
-                    list.push(mut days, ui_core.vnode.clickable(
-                        day_key(key, cell.date),
-                        [
-                            W(CELL), H(CELL), Radius(th.radius_sm), Bg(bg), Border(width: 1.0, color: ring),
-                            AlignItems(AlignCenter), JustifyContent(JustifyCenter), Opacity(dim),
-                            Cursor(if look.disabled { CursorDefault } else { CursorPointer }),
-                        ],
-                        [Bg(if look.selected { th.accent_hover } else { th.surface_alt })],
-                        msgs.day(pack(cell.date)),
-                        take one,
+                    // A grid cell read as the whole date; the focused day is the grid's
+                    // active item while the grid has the keyboard.
+                    let mut ops: List[ui_core.style.StyleOp] = [
+                        W(CELL), H(CELL), Radius(th.radius_sm), Bg(bg), Border(width: 1.0, color: ring),
+                        AlignItems(AlignCenter), JustifyContent(JustifyCenter), Opacity(dim),
+                        Cursor(if look.disabled { CursorDefault } else { CursorPointer }),
+                        SemRole(RoleCell), SemSelected(look.selected),
+                    ]
+                    if look.disabled {
+                        list.push(mut ops, SemDisabled)
+                    }
+                    if look.focused && focused {
+                        list.push(mut ops, SemActive)
+                    }
+                    list.push(mut days, ui_core.vnode.named(
+                        ui_core.vnode.clickable(
+                            day_key(key, cell.date),
+                            ops,
+                            [Bg(if look.selected { th.accent_hover } else { th.surface_alt })],
+                            msgs.day(pack(cell.date)),
+                            take one,
+                        ),
+                        spoken_date(cell.date, c.week_start + column),
                     ))
                 },
             }
         }
-        list.push(mut weeks, ui_core.vnode.row([Gap(CELL_GAP)], take days))
+        list.push(mut weeks, ui_core.vnode.row([Gap(CELL_GAP), SemRole(RoleRow)], take days))
     }
-    let grid = ui_core.vnode.focusable(grid_key(key), 0, 0u64, ui_core.vnode.col([Gap(CELL_GAP)], take weeks))
+    let grid = ui_core.vnode.focusable(
+        grid_key(key),
+        0,
+        0u64,
+        ui_core.vnode.named(ui_core.vnode.col([Gap(CELL_GAP), SemRole(RoleTable)], take weeks), month_title(c.shown)),
+    )
 
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([W(width), AlignItems(AlignCenter), Gap(2.0)], take head))
-    list.push(mut kids, ui_core.vnode.row([Gap(CELL_GAP)], take names))
+    // The two-letter weekday names are for the eye: each day is read with its weekday.
+    list.push(mut kids, ui_core.vnode.row([Gap(CELL_GAP), SemHidden], take names))
     list.push(mut kids, take grid)
     ui_core.vnode.keyed_box(key, [Col, Gap(6.0), W(width)], take kids)
 }
@@ -1168,10 +1205,12 @@ pub fn field_calendar_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("
 
 // The field: the text input with `key`, a button that opens the calendar, and the calendar
 // in a popup while open. `on_submit` is sent on Enter in the input, `on_toggle` by the
-// button, `on_dismiss` on Escape or a press outside the open calendar.
+// button, `on_dismiss` on Escape or a press outside the open calendar. `name` is what a
+// screen reader calls the input ("Start date").
 pub fn date_field_view[Msg: plain](
     th: theme.Theme,
     key: u64,
+    take name: String,
     f: DateField,
     l: Limits,
     width: f32,
@@ -1182,30 +1221,38 @@ pub fn date_field_view[Msg: plain](
     msgs: CalendarMsgs[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let edge = if f.invalid { th.danger } else { th.border }
+    let choose = string.from(if f.ranged { "Choose dates" } else { "Choose date" })
     let mut line: List[ui_core.vnode.View[Msg]] = list.new()
-    list.push(mut line, ui_core.vnode.text_input(
-        key,
-        string.from(f.text),
-        string.from(if f.ranged { "YYYY-MM-DD to YYYY-MM-DD" } else { "YYYY-MM-DD" }),
-        [
-            W(width), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
-            Border(width: 1.0, color: edge), FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
-        ],
-        [Border(width: 1.5, color: if f.invalid { th.danger } else { th.border_focus })],
-        Some(on_submit),
+    list.push(mut line, ui_core.vnode.named(
+        ui_core.vnode.text_input(
+            key,
+            string.from(f.text),
+            string.from(if f.ranged { "YYYY-MM-DD to YYYY-MM-DD" } else { "YYYY-MM-DD" }),
+            [
+                W(width), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
+                Border(width: 1.0, color: edge), FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
+            ],
+            [Border(width: 1.5, color: if f.invalid { th.danger } else { th.border_focus })],
+            Some(on_submit),
+        ),
+        take name,
     ))
     let mut button_kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut button_kids, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted))
-    list.push(mut line, ui_core.vnode.clickable(
-        toggle_key(key),
-        [
-            W(28.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt),
-            Border(width: 1.0, color: if f.open { th.border_focus } else { th.border }),
-            AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
-        ],
-        [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
-        on_toggle,
-        take button_kids,
+    list.push(mut line, ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            toggle_key(key),
+            [
+                W(28.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt),
+                Border(width: 1.0, color: if f.open { th.border_focus } else { th.border }),
+                AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
+                SemPopup, SemExpanded(f.open),
+            ],
+            [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
+            on_toggle,
+            take button_kids,
+        ),
+        string.from(choose),
     ))
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     list.push(mut kids, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take line))
@@ -1220,7 +1267,10 @@ pub fn date_field_view[Msg: plain](
             take card_kids,
         )
         let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0f32, 4.0f32, 60, DismissLight)
-        list.push(mut kids, ui_core.vnode.popup(ui_core.vnode.key_indexed("date_popup", key), spec, [], on_dismiss, take card))
+        list.push(mut kids, ui_core.vnode.named(
+            ui_core.vnode.popup(ui_core.vnode.key_indexed("date_popup", key), spec, [SemRole(RoleDialog)], on_dismiss, take card),
+            take choose,
+        ))
     }
     ui_core.vnode.box_v([], take kids)
 }

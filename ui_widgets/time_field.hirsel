@@ -702,8 +702,41 @@ pub fn segment_of_key(key: u64, spec: TimeSpec, focus_key: u64) -> Option[Segmen
     None
 }
 
-// The field: its segments in a row, each a focusable node (`segment_key`).
-pub fn time_field_view[Msg](th: theme.Theme, key: u64, f: TimeField, spec: TimeSpec) -> ui_core.vnode.View[Msg] {
+fn segment_name(seg: Segment) -> String {
+    match seg {
+        SegHour => string.from("Hours"),
+        SegMinute => string.from("Minutes"),
+        SegSecond => string.from("Seconds"),
+        SegPeriod => string.from("AM or PM"),
+    }
+}
+
+// What a screen reader is told a segment holds: its number and limits, when it has one.
+fn segment_range(f: TimeField, spec: TimeSpec, seg: Segment) -> Option[ui_core.style.StyleOp] noalloc {
+    match seg {
+        SegHour => {
+            let h = f.hour?
+            if spec.h12 {
+                Some(SemRange(now: float.from_int(hour12(h)), min: 1.0, max: 12.0))
+            } else {
+                Some(SemRange(now: float.from_int(h), min: 0.0, max: 23.0))
+            }
+        },
+        SegMinute => {
+            let m = f.minute?
+            Some(SemRange(now: float.from_int(m), min: 0.0, max: 59.0))
+        },
+        SegSecond => {
+            let x = f.second?
+            Some(SemRange(now: float.from_int(x), min: 0.0, max: 59.0))
+        },
+        SegPeriod => None,
+    }
+}
+
+// The field: its segments in a row, each a focusable node (`segment_key`). To a screen reader
+// it is a group called `name` holding one spin button per segment.
+pub fn time_field_view[Msg](th: theme.Theme, key: u64, take name: String, f: TimeField, spec: TimeSpec) -> ui_core.vnode.View[Msg] {
     let segs = segments(spec)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     let n = list.len(segs)
@@ -711,7 +744,7 @@ pub fn time_field_view[Msg](th: theme.Theme, key: u64, f: TimeField, spec: TimeS
         let seg = segs[i]
         if i > 0u64 {
             let sep = if seg == SegPeriod { " " } else { ":" }
-            list.push(mut kids, ui_core.vnode.text_v(string.from(sep), [FontSize(13.0), FontId(th.font_mono), TextColor(th.text_muted)]))
+            list.push(mut kids, ui_core.vnode.text_v(string.from(sep), [FontSize(13.0), FontId(th.font_mono), TextColor(th.text_muted), SemHidden]))
         }
         let active = match f.active {
             Some(a) => a == seg,
@@ -726,22 +759,31 @@ pub fn time_field_view[Msg](th: theme.Theme, key: u64, f: TimeField, spec: TimeS
         let fg = if active { th.text_inverse } else if empty { th.text_muted } else { th.text }
         let mut one: List[ui_core.vnode.View[Msg]] = list.new()
         list.push(mut one, ui_core.vnode.text_v(segment_text(f, spec, seg), [FontSize(13.0), FontId(th.font_mono), TextColor(fg)]))
-        let cell = ui_core.vnode.box_v(
-            [
-                PadXY(x: 3.0, y: 2.0), Radius(4.0), Cursor(CursorText),
-                Bg(if active { th.accent } else { ui_core.geom.transparent() }),
-            ],
-            take one,
+        let mut ops: List[ui_core.style.StyleOp] = [
+            PadXY(x: 3.0, y: 2.0), Radius(4.0), Cursor(CursorText),
+            Bg(if active { th.accent } else { ui_core.geom.transparent() }),
+            SemRole(RoleSpinButton),
+        ]
+        if let Some(range) = segment_range(f, spec, seg) {
+            list.push(mut ops, range)
+        }
+        let cell = ui_core.vnode.described(
+            ui_core.vnode.box_v(ops, take one),
+            segment_name(seg),
+            segment_text(f, spec, seg),
         )
         list.push(mut kids, ui_core.vnode.focusable(segment_key(key, seg), 0, 0u64, take cell))
     }
     let edge = if f.out_of_range { th.danger } else if is_focused(f) { th.border_focus } else { th.border }
-    ui_core.vnode.keyed_box(
-        key,
-        [
-            Row, AlignItems(AlignCenter), Gap(1.0), H(28.0), PadXY(x: 8.0, y: 3.0), Radius(th.radius_sm),
-            Bg(th.surface_alt), Border(width: 1.0, color: edge),
-        ],
-        take kids,
+    ui_core.vnode.named(
+        ui_core.vnode.keyed_box(
+            key,
+            [
+                Row, AlignItems(AlignCenter), Gap(1.0), H(28.0), PadXY(x: 8.0, y: 3.0), Radius(th.radius_sm),
+                Bg(th.surface_alt), Border(width: 1.0, color: edge), SemRole(RoleGroup),
+            ],
+            take kids,
+        ),
+        take name,
     )
 }
