@@ -1,0 +1,415 @@
+// The infinite history, driven by real wheel and pointer events against a clock the test
+// moves: nothing here waits.
+
+const W: f32 = 900.0
+const H: f32 = 640.0
+
+fn fonts() -> content.Fonts noalloc {
+    content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
+}
+
+fn root(w: f32, h: f32) -> ui_core.root.RenderRoot[infinite.Msg] {
+    ui_core.root.root_new(w, h, 1.0f32)
+}
+
+// Input, then layout until it settles, all at the time `now`.
+fn frame(mut rr: ui_core.root.RenderRoot[infinite.Msg], mut st: infinite.State, w: f32, h: f32, now: f64) {
+    for _ in 0u64 .. 6 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(m) => { infinite.update(mut st, m, now) },
+                _ => {},
+            }
+        }
+        let _ = infinite.sync(mut st, mut rr, now)
+        ui_core.root.set_view(mut rr, infinite.render(st, w, h))
+        ui_core.root.redraw(mut rr)
+    }
+}
+
+fn wheel(mut rr: ui_core.root.RenderRoot[infinite.Msg], x: f32, y: f32, dy: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: 0.0, dy: dy))
+}
+
+fn click(mut rr: ui_core.root.RenderRoot[infinite.Msg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0u32))
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[infinite.Msg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.rect_zero(),
+    }
+}
+
+fn built(rr: ui_core.root.RenderRoot[infinite.Msg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+// Message `index` has a row and some of it is inside the list.
+fn on_screen(rr: ui_core.root.RenderRoot[infinite.Msg], index: u64) -> bool {
+    if !built(rr, infinite.message_key(index)) { return false }
+    let port = rect_of(rr, infinite.list_key())
+    let r = rect_of(rr, infinite.message_key(index))
+    float.lt(r.y, port.y + port.h) && float.gt(r.y + r.h, port.y)
+}
+
+fn messages_on_screen(rr: ui_core.root.RenderRoot[infinite.Msg], st: infinite.State) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for m in st.msgs {
+        if on_screen(rr, m.index) { list.push(mut out, m.index) }
+    }
+    out
+}
+
+fn live_nodes(rr: ui_core.root.RenderRoot[infinite.Msg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1 }
+    }
+    n
+}
+
+fn near(a: f32, b: f32) -> bool {
+    float.le(float.abs(a - b), 1.0f32)
+}
+
+fn last_request(st: infinite.State) -> infinite.Request {
+    st.requests[list.len(st.requests) - 1]
+}
+
+// Turns the wheel by `dy` a frame at a time until a request starts.
+fn wheel_until_loading(mut rr: ui_core.root.RenderRoot[infinite.Msg], mut st: infinite.State, h: f32, dy: f32, now: f64) -> bool {
+    for _ in 0u64 .. 600 {
+        if st.loading != LoadNone { return true }
+        wheel(mut rr, 450.0, h / 2.0, dy)
+        frame(mut rr, mut st, W, h, now)
+    }
+    st.loading != LoadNone
+}
+
+@test
+fn infinite_shows_one_page_and_the_empty_row_above_it() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(48, fonts(), 8, 0.005, None)
+    frame(mut rr, mut st, W, H, 0.0)
+    // Eight messages and the empty row above them. The page ends at the newest message, so
+    // there is no empty row below.
+    assert(ui_widgets.vrows.row_count(st.rows) == 9 && list.len(st.msgs) == 8)
+    assert(infinite.has_before(st) && !infinite.has_after(st))
+    assert(st.route == "/messages/latest")
+    // It opens at its end: the newest message sits on the bottom edge and nothing was asked.
+    let port = rect_of(rr, infinite.list_key())
+    let newest = rect_of(rr, infinite.message_key(47))
+    assert(near(newest.y + newest.h, port.y + port.h))
+    assert(near(port.y, 50.0) && near(port.h, H - 50.0))
+    assert(list.len(st.requests) == 0 && st.loading == LoadNone)
+    // The default history is four hundred messages, twelve to a page.
+    let d = infinite.init(0, fonts())
+    assert(d.count == 400 && list.len(d.msgs) == 12 && d.msgs[0].index == 388)
+    Ok(())
+}
+
+@test
+fn infinite_messages_differ_in_content_and_length_and_read_the_same_every_time() -> Result[(), ()] {
+    let mut seen: Map[String, bool] = map.new()
+    let mut lengths: Map[u64, bool] = map.new()
+    for i in 40u64 .. 48 {
+        let s = infinite.message_source(i, 48)
+        let _ = map.insert(mut lengths, string.byte_len(s), true)
+        let _ = map.insert(mut seen, take s, true)
+    }
+    assert(map.len(seen) == 8 && map.len(lengths) > 4)
+    assert(infinite.message_source(40, 48) == infinite.message_source(40, 48))
+
+    // Each of the six shapes, as the example this follows writes them.
+    assert(infinite.message_source(34, 48) == "### The scroll anchor explained\n\n| Concern | Rows | Cost |\n|:--------|-----:|:-----|\n| The retained window | 130 | bounded |\n| The layout budget | 142 | viewport |\n\n[Open message 011](/messages/message-011)")
+    assert(infinite.message_source(0, 48) == "The retained window falls apart if the anchor names a different message, so keep the two apart. the paint pass gets rebuilt when heights are still estimates, and that is fine. the retained window stays cheap until heights are still estimates, though it rarely shows on a fast machine.\n\n```ts\nconst page0 = await fetchMessages({ before: 'message-003' })\n```\n\n[Open message 013](/messages/message-013)")
+    assert(infinite.message_source(4, 48) == "> The row estimate breaks once a row is measured for the first time, and the test asserts exactly that.\n\n- The row estimate falls apart if a page lands mid gesture, so measure before changing it.\n- This cursor drifts whenever a page lands mid gesture, and that is fine.\n- The layout budget drifts whenever two commits collapse into one, so keep the two apart.\n- The frame loop stays cheap until a page lands mid gesture, and the test asserts exactly that.\n- The frame loop breaks once the cache evicts from the far end.\n- This cursor only matters while the anchor names a different message, so keep the two apart.\n\n[Open message 041](/messages/message-041)")
+    assert(infinite.message_source(12, 48) == "This cursor drifts whenever nothing is mounted above, so keep the two apart. [Open message 001](/messages/message-001)")
+    assert(infinite.message_source(19, 48) == "## The scroll anchor and the anchor\n\nThe request guard breaks once two commits collapse into one, which nobody notices until production. the layout budget settles after the anchor names a different message. that migration gets rebuilt when nothing is mounted above, so keep the two apart. the wheel handler settles after nothing is mounted above, though it rarely shows on a fast machine.\n\nThe scroll anchor falls apart if a page lands mid gesture, though it rarely shows on a fast machine.\n\n[Open message 002](/messages/message-002)")
+    assert(infinite.message_source(27, 48) == "This cursor gets rebuilt when the viewport overflows, and the test asserts exactly that. the page cache falls apart if a page lands mid gesture, so measure before changing it. the request guard settles after the user scrolls faster than the network, so keep the two apart.\n\nThat migration falls apart if the user scrolls faster than the network. the request guard holds as long as the cache evicts from the far end, which is the whole reason for the guard. the paint pass falls apart if nothing is mounted above, which nobody notices until production.\n\n[Open message 010](/messages/message-010)")
+    // And every length of the forty-eight.
+    let want: List[u64] = [399, 370, 593, 456, 656, 860, 858, 436, 505, 695, 377, 437, 118, 140, 103, 102, 109, 141, 146, 533, 409, 346, 367, 373, 920, 707, 585, 594, 726, 410, 586, 447, 378, 336, 206, 309, 307, 267, 271, 261, 240, 232, 393, 358, 342, 583, 493, 386]
+    for i in 0u64 .. 48 {
+        assert(string.byte_len(infinite.message_source(i, 48)) == want[i])
+    }
+    Ok(())
+}
+
+@test
+fn infinite_link_opens_the_page_around_the_message_it_names() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(48, fonts(), 8, 0.02, Some(24u64))
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(st.route == "/messages/message-024")
+    // The opened message is at the top of the list.
+    let port = rect_of(rr, infinite.list_key())
+    assert(near(rect_of(rr, infinite.message_key(24)).y, port.y))
+
+    // Its link: "Open message 037".
+    let target = infinite.link_target(24, 48)
+    assert(target == 37 && infinite.link_text(target) == "Open message 037")
+    let link = rect_of(rr, infinite.link_key(24))
+    assert(float.gt(link.w, 0.0f32))
+    click(mut rr, link.x + link.w / 2.0, link.y + link.h / 2.0)
+    frame(mut rr, mut st, W, H, 1.0)
+    // The request is on its way: a note says so and the address has not changed yet.
+    assert(st.loading == LoadRoute && built(rr, infinite.route_pill_key()))
+    assert(st.route == "/messages/message-024")
+    let pill = rect_of(rr, infinite.route_pill_key())
+    assert(near(pill.y, port.y + 12.0) && near(pill.x + pill.w / 2.0, W / 2.0))
+    // A second link pressed meanwhile does nothing.
+    infinite.update(mut st, Navigate(5u64), 1.0)
+    assert(list.len(st.requests) == 1)
+
+    frame(mut rr, mut st, W, H, 1.5)
+    assert(st.loading == LoadNone && !built(rr, infinite.route_pill_key()))
+    assert(st.route == "/messages/message-037")
+    assert(last_request(st) == infinite.Request(direction: DirAround, cursor: 37u64))
+    assert(near(rect_of(rr, infinite.message_key(37)).y, port.y))
+    assert(st.msgs[0].index == 33 && list.len(st.msgs) == 8)
+    Ok(())
+}
+
+@test
+fn infinite_asks_for_a_page_only_once_the_empty_row_is_on_screen() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(48, fonts(), 8, 0.03, Some(24u64))
+    frame(mut rr, mut st, W, H, 0.0)
+    // On messages, well short of either end: nothing asked.
+    ui_widgets.vrows.scroll_to_row(mut st.rows, 3, AlignRowStart)
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(list.len(st.requests) == 0 && st.loading == LoadNone)
+    assert(!built(rr, infinite.edge_key(true)))
+
+    ui_widgets.vrows.scroll_to_row(mut st.rows, 0, AlignRowStart)
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(list.len(st.requests) == 1 && st.loading == LoadPrevious)
+    assert(last_request(st) == infinite.Request(direction: DirPrevious, cursor: 20u64))
+    assert(built(rr, infinite.edge_key(true)))
+    let edge = rect_of(rr, infinite.edge_key(true))
+    assert(near(edge.h, infinite.EDGE_HEIGHT))
+    let list_node = ui_core.root.node_of_key(rr, infinite.list_key())
+    let row_node = ui_core.root.node_of_key(rr, infinite.message_key(20))
+    assert(row_node != ui_core.arena.NONE_NODE)
+    // Still waiting just before the answer is due, and no second request meanwhile.
+    frame(mut rr, mut st, W, H, 0.02)
+    assert(st.loading == LoadPrevious && list.len(st.requests) == 1)
+    // The list and its rows are the same nodes while the request runs.
+    assert(ui_core.root.node_of_key(rr, infinite.list_key()) == list_node)
+    assert(ui_core.root.node_of_key(rr, infinite.message_key(20)) == row_node)
+    assert(infinite.sync(mut st, mut rr, 0.02))
+
+    frame(mut rr, mut st, W, H, 0.5)
+    assert(st.msgs[0].index == 12 && list.len(st.msgs) == 16)
+    Ok(())
+}
+
+@test
+fn infinite_keeps_the_message_under_the_reader_where_it_was_when_an_older_page_lands() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    // The latest page: the only empty row is the one above, so the wheel can only ask for
+    // an older page.
+    let mut st = infinite.init_with(200, fonts(), 8, 0.02, None)
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(wheel_until_loading(mut rr, mut st, H, 240.0, 0.0))
+    assert(st.requests[0] == infinite.Request(direction: DirPrevious, cursor: 192u64))
+
+    // Message 192 is the oldest one held, just under the empty row.
+    let before = rect_of(rr, infinite.message_key(192))
+    assert(on_screen(rr, 192))
+    frame(mut rr, mut st, W, H, 1.0)
+    assert(st.loading != LoadPrevious && st.msgs[0].index == 184)
+    let after = rect_of(rr, infinite.message_key(192))
+    assert(near(after.y, before.y))
+    // The page took the place of the empty row above it.
+    assert(on_screen(rr, 191))
+    Ok(())
+}
+
+@test
+fn infinite_keeps_the_last_messages_where_they_were_when_a_newer_page_lands() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(200, fonts(), 8, 0.02, Some(50u64))
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(st.msgs[0].index == 46 && infinite.has_after(st))
+    // From the messages, the wheel toward newer ones until the empty row below starts a fetch.
+    ui_widgets.vrows.scroll_to_row(mut st.rows, 2, AlignRowStart)
+    frame(mut rr, mut st, W, H, 0.0)
+    if st.loading == LoadNone {
+        assert(wheel_until_loading(mut rr, mut st, H, -120.0, 0.0))
+    }
+    assert(st.requests[0] == infinite.Request(direction: DirNext, cursor: 53u64))
+
+    // Message 53 is the newest one held, just above the empty row.
+    assert(on_screen(rr, 53))
+    let before = rect_of(rr, infinite.message_key(53))
+    frame(mut rr, mut st, W, H, 1.0)
+    let after = rect_of(rr, infinite.message_key(53))
+    assert(near(after.y, before.y))
+    // The gap under it became the new page.
+    assert(on_screen(rr, 54))
+    Ok(())
+}
+
+@test
+fn infinite_lands_a_newer_page_in_the_empty_row_the_reader_is_looking_at() -> Result[(), ()] {
+    // A window whose list is shorter than the empty row: the reader can be wholly inside it.
+    let h: f32 = 200.0
+    let mut rr = root(W, h)
+    let mut st = infinite.init_with(200, fonts(), 8, 0.02, Some(50u64))
+    frame(mut rr, mut st, W, h, 0.0)
+    assert(wheel_until_loading(mut rr, mut st, h, -240.0, 0.0))
+    assert(st.loading == LoadNext)
+    // On into the gap until it fills the window.
+    for _ in 0u64 .. 100 {
+        if list.len(messages_on_screen(rr, st)) == 0 { break }
+        wheel(mut rr, 450.0, h / 2.0, -240.0)
+        frame(mut rr, mut st, W, h, 0.0)
+    }
+    assert(list.len(messages_on_screen(rr, st)) == 0)
+
+    frame(mut rr, mut st, W, h, 1.0)
+    // The page arrived where they were looking, and that took one request.
+    assert(list.len(messages_on_screen(rr, st)) > 0 && on_screen(rr, 54))
+    let mut next: u64 = 0
+    for r in st.requests {
+        if r.direction == DirNext { next += 1 }
+    }
+    assert(next == 1)
+    Ok(())
+}
+
+@test
+fn infinite_keeps_the_reader_on_the_same_messages_through_five_older_pages() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(200, fonts(), 8, 0.02, Some(120u64))
+    frame(mut rr, mut st, W, H, 0.0)
+    let mut now: f64 = 0.0
+    for _ in 0u64 .. 5 {
+        // The wheel toward older messages until the empty row starts a fetch.
+        assert(wheel_until_loading(mut rr, mut st, H, 240.0, now))
+        assert(st.loading == LoadPrevious)
+        let before = messages_on_screen(rr, st)
+        assert(list.len(before) > 0)
+        now += 1.0
+        frame(mut rr, mut st, W, H, now)
+        // Every message they could see is still on screen; the new page is above them.
+        for index in before { assert(on_screen(rr, index)) }
+        // Five pages of eight and at most two empty rows.
+        assert(ui_widgets.vrows.row_count(st.rows) <= 42 && list.len(st.pages) <= infinite.PAGE_CACHE_SIZE)
+    }
+    assert(list.len(st.requests) >= 5)
+    Ok(())
+}
+
+@test
+fn infinite_pages_to_both_ends_and_stops_asking_there() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(48, fonts(), 8, 0.02, Some(24u64))
+    let mut now: f64 = 0.0
+    frame(mut rr, mut st, W, H, now)
+
+    for _ in 0u64 .. 6 {
+        if !infinite.has_before(st) { break }
+        ui_widgets.vrows.scroll_to_row(mut st.rows, 0, AlignRowStart)
+        frame(mut rr, mut st, W, H, now)
+        now += 1.0
+        frame(mut rr, mut st, W, H, now)
+    }
+    // The empty row is gone, which is how the reader learns there is no more.
+    assert(!infinite.has_before(st) && st.msgs[0].index == 0)
+    ui_widgets.vrows.scroll_to_row(mut st.rows, 0, AlignRowStart)
+    frame(mut rr, mut st, W, H, now)
+    assert(!built(rr, infinite.edge_key(true)) && on_screen(rr, 0))
+    let at_start = list.len(st.requests)
+    now += 1.0
+    frame(mut rr, mut st, W, H, now)
+    assert(list.len(st.requests) == at_start && st.loading == LoadNone)
+
+    for _ in 0u64 .. 10 {
+        if !infinite.has_after(st) { break }
+        let last = ui_widgets.vrows.row_count(st.rows) - 1
+        ui_widgets.vrows.scroll_to_row(mut st.rows, last, AlignRowEnd)
+        frame(mut rr, mut st, W, H, now)
+        now += 1.0
+        frame(mut rr, mut st, W, H, now)
+        // Five pages of eight and at most two empty rows.
+        assert(ui_widgets.vrows.row_count(st.rows) <= 42)
+    }
+    assert(!infinite.has_after(st) && st.msgs[list.len(st.msgs) - 1].index == 47)
+    // Going to the end dropped the two oldest pages again: the empty row above is back.
+    assert(infinite.has_before(st) && st.msgs[0].index == 12 && list.len(st.pages) == infinite.PAGE_CACHE_SIZE)
+    let last = ui_widgets.vrows.row_count(st.rows) - 1
+    ui_widgets.vrows.scroll_to_row(mut st.rows, last, AlignRowEnd)
+    frame(mut rr, mut st, W, H, now)
+    assert(!built(rr, infinite.edge_key(false)) && on_screen(rr, 47))
+    let at_end = list.len(st.requests)
+    now += 1.0
+    frame(mut rr, mut st, W, H, now)
+    assert(list.len(st.requests) == at_end && st.loading == LoadNone)
+    Ok(())
+}
+
+@test
+fn infinite_holds_a_bounded_number_of_rows_through_thousands_of_messages() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    // An API that answers at once, so the wheel never has to wait.
+    let mut st = infinite.init_with(5000, fonts(), 12, 0.0, None)
+    let mut now: f64 = 0.0
+    frame(mut rr, mut st, W, H, now)
+    let mut most_nodes: u64 = 0
+    let mut most_rows: u64 = 0
+    for _ in 0u64 .. 4000 {
+        if st.msgs[0].index < 2500 { break }
+        wheel(mut rr, 450.0, H / 2.0, 900.0)
+        now += 0.016
+        frame(mut rr, mut st, W, H, now)
+        let nodes = live_nodes(rr)
+        if nodes > most_nodes { most_nodes = nodes }
+        let rows = ui_widgets.vrows.row_count(st.rows)
+        if rows > most_rows { most_rows = rows }
+    }
+    // Half the history went by.
+    assert(st.msgs[0].index < 2500)
+    // Never more than five pages and two empty rows held, and only what is on screen built.
+    assert(most_rows <= 62 && list.len(st.msgs) <= 60)
+    assert(most_nodes < 400)
+    Ok(())
+}
+
+@test
+fn infinite_passes_the_accessibility_audit_idle_and_while_loading() -> Result[(), ()] {
+    let mut rr = root(W, H)
+    let mut st = infinite.init_with(48, fonts(), 8, 0.02, Some(24u64))
+    frame(mut rr, mut st, W, H, 0.0)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    // The list is named, its rows know their place among all of them, and a link is a link.
+    let mut lists: u64 = 0
+    let mut links: u64 = 0
+    let mut items: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.role == RoleList && n.label == "Messages" { lists += 1 }
+        if n.role == RoleLink && n.label == "Open message 037" { links += 1 }
+        if n.role == RoleListItem && n.sem.count == 10 { items += 1 }
+    }
+    assert(lists == 1 && links == 1 && items > 0)
+
+    // With the note that a message is being opened showing.
+    infinite.update(mut st, Navigate(3u64), 0.0)
+    frame(mut rr, mut st, W, H, 0.0)
+    assert(st.loading == LoadRoute)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    let mut notes: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.role == RoleStatus { notes += 1 }
+    }
+    assert(notes == 1)
+    Ok(())
+}
