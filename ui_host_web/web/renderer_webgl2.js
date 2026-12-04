@@ -58,7 +58,6 @@ const uint KIND_GLYPH = 2u;
 const uint KIND_INSET_SHADOW = 3u;
 const uint KIND_GRADIENT = 4u;
 const uint KIND_SEGMENT = 5u;
-const uint KIND_TRIANGLE = 6u;
 const uint KIND_IMAGE = 7u;
 const uint KIND_LAYER = 8u;
 const uint KIND_LAYER_END = 9u;
