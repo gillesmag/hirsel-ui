@@ -26,6 +26,7 @@ cp "$ROOT/examples/workbench_web/index.html" "$DIST/"
 echo "== Copying system TTF fonts for pure-Hirsel Windfoil rendering =="
 cp /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf "$DIST/fonts/"
 cp /usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf "$DIST/fonts/"
+cp /usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf "$DIST/fonts/"
 cp /usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf "$DIST/fonts/"
 
 echo "Built web bundle in $DIST:"
