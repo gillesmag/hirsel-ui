@@ -1,0 +1,394 @@
+// Times the chat examples the way gpuix's `chat.perf.test.tsx` times its chat: the same window
+// (1280 x 800 at scale 2), the same operations, frames built into a scene and not rasterised.
+//
+//   chat_bench mount TURNS      a cold mount: fonts, `init`, first frame; then exits
+//   chat_bench frames TURNS     mount, then idle, wheel, sidebar, typing and sending frames
+//   chat_bench infinite COUNT   idle and wheel frames of the infinite chat
+//
+// Every line printed is `name key=value ...`; times are microseconds.
+
+const WIN_W: f32 = 1280.0
+const WIN_H: f32 = 800.0
+const SCALE: f32 = 2.0
+const WARMUP: u64 = 10
+const SAMPLES: u64 = 40
+// Where gpuix's test turns the wheel.
+const WHEEL_X: f32 = 700.0
+const WHEEL_Y: f32 = 400.0
+const WHEEL_STEP: f32 = 160.0
+
+type Bench {
+    clk: Clock,
+    out: Stdout,
+}
+
+fn emit(b: Bench, take line: String) waits {
+    let mut l = take line
+    string.push(mut l, "\n")
+    let _ = stdout.write(b.out, l)
+}
+
+fn us_since(b: Bench, t0: u64) -> u64 {
+    (std.clock.boot_ns(b.clk) - t0) / 1000
+}
+
+fn sorted(xs: List[u64]) -> List[u64] {
+    let mut out: List[u64] = clone(xs)
+    let n = list.len(out)
+    let mut i: u64 = 1
+    while i < n {
+        let v = out[i]
+        let mut j = i
+        while j > 0 && out[j - 1] > v {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = v
+        i += 1
+    }
+    out
+}
+
+// The percentile gpuix's test reports: the value at `ceil(p / 100 * n) - 1`.
+fn percentile(s: List[u64], p: u64) -> u64 {
+    let n = list.len(s)
+    if n == 0 { return 0 }
+    let rank = (p * n + 99) / 100
+    let at: u64 = if rank == 0 { 0 } else { rank - 1 }
+    s[if at >= n { n - 1 } else { at }]
+}
+
+fn report(b: Bench, name: String, samples: List[u64]) waits {
+    let s = sorted(samples)
+    let n = list.len(s)
+    let top: u64 = if n == 0 { 0 } else { s[n - 1] }
+    emit(b, "\(name) n=\(n) p50_us=\(percentile(s, 50)) p95_us=\(percentile(s, 95)) max_us=\(top)")
+}
+
+fn load_font_or_zero[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir, path: String) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(fonts_root, mut raw, path) {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => 0,
+        },
+        Error(_) => 0,
+    }
+}
+
+// The faces the chat host loads, from the same directory.
+fn load_fonts[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir) -> chat_app.content.Fonts waits {
+    let regular = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Regular.ttf")
+    let bold = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Bold.ttf")
+    let italic = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationSans-Italic.ttf")
+    let mut mono = load_font_or_zero(mut rr, fonts_root, "noto/NotoSansMono-Regular.ttf")
+    if mono == 0 {
+        mono = load_font_or_zero(mut rr, fonts_root, "liberation/LiberationMono-Regular.ttf")
+    }
+    if mono != 0 {
+        ui_text.text.register_fallback(mut rr.fonts, mono)
+    }
+    chat_app.content.Fonts(
+        regular: regular,
+        bold: if bold != 0 { bold } else { regular },
+        italic: if italic != 0 { italic } else { regular },
+        mono: if mono != 0 { mono } else { regular },
+    )
+}
+
+// ---- the chat window ----------------------------------------------------------
+
+type Chat {
+    rr: ui_core.root.RenderRoot[chat_app.chat.Msg],
+    st: chat_app.chat.State,
+    now: f64,
+    // Build the accessibility tree in every frame, as gpuix's test renderer does.
+    a11y: bool,
+}
+
+// One frame as the chat host runs it: signals, the state read back from the root, the view,
+// layout and paint into the scene, and the read back after layout. True when the app asks for
+// another frame.
+fn chat_frame(mut c: Chat) -> bool {
+    let sigs = ui_core.root.drain_signals(mut c.rr)
+    for take s in take sigs {
+        let _ = chat_app.chat.on_signal(mut c.st, mut c.rr, take s, c.now)
+    }
+    let _ = chat_app.chat.sync(mut c.st, mut c.rr, c.now)
+    ui_core.root.set_view(mut c.rr, chat_app.chat.render(c.st, WIN_W, WIN_H))
+    ui_core.root.redraw(mut c.rr)
+    if c.a11y {
+        let _ = ui_core.root.sync_a11y(mut c.rr)
+    }
+    chat_app.chat.sync(mut c.st, mut c.rr, c.now)
+}
+
+// Frames until the app stops asking for one; how many it took.
+fn chat_settle(mut c: Chat) -> u64 {
+    let mut frames: u64 = 0
+    while frames < 16 {
+        frames += 1
+        if !chat_frame(mut c) { break }
+    }
+    frames
+}
+
+fn chat_wheel(mut c: Chat, dy: f32) {
+    ui_core.root.handle_pointer_event(mut c.rr, PointerWheel(x: WHEEL_X, y: WHEEL_Y, dx: 0.0f32, dy: dy))
+}
+
+fn chat_click(mut c: Chat, key: u64) -> bool {
+    match ui_core.root.rect_of_key(c.rr, key) {
+        Some(r) => {
+            let x = r.x + r.w * 0.5
+            let y = r.y + r.h * 0.5
+            ui_core.root.handle_pointer_event(mut c.rr, PointerMove(x: x, y: y))
+            ui_core.root.handle_pointer_event(mut c.rr, PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32))
+            ui_core.root.handle_pointer_event(mut c.rr, PointerUp(x: x, y: y, button: 0, mods: 0u32))
+            true
+        },
+        None => false,
+    }
+}
+
+// A sum over the scene's instance words: two frames that drew different things differ in it.
+fn scene_sum[Msg](rr: ui_core.root.RenderRoot[Msg]) -> u64 {
+    let mut h: u64 = 1469598103934665603
+    for w in rr.scene.words {
+        h = int.wrapping_mul(h ^ int.widen(w), 1099511628211u64)
+    }
+    h
+}
+
+fn live_nodes[Msg](rr: ui_core.root.RenderRoot[Msg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1 }
+    }
+    n
+}
+
+fn mount_chat(b: Bench, fonts_root: Dir, turns: u64, a11y: bool, label: String) -> Chat waits {
+    let t0 = std.clock.boot_ns(b.clk)
+    let mut rr: ui_core.root.RenderRoot[chat_app.chat.Msg] = ui_core.root.root_new(WIN_W, WIN_H, SCALE)
+    let fonts = load_fonts(mut rr, fonts_root)
+    let fonts_us = us_since(b, t0)
+    let t1 = std.clock.boot_ns(b.clk)
+    let st = chat_app.chat.init(turns, fonts)
+    let init_us = us_since(b, t1)
+    let mut c = Chat(rr: take rr, st: take st, now: 1.0f64, a11y: a11y)
+    let t2 = std.clock.boot_ns(b.clk)
+    let _ = chat_frame(mut c)
+    let first_us = us_since(b, t2)
+    let mount_us = us_since(b, t0)
+    let t3 = std.clock.boot_ns(b.clk)
+    let extra = chat_settle(mut c)
+    let settle_us = us_since(b, t3)
+    emit(b, "\(label) turns=\(turns) mount_us=\(mount_us) fonts_us=\(fonts_us) init_us=\(init_us) first_frame_us=\(first_us) settle_frames=\(extra) settle_us=\(settle_us) instances=\(ui_core.scene.scene_instance_count(c.rr.scene)) live_nodes=\(live_nodes(c.rr))")
+    c
+}
+
+fn chat_frames(b: Bench, mut c: Chat, tag: String) waits {
+    for _ in 0 .. WARMUP { let _ = chat_frame(mut c) }
+    let mut idle: List[u64] = list.with_capacity(SAMPLES)
+    for _ in 0 .. SAMPLES {
+        let t = std.clock.boot_ns(b.clk)
+        let _ = chat_frame(mut c)
+        list.push(mut idle, us_since(b, t))
+    }
+    report(b, "chat.idle.\(tag)", idle)
+
+    // The wheel: the event and every frame it causes, as `dispatchScrollWheel` runs until parked.
+    let before = scene_sum(c.rr)
+    for i in 0 .. WARMUP {
+        chat_wheel(mut c, if (i & 1) == 0 { 0.0 - WHEEL_STEP } else { WHEEL_STEP })
+        let _ = chat_settle(mut c)
+    }
+    let mut alt: List[u64] = list.with_capacity(SAMPLES)
+    let mut alt_frames: u64 = 0
+    for i in 0 .. SAMPLES {
+        let t = std.clock.boot_ns(b.clk)
+        chat_wheel(mut c, if (i & 1) == 0 { 0.0 - WHEEL_STEP } else { WHEEL_STEP })
+        alt_frames += chat_settle(mut c)
+        list.push(mut alt, us_since(b, t))
+    }
+    report(b, "chat.wheel_alternating.\(tag)", alt)
+    let mut down: List[u64] = list.with_capacity(200)
+    let mut down_frames: u64 = 0
+    let mut moved: u64 = 0
+    let mut last = scene_sum(c.rr)
+    for _ in 0u64 .. 200 {
+        let t = std.clock.boot_ns(b.clk)
+        chat_wheel(mut c, 0.0 - WHEEL_STEP)
+        down_frames += chat_settle(mut c)
+        list.push(mut down, us_since(b, t))
+        let sum = scene_sum(c.rr)
+        if sum != last { moved += 1 }
+        last = sum
+    }
+    report(b, "chat.wheel_down.\(tag)", down)
+    // A whole window of new rows at once: nothing on screen was laid out before.
+    let mut page: List[u64] = list.with_capacity(SAMPLES)
+    for _ in 0 .. SAMPLES {
+        let t = std.clock.boot_ns(b.clk)
+        chat_wheel(mut c, 0.0 - WIN_H)
+        let _ = chat_settle(mut c)
+        list.push(mut page, us_since(b, t))
+    }
+    report(b, "chat.wheel_page.\(tag)", page)
+    emit(b, "chat.wheel_check.\(tag) frames_per_alternating=\(alt_frames * 100 / SAMPLES) frames_per_down=\(down_frames * 100 / 200) (x100) scene_changed_steps=\(moved)/200 scene_changed_overall=\(if last != before { 1u64 } else { 0u64 }) instances=\(ui_core.scene.scene_instance_count(c.rr.scene)) live_nodes=\(live_nodes(c.rr)) a11y_nodes=\(list.len(c.rr.a11y.nodes))")
+
+    // The sidebar: the press on the control and the first frame after it, then the whole move
+    // at 60 frames a second.
+    let mut clicks: List[u64] = list.with_capacity(8)
+    let mut anim: List[u64] = list.new()
+    let mut missed: u64 = 0
+    for i in 0u64 .. 8 {
+        let key = if (i & 1) == 0 { chat_app.chat.collapse_key() } else { chat_app.chat.expand_key() }
+        let t = std.clock.boot_ns(b.clk)
+        if !chat_click(mut c, key) { missed += 1 }
+        let _ = chat_frame(mut c)
+        list.push(mut clicks, us_since(b, t))
+        for _ in 0u64 .. 14 {
+            c.now += 1.0 / 60.0
+            let ta = std.clock.boot_ns(b.clk)
+            let _ = chat_frame(mut c)
+            list.push(mut anim, us_since(b, ta))
+        }
+        c.now += 1.0
+        let _ = chat_settle(mut c)
+    }
+    report(b, "chat.sidebar_click.\(tag)", clicks)
+    report(b, "chat.sidebar_animation_frame.\(tag)", anim)
+    emit(b, "chat.sidebar_check.\(tag) missed_clicks=\(missed)")
+
+    // Typing in the composer, then sending.
+    let _ = chat_click(mut c, chat_app.chat.composer_key())
+    let _ = chat_settle(mut c)
+    let mut typed: List[u64] = list.with_capacity(SAMPLES)
+    for i in 0 .. SAMPLES {
+        let cp: u32 = 97u32 + int.narrow(i % 26)
+        let t = std.clock.boot_ns(b.clk)
+        ui_core.root.handle_key_event(mut c.rr, KeyDown(codepoint: cp, key_code: cp, mods: 0u32))
+        let _ = chat_settle(mut c)
+        list.push(mut typed, us_since(b, t))
+    }
+    report(b, "chat.type_char.\(tag)", typed)
+    let turns_before = chat_app.chat.turn_count(c.st)
+    let mut sends: List[u64] = list.with_capacity(10)
+    for i in 0u64 .. 10 {
+        let cp: u32 = 97u32 + int.narrow(i)
+        ui_core.root.handle_key_event(mut c.rr, KeyDown(codepoint: cp, key_code: cp, mods: 0u32))
+        let _ = chat_settle(mut c)
+        let t = std.clock.boot_ns(b.clk)
+        ui_core.root.handle_key_event(mut c.rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ENTER, mods: 0u32))
+        let _ = chat_settle(mut c)
+        list.push(mut sends, us_since(b, t))
+        c.now += 2.0
+        let _ = chat_settle(mut c)
+    }
+    report(b, "chat.send.\(tag)", sends)
+    emit(b, "chat.send_check.\(tag) turns_before=\(turns_before) turns_after=\(chat_app.chat.turn_count(c.st))")
+}
+
+// ---- the infinite chat --------------------------------------------------------
+
+type Inf {
+    rr: ui_core.root.RenderRoot[chat_app.infinite.Msg],
+    st: chat_app.infinite.State,
+    now: f64,
+    a11y: bool,
+}
+
+fn inf_frame(mut c: Inf) -> bool {
+    let _ = ui_core.root.drain_signals(mut c.rr)
+    let _ = chat_app.infinite.sync(mut c.st, mut c.rr, c.now)
+    ui_core.root.set_view(mut c.rr, chat_app.infinite.render(c.st, WIN_W, WIN_H))
+    ui_core.root.redraw(mut c.rr)
+    if c.a11y {
+        let _ = ui_core.root.sync_a11y(mut c.rr)
+    }
+    chat_app.infinite.sync(mut c.st, mut c.rr, c.now)
+}
+
+fn inf_settle(mut c: Inf) -> u64 {
+    let mut frames: u64 = 0
+    while frames < 16 {
+        frames += 1
+        if !inf_frame(mut c) { break }
+    }
+    frames
+}
+
+fn inf_frames(b: Bench, mut c: Inf, tag: String) waits {
+    for _ in 0 .. WARMUP { let _ = inf_frame(mut c) }
+    let mut idle: List[u64] = list.with_capacity(SAMPLES)
+    for _ in 0 .. SAMPLES {
+        let t = std.clock.boot_ns(b.clk)
+        let _ = inf_frame(mut c)
+        list.push(mut idle, us_since(b, t))
+    }
+    report(b, "infinite.idle.\(tag)", idle)
+    // Up into the history: the newest messages are at the bottom. Each step lets the fake
+    // server's delay pass, so pages land and the list keeps moving.
+    let mut up: List[u64] = list.with_capacity(200)
+    let mut moved: u64 = 0
+    let mut last = scene_sum(c.rr)
+    for _ in 0u64 .. 200 {
+        c.now += 2.0
+        let t = std.clock.boot_ns(b.clk)
+        ui_core.root.handle_pointer_event(mut c.rr, PointerWheel(x: WHEEL_X, y: WHEEL_Y, dx: 0.0f32, dy: WHEEL_STEP))
+        let _ = inf_settle(mut c)
+        list.push(mut up, us_since(b, t))
+        let sum = scene_sum(c.rr)
+        if sum != last { moved += 1 }
+        last = sum
+    }
+    report(b, "infinite.wheel_up.\(tag)", up)
+    emit(b, "infinite.wheel_check.\(tag) scene_changed_steps=\(moved)/200 instances=\(ui_core.scene.scene_instance_count(c.rr.scene)) live_nodes=\(live_nodes(c.rr))")
+}
+
+fn mount_infinite(b: Bench, fonts_root: Dir, count: u64, a11y: bool, label: String) -> Inf waits {
+    let t0 = std.clock.boot_ns(b.clk)
+    let mut rr: ui_core.root.RenderRoot[chat_app.infinite.Msg] = ui_core.root.root_new(WIN_W, WIN_H, SCALE)
+    let fonts = load_fonts(mut rr, fonts_root)
+    let st = chat_app.infinite.init(count, fonts)
+    let mut c = Inf(rr: take rr, st: take st, now: 1.0f64, a11y: a11y)
+    let _ = inf_frame(mut c)
+    let mount_us = us_since(b, t0)
+    c.now += 2.0
+    let _ = inf_settle(mut c)
+    emit(b, "\(label) count=\(count) mount_us=\(mount_us) instances=\(ui_core.scene.scene_instance_count(c.rr.scene)) live_nodes=\(live_nodes(c.rr))")
+    c
+}
+
+pub fn main(clk: Clock, out: Stdout, fonts_root: Dir, argv: Args) -> Result[(), Exit] waits {
+    let b = Bench(clk: clk, out: out)
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let turns = match args.get(argv, 1) {
+        Some(s) => match std.int.parse_uint(s, 10u32) {
+            Ok(n) => n,
+            Error(_) => { return Error(Exit(status: 2)) },
+        },
+        None => 1000,
+    }
+    if mode == "mount" {
+        let _ = mount_chat(b, fonts_root, turns, true, "chat.mount_cold")
+    } else if mode == "frames" {
+        let mut c = mount_chat(b, fonts_root, turns, true, "chat.mount_before_frames")
+        chat_frames(b, mut c, "a11y")
+        // A second mount in the same process: caches are warm, the allocator has its pages.
+        let mut w = mount_chat(b, fonts_root, turns, false, "chat.mount_warm")
+        chat_frames(b, mut w, "plain")
+    } else if mode == "infinite" {
+        let mut c = mount_infinite(b, fonts_root, turns, true, "infinite.mount_cold")
+        inf_frames(b, mut c, "a11y")
+        let mut p = mount_infinite(b, fonts_root, turns, false, "infinite.mount_warm")
+        inf_frames(b, mut p, "plain")
+    } else {
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}

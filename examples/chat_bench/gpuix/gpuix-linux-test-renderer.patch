@@ -1,0 +1,205 @@
+diff --git a/bun.lock b/bun.lock
+index 6090bb7..14767db 100644
+--- a/bun.lock
++++ b/bun.lock
+@@ -19,7 +19,9 @@
+     "cli": {
+       "name": "@gpuix/cli",
+       "version": "0.1.2",
+-      "bin": "./dist/cli.js",
++      "bin": {
++        "gpuix": "./dist/cli.js",
++      },
+       "dependencies": {
+         "goke": "^6.14.1",
+         "jszip": "^3.10.1",
+diff --git a/examples/chat.tsx b/examples/chat.tsx
+index 7dd64b5..4fe3b92 100644
+--- a/examples/chat.tsx
++++ b/examples/chat.tsx
+@@ -100,8 +100,8 @@ function TrafficLightSpacer({ inset = 0 }: { inset?: number }) {
+   return <div style={{ width: Math.max(0, width - inset), height: '100%', flexShrink: 0 }} />
+ }
+ 
+-const FONT_SANS = typeof window === 'undefined' ? 'Helvetica' : 'IBM Plex Sans'
+-const FONT_MONO = typeof window === 'undefined' ? 'Menlo' : 'Lilex'
++const FONT_SANS = typeof window === 'undefined' ? (process.env.GPUIX_FONT_SANS ?? 'Helvetica') : 'IBM Plex Sans'
++const FONT_MONO = typeof window === 'undefined' ? (process.env.GPUIX_FONT_MONO ?? 'Menlo') : 'Lilex'
+ 
+ const ICONS = {
+   compose: iconCompose,
+diff --git a/packages/native/src/lib.rs b/packages/native/src/lib.rs
+index 7fd5054..768ef85 100644
+--- a/packages/native/src/lib.rs
++++ b/packages/native/src/lib.rs
+@@ -4,7 +4,7 @@
+     not(all(target_arch = "wasm32", target_os = "unknown")),
+     not(all(
+         feature = "test-support",
+-        any(target_os = "macos", target_os = "windows")
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
+     ))
+ ))]
+ use napi::bindgen_prelude::*;
+@@ -39,9 +39,11 @@ mod updater;
+ 
+ #[cfg(all(
+     feature = "test-support",
+-    any(target_os = "macos", target_os = "windows")
++    any(target_os = "macos", target_os = "windows", target_os = "linux")
+ ))]
+ mod test_renderer;
++#[cfg(all(feature = "test-support", target_os = "linux"))]
++mod headless_test_cx;
+ 
+ pub use custom_elements::{
+     custom_surface, register_custom_element, wire_standard_events, CustomElement,
+@@ -59,7 +61,7 @@ pub use style::*;
+     test,
+     not(all(
+         feature = "test-support",
+-        any(target_os = "macos", target_os = "windows")
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
+     ))
+ ))]
+ const TEST_GPUIX_RENDERER_UNAVAILABLE: &str = concat!(
+@@ -74,7 +76,7 @@ const TEST_GPUIX_RENDERER_UNAVAILABLE: &str = concat!(
+ pub fn has_test_gpuix_renderer() -> bool {
+     cfg!(all(
+         feature = "test-support",
+-        any(target_os = "macos", target_os = "windows")
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
+     ))
+ }
+ 
+@@ -82,7 +84,7 @@ pub fn has_test_gpuix_renderer() -> bool {
+     not(all(target_arch = "wasm32", target_os = "unknown")),
+     not(all(
+         feature = "test-support",
+-        any(target_os = "macos", target_os = "windows")
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
+     ))
+ ))]
+ #[napi]
+@@ -92,7 +94,7 @@ pub struct TestGpuixRenderer;
+     not(all(target_arch = "wasm32", target_os = "unknown")),
+     not(all(
+         feature = "test-support",
+-        any(target_os = "macos", target_os = "windows")
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
+     ))
+ ))]
+ #[napi]
+@@ -123,7 +125,7 @@ mod tests {
+             has_test_gpuix_renderer(),
+             cfg!(all(
+                 feature = "test-support",
+-                any(target_os = "macos", target_os = "windows")
++                any(target_os = "macos", target_os = "windows", target_os = "linux")
+             ))
+         );
+     }
+@@ -132,7 +134,7 @@ mod tests {
+         not(all(target_arch = "wasm32", target_os = "unknown")),
+         not(all(
+             feature = "test-support",
+-            any(target_os = "macos", target_os = "windows")
++            any(target_os = "macos", target_os = "windows", target_os = "linux")
+         ))
+     ))]
+     #[test]
+diff --git a/packages/native/src/test_renderer.rs b/packages/native/src/test_renderer.rs
+index 84bbff8..f1d4d0e 100644
+--- a/packages/native/src/test_renderer.rs
++++ b/packages/native/src/test_renderer.rs
+@@ -19,6 +19,12 @@ use napi_derive::napi;
+ 
+ use gpui::AppContext as _;
+ 
++#[cfg(not(target_os = "linux"))]
++type TestCx = gpui::VisualTestAppContext;
++#[cfg(target_os = "linux")]
++use crate::headless_test_cx::HeadlessTestCx as TestCx;
++
++
+ use crate::element_tree::EventPayload;
+ use crate::renderer::{
+     apply_batch_to_tree, debug_frame_overlay_mode_name, debug_frame_overlay_stats_js,
+@@ -37,7 +43,7 @@ use crate::retained_tree::RetainedTree;
+ struct VisualTestState {
+     view: gpui::Entity<GpuixView>,
+     window: gpui::AnyWindowHandle,
+-    cx: gpui::VisualTestAppContext,
++    cx: TestCx,
+ }
+ 
+ /// Release every `Entity` handle the view is holding, while the `App` is alive.
+@@ -89,7 +95,7 @@ thread_local! {
+ /// Returns Err if no TestGpuixRenderer has been created on this thread.
+ fn with_test_state<R>(
+     f: impl FnOnce(
+-        &mut gpui::VisualTestAppContext,
++        &mut TestCx,
+         gpui::AnyWindowHandle,
+         &gpui::Entity<GpuixView>,
+     ) -> Result<R>,
+@@ -142,7 +148,7 @@ fn u32_to_mouse_button(button: u32) -> gpui::MouseButton {
+ /// the root view for the whole event. `AnyWindowHandle::update` does not, so a
+ /// nested `GpuixView` update would pass here and abort a live window.
+ fn simulate_event_with_view_lease(
+-    cx: &mut gpui::VisualTestAppContext,
++    cx: &mut TestCx,
+     window: gpui::AnyWindowHandle,
+     event: impl gpui::InputEvent,
+ ) {
+@@ -236,8 +242,10 @@ impl TestGpuixRenderer {
+         let painted_frame = crate::automation::SharedPaintedFrame::default();
+         let painted_frame_clone = painted_frame.clone();
+ 
+-        let platform = gpui_platform::current_platform(false);
+-        let mut cx = gpui::VisualTestAppContext::new(platform);
++        #[cfg(not(target_os = "linux"))]
++        let mut cx = TestCx::new(gpui_platform::current_platform(false));
++        #[cfg(target_os = "linux")]
++        let mut cx = TestCx::new();
+         cx.update(|cx| {
+             crate::custom_elements::input::init(cx);
+             install_test_image_http_client(cx);
+@@ -261,8 +269,12 @@ impl TestGpuixRenderer {
+             .map_err(|e| Error::from_reason(format!("Failed to open test window: {}", e)))?;
+ 
+         // Get the root entity (Entity<GpuixView>) from the window.
++        #[cfg(not(target_os = "linux"))]
++        let app_cx = &cx;
++        #[cfg(target_os = "linux")]
++        let app_cx = cx.inner();
+         let view = window_handle
+-            .entity(&cx)
++            .entity(app_cx)
+             .map_err(|e| Error::from_reason(format!("Failed to get root view: {}", e)))?;
+ 
+         // Convert typed WindowHandle<GpuixView> to AnyWindowHandle for simulation methods.
+@@ -1070,6 +1082,15 @@ impl TestGpuixRenderer {
+ 
+             cx.run_until_parked();
+ 
++            #[cfg(target_os = "linux")]
++            {
++                let _ = &path;
++                return Err(Error::from_reason(
++                    "Screenshot capture is unavailable on Linux: the headless test window has no renderer",
++                ));
++            }
++            #[cfg(not(target_os = "linux"))]
++            {
+             // Capture via the platform renderer's render_to_image implementation.
+             let image = cx
+                 .capture_screenshot(window)
+@@ -1081,6 +1102,7 @@ impl TestGpuixRenderer {
+                 .map_err(|e| Error::from_reason(format!("Failed to save screenshot: {}", e)))?;
+ 
+             Ok(())
++            }
+         })
+     }
+ 
