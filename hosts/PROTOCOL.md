@@ -34,6 +34,8 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, words `5`..`7` are zero. Pos
 | `13` | ImePreedit | | cursor start | cursor end | |
 | `14` | ImeCommit | | | | |
 | `15` | WindowState | state bits | leading inset (`f32` bits) | trailing inset | title bar height |
+| `16` | macOS: NotifyClick, read with `notify_take_click`. Linux: WakeSource, the session bus socket has something to read | | | | |
+| `17` | NotifyPermission (macOS) | permission code | | | |
 
 - **Buttons**: `0` primary, `1` secondary, `2` middle. Other buttons are not reported.
 - **Modifiers**: `1` Shift, `2` Control, `4` Alt/Option, `8` Super/Command.
@@ -83,6 +85,16 @@ Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text in
 | `9` | Double click on an app-drawn title bar: toggle maximize on Linux, the user's System Settings choice on macOS |
 
 An app marks its title bar with the `WindowDrag` style; `ui_core` then emits `SigWindowDrag`, and each host's `handle_host_signal` sends command `5` or `9`.
+
+## System notifications (`ui_core.notify`)
+
+An app posts with `ui_core.root.notify_post`, takes back with `notify_remove`, and asks with `notify_permission`; these reach the host as `SigNotifyPost`, `SigNotifyRemove` and `SigNotifyPermission`. The host answers through `ui_core.root.handle_notify_click` (`SigNotifyClick`: the notification's id, the button's id or empty for the body, typed text, an activation token, and the info pairs the app attached) and `handle_notify_permission` (`SigNotifyPermissionIs`). `ui_core.root.window_activate(token)` brings the window forward after a click.
+
+Permission codes: `0` allowed, `1` allowed quietly, `2` not decided, `3` denied, `4` no notification service.
+
+- **Linux**: no library. `ui_host_linux/dbus.hirsel` is a D-Bus client written in Hirsel and `notify.hirsel` the state machine over it; the shim only opens the session bus socket (`/run/user/<uid>/bus`, or `/run/flatpak/bus` in a Flatpak sandbox) and adds it to the event wait. Outside a sandbox it calls `org.freedesktop.Notifications`; inside it asks `org.freedesktop.portal.Notification` first. Signals count only when they come from the bus name that owns the service. The window is raised with `xdg_activation_v1` and the token the server sent. There is no question to put to the user: a service that answers means allowed. A reply box is not sent. `ui_host_linux.host.notify_alone` posts from a program with no window.
+- **macOS**: `UNUserNotificationCenter`, loaded from the framework bundle at run time; it needs a bundled, signed app, and reports "no service" otherwise. The notification travels as `ui_core.notify.encode` bytes, the click comes back as the bytes `decode_click` reads. Buttons with a reply box are text input actions.
+- **Web**: the browser's `Notification`; see `ui_host_web/protocol.hirsel`.
 
 ## System library declarations per target (`FFI-3`)
 
