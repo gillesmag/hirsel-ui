@@ -845,6 +845,285 @@ pub fn highlight(lang: String, src: String) -> Code {
     Code(lang: string.from(lang), tokens: take tokens, lines: lines, widest: widest, numbers: take numbers)
 }
 
+// ============================================================================
+// A line at a time
+// ============================================================================
+
+// What a line starts inside of, for a lexer that reads one line at a time: an editor keeps
+// one per line and reads again only the lines an edit touched.
+pub type LineState: key =
+    LexCode
+    // Inside `/* */`.
+    | LexBlockComment
+    // Inside `<!-- -->`.
+    | LexTagComment
+    // Inside a `"""` or `'''` string.
+    | LexTriple(quote: u8)
+    // Inside a string that runs over line ends: a backtick string, or one whose line ended
+    // in a backslash.
+    | LexString(quote: u8)
+
+// Bytes `start..end` of a line in one colour class. Plain text has no span.
+pub type LineSpan {
+    class: TokenClass,
+    start: u64,
+    end: u64,
+}
+
+// A language's lexer, made once and used for every line.
+pub type Lexer {
+    sp: Spec,
+    coloured: bool,
+}
+
+// The lexer for `lang`, by the names `highlight` knows.
+pub fn lexer(lang: String) -> Lexer {
+    let sp = spec_of(lang)
+    let coloured = list.len(sp.keywords) > 0 || sp.slash_comments || sp.hash_comments || sp.dash_comments || sp.semi_comments
+        || sp.percent_comments || sp.tags || sp.name_keys || sp.patch_lines
+    Lexer(sp: take sp, coloured: coloured)
+}
+
+// What starts a comment that runs to the end of its line in the lexer's language; empty
+// where the language has none.
+pub fn line_comment(lx: Lexer) -> String {
+    // SQL has `/* */` too, and its line comment is the dashes.
+    if lx.sp.dash_comments { return "--" }
+    if lx.sp.slash_comments { return "//" }
+    if lx.sp.hash_comments { return "#" }
+    if lx.sp.semi_comments { return ";" }
+    if lx.sp.percent_comments { return "%" }
+    string.new()
+}
+
+// Where `/* */` closes at or after `at`: the byte after it.
+fn block_close(raw: Bytes, at: u64) -> Option[u64] noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    while i + 1 < n {
+        if raw[i] == b'*' && raw[i + 1] == b'/' { return Some(i + 2) }
+        i += 1
+    }
+    None
+}
+
+fn tag_close(raw: Bytes, at: u64) -> Option[u64] noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    while i + 2 < n {
+        if raw[i] == b'-' && raw[i + 1] == b'-' && raw[i + 2] == b'>' { return Some(i + 3) }
+        i += 1
+    }
+    None
+}
+
+fn triple_close(raw: Bytes, at: u64, quote: u8) -> Option[u64] noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    while i + 2 < n {
+        if raw[i] == b'\\' {
+            i += 2
+        } else if raw[i] == quote && raw[i + 1] == quote && raw[i + 2] == quote {
+            return Some(i + 3)
+        } else {
+            i += 1
+        }
+    }
+    None
+}
+
+// How a string that is open at `at` goes on in this line.
+type StringRest: key =
+    // It closes: the byte after its quote.
+    RestClosed(end: u64)
+    // The line ends inside it.
+    | RestOpen
+    // The line ends inside it on a backslash, which takes the line end with it.
+    | RestEscaped
+
+fn string_rest(raw: Bytes, at: u64, quote: u8) -> StringRest noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    while i < n {
+        if raw[i] == b'\\' {
+            i += 2
+        } else if raw[i] == quote {
+            return RestClosed(end: i + 1)
+        } else {
+            i += 1
+        }
+    }
+    if i > n { RestEscaped } else { RestOpen }
+}
+
+// Adds a span, joined to the one before when it is of the same class and touches it.
+fn push_span(mut out: List[LineSpan], class: TokenClass, start: u64, end: u64) {
+    if class == TokPlain || end <= start { return }
+    let k = list.len(out)
+    if k > 0 && out[k - 1].class == class && out[k - 1].end == start {
+        out[k - 1].end = end
+        return
+    }
+    list.push(mut out, LineSpan(class: class, start: start, end: end))
+}
+
+// Reads one line, without its line break, that starts in `state`: its coloured spans are
+// added to `out` in order, and the state the next line starts in comes back. Line by line
+// it finds what `highlight` finds in the whole text.
+pub fn lex_line(lx: Lexer, line: String, state: LineState, mut out: List[LineSpan]) -> LineState {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    if !lx.coloured { return LexCode }
+    if lx.sp.patch_lines {
+        if n == 0 { return LexCode }
+        let c = raw[0]
+        let c1: u8 = if n > 1 { raw[1] } else { 0 }
+        let class = if c == b'@' && c1 == b'@' {
+            TokFunction
+        } else if (c == b'+' && c1 == b'+') || (c == b'-' && c1 == b'-') || c == b'd' || c == b'i' {
+            TokComment
+        } else if c == b'+' {
+            TokString
+        } else if c == b'-' {
+            TokKeyword
+        } else {
+            TokPlain
+        }
+        push_span(mut out, class, 0, n)
+        return LexCode
+    }
+    let mut at: u64 = 0
+    // What the line starts inside of runs to its close, or takes the whole line.
+    match state {
+        LexCode => {},
+        LexBlockComment => {
+            match block_close(raw, 0) {
+                Some(end) => {
+                    push_span(mut out, TokComment, 0, end)
+                    at = end
+                },
+                None => {
+                    push_span(mut out, TokComment, 0, n)
+                    return LexBlockComment
+                },
+            }
+        },
+        LexTagComment => {
+            match tag_close(raw, 0) {
+                Some(end) => {
+                    push_span(mut out, TokComment, 0, end)
+                    at = end
+                },
+                None => {
+                    push_span(mut out, TokComment, 0, n)
+                    return LexTagComment
+                },
+            }
+        },
+        LexTriple(quote) => {
+            match triple_close(raw, 0, quote) {
+                Some(end) => {
+                    push_span(mut out, TokString, 0, end)
+                    at = end
+                },
+                None => {
+                    push_span(mut out, TokString, 0, n)
+                    return LexTriple(quote: quote)
+                },
+            }
+        },
+        LexString(quote) => {
+            match string_rest(raw, 0, quote) {
+                RestClosed(end) => {
+                    push_span(mut out, TokString, 0, end)
+                    at = end
+                },
+                RestOpen => {
+                    push_span(mut out, TokString, 0, n)
+                    return if quote == b'`' { LexString(quote: quote) } else { LexCode }
+                },
+                RestEscaped => {
+                    push_span(mut out, TokString, 0, n)
+                    return LexString(quote: quote)
+                },
+            }
+        },
+    }
+    while at < n {
+        let c = raw[at]
+        if is_space(c) {
+            at += 1
+            continue
+        }
+        let c1: u8 = if at + 1 < n { raw[at + 1] } else { 0 }
+        // What may run past the line's end is looked for first, in `next_cut`'s order.
+        if lx.sp.slash_comments && c == b'/' && c1 == b'*' {
+            match block_close(raw, at + 2) {
+                Some(end) => {
+                    push_span(mut out, TokComment, at, end)
+                    at = end
+                    continue
+                },
+                None => {
+                    push_span(mut out, TokComment, at, n)
+                    return LexBlockComment
+                },
+            }
+        }
+        if lx.sp.tags && c == b'<' && at + 3 < n && c1 == b'!' && raw[at + 2] == b'-' && raw[at + 3] == b'-' {
+            match tag_close(raw, at + 4) {
+                Some(end) => {
+                    push_span(mut out, TokComment, at, end)
+                    at = end
+                    continue
+                },
+                None => {
+                    push_span(mut out, TokComment, at, n)
+                    return LexTagComment
+                },
+            }
+        }
+        let quoted = c == b'"' || (c == b'\'' && lx.sp.single_quotes)
+        let line_comment_here = (lx.sp.slash_comments && c == b'/' && c1 == b'/') || (lx.sp.hash_comments && c == b'#')
+            || (lx.sp.dash_comments && c == b'-' && c1 == b'-') || (lx.sp.semi_comments && c == b';') || (lx.sp.percent_comments && c == b'%')
+        if quoted && !line_comment_here && lx.sp.triple_quotes && at + 2 < n && c1 == c && raw[at + 2] == c {
+            match triple_close(raw, at + 3, c) {
+                Some(end) => {
+                    push_span(mut out, TokString, at, end)
+                    at = end
+                    continue
+                },
+                None => {
+                    push_span(mut out, TokString, at, n)
+                    return LexTriple(quote: c)
+                },
+            }
+        }
+        let cut = next_cut(raw, at, lx.sp)
+        let end = if cut.end > n { n } else { cut.end }
+        push_span(mut out, cut.class, at, end)
+        // A string the line ends inside of goes on in the next one: always for a backtick
+        // string, after a closing backslash for the others.
+        if cut.class == TokString && end == n {
+            let ticked = c == b'`' && lx.sp.backticks
+            if ticked || quoted {
+                match string_rest(raw, at + 1, c) {
+                    RestClosed(end: _) => {},
+                    RestOpen => { if ticked { return LexString(quote: c) } },
+                    RestEscaped => return LexString(quote: c),
+                }
+            }
+        }
+        at = if end > at { end } else { at + 1 }
+    }
+    LexCode
+}
+
+// The colour a class of token is drawn in.
+pub fn class_colour(look: Look, class: TokenClass) -> ui_core.geom.Color noalloc {
+    colour_of(look, class)
+}
+
 // The text of the block, as it was given less a final line break: what a copy button copies.
 pub fn text_of(c: Code) -> String {
     let mut out = string.new()
@@ -898,6 +1177,34 @@ pub fn look_dark(th: theme.Theme) -> Look noalloc {
         border: th.border,
         label_font: th.font_ui,
     )
+}
+
+// The look on a light surface: the same classes in colours dark enough to read on white.
+pub fn look_light(th: theme.Theme) -> Look noalloc {
+    Look(
+        font: th.font_mono,
+        size: 12.5,
+        line_h: 20.0,
+        plain: th.text,
+        keyword: ui_core.geom.hex(0x7C3AAD),
+        ty: ui_core.geom.hex(0x0F7C8C),
+        function: ui_core.geom.hex(0x2459B8),
+        string: ui_core.geom.hex(0x3F7A1E),
+        number: ui_core.geom.hex(0xA85B14),
+        comment: ui_core.geom.hex(0x777777),
+        punct: th.text_muted,
+        faint: th.text_muted,
+        card: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.03),
+        header: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.02),
+        border: th.border,
+        label_font: th.font_ui,
+    )
+}
+
+// The look that suits `th`: `look_light` when its text is darker than its surface, else
+// `look_dark`.
+pub fn look_for(th: theme.Theme) -> Look noalloc {
+    if float.lt(palette.luminance(th.text), palette.luminance(th.surface)) { look_light(th) } else { look_dark(th) }
 }
 
 fn colour_of(look: Look, class: TokenClass) -> ui_core.geom.Color noalloc {

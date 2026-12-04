@@ -797,6 +797,28 @@ fn fill_of(extras: AreaExtras, line: u64) -> ui_core.geom.Color noalloc {
     ui_core.geom.transparent()
 }
 
+// The text of line `line` as one rich text node, with the selection and the caret on it
+// when the area is `focused`.
+fn line_text[Msg](st: TextAreaState, line: u64, focused: bool, look: AreaLook, extras: AreaExtras, hl: Option[Highlighter]) -> ui_core.vnode.View[Msg] {
+    let line_h = look.line_h * block_scale(ui_edit.edit.block_of(st.edit, line))
+    let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl)
+    let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
+    if !look.wrap { list.push(mut text_ops, NoWrap) }
+    match caret {
+        Some(at) => { if !st.edit.read_only { list.push(mut text_ops, TextCaret(at: at, color: look.accent)) } },
+        None => {},
+    }
+    ui_core.vnode.rich_text(take spans, text_ops)
+}
+
+// The text of line `line` alone, for a widget that lays out its own rows round it (a code
+// editor with a gutter of its own that scrolls sideways): the same node a row of
+// `area_view` holds, with the decorations of `extras` that reach the line, the selection
+// and the caret. Measure it with `area_stop_at_x` and `area_x_of_stop`.
+pub fn area_line_text[Msg](st: TextAreaState, line: u64, focused: bool, look: AreaLook, extras: AreaExtras) -> ui_core.vnode.View[Msg] {
+    line_text(st, line, focused, look, extras, None)
+}
+
 // One line: its number, what its block puts before it, then its text.
 fn row_view[Msg](
     key: u64,
@@ -825,14 +847,7 @@ fn row_view[Msg](
         return ui_core.vnode.row([H(look.line_h), PadXY(x: ROW_PAD, y: 0.0), AlignItems(AlignCenter), SemHidden], take kids)
     }
     lead(mut kids, st.edit, line, look)
-    let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl)
-    let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
-    if !look.wrap { list.push(mut text_ops, NoWrap) }
-    match caret {
-        Some(at) => { if !st.edit.read_only { list.push(mut text_ops, TextCaret(at: at, color: look.accent)) } },
-        None => {},
-    }
-    let text: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text(take spans, text_ops)
+    let text: ui_core.vnode.View[Msg] = line_text(st, line, focused, look, extras, hl)
     let holder_ops: List[ui_core.style.StyleOp] = if look.wrap { [WGrow(1.0), Shrink(1.0), MinW(0.0)] } else { [] }
     list.push(mut kids, ui_core.vnode.keyed_box(row_key(key, line), holder_ops, [take text]))
 
@@ -1007,6 +1022,18 @@ fn x_of_stop[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, pos: 
     if pos == start { return 0.0 }
     let lay = shaped(mut rr, st, line, look)
     ui_text.text.caret_x_for_byte(lay, pos - start)
+}
+
+// The caret stop of line `line` nearest to `x` pixels right of where its text begins, for
+// an area whose lines do not wrap. The line is shaped, so it need not be mounted.
+pub fn area_stop_at_x[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, line: u64, look: AreaLook, x: f32) -> u64 {
+    stop_at_x(mut rr, st, line, look, x)
+}
+
+// How far right of where its line's text begins the caret stop at byte `pos` is, for an
+// area whose lines do not wrap.
+pub fn area_x_of_stop[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, pos: u64, look: AreaLook) -> f32 {
+    x_of_stop(mut rr, st, pos, look)
 }
 
 // The line whose row is under window height `y`, among the rows mounted: rows are found

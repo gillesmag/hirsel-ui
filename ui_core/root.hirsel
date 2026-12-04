@@ -205,6 +205,8 @@ pub type RenderRoot[Msg] {
     last_ime_rect: Option[geom.Rect],
     // The app takes typed text itself (`set_text_entry`).
     text_entry: bool,
+    // While it does, Tab is the app's too (`set_tab_entry`).
+    tab_entry: bool,
     // Text inputs answer to the macOS key bindings; see `set_mac_keys`.
     mac_keys: bool,
     verify_cache_purity: bool,
@@ -254,6 +256,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
         text_entry: false,
+        tab_entry: false,
         mac_keys: false,
         verify_cache_purity: true,
         panic_on_saturation: true,
@@ -1413,6 +1416,14 @@ pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
     list.push(mut rr.signals, if on { SigStartIme } else { SigEndIme })
 }
 
+// Says whether Tab is the app's as well while it takes typed text (`set_text_entry`): a
+// code editor indents with it. Tab and Shift+Tab then come as `SigKey` like any other key
+// and move no focus. The app turns it off to let the keyboard leave its widget (a
+// read-only editor, or after Escape).
+pub fn set_tab_entry[Msg](mut rr: RenderRoot[Msg], on: bool) noalloc {
+    rr.tab_entry = on
+}
+
 // Says whether text inputs take the macOS key bindings: Cmd for the clipboard, undo and
 // line ends, Alt for words, and the Emacs Ctrl letters. A host on macOS turns it on; off,
 // Ctrl (or Cmd) is the command key and Ctrl or Alt moves by words.
@@ -2007,7 +2018,9 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 list.push(mut rr.signals, SigEscape)
             }
 
-            if !consumed && key_code == KEY_TAB && rr.tree.root != arena.NONE_NODE {
+            // Tab the app asked for is a key like any other.
+            let tab_is_text = rr.text_entry && rr.tab_entry
+            if !consumed && key_code == KEY_TAB && !tab_is_text && rr.tree.root != arena.NONE_NODE {
                 // Tab stays inside an open modal overlay.
                 let mut scope = rr.tree.root
                 for tl in rr.top_layers {
@@ -2046,7 +2059,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                     set_focus(mut rr, foc[i])
                 }
             }
-            if !consumed && key_code != KEY_TAB {
+            if !consumed && (key_code != KEY_TAB || tab_is_text) {
                 list.push(mut rr.signals, SigKey(codepoint: codepoint, key_code: key_code, mods: mods))
             }
         },
@@ -2083,6 +2096,14 @@ fn effective_visual[Msg](t: arena.RetainedTree[Msg], idx: u64) -> style.VisualSt
 }
 
 // The fill behind the selected bytes of a text or rich text node (`TextSel`).
+// Whether the fill `g` carries on where a fill that began as `f` has reached `x1`: on the
+// same line, starting where that one ends, in the same colour.
+fn fill_joins(f: ui_text.text.FillRun, x1: f32, f_bg: geom.Color, g: ui_text.text.FillRun, g_bg: geom.Color) -> bool noalloc {
+    float.lt(float.abs(g.y0 - f.y0), 0.01f32)
+        && float.lt(float.abs(g.x0 - x1), 0.75f32)
+        && float.eq(f_bg.r, g_bg.r) && float.eq(f_bg.g, g_bg.g) && float.eq(f_bg.b, g_bg.b) && float.eq(f_bg.a, g_bg.a)
+}
+
 fn paint_text_sel(
     mut scratch: scene.Scene,
     lay: ui_text.text.TextLayout,
@@ -2299,12 +2320,26 @@ fn paint_node_into_fragment[Msg](
                 for sp in t.rich_spans[idx] { total += string.byte_len(sp.text) }
                 paint_text_sel(mut scratch, lay, total, vis, ox, oy, eff_opacity, id)
             }
-            for f in lay.fills {
+            // Fills of one colour that touch on a line are one rectangle: a selection or a
+            // tint across several spans must not darken where its pieces would overlap.
+            let fill_n = list.len(lay.fills)
+            let mut fi: u64 = 0
+            while fi < fill_n {
+                let f = lay.fills[fi]
                 let bi: u64 = int.widen(f.brush_index)
+                let mut x1 = f.x1
+                let mut fj = fi + 1
                 if bi < span_n {
+                    while fj < fill_n {
+                        let g = lay.fills[fj]
+                        let gi: u64 = int.widen(g.brush_index)
+                        if gi >= span_n || !fill_joins(f, x1, t.rich_spans[idx][bi].bg, g, t.rich_spans[idx][gi].bg) { break }
+                        x1 = g.x1
+                        fj += 1
+                    }
                     scene.scene_push_rect(
                         mut scratch,
-                        geom.rect(ox + f.x0 - 3.0, oy + f.y0, std.float.max_f32(f.x1 - f.x0, 0.0f32) + 6.0, f.y1 - f.y0),
+                        geom.rect(ox + f.x0 - 3.0, oy + f.y0, std.float.max_f32(x1 - f.x0, 0.0f32) + 6.0, f.y1 - f.y0),
                         geom.corners_all(4.0),
                         false,
                         geom.color_scale_alpha(t.rich_spans[idx][bi].bg, eff_opacity),
@@ -2313,6 +2348,7 @@ fn paint_node_into_fragment[Msg](
                         id,
                     )
                 }
+                fi = fj
             }
             for g in lay.glyphs {
                 let bi: u64 = int.widen(g.brush_index)
