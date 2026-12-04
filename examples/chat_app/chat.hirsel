@@ -1,1 +1,1800 @@
-// The chat window: sidebar, transcript, composer.
+// The chat window: a sidebar of threads, the transcript of the open thread, a composer with
+// its pickers, a workspace footer, an inspector and two dialogs.
+//
+// What it shows and does follows the chat example of gpuix (Apache-2.0,
+// github.com/remorses/gpuix, examples/chat.tsx): the same layout, palette, seed threads and
+// strings. Replies are made up here; no model runs.
+//
+// A host keeps a `State`, calls `on_signal` for each signal the root hands out, `sync` after
+// every layout and `render` when something changed. The transcript is a `ui_widgets.vrows`
+// list: a frame builds only the turns on screen, each behind a memo node, whatever the
+// thread's length.
+
+// ============================================================================
+// Palette and sizes
+// ============================================================================
+
+fn c_canvas() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x1A1A1A) }
+fn c_sidebar() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x181818) }
+fn c_raised() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x232323) }
+fn c_composer() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x212121) }
+fn c_overlay() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xE6, 0xEA, 0xF2, 0x0D) }
+fn c_overlay_strong() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xE6, 0xEA, 0xF2, 0x17) }
+fn c_item() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xF0, 0xF0, 0xF0, 0x0F) }
+fn c_border() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xE6, 0xEA, 0xF2, 0x12) }
+fn c_border_strong() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xE6, 0xEA, 0xF2, 0x24) }
+fn c_sidebar_border() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x292929) }
+fn c_text() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xE2E2E2) }
+fn c_secondary() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xA3A3A3) }
+fn c_tertiary() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x7D7D7D) }
+fn c_ghost() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x575757) }
+fn c_accent() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xE2795B) }
+fn c_inverse() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xE7E9EC) }
+fn c_on_inverse() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x17181C) }
+fn c_menu_lit() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x404040) }
+fn c_menu_chosen() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x2C2C2C) }
+
+pub const SIDEBAR_W: f32 = 252.0
+pub const TITLEBAR_H: f32 = 48.0
+pub const CONTENT_MAX_W: f32 = 720.0
+const INSPECTOR_W: f32 = 260.0
+// Seconds the sidebar takes to fold away or come back.
+const SIDEBAR_SECS: f64 = 0.2
+// Turns of the seed thread before it repeats.
+pub const SEED_TURNS: u64 = 23
+
+// The widget theme the turn bodies and the pickers are drawn with: the chat's palette.
+fn chat_theme(fonts: content.Fonts) -> ui_widgets.theme.Theme noalloc {
+    let mut th = ui_widgets.theme.theme_dark()
+    th.bg = c_canvas()
+    th.surface = c_raised()
+    th.surface_alt = c_composer()
+    th.surface_raised = c_menu_chosen()
+    th.border = c_border()
+    th.border_focus = c_border_strong()
+    th.text = c_text()
+    th.text_muted = c_secondary()
+    th.text_inverse = c_on_inverse()
+    th.accent = c_accent()
+    th.accent_hover = c_accent()
+    th.radius_sm = 6.0
+    th.radius_md = 8.0
+    th.radius_lg = 12.0
+    th.font_ui = fonts.regular
+    th.font_mono = fonts.mono
+    th
+}
+
+// ============================================================================
+// Threads and turns
+// ============================================================================
+
+pub type Turn =
+    TurnUser(String)
+    // "Worked for 10 seconds": a rule that opens onto the reasoning behind a reply.
+    | TurnFold(String)
+    | TurnBody(content.Body)
+
+type Row {
+    // Never reused within a run: the row's memo and its keys are made from it.
+    uid: u64,
+    turn: Turn,
+    // A fold row shows what it folds.
+    open: bool,
+}
+
+type Thread {
+    uid: u64,
+    title: String,
+    group: String,
+    project: String,
+    time: String,
+    rows: List[Row],
+    list: ui_widgets.vrows.Rows,
+    // The action bar under the last reply.
+    copied: bool,
+    feedback: u32,
+    note: String,
+}
+
+const FEEDBACK_NONE: u32 = 0
+const FEEDBACK_UP: u32 = 1
+const FEEDBACK_DOWN: u32 = 2
+
+pub type Dialog: key = DialogNone | DialogSearch | DialogSettings
+
+// The pickers, in the order of `State.picks` and `State.sels`.
+pub const PICK_MODEL: u32 = 0
+pub const PICK_REASONING: u32 = 1
+pub const PICK_ACCESS: u32 = 2
+pub const PICK_PROJECT: u32 = 3
+pub const PICK_WORKSPACE: u32 = 4
+pub const PICK_BRANCH: u32 = 5
+const PICKERS: u32 = 6
+// `State.open_picker` while every picker is closed.
+const NO_PICKER: u32 = 0xFFFFFFFF
+
+pub type Msg =
+    Collapse
+    | Expand
+    | NewTask
+    | OpenSearch
+    | OpenSettings
+    | CloseDialog
+    | ToggleFilter
+    | Back
+    | Forward
+    // The thread with this uid.
+    | SelectThread(u64)
+    | ToggleInspector
+    // The row at this index of the open thread.
+    | ToggleFold(u64)
+    | Send
+    | Retry
+    | Copy
+    | ThumbUp
+    | ThumbDown
+    | Share
+    | More
+    | TogglePicker(u32)
+    | ClosePicker(u32)
+    | PickOption(picker: u32, index: u64)
+    | ToggleMode
+    | CycleFrameOverlay
+
+pub type State {
+    fonts: content.Fonts,
+    threads: List[Thread],
+    // Uid of the open thread.
+    active: u64,
+    // Threads visited, for the back and forward arrows, and where in them we are.
+    nav: List[u64],
+    nav_at: u64,
+    next_uid: u64,
+    // The Markdown stress turn is shown at the head of the first thread.
+    safe_mdx: bool,
+    collapsed: bool,
+    // The sidebar's width when its present move began, and when that was.
+    side_from: f32,
+    side_started: f64,
+    side_scroll: f32,
+    inspector: bool,
+    dialog: Dialog,
+    query: String,
+    hits_scroll: f32,
+    project_only: bool,
+    draft: String,
+    plan: bool,
+    // The chosen option of each picker, and its dropped list.
+    picks: List[u64],
+    sels: List[ui_widgets.select.SelectState],
+    open_picker: u32,
+    // Which of the frame overlays the settings button has cycled to.
+    frame_overlay: u32,
+    // Key of the node that has the keyboard, as `sync` last found it.
+    focus_key: u64,
+    // A node to give the keyboard to once it is in the view, and how often that was tried.
+    focus_want: Option[u64],
+    focus_tries: u32,
+    // The open thread is to be scrolled to its end.
+    tail: bool,
+    now: f64,
+}
+
+// ---- seed data --------------------------------------------------------------
+
+fn joined(parts: List[String]) -> String {
+    let mut out = string.new()
+    let mut first = true
+    for p in parts {
+        if !first { string.push(mut out, "\n") }
+        first = false
+        string.push(mut out, p)
+    }
+    out
+}
+
+fn selection_code() -> String {
+    joined([
+        "pub fn resolve_spans(",
+        "    elements: &[(&str, &str)],",
+        "    a: (usize, usize),",
+        "    b: (usize, usize),",
+        ") -> Vec<Span> {",
+        "    let (start, end) = if a <= b { (a, b) } else { (b, a) };",
+        "    let mut spans = Vec::new();",
+        "    for (ei, (key, text)) in elements.iter().enumerate().take(end.0 + 1).skip(start.0) {",
+        "        let from = if ei == start.0 { start.1 } else { 0 };",
+        "        let to = if ei == end.0 { end.1 } else { text.len() };",
+        "        if from < to {",
+        "            spans.push(Span { key: key.to_string(), range: from..to });",
+        "        }",
+        "    }",
+        "    spans",
+        "}",
+    ])
+}
+
+fn gutter_diff() -> String {
+    joined([
+        "diff --git a/packages/native/src/diff/mod.rs b/packages/native/src/diff/mod.rs",
+        "index 8f2a1c4..d91b7e0 100644",
+        "--- a/packages/native/src/diff/mod.rs",
+        "+++ b/packages/native/src/diff/mod.rs",
+        "@@ -78,12 +78,15 @@ impl FileDiff {",
+        " /// Width of one line-number gutter, fitted to the largest line number.",
+        "-pub fn gutter_width(file: &FileDiff) -> f32 {",
+        "-    GUTTER_WIDTH",
+        "+pub fn gutter_width(file: &FileDiff, metrics: &Metrics) -> f32 {",
+        "+    let digits = file.max_line.max(1).ilog10() + 1;",
+        "+    (digits as f32 * 6.6 + 8.0 + 6.0).max(metrics.diff_gutter_width)",
+        " }",
+    ])
+}
+
+// The Markdown stress message: every kind of block and span the transcript can show.
+fn safe_mdx_stress() -> String {
+    joined([
+        "# React-composed Markdown",
+        "",
+        "This message uses **safe-mdx**, *styled spans*, ~~deleted text~~, an",
+        "`inline code value`, and [a link](https://github.com/holocron-hq/safe-mdx).",
+        "",
+        "> The parser runs in TypeScript. Every Markdown node becomes a normal React component.",
+        ">",
+        "> GPUIX renders the resulting `div`, `text`, and `code` tree.",
+        "",
+        "- nested **inline formatting** inside a list",
+        "- a second item with a long sentence that must wrap without leaving the transcript column",
+        "- [x] a GFM task item",
+        "",
+        "| Path | Renderer | Native Markdown element | Host nodes | Scroll | When to use |",
+        "|:-----|:---------|:------------------------|-----------:|:-------|:------------|",
+        "| safe-mdx | React tree of div and text | no | many | overflow-x on this grid | Custom MDX components and React state inside a message |",
+        "| pulldown-cmark | one native markdown node | yes | one | overflow-x inside Rust | Default chat transcript. Cheapest paint. |",
+        "| grid table | one CSS grid of cells | no | one per cell | overflow-x on the flex parent | Wide comparison tables that must stay readable |",
+        "",
+        "```typescript",
+        "const tree = mdxParse(source)",
+        "return <SafeMdxRenderer markdown={source} mdast={tree} />",
+        "```",
+        "",
+        "<Callout title=\"Custom MDX component\">",
+        "  MDX components also map to ordinary GPUIX React components.",
+        "</Callout>",
+    ])
+}
+
+fn user(s: String) -> Turn { TurnUser(string.from(s)) }
+fn fold(s: String) -> Turn { TurnFold(string.from(s)) }
+fn markdown(s: String) -> Turn { TurnBody(content.body_markdown(string.from(s))) }
+
+// Turn `i` of the seed thread, which repeats after SEED_TURNS.
+fn seed_turn(i: u64) -> Turn {
+    let k = i % SEED_TURNS
+    if k == 0 { return user("give me a quick overview") }
+    if k == 1 { return fold("Worked for 10 seconds") }
+    if k == 2 { return markdown("**GPUIX** is a React renderer for GPUI, Zed's GPU-accelerated UI framework. It renders native desktop interfaces through Metal, DirectX, or Vulkan. No Electron or web view.") }
+    if k == 3 { return user("How does React reach GPUI?") }
+    if k == 4 { return fold("Worked for 6 seconds") }
+    if k == 5 { return markdown("React sends host mutations through napi-rs. Rust keeps the retained tree and translates it into GPUI elements for each frame.") }
+    if k == 6 { return user("How does cross-element text selection work?") }
+    if k == 7 { return fold("Worked for 14 seconds") }
+    if k == 8 { return markdown("Selection is rebuilt from the paint pass. Each string registers in document order, so a drag can cross elements.") }
+    if k == 9 { return TurnBody(content.body_code("rust", selection_code())) }
+    if k == 10 { return user("Make the diff gutter width adapt to the largest line number.") }
+    if k == 11 { return fold("Worked for 8 seconds") }
+    if k == 12 { return markdown("The gutter width now follows the largest line number, so a five-digit line no longer hits the accent bar.") }
+    if k == 13 { return TurnBody(content.body_patch(gutter_diff())) }
+    if k == 14 { return user("Do I get hot reload when I edit the Rust side?") }
+    if k == 15 { return fold("Worked for 4 seconds") }
+    if k == 16 { return markdown("**No.** A `.node` cannot unload. The loop rebuilds and restarts.") }
+    if k == 17 { return user("How do skills show up in the app?") }
+    if k == 18 { return fold("Worked for 7 seconds") }
+    if k == 19 { return markdown("Skills are `SKILL.md` files. A mail-style list on the left, the body on the right.") }
+    if k == 20 { return user("Which models should I wire up?") }
+    if k == 21 { return fold("Worked for 5 seconds") }
+    markdown("Default is DeepSeek V4 Flash. Keep Opus for long diffs. Hide GPT-5.4 behind the picker.")
+}
+
+// Height a turn is taken to have until it has been laid out.
+fn estimate_row_height() -> f32 noalloc {
+    72.0
+}
+
+fn rows_for(count: u64) -> ui_widgets.vrows.Rows {
+    ui_widgets.vrows.rows_new(count, estimate_row_height(), 2)
+}
+
+fn push_row(mut st: State, mut rows: List[Row], take turn: Turn) {
+    list.push(mut rows, Row(uid: st.next_uid, turn: take turn, open: false))
+    st.next_uid += 1
+}
+
+fn push_thread(mut st: State, title: String, group: String, project: String, time: String, take rows: List[Row]) {
+    let n = list.len(rows)
+    let uid = st.next_uid
+    st.next_uid += 1
+    list.push(mut st.threads, Thread(
+        uid: uid,
+        title: string.from(title),
+        group: string.from(group),
+        project: string.from(project),
+        time: string.from(time),
+        rows: take rows,
+        list: rows_for(n),
+        copied: false,
+        feedback: FEEDBACK_NONE,
+        note: string.new(),
+    ))
+}
+
+// The app as it opens: the seed thread `turn_count` turns long, and the three short ones.
+// `safe_mdx` puts the Markdown stress turn at the head of the first thread.
+pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
+    let mut st = State(
+        fonts: fonts,
+        threads: list.new(),
+        active: 0u64,
+        nav: list.new(),
+        nav_at: 0u64,
+        next_uid: 1u64,
+        safe_mdx: safe_mdx,
+        collapsed: false,
+        side_from: SIDEBAR_W + 1.0,
+        side_started: -1.0f64,
+        side_scroll: 0.0f32,
+        inspector: false,
+        dialog: DialogNone,
+        query: string.new(),
+        hits_scroll: 0.0f32,
+        project_only: false,
+        draft: string.new(),
+        plan: false,
+        picks: [0u64, 0u64, 3u64, 0u64, 0u64, 0u64],
+        sels: list.new(),
+        open_picker: NO_PICKER,
+        frame_overlay: 0u32,
+        focus_key: 0u64,
+        focus_want: Some(composer_key()),
+        focus_tries: 0u32,
+        tail: false,
+        now: 0.0f64,
+    )
+    for _ in 0 .. PICKERS {
+        list.push(mut st.sels, ui_widgets.select.select_new())
+    }
+
+    let mut first: List[Row] = list.with_capacity(turns + 2)
+    if safe_mdx {
+        push_row(mut st, mut first, user("Can Markdown be composed as normal React elements instead?"))
+        push_row(mut st, mut first, markdown(safe_mdx_stress()))
+    }
+    for i in 0 .. turns {
+        push_row(mut st, mut first, seed_turn(i))
+    }
+    push_thread(mut st, "give me a quick overview", "Yesterday", "gpuix", "16m", take first)
+
+    let mut second: List[Row] = list.new()
+    push_row(mut st, mut second, user("Native SDK vs GPUI comparison"))
+    push_row(mut st, mut second, fold("Worked for 9 seconds"))
+    push_row(mut st, mut second, markdown("GPUI is the renderer. A native SDK would still talk to it. GPUIX is the React layer on that same GPUI tree, so you keep JSX and skip a second UI stack."))
+    push_thread(mut st, "Native SDK vs GPUI comparison", "Yesterday", "No project", "14h", take second)
+
+    let mut third: List[Row] = list.new()
+    push_row(mut st, mut third, user("Vercel Labs scriptc implementation notes"))
+    push_row(mut st, mut third, fold("Worked for 12 seconds"))
+    push_row(mut st, mut third, markdown("scriptc is a Vercel Labs experiment. This demo has no live runtime for it. The chat still shows how a coding agent would walk that kind of patch in GPUIX."))
+    push_thread(mut st, "Vercel Labs scriptc implementat...", "Yesterday", "No project", "15h", take third)
+
+    let mut fourth: List[Row] = list.new()
+    push_row(mut st, mut fourth, user("check if any memory optimizations are left"))
+    push_row(mut st, mut fourth, fold("Worked for 11 seconds"))
+    push_row(mut st, mut fourth, markdown("The chat example keeps one retained React child per turn. Pass `itemCount` and a window when the list grows. Native paint stays on visible rows only."))
+    push_thread(mut st, "check if any memory optimizatio...", "This Month", "gpuix", "2d", take fourth)
+
+    st.active = st.threads[0].uid
+    list.push(mut st.nav, st.active)
+    st
+}
+
+// The app with `turn_count` turns in its first thread. A thread longer than the seed is the
+// stress run, which also opens with the Markdown stress turn.
+pub fn init(turns: u64, fonts: content.Fonts) -> State {
+    init_with(turns, turns > SEED_TURNS, fonts)
+}
+
+// ---- reading the state ------------------------------------------------------
+
+// Index in `threads` of the thread with `uid`.
+fn thread_index(st: State, uid: u64) -> Option[u64] noalloc {
+    for i in 0 .. list.len(st.threads) {
+        if st.threads[i].uid == uid { return Some(i) }
+    }
+    None
+}
+
+fn active_index(st: State) -> u64 noalloc {
+    match thread_index(st, st.active) {
+        Some(i) => i,
+        None => 0,
+    }
+}
+
+// How many turns the open thread has.
+pub fn turn_count(st: State) -> u64 noalloc {
+    list.len(st.threads[active_index(st)].rows)
+}
+
+// Title of the open thread.
+pub fn active_title(st: State) -> String {
+    string.from(st.threads[active_index(st)].title)
+}
+
+// What the composer holds.
+pub fn draft(st: State) -> String {
+    string.from(st.draft)
+}
+
+// The chosen option of picker `p`, as its label reads.
+pub fn picked_label(st: State, p: u32) -> String {
+    option_label(p, st.picks[int.widen(p)])
+}
+
+fn can_go_back(st: State) -> bool noalloc { st.nav_at > 0 }
+fn can_go_forward(st: State) -> bool noalloc { st.nav_at + 1 < list.len(st.nav) }
+
+// The sidebar's width with its divider at `now`: 0 folded away, SIDEBAR_W + 1 open.
+fn sidebar_width(st: State) -> f32 noalloc {
+    let goal = if st.collapsed { 0.0f32 } else { SIDEBAR_W + 1.0 }
+    if float.lt(st.side_started, 0.0f64) { return goal }
+    let t = std.float.clamp_f32(float.narrow((st.now - st.side_started) / SIDEBAR_SECS), 0.0f32, 1.0f32)
+    let back = 1.0 - t
+    st.side_from + (goal - st.side_from) * (1.0f32 - back * back)
+}
+
+fn sidebar_moving(st: State) -> bool noalloc {
+    float.ge(st.side_started, 0.0f64) && float.lt(st.now - st.side_started, SIDEBAR_SECS)
+}
+
+// ============================================================================
+// Pickers
+// ============================================================================
+
+fn option_count(p: u32) -> u64 noalloc {
+    if p == PICK_MODEL { 6 } else if p == PICK_ACCESS { 4 } else if p == PICK_WORKSPACE { 2 } else { 3 }
+}
+
+fn option_label(p: u32, i: u64) -> String {
+    if p == PICK_MODEL {
+        return if i == 0 { "DeepSeek V4 Flash" } else if i == 1 { "DeepSeek V4" } else if i == 2 { "Claude Opus 4.6" } else if i == 3 { "Claude Sonnet 4.6" } else if i == 4 { "GPT-5.4" } else { "Grok 4" }
+    }
+    if p == PICK_REASONING {
+        return if i == 0 { "High" } else if i == 1 { "Medium" } else { "Low" }
+    }
+    if p == PICK_ACCESS {
+        return if i == 0 { "Supervised" } else if i == 1 { "Auto-accept edits" } else if i == 2 { "Auto" } else { "Full access" }
+    }
+    if p == PICK_PROJECT {
+        return if i == 0 { "gpuix" } else if i == 1 { "example-app" } else { "No project" }
+    }
+    if p == PICK_WORKSPACE {
+        return if i == 0 { "Local" } else { "New worktree" }
+    }
+    if i == 0 { "main" } else if i == 1 { "feat/selectors" } else { "chat-example" }
+}
+
+fn option_labels(p: u32) -> List[String] {
+    let n = option_count(p)
+    let mut out: List[String] = list.with_capacity(n)
+    for i in 0 .. n { list.push(mut out, option_label(p, i)) }
+    out
+}
+
+// The line under an option's label; empty where it has none.
+fn option_description(p: u32, i: u64) -> String {
+    if p != PICK_ACCESS { return string.new() }
+    if i == 0 { "Ask before every tool call" } else if i == 1 { "Edit files without asking" } else if i == 2 { "Run most tools without asking" } else { "No permission prompts" }
+}
+
+// The note at the right of an option; empty where it has none.
+fn option_hint(p: u32, i: u64) -> String {
+    if p == PICK_REASONING && i == 0 { "Default" } else { string.new() }
+}
+
+// The icon before an option's label; 0 for none.
+fn option_icon(p: u32, i: u64) -> u32 noalloc {
+    if p == PICK_MODEL { return ui_text.outline.ICON_SPARKLE }
+    if p == PICK_ACCESS {
+        return if i == 0 { ui_text.outline.ICON_LOCK } else if i == 1 { ui_text.outline.ICON_PENCIL } else if i == 2 { ui_text.outline.ICON_SPARKLE } else { ui_text.outline.ICON_LOCK_OPEN }
+    }
+    if p == PICK_PROJECT { return ui_text.outline.ICON_FOLDER }
+    if p == PICK_WORKSPACE {
+        return if i == 0 { ui_text.outline.ICON_LAPTOP } else { ui_text.outline.ICON_GIT_BRANCH }
+    }
+    if p == PICK_BRANCH { return ui_text.outline.ICON_GIT_BRANCH }
+    0
+}
+
+// The heading over option `i`: the model's maker where it changes, or the list's own title
+// over its first option. Empty for no heading.
+fn option_heading(p: u32, i: u64) -> String {
+    if p == PICK_MODEL {
+        return if i == 0 { "DeepSeek" } else if i == 2 { "Claude" } else if i == 4 { "OpenAI" } else if i == 5 { "xAI" } else { string.new() }
+    }
+    if p == PICK_REASONING && i == 0 { return "Reasoning" }
+    if p == PICK_WORKSPACE && i == 0 { return "Work in" }
+    string.new()
+}
+
+// What picker `p` chooses, for assistive technology.
+fn picker_name(p: u32) -> String {
+    if p == PICK_MODEL { "Model" } else if p == PICK_REASONING { "Reasoning" } else if p == PICK_ACCESS { "Access" } else if p == PICK_PROJECT { "Project" } else if p == PICK_WORKSPACE { "Workspace" } else { "Branch" }
+}
+
+fn picker_width(p: u32) -> f32 noalloc {
+    if p == PICK_ACCESS { 288.0 } else { 220.0 }
+}
+
+// The icon on a picker's chip.
+fn chip_icon(st: State, p: u32) -> u32 noalloc {
+    let i = st.picks[int.widen(p)]
+    if p == PICK_REASONING {
+        return if i == 2 { ui_text.outline.ICON_ZAP } else { ui_text.outline.ICON_SPARKLE }
+    }
+    option_icon(p, i)
+}
+
+// Key of the chip of picker `p`: the node that takes the keyboard for it.
+pub fn picker_key(p: u32) -> u64 noalloc {
+    ui_core.vnode.key_indexed("chat_picker", int.widen(p))
+}
+
+// Key of option `i` in the dropped list of picker `p`.
+pub fn option_key(p: u32, i: u64) -> u64 noalloc {
+    ui_widgets.select.option_key(picker_key(p), i)
+}
+
+fn menu_row(st: State, p: u32, i: u64) -> ui_core.vnode.View[Msg] {
+    let pi: u64 = int.widen(p)
+    let chosen = st.picks[pi] == i
+    let lit = match st.sels[pi].at {
+        Some(a) => a == i,
+        None => false,
+    }
+    let description = option_description(p, i)
+    let hint = option_hint(p, i)
+    let icon_id = option_icon(p, i)
+    let has_description = string.byte_len(description) > 0
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if icon_id != 0 {
+        list.push(mut kids, ui_core.vnode.icon(icon_id, 14.0f32, c_tertiary()))
+    }
+    let mut words: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(
+        option_label(p, i),
+        [FontSize(12.5), FontId(if chosen { st.fonts.bold } else { st.fonts.regular }), TextColor(c_text())],
+    )]
+    if has_description {
+        list.push(mut words, ui_core.vnode.text_v(take description, [FontSize(12.5), FontId(st.fonts.regular), TextColor(c_tertiary())]))
+    }
+    list.push(mut kids, ui_core.vnode.col([WGrow(1.0), Gap(2.0)], take words))
+    if string.byte_len(hint) > 0 {
+        list.push(mut kids, ui_core.vnode.text_v(take hint, [FontSize(11.5), FontId(st.fonts.regular), TextColor(c_ghost())]))
+    }
+    if chosen {
+        list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 11.0f32, c_tertiary()))
+    }
+    let pos: u32 = int.narrow(i + 1)
+    let count: u32 = int.narrow(option_count(p))
+    let mut ops: List[ui_core.style.StyleOp] = [
+        SemRole(RoleOption),
+        SemSelected(chosen),
+        SemPos(pos: pos, count: count),
+        Row,
+        AlignItems(AlignCenter),
+        Gap(10.0),
+        W(picker_width(p) - 8.0),
+        PadXY(x: 8.0, y: if has_description { 6.0 } else { 5.0 }),
+        Radius(7.0),
+        Bg(if lit { c_menu_lit() } else if chosen { c_menu_chosen() } else { ui_core.geom.transparent() }),
+        Cursor(CursorPointer),
+        NoTabStop,
+    ]
+    if lit { list.push(mut ops, SemActive) }
+    ui_core.vnode.clickable(option_key(p, i), take ops, [Bg(c_menu_lit())], PickOption(picker: p, index: i), take kids)
+}
+
+fn menu_panel(st: State, p: u32) -> ui_core.vnode.View[Msg] {
+    let n = option_count(p)
+    let width = picker_width(p)
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(n * 2)
+    for i in 0 .. n {
+        let heading = option_heading(p, i)
+        if string.byte_len(heading) > 0 {
+            if i > 0 {
+                list.push(mut rows, ui_core.vnode.box_v([PadXY(x: 0.0, y: 4.0), W(width - 8.0)], [
+                    ui_core.vnode.box_v([H(1.0), W(width - 8.0), Bg(c_border())], []),
+                ]))
+            }
+            list.push(mut rows, ui_core.vnode.box_v([H(22.0), PadXY(x: 8.0, y: 0.0), JustifyContent(JustifyCenter)], [
+                ui_core.vnode.text_v(take heading, [FontSize(11.5), FontId(st.fonts.regular), TextColor(c_ghost())]),
+            ]))
+        }
+        list.push(mut rows, menu_row(st, p, i))
+    }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        SemRole(RoleListBox),
+        Col,
+        W(width),
+        Pad(4.0),
+        Radius(12.0),
+        Bg(c_raised()),
+        Border(width: 1.0, color: c_border_strong()),
+        Shadow(blur: 16.0, dy: 8.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+        BlockMouse,
+    ]
+    for op in ui_widgets.fade.fade_ops(st.sels[int.widen(p)].fade) { list.push(mut ops, op) }
+    ui_core.vnode.named(ui_core.vnode.box_v(take ops, take rows), picker_name(p))
+}
+
+// A picker: its chip, and its list above the chip while open. `caret` draws the chevron that
+// says the chip opens something.
+fn chip_select(st: State, p: u32, caret: bool) -> ui_core.vnode.View[Msg] {
+    let pi: u64 = int.widen(p)
+    let open = st.sels[pi].open
+    let label = picked_label(st, p)
+    let mut chip: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.icon(chip_icon(st, p), 12.0f32, c_tertiary()),
+        ui_core.vnode.text_v(string.from(label), [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_secondary())]),
+    ]
+    if caret {
+        list.push(mut chip, ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 10.5f32, c_ghost()))
+    }
+    let trigger = ui_core.vnode.clickable(
+        picker_key(p),
+        [
+            SemRole(RoleComboBox),
+            SemPopup,
+            SemExpanded(open),
+            Row,
+            AlignItems(AlignCenter),
+            Gap(6.0),
+            H(26.0),
+            PadXY(x: 7.0, y: 0.0),
+            Radius(6.0),
+            Bg(if open { c_overlay() } else { ui_core.geom.transparent() }),
+            Cursor(CursorPointer),
+        ],
+        [Bg(c_overlay())],
+        TogglePicker(p),
+        take chip,
+    )
+    let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.described(take trigger, picker_name(p), take label)]
+    if ui_widgets.fade.fade_visible(st.sels[pi].fade, open) {
+        let layer_key = ui_core.vnode.key_indexed("chat_picker_list", pi)
+        if open {
+            let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorBottomLeft, 0.0, -4.0, 60, DismissLight)
+            list.push(mut kids, ui_core.vnode.popup(layer_key, spec, [SemRole(RoleGroup)], ClosePicker(p), menu_panel(st, p)))
+        } else {
+            // Fading out: it lets the pointer through and is gone for assistive technology.
+            let spec = ui_core.vnode.spec_popup(AnchorTopLeft, AnchorBottomLeft, 0.0, -4.0, 60, DismissNone)
+            list.push(mut kids, ui_widgets.fade.fade_gap(layer_key))
+            list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("chat_picker_leaving", pi), spec, [NoPointer, SemHidden], menu_panel(st, p)))
+        }
+    }
+    ui_core.vnode.box_v([], take kids)
+}
+
+// ============================================================================
+// Small parts
+// ============================================================================
+
+fn spacer() -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.box_v([WGrow(1.0)], [])
+}
+
+fn text(take s: String, size: f32, font: u32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(font), TextColor(color)])
+}
+
+// A 26 pixel square button holding one icon. `dimmed`: it has nothing to do and takes no press.
+fn icon_button(key: u64, name: String, icon_id: u32, size: f32, dimmed: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    let glyph: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.icon(icon_id, size, c_tertiary())]
+    if dimmed {
+        return ui_core.vnode.named(
+            ui_core.vnode.keyed_box(
+                key,
+                [SemRole(RoleButton), SemDisabled, W(26.0), H(26.0), Radius(6.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Opacity(0.35)],
+                take glyph,
+            ),
+            string.from(name),
+        )
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            key,
+            [W(26.0), H(26.0), Radius(6.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer)],
+            [Bg(c_overlay())],
+            take msg,
+            take glyph,
+        ),
+        string.from(name),
+    )
+}
+
+// "New Task" and "Search" at the head of the sidebar.
+fn sidebar_action(st: State, key: u64, label: String, icon_id: u32, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.clickable(
+        key,
+        [Row, AlignItems(AlignCenter), Gap(10.0), H(32.0), PadXY(x: 4.0, y: 0.0), Radius(7.0), Cursor(CursorPointer)],
+        [Bg(c_item())],
+        take msg,
+        [
+            ui_core.vnode.box_v([W(20.0), H(20.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], [
+                ui_core.vnode.icon(icon_id, 14.0f32, c_secondary()),
+            ]),
+            text(string.from(label), 13.0, st.fonts.regular, c_secondary()),
+        ],
+    )
+}
+
+// ---- keys -------------------------------------------------------------------
+
+pub fn composer_key() -> u64 noalloc { ui_core.vnode.key_str("chat_composer") }
+pub fn search_input_key() -> u64 noalloc { ui_core.vnode.key_str("chat_search_input") }
+pub fn search_key() -> u64 noalloc { ui_core.vnode.key_str("chat_search") }
+pub fn new_task_key() -> u64 noalloc { ui_core.vnode.key_str("chat_new_task") }
+pub fn settings_key() -> u64 noalloc { ui_core.vnode.key_str("chat_settings") }
+pub fn collapse_key() -> u64 noalloc { ui_core.vnode.key_str("chat_sidebar_collapse") }
+pub fn expand_key() -> u64 noalloc { ui_core.vnode.key_str("chat_sidebar_expand") }
+pub fn back_key() -> u64 noalloc { ui_core.vnode.key_str("chat_history_back") }
+pub fn forward_key() -> u64 noalloc { ui_core.vnode.key_str("chat_history_forward") }
+pub fn inspector_key() -> u64 noalloc { ui_core.vnode.key_str("chat_inspector_toggle") }
+pub fn filter_key() -> u64 noalloc { ui_core.vnode.key_str("chat_thread_filter") }
+pub fn send_key() -> u64 noalloc { ui_core.vnode.key_str("chat_send") }
+pub fn retry_key() -> u64 noalloc { ui_core.vnode.key_str("chat_retry") }
+pub fn mode_key() -> u64 noalloc { ui_core.vnode.key_str("chat_mode") }
+pub fn dialog_close_key() -> u64 noalloc { ui_core.vnode.key_str("chat_dialog_close") }
+fn sidebar_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("chat_sidebar_scroll") }
+fn hits_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("chat_search_hits") }
+
+// Key of the sidebar row of the thread with `uid`.
+pub fn thread_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_thread", uid) }
+// Key of the search dialog's row for the thread with `uid`.
+pub fn hit_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_search_hit", uid) }
+// Key of the scrolling transcript of the thread with `uid`.
+pub fn transcript_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_transcript", uid) }
+// Key of the memo node of the turn with `uid`.
+pub fn turn_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_turn", uid) }
+// Key of the rule of the fold row with `uid`.
+pub fn fold_key(uid: u64) -> u64 noalloc { ui_core.vnode.key_indexed("chat_fold", uid) }
+
+// Uid of the thread at `index` of the sidebar's order, newest first.
+pub fn thread_uid(st: State, index: u64) -> u64 noalloc {
+    st.threads[index].uid
+}
+
+// Uid of turn `index` of the open thread.
+pub fn turn_uid(st: State, index: u64) -> u64 noalloc {
+    st.threads[active_index(st)].rows[index].uid
+}
+
+// ============================================================================
+// Sidebar
+// ============================================================================
+
+fn thread_row(st: State, t: Thread) -> ui_core.vnode.View[Msg] {
+    let active = t.uid == st.active
+    ui_core.vnode.clickable(
+        thread_key(t.uid),
+        [
+            Col,
+            Gap(4.0),
+            PadXY(x: 8.0, y: 7.0),
+            Radius(7.0),
+            Bg(if active { c_item() } else { ui_core.geom.transparent() }),
+            Cursor(CursorPointer),
+            SemSelected(active),
+        ],
+        [Bg(c_item())],
+        SelectThread(t.uid),
+        [
+            text(string.from(t.title), 13.5, st.fonts.regular, c_text()),
+            ui_core.vnode.row([AlignItems(AlignCenter), Gap(5.0)], [
+                ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 12.5f32, c_tertiary()),
+                ui_core.vnode.text_v(string.from(t.project), [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_tertiary()), WGrow(1.0)]),
+                text(string.from(t.time), 12.5, st.fonts.regular, c_ghost()),
+            ]),
+        ],
+    )
+}
+
+// The threads the sidebar lists: all of them, or with the filter on those of the chosen project.
+fn listed(st: State, t: Thread) -> bool {
+    !st.project_only || t.project == picked_label(st, PICK_PROJECT)
+}
+
+fn sidebar(st: State, h: f32) -> ui_core.vnode.View[Msg] {
+    let top = ui_core.vnode.row([AlignItems(AlignCenter), H(TITLEBAR_H), PadXY(x: 8.0, y: 0.0)], [
+        icon_button(collapse_key(), "Collapse sidebar", ui_text.outline.ICON_PANEL_LEFT, 16.0, false, Collapse),
+        ui_core.vnode.row([AlignItems(AlignCenter), Gap(2.0), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 6.0))], [
+            icon_button(back_key(), "Back", ui_text.outline.ICON_ARROW_LEFT, 14.0, !can_go_back(st), Back),
+            icon_button(forward_key(), "Forward", ui_text.outline.ICON_ARROW_RIGHT, 14.0, !can_go_forward(st), Forward),
+        ]),
+    ])
+
+    let mut body: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.box_v([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 6.0, left: 0.0))], [
+            sidebar_action(st, search_key(), "Search", ui_text.outline.ICON_SEARCH, OpenSearch),
+        ]),
+    ]
+    // Threads follow one another group by group; a group's name stands over its first thread.
+    let mut group: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut group_name = string.new()
+    let mut groups: u64 = 0
+    for t in st.threads {
+        if !listed(st, t) { continue }
+        if groups == 0 || t.group != group_name {
+            if groups > 0 {
+                let done = replace(mut group, list.new())
+                list.push(mut body, ui_core.vnode.col([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 10.0, left: 0.0))], take done))
+            }
+            group_name = string.from(t.group)
+            let mut head: List[ui_core.vnode.View[Msg]] = [
+                ui_core.vnode.text_v(string.from(t.group), [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_secondary()), WGrow(1.0)]),
+            ]
+            if groups == 0 {
+                list.push(mut head, ui_core.vnode.named(
+                    ui_core.vnode.clickable(
+                        filter_key(),
+                        [
+                            W(22.0), H(22.0), Radius(6.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
+                            Bg(if st.project_only { c_overlay_strong() } else { ui_core.geom.transparent() }),
+                            SemPressed(st.project_only),
+                        ],
+                        [Bg(c_overlay())],
+                        ToggleFilter,
+                        [ui_core.vnode.icon(ui_text.outline.ICON_LIST_FILTER, 14.0f32, if st.project_only { c_text() } else { c_secondary() })],
+                    ),
+                    "Filter by project",
+                ))
+            }
+            list.push(mut group, ui_core.vnode.row([AlignItems(AlignCenter), H(28.0), PadXY(x: 8.0, y: 0.0)], take head))
+            groups += 1
+        }
+        list.push(mut group, thread_row(st, t))
+    }
+    if groups > 0 {
+        list.push(mut body, ui_core.vnode.col([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 10.0, left: 0.0))], take group))
+    }
+
+    let inner_w = SIDEBAR_W - 20.0
+    let scroller = ui_core.vnode.named(
+        ui_core.vnode.scroll(
+            sidebar_scroll_key(),
+            [W(SIDEBAR_W), HGrow(1.0), PadXY(x: 10.0, y: 0.0)],
+            0.0f32,
+            st.side_scroll,
+            ui_core.vnode.col([W(inner_w)], take body),
+        ),
+        "Threads",
+    )
+    ui_core.vnode.col([W(SIDEBAR_W), H(h), Bg(c_sidebar())], [
+        take top,
+        ui_core.vnode.col([PadXY(x: 10.0, y: 0.0)], [
+            sidebar_action(st, new_task_key(), "New Task", ui_text.outline.ICON_COMPOSE, NewTask),
+        ]),
+        take scroller,
+        ui_core.vnode.row([AlignItems(AlignCenter), H(40.0), PadXY(x: 10.0, y: 0.0)], [
+            icon_button(settings_key(), "Settings", ui_text.outline.ICON_SETTINGS, 14.0, false, OpenSettings),
+        ]),
+    ])
+}
+
+// ============================================================================
+// Transcript
+// ============================================================================
+
+fn user_turn(st: State, t: String, width: f32) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.col([W(width), AlignItems(AlignEnd)], [
+        ui_core.vnode.box_v([MaxW(std.float.min_f32(540.0, width)), Bg(c_raised()), Radius(12.0), PadXY(x: 12.0, y: 8.0)], [
+            text(string.from(t), 14.0, st.fonts.regular, c_text()),
+        ]),
+    ])
+}
+
+fn fold_turn(st: State, row: Row, index: u64, duration: String, width: f32) -> ui_core.vnode.View[Msg] {
+    let rule = ui_core.vnode.clickable(
+        fold_key(row.uid),
+        [Row, AlignItems(AlignCenter), Gap(10.0), H(24.0), W(width), Cursor(CursorPointer), SemExpanded(row.open)],
+        [],
+        ToggleFold(index),
+        [
+            ui_core.vnode.box_v([H(1.0), WGrow(1.0), Bg(c_border())], []),
+            ui_core.vnode.row([AlignItems(AlignCenter), Gap(5.0)], [
+                text(string.from(duration), 13.5, st.fonts.regular, c_tertiary()),
+                ui_core.vnode.icon(if row.open { ui_text.outline.ICON_CHEVRON_DOWN } else { ui_text.outline.ICON_CHEVRON_RIGHT }, 11.5f32, c_tertiary()),
+            ]),
+            ui_core.vnode.box_v([H(1.0), WGrow(1.0), Bg(c_border())], []),
+        ],
+    )
+    let mut kids: List[ui_core.vnode.View[Msg]] = [take rule]
+    if row.open {
+        list.push(mut kids, ui_core.vnode.text_v(
+            "Demo reasoning. No model ran. The fold is here so the chrome has something to open.",
+            [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_secondary()), W(width)],
+        ))
+    }
+    ui_core.vnode.col([W(width), Gap(8.0)], take kids)
+}
+
+// One of the borderless buttons under the last reply.
+fn ghost_button(key_name: String, name: String, icon_id: u32, active: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            ui_core.vnode.key_str(key_name),
+            [
+                W(30.0), H(30.0), Radius(10.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
+                Bg(if active { c_overlay_strong() } else { ui_core.geom.transparent() }),
+                SemPressed(active),
+            ],
+            [Bg(c_overlay())],
+            take msg,
+            [ui_core.vnode.icon(icon_id, 16.0f32, if active { c_text() } else { c_ghost() })],
+        ),
+        string.from(name),
+    )
+}
+
+fn action_bar(st: State, t: Thread) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.row([AlignItems(AlignCenter), Gap(4.0)], [
+            ghost_button("chat_copy", "Copy", if t.copied { ui_text.outline.ICON_CHECK } else { ui_text.outline.ICON_COPY }, t.copied, Copy),
+            ghost_button("chat_thumb_up", "Good reply", ui_text.outline.ICON_THUMBS_UP, t.feedback == FEEDBACK_UP, ThumbUp),
+            ghost_button("chat_thumb_down", "Bad reply", ui_text.outline.ICON_THUMBS_DOWN, t.feedback == FEEDBACK_DOWN, ThumbDown),
+            ghost_button("chat_retry", "Retry", ui_text.outline.ICON_RETRY, false, Retry),
+            ghost_button("chat_share", "Share", ui_text.outline.ICON_SHARE, false, Share),
+            ghost_button("chat_more", "More actions", ui_text.outline.ICON_ELLIPSIS, false, More),
+        ]),
+    ]
+    if string.byte_len(t.note) > 0 {
+        list.push(mut kids, ui_core.vnode.box_v([PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 9.0))], [
+            text(string.from(t.note), 12.0, st.fonts.regular, c_tertiary()),
+        ]))
+    }
+    ui_core.vnode.col([Gap(4.0), PadEdges(ui_core.geom.Edges(top: 6.0, right: 0.0, bottom: 0.0, left: 0.0)), Offset(x: -7.0f32, y: 0.0f32)], take kids)
+}
+
+fn hash_mix(h: u64, v: u64) -> u64 noalloc {
+    int.wrapping_mul(h ^ v, 0x100000001b3u64)
+}
+
+// What a turn's view depends on: an equal hash lets the root keep what it built last time.
+fn turn_hash(st: State, t: Thread, index: u64, width: f32, row_w: f32) -> u64 noalloc {
+    let row = t.rows[index]
+    let last = index + 1 == list.len(t.rows)
+    let mut h = hash_mix(0xcbf29ce484222325, row.uid)
+    h = hash_mix(h, int.widen(float.to_bits32(width)))
+    h = hash_mix(h, int.widen(float.to_bits32(row_w)))
+    h = hash_mix(h, if row.open { 1 } else { 0 })
+    h = hash_mix(h, if index == 0 { 1 } else { 0 })
+    if last {
+        // The last turn carries the action bar.
+        h = hash_mix(h, 2)
+        h = hash_mix(h, if t.copied { 1 } else { 0 })
+        h = hash_mix(h, int.widen(t.feedback))
+        h = hash_mix(h, ui_core.vnode.key_str(t.note))
+    }
+    h
+}
+
+// Turn `index` of thread `t`, `width` wide, centred in a row `row_w` wide.
+fn turn_view(st: State, th: ui_widgets.theme.Theme, t: Thread, index: u64, width: f32, row_w: f32) -> ui_core.vnode.View[Msg] {
+    let row = t.rows[index]
+    let last = index + 1 == list.len(t.rows)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+    let mut is_user = false
+    match row.turn {
+        TurnUser(s) => {
+            is_user = true
+            list.push(mut kids, user_turn(st, s, width))
+        },
+        TurnFold(d) => { list.push(mut kids, fold_turn(st, row, index, d, width)) },
+        TurnBody(b) => { list.push(mut kids, content.body_view(th, st.fonts, ui_core.vnode.key_indexed("chat_body", row.uid), b, width)) },
+    }
+    if last && !is_user {
+        list.push(mut kids, action_bar(st, t))
+    }
+    let inner = ui_core.vnode.col([W(width)], take kids)
+    let top: f32 = if index == 0 { 22.0 } else { 8.0 }
+    let bottom: f32 = if last { 22.0 } else { 8.0 }
+    let outer = ui_core.vnode.col(
+        [W(row_w), AlignItems(AlignCenter), PadEdges(ui_core.geom.Edges(top: top, right: 20.0, bottom: bottom, left: 20.0))],
+        [take inner],
+    )
+    ui_core.vnode.memo(turn_key(row.uid), turn_hash(st, t, index, width, row_w), take outer)
+}
+
+fn transcript(st: State, t: Thread, row_w: f32) -> ui_core.vnode.View[Msg] {
+    let width = content_width(row_w)
+    let th = chat_theme(st.fonts)
+    let win = ui_widgets.vrows.window(t.list)
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(win.end - win.start)
+    for i in win.start .. win.end {
+        list.push(mut rows, turn_view(st, th, t, i, width, row_w))
+    }
+    ui_widgets.vrows.rows_view(transcript_key(t.uid), [W(row_w), HGrow(1.0)], win, "Transcript", take rows)
+}
+
+// Width of the column the turns, the composer and the footer share in a pane `pane_w` wide.
+fn content_width(pane_w: f32) -> f32 noalloc {
+    std.float.max_f32(std.float.min_f32(CONTENT_MAX_W, pane_w - 40.0), 80.0f32)
+}
+
+// ============================================================================
+// Header, composer, footer, inspector
+// ============================================================================
+
+// 1000 as "1,000".
+fn with_thousands(n: u64) -> String {
+    let mut digits = string.new()
+    string.push_u64(mut digits, n)
+    let raw = string.as_bytes(digits)
+    let len = list.len(raw)
+    let mut out: List[u8] = list.with_capacity(len + len / 3)
+    for i in 0 .. len {
+        if i > 0 && (len - i) % 3 == 0 { list.push(mut out, 44u8) }
+        list.push(mut out, raw[i])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.View[Msg] {
+    let collapsed = st.collapsed
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if collapsed {
+        list.push(mut kids, ui_core.vnode.row([AlignItems(AlignCenter), Gap(6.0), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 8.0))], [
+            icon_button(expand_key(), "Expand sidebar", ui_text.outline.ICON_PANEL_LEFT, 14.0, false, Expand),
+            ui_core.vnode.row([AlignItems(AlignCenter), Gap(2.0)], [
+                icon_button(ui_core.vnode.key_str("chat_header_back"), "Back", ui_text.outline.ICON_ARROW_LEFT, 14.0, !can_go_back(st), Back),
+                icon_button(ui_core.vnode.key_str("chat_header_forward"), "Forward", ui_text.outline.ICON_ARROW_RIGHT, 14.0, !can_go_forward(st), Forward),
+            ]),
+        ]))
+    }
+    list.push(mut kids, ui_core.vnode.text_v(
+        string.from(t.title),
+        [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_text()), SemRole(RoleHeading), SemLevel(1u32)],
+    ))
+    let turns = list.len(t.rows)
+    if turns > SEED_TURNS {
+        let mut count = with_thousands(turns)
+        string.push(mut count, " messages")
+        list.push(mut kids, text(take count, 12.0, st.fonts.regular, c_tertiary()))
+    }
+    list.push(mut kids, spacer())
+    list.push(mut kids, icon_button(inspector_key(), "Inspector", ui_text.outline.ICON_PANEL_RIGHT, 14.0, false, ToggleInspector))
+    ui_core.vnode.row(
+        [W(pane_w), H(TITLEBAR_H), AlignItems(AlignCenter), Gap(8.0), Clip, PadEdges(ui_core.geom.Edges(top: 0.0, right: 14.0, bottom: 0.0, left: if collapsed { 0.0 } else { 14.0 }))],
+        take kids,
+    )
+}
+
+// Whether the composer has something to send.
+fn ready(st: State) -> bool {
+    string.byte_len(trimmed(st.draft)) > 0
+}
+
+fn mode_toggle(st: State) -> ui_core.vnode.View[Msg] {
+    let color = if st.plan { c_accent() } else { c_secondary() }
+    ui_core.vnode.described(
+        ui_core.vnode.clickable(
+            mode_key(),
+            [Row, AlignItems(AlignCenter), Gap(6.0), H(26.0), PadXY(x: 7.0, y: 0.0), Radius(6.0), Cursor(CursorPointer), SemPressed(st.plan)],
+            [Bg(c_overlay())],
+            ToggleMode,
+            [
+                ui_core.vnode.icon(if st.plan { ui_text.outline.ICON_LIST } else { ui_text.outline.ICON_WRENCH }, 12.0f32, if st.plan { c_accent() } else { c_tertiary() }),
+                text(if st.plan { "Plan" } else { "Build" }, 13.0, st.fonts.regular, color),
+            ],
+        ),
+        "Mode",
+        if st.plan { "Plan" } else { "Build" },
+    )
+}
+
+fn send_button(st: State) -> ui_core.vnode.View[Msg] {
+    let on = ready(st)
+    let arrow: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.icon(ui_text.outline.ICON_ARROW_UP, 16.0f32, if on { c_on_inverse() } else { c_ghost() })]
+    if !on {
+        return ui_core.vnode.named(
+            ui_core.vnode.keyed_box(
+                send_key(),
+                [SemRole(RoleButton), SemDisabled, W(26.0), H(26.0), Radius(13.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Bg(c_overlay_strong())],
+                take arrow,
+            ),
+            "Send",
+        )
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            send_key(),
+            [W(26.0), H(26.0), Radius(13.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Bg(c_inverse()), Cursor(CursorPointer)],
+            [Opacity(0.9)],
+            Send,
+            take arrow,
+        ),
+        "Send",
+    )
+}
+
+fn composer(st: State, pane_w: f32) -> ui_core.vnode.View[Msg] {
+    let width = content_width(pane_w)
+    let field = ui_core.vnode.named(
+        ui_core.vnode.text_area(
+            composer_key(),
+            string.from(st.draft),
+            "Do anything...",
+            // One line high, up to three before the text scrolls inside it.
+            [W(width - 2.0), MaxH(64.0), PadXY(x: 10.0, y: 0.0), FontSize(14.0), FontId(st.fonts.regular), TextColor(c_text()), EnterSubmits],
+            [],
+            Some(Send),
+        ),
+        "Message",
+    )
+    let chips = ui_core.vnode.row(
+        [AlignItems(AlignCenter), Gap(4.0), W(width - 2.0), PadEdges(ui_core.geom.Edges(top: 8.0, right: 10.0, bottom: 0.0, left: 10.0))],
+        [
+            chip_select(st, PICK_MODEL, true),
+            chip_select(st, PICK_REASONING, false),
+            chip_select(st, PICK_ACCESS, false),
+            mode_toggle(st),
+            spacer(),
+            send_button(st),
+        ],
+    )
+    ui_core.vnode.col([W(pane_w), AlignItems(AlignCenter), PadXY(x: 20.0, y: 0.0)], [
+        ui_core.vnode.col(
+            [W(width), Bg(c_composer()), Radius(13.0), Border(width: 1.0, color: c_border()), PadXY(x: 0.0, y: 10.0)],
+            [take field, take chips],
+        ),
+    ])
+}
+
+fn footer(st: State, pane_w: f32) -> ui_core.vnode.View[Msg] {
+    let width = content_width(pane_w)
+    let mut kids: List[ui_core.vnode.View[Msg]] = [
+        chip_select(st, PICK_PROJECT, false),
+        chip_select(st, PICK_WORKSPACE, false),
+    ]
+    // "No project" has no branch to work on.
+    if st.picks[int.widen(PICK_PROJECT)] != 2 {
+        list.push(mut kids, chip_select(st, PICK_BRANCH, true))
+    }
+    list.push(mut kids, spacer())
+    list.push(mut kids, ui_core.vnode.box_v([W(8.0), H(8.0), Radius(4.0), Bg(ui_core.geom.hex(0x3B82F6)), SemHidden], []))
+    ui_core.vnode.col(
+        [W(pane_w), AlignItems(AlignCenter), PadEdges(ui_core.geom.Edges(top: 4.0, right: 20.0, bottom: 8.0, left: 20.0))],
+        [ui_core.vnode.row([W(width), H(28.0), AlignItems(AlignCenter), Gap(2.0), PadXY(x: 10.0, y: 0.0)], take kids)],
+    )
+}
+
+fn inspector_row(st: State, label: String, take value: String) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.col([Gap(2.0)], [
+        text(string.from(label), 11.5, st.fonts.regular, c_ghost()),
+        text(take value, 13.0, st.fonts.regular, c_secondary()),
+    ])
+}
+
+fn inspector(st: State, t: Thread, h: f32) -> ui_core.vnode.View[Msg] {
+    let mut turns = string.new()
+    string.push_u64(mut turns, list.len(t.rows))
+    ui_core.vnode.row([W(INSPECTOR_W), H(h)], [
+        ui_core.vnode.box_v([W(1.0), H(h), Bg(c_sidebar_border())], []),
+        ui_core.vnode.named(
+            ui_core.vnode.col(
+                [W(INSPECTOR_W - 1.0), H(h), Bg(c_sidebar()), Gap(10.0), SemRole(RoleGroup), PadEdges(ui_core.geom.Edges(top: 14.0, right: 14.0, bottom: 0.0, left: 14.0))],
+                [
+                    text("Inspector", 13.0, st.fonts.bold, c_text()),
+                    inspector_row(st, "Thread", string.from(t.title)),
+                    inspector_row(st, "Project", picked_label(st, PICK_PROJECT)),
+                    inspector_row(st, "Model", picked_label(st, PICK_MODEL)),
+                    inspector_row(st, "Reasoning", picked_label(st, PICK_REASONING)),
+                    inspector_row(st, "Access", picked_label(st, PICK_ACCESS)),
+                    inspector_row(st, "Mode", if st.plan { "Plan" } else { "Build" }),
+                    inspector_row(st, "Turns", take turns),
+                ],
+            ),
+            "Inspector",
+        ),
+    ])
+}
+
+// ============================================================================
+// Dialogs
+// ============================================================================
+
+// A modal card in the middle of the window. Escape, a press outside and its Close button
+// send `CloseDialog`; the keyboard goes back to where it was when it closes.
+fn dialog_card(st: State, title: String, height: Option[f32], take body: List[ui_core.vnode.View[Msg]], w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.row([AlignItems(AlignCenter)], [
+            ui_core.vnode.text_v(string.from(title), [FontSize(14.0), FontId(st.fonts.bold), TextColor(c_text()), WGrow(1.0), SemRole(RoleHeading), SemLevel(1u32)]),
+            ui_core.vnode.clickable(
+                dialog_close_key(),
+                [H(24.0), PadXY(x: 8.0, y: 0.0), Radius(6.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer)],
+                [Bg(c_overlay())],
+                CloseDialog,
+                [text("Close", 12.0, st.fonts.regular, c_secondary())],
+            ),
+        ]),
+    ]
+    for take v in take body { list.push(mut kids, take v) }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Col,
+        W(std.float.min_f32(420.0, w * 0.9)),
+        Pad(16.0),
+        Gap(12.0),
+        Radius(12.0),
+        Bg(c_raised()),
+        Border(width: 1.0, color: c_border_strong()),
+        Shadow(blur: 24.0, dy: 12.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.5)),
+        BlockMouse,
+    ]
+    match height {
+        Some(v) => { list.push(mut ops, H(std.float.min_f32(v, h * 0.9))) },
+        None => {},
+    }
+    let spec = ui_core.vnode.spec_popup(AnchorCenter, AnchorCenter, 0.0, 0.0, 100, DismissModal)
+    ui_core.vnode.named(
+        ui_core.vnode.popup(ui_core.vnode.key_str("chat_dialog"), spec, [SemRole(RoleDialog), SemModal], CloseDialog, ui_core.vnode.box_v(take ops, take kids)),
+        string.from(title),
+    )
+}
+
+// The dimmed sheet between a dialog and the window.
+fn backdrop(w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let spec = ui_core.vnode.spec_top(AnchorTopLeft, AnchorTopLeft, 0.0, 0.0, 99)
+    ui_core.vnode.overlay(
+        ui_core.vnode.key_str("chat_backdrop"),
+        spec,
+        [NoPointer, SemHidden],
+        ui_core.vnode.box_v([W(w), H(h), Bg(ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4))], []),
+    )
+}
+
+// Whether the search dialog lists thread `t` for what is typed in it.
+fn search_hit(st: State, t: Thread) -> bool {
+    let needle = trimmed(st.query)
+    string.byte_len(needle) == 0 || contains_folded(t.title, needle)
+}
+
+fn search_dialog(st: State, w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let inner = std.float.min_f32(420.0, w * 0.9) - 32.0
+    let mut hits: List[ui_core.vnode.View[Msg]] = list.new()
+    for t in st.threads {
+        if !search_hit(st, t) { continue }
+        list.push(mut hits, ui_core.vnode.clickable(
+            hit_key(t.uid),
+            [PadXY(x: 8.0, y: 8.0), Radius(8.0), W(inner), Cursor(CursorPointer)],
+            [Bg(c_overlay())],
+            SelectThread(t.uid),
+            [text(string.from(t.title), 13.0, st.fonts.regular, c_text())],
+        ))
+    }
+    dialog_card(st, "Search threads", Some(420.0f32), [
+        ui_core.vnode.named(
+            ui_core.vnode.text_input(
+                search_input_key(),
+                string.from(st.query),
+                "Filter by title",
+                [W(inner), H(32.0), FontSize(13.0), FontId(st.fonts.regular), TextColor(c_text()), Bg(c_composer()), Radius(8.0), PadXY(x: 10.0, y: 8.0)],
+                [],
+                None,
+            ),
+            "Filter by title",
+        ),
+        ui_core.vnode.named(
+            ui_core.vnode.scroll(hits_scroll_key(), [W(inner), HGrow(1.0)], 0.0f32, st.hits_scroll, ui_core.vnode.col([W(inner)], take hits)),
+            "Matching threads",
+        ),
+    ], w, h)
+}
+
+fn overlay_name(mode: u32) -> String {
+    if mode == 0 { "Off" } else if mode == 1 { "Compact" } else { "Full" }
+}
+
+fn settings_dialog(st: State, w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let inner = std.float.min_f32(420.0, w * 0.9) - 32.0
+    dialog_card(st, "Settings", None, [
+        ui_core.vnode.text_v(
+            "This is the GPUIX chat demo. Threads, drafts, and replies stay in this window.",
+            [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_secondary()), W(inner)],
+        ),
+        ui_core.vnode.clickable(
+            ui_core.vnode.key_str("chat_cycle_overlay"),
+            [Row, H(32.0), W(inner), Radius(8.0), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Bg(c_overlay()), Cursor(CursorPointer)],
+            [Bg(c_overlay_strong())],
+            CycleFrameOverlay,
+            [
+                ui_core.vnode.text_v("Cycle frame overlay", [FontSize(13.0), FontId(st.fonts.regular), TextColor(c_text()), WGrow(1.0)]),
+                text(overlay_name(st.frame_overlay), 12.0, st.fonts.regular, c_tertiary()),
+            ],
+        ),
+    ], w, h)
+}
+
+// ============================================================================
+// The window
+// ============================================================================
+
+// The whole window, `w` by `h`.
+pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let t = st.threads[active_index(st)]
+    let side_w = sidebar_width(st)
+    let inspector_w = if st.inspector { INSPECTOR_W } else { 0.0f32 }
+    let pane_w = std.float.max_f32(w - side_w - inspector_w, 120.0f32)
+
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(6)
+    // Folded away the sidebar is an empty box: nothing of it takes Tab or is read out, and the
+    // pane after it stays the second child, so its nodes are kept (children match by position).
+    let mut side: List[ui_core.vnode.View[Msg]] = list.new()
+    if float.gt(side_w, 0.5f32) {
+        list.push(mut side, sidebar(st, h))
+        list.push(mut side, ui_core.vnode.box_v([W(1.0), H(h), Bg(c_sidebar_border())], []))
+    }
+    list.push(mut kids, ui_core.vnode.row([W(side_w), H(h), Clip], take side))
+    list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], [
+        header(st, t, pane_w),
+        transcript(st, t, pane_w),
+        composer(st, pane_w),
+        footer(st, pane_w),
+    ]))
+    if st.inspector {
+        list.push(mut kids, inspector(st, t, h))
+    }
+    if st.dialog != DialogNone {
+        list.push(mut kids, backdrop(w, h))
+        list.push(mut kids, if st.dialog == DialogSearch { search_dialog(st, w, h) } else { settings_dialog(st, w, h) })
+    }
+    ui_core.vnode.row([W(w), H(h), Bg(c_canvas())], take kids)
+}
+
+// ============================================================================
+// Updates
+// ============================================================================
+
+fn is_space(b: u8) -> bool noalloc {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn string_of(raw: Bytes, lo: u64, hi: u64) -> String {
+    let mut out: List[u8] = list.with_capacity(hi - lo)
+    for i in lo .. hi { list.push(mut out, raw[i]) }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+// `s` without the white space at its ends.
+fn trimmed(s: String) -> String {
+    let raw = string.as_bytes(s)
+    let mut lo: u64 = 0
+    let mut hi = list.len(raw)
+    while lo < hi && is_space(raw[lo]) { lo += 1 }
+    while hi > lo && is_space(raw[hi - 1]) { hi -= 1 }
+    string_of(raw, lo, hi)
+}
+
+// The first `n` bytes of `s`, cut back to a whole character.
+fn head_of(s: String, n: u64) -> String {
+    let mut cut = if n < string.byte_len(s) { n } else { string.byte_len(s) }
+    while cut > 0 && !string.is_boundary(s, cut) { cut -= 1 }
+    string_of(string.as_bytes(s), 0, cut)
+}
+
+fn lower(b: u8) -> u8 noalloc {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Whether `hay` has `needle` in it, ASCII case aside.
+fn contains_folded(hay: String, needle: String) -> bool {
+    let a = string.as_bytes(hay)
+    let b = string.as_bytes(needle)
+    let n = list.len(a)
+    let m = list.len(b)
+    if m > n { return false }
+    for start in 0 .. n - m + 1 {
+        let mut same = true
+        for j in 0 .. m {
+            if lower(a[start + j]) != lower(b[j]) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// A thread's title from its first message: its first six words, cut at 42 characters.
+fn title_from_draft(s: String) -> String {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut out = string.new()
+    let mut words: u64 = 0
+    let mut i: u64 = 0
+    while i < n && words < 6 {
+        while i < n && is_space(raw[i]) { i += 1 }
+        let start = i
+        while i < n && !is_space(raw[i]) { i += 1 }
+        if i > start {
+            if words > 0 { string.push(mut out, " ") }
+            string.push(mut out, string_of(raw, start, i))
+            words += 1
+        }
+    }
+    if string.byte_len(out) > 42 {
+        let mut cut = head_of(out, 39)
+        string.push(mut cut, "...")
+        return cut
+    }
+    out
+}
+
+// The two turns the demo answers a message with.
+fn push_reply(mut st: State, ti: u64, said: String) {
+    let quoted = if string.byte_len(said) > 80 {
+        let mut q = head_of(said, 77)
+        string.push(mut q, "...")
+        q
+    } else {
+        string.from(said)
+    }
+    let mode_line = if st.plan { "Plan mode is on, so this is a sketch, not a patch." } else { "Build mode is on. This still stays in the demo." }
+    let model = picked_label(st, PICK_MODEL)
+    let reply = "This is the GPUIX chat demo. No model ran. You wrote \"\(quoted)\". \(model) would answer here. \(mode_line)"
+    let uid = st.next_uid
+    st.next_uid += 2
+    list.push(mut st.threads[ti].rows, Row(uid: uid, turn: TurnFold("Worked for 2 seconds"), open: false))
+    list.push(mut st.threads[ti].rows, Row(uid: uid + 1, turn: TurnBody(content.body_markdown(take reply)), open: false))
+}
+
+// Brings a thread's list in step with its rows after turns were added at its end, and has
+// the next `sync` scroll to the last of them.
+fn rows_changed(mut st: State, ti: u64) {
+    let n = list.len(st.threads[ti].rows)
+    ui_widgets.vrows.set_count(mut st.threads[ti].list, n)
+    st.threads[ti].copied = false
+    st.threads[ti].feedback = FEEDBACK_NONE
+    st.threads[ti].note = string.new()
+    st.tail = true
+}
+
+fn send(mut st: State) {
+    let said = trimmed(st.draft)
+    if string.byte_len(said) == 0 { return }
+    let ti = active_index(st)
+    if list.len(st.threads[ti].rows) == 0 {
+        st.threads[ti].title = title_from_draft(said)
+    }
+    let uid = st.next_uid
+    st.next_uid += 1
+    list.push(mut st.threads[ti].rows, Row(uid: uid, turn: TurnUser(string.from(said)), open: false))
+    push_reply(mut st, ti, said)
+    rows_changed(mut st, ti)
+    st.draft = string.new()
+}
+
+// Answers the last message again: what followed it goes, and a new reply comes.
+fn retry(mut st: State) {
+    let ti = active_index(st)
+    let n = list.len(st.threads[ti].rows)
+    let mut cut = n
+    let mut said = string.new()
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        match st.threads[ti].rows[i].turn {
+            TurnUser(s) => {
+                cut = i
+                said = string.from(s)
+                break
+            },
+            TurnFold(_) => {},
+            TurnBody(_) => {},
+        }
+    }
+    if cut == n { return }
+    while list.len(st.threads[ti].rows) > cut + 1 {
+        let _ = list.pop(mut st.threads[ti].rows)
+    }
+    // The rows that went take their measured heights with them.
+    ui_widgets.vrows.set_count(mut st.threads[ti].list, cut + 1)
+    push_reply(mut st, ti, said)
+    rows_changed(mut st, ti)
+    st.threads[ti].note = "Ran the demo reply again."
+}
+
+fn close_pickers(mut st: State) {
+    if st.open_picker != NO_PICKER {
+        ui_widgets.select.close_select(mut st.sels[int.widen(st.open_picker)])
+        st.open_picker = NO_PICKER
+    }
+}
+
+fn focus_composer(mut st: State) noalloc {
+    st.focus_want = Some(composer_key())
+    st.focus_tries = 0
+}
+
+// Opens the thread with `uid` and puts the keyboard in the composer.
+fn go_to(mut st: State, uid: u64) {
+    st.dialog = DialogNone
+    focus_composer(mut st)
+    if uid == st.active { return }
+    st.active = uid
+    while list.len(st.nav) > st.nav_at + 1 {
+        let _ = list.pop(mut st.nav)
+    }
+    list.push(mut st.nav, uid)
+    st.nav_at += 1
+}
+
+fn start_sidebar_move(mut st: State, collapsed: bool) {
+    st.side_from = sidebar_width(st)
+    st.side_started = st.now
+    st.collapsed = collapsed
+}
+
+fn new_task(mut st: State) {
+    let uid = st.next_uid
+    st.next_uid += 1
+    let project = picked_label(st, PICK_PROJECT)
+    list.insert(mut st.threads, 0, Thread(
+        uid: uid,
+        title: "New task",
+        group: "Today",
+        project: take project,
+        time: "now",
+        rows: list.new(),
+        list: rows_for(0),
+        copied: false,
+        feedback: FEEDBACK_NONE,
+        note: string.new(),
+    ))
+    st.draft = string.new()
+    go_to(mut st, uid)
+}
+
+fn picked(mut st: State, p: u32, i: u64) {
+    st.picks[int.widen(p)] = i
+    st.open_picker = NO_PICKER
+}
+
+// Applies one message at `now` (seconds).
+pub fn update(mut st: State, take msg: Msg, now: f64) {
+    st.now = now
+    match take msg {
+        Collapse => { start_sidebar_move(mut st, true) },
+        Expand => { start_sidebar_move(mut st, false) },
+        NewTask => { new_task(mut st) },
+        OpenSearch => {
+            close_pickers(mut st)
+            st.query = string.new()
+            st.hits_scroll = 0.0
+            st.dialog = DialogSearch
+            st.focus_want = Some(search_input_key())
+            st.focus_tries = 0
+        },
+        OpenSettings => {
+            close_pickers(mut st)
+            st.dialog = DialogSettings
+        },
+        CloseDialog => { st.dialog = DialogNone },
+        ToggleFilter => { st.project_only = !st.project_only },
+        Back => {
+            if can_go_back(st) {
+                st.nav_at -= 1
+                st.active = st.nav[st.nav_at]
+                focus_composer(mut st)
+            }
+        },
+        Forward => {
+            if can_go_forward(st) {
+                st.nav_at += 1
+                st.active = st.nav[st.nav_at]
+                focus_composer(mut st)
+            }
+        },
+        SelectThread(uid) => {
+            match thread_index(st, uid) {
+                Some(_) => { go_to(mut st, uid) },
+                None => {},
+            }
+        },
+        ToggleInspector => { st.inspector = !st.inspector },
+        ToggleFold(index) => {
+            let ti = active_index(st)
+            if index < list.len(st.threads[ti].rows) {
+                let was = st.threads[ti].rows[index].open
+                st.threads[ti].rows[index].open = !was
+            }
+        },
+        Send => { send(mut st) },
+        Retry => { retry(mut st) },
+        Copy => {
+            let ti = active_index(st)
+            st.threads[ti].copied = true
+            st.threads[ti].note = "Copied. Clipboard is a demo in this example."
+        },
+        ThumbUp => {
+            let ti = active_index(st)
+            st.threads[ti].feedback = if st.threads[ti].feedback == FEEDBACK_UP { FEEDBACK_NONE } else { FEEDBACK_UP }
+            st.threads[ti].note = string.new()
+        },
+        ThumbDown => {
+            let ti = active_index(st)
+            st.threads[ti].feedback = if st.threads[ti].feedback == FEEDBACK_DOWN { FEEDBACK_NONE } else { FEEDBACK_DOWN }
+            st.threads[ti].note = string.new()
+        },
+        Share => {
+            let ti = active_index(st)
+            st.threads[ti].note = "Share is a demo. No link left this window."
+        },
+        More => {
+            let ti = active_index(st)
+            st.threads[ti].note = "More actions are a demo."
+        },
+        TogglePicker(p) => {
+            if p >= PICKERS { return }
+            let pi: u64 = int.widen(p)
+            if st.open_picker != NO_PICKER && st.open_picker != p { close_pickers(mut st) }
+            let none_off: List[bool] = list.new()
+            match ui_widgets.select.trigger_pressed(mut st.sels[pi], Some(st.picks[pi]), option_count(p), none_off) {
+                Some(i) => { picked(mut st, p, i) },
+                None => { st.open_picker = if st.sels[pi].open { p } else { NO_PICKER } },
+            }
+        },
+        ClosePicker(p) => {
+            if p < PICKERS && st.open_picker == p { close_pickers(mut st) }
+        },
+        PickOption(picker: p, index: i) => {
+            if p >= PICKERS || i >= option_count(p) { return }
+            let none_off: List[bool] = list.new()
+            match ui_widgets.select.pick(mut st.sels[int.widen(p)], i, none_off) {
+                Some(at) => { picked(mut st, p, at) },
+                None => {},
+            }
+        },
+        ToggleMode => { st.plan = !st.plan },
+        CycleFrameOverlay => { st.frame_overlay = (st.frame_overlay + 1) % 3 },
+    }
+}
+
+// A key no node took: the open picker's, or that of the picker whose chip has the keyboard.
+fn handle_key(mut st: State, codepoint: u32, key_code: u32, mods: u32) -> bool {
+    let mut p = st.open_picker
+    if p == NO_PICKER {
+        for q in 0 .. PICKERS {
+            if st.focus_key == picker_key(q) { p = q }
+        }
+    }
+    if p == NO_PICKER { return false }
+    let pi: u64 = int.widen(p)
+    let none_off: List[bool] = list.new()
+    match ui_widgets.select.key_pressed(mut st.sels[pi], Some(st.picks[pi]), option_labels(p), none_off, codepoint, key_code, mods, st.now) {
+        SelectIgnored => false,
+        SelectChanged => {
+            st.open_picker = if st.sels[pi].open { p } else { NO_PICKER }
+            true
+        },
+        SelectPicked(i) => {
+            picked(mut st, p, i)
+            true
+        },
+    }
+}
+
+// Takes one signal the root handed out at `now`. None when the app took it; a signal that
+// comes back is the host's to carry out (the cursor, the clipboard, the input method).
+pub fn on_signal(
+    mut st: State,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    take sig: ui_core.root.RenderRootSignal[Msg],
+    now: f64,
+) -> Option[ui_core.root.RenderRootSignal[Msg]] {
+    st.now = now
+    match take sig {
+        SigAction(m) => {
+            update(mut st, m, now)
+            None
+        },
+        // Escape closes whatever is open through its own dismissal; the key itself is spent.
+        SigEscape => None,
+        SigKey(codepoint: cp, key_code: kc, mods: m) => {
+            if kc != ui_core.root.KEY_ESCAPE {
+                st.focus_key = ui_core.root.focused_key(rr)
+                let _ = handle_key(mut st, cp, kc, m)
+            }
+            None
+        },
+        SigTextChanged(key: k, value: take v) => {
+            if k == composer_key() {
+                st.draft = take v
+            } else if k == search_input_key() {
+                st.query = take v
+            }
+            None
+        },
+        other => Some(other),
+    }
+}
+
+// Reads the offset of the scroll view with `key` into `at`. True when it changed.
+fn read_scroll(rr: ui_core.root.RenderRoot[Msg], key: u64, mut at: f32) -> bool {
+    let node = ui_core.root.node_of_key(rr, key)
+    if node == ui_core.arena.NONE_NODE { return false }
+    let now = rr.tree.scrolls[int.widen(node)].offset_y
+    if float.gt(float.abs(now - at), 0.01f32) {
+        at = now
+        return true
+    }
+    false
+}
+
+// Call after every layout, at `now` (seconds): takes in scrolling and measured heights, moves
+// the keyboard where an update asked for it, and steps what is in motion. True when the view
+// must be rebuilt or another frame is wanted.
+pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    st.now = now
+    let mut again = sidebar_moving(st)
+    // The move that just ended is drawn once more, at rest.
+    if !again && float.ge(st.side_started, 0.0f64) {
+        st.side_started = -1.0
+        again = true
+    }
+
+    let ti = active_index(st)
+    let key = transcript_key(st.threads[ti].uid)
+    if ui_widgets.vrows.sync(mut st.threads[ti].list, rr, key) { again = true }
+    if st.tail && ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE {
+        st.tail = false
+        let n = ui_widgets.vrows.row_count(st.threads[ti].list)
+        if n > 0 {
+            ui_widgets.vrows.scroll_to_row(mut st.threads[ti].list, n - 1, AlignRowEnd)
+            again = true
+        }
+    }
+    if read_scroll(rr, sidebar_scroll_key(), mut st.side_scroll) { again = true }
+    if read_scroll(rr, hits_scroll_key(), mut st.hits_scroll) { again = true }
+
+    for p in 0 .. PICKERS {
+        let pi: u64 = int.widen(p)
+        if ui_widgets.select.sync(mut st.sels[pi], mut rr, picker_key(p), now) { again = true }
+        if ui_widgets.select.moving(st.sels[pi]) { again = true }
+    }
+
+    match st.focus_want {
+        Some(k) => {
+            // The node may not be in the view until the next frame; a few tries, then give up.
+            if ui_core.root.focus_key(mut rr, k) || st.focus_tries >= 3 {
+                st.focus_want = None
+            } else {
+                st.focus_tries += 1
+                again = true
+            }
+        },
+        None => {},
+    }
+    let focus = ui_core.root.focused_key(rr)
+    if focus != st.focus_key {
+        st.focus_key = focus
+        again = true
+    }
+    again
+}
