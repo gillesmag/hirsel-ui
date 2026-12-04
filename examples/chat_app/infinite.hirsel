@@ -1,1 +1,823 @@
 // A long message history loaded a page at a time in both directions.
+//
+// It behaves like a production chat on a slow network: only a few pages of the history are
+// held, the ends of what is held are real empty rows the reader can scroll into, and a page
+// starts loading only once one of those rows is on screen. When the page lands, the message
+// the reader was looking at stays at the same pixel, whatever was put in or taken out around
+// it. A link in a message opens the page around the message it names.
+//
+// What the example shows, its content and its sizes follow gpuix's
+// examples/infinite-chat.tsx (Apache-2.0, Copyright the GPUIX authors).
+
+// Pages kept; the far end is dropped when one more arrives and fetched again from its cursor.
+pub const PAGE_CACHE_SIZE: u64 = 5
+
+// Height of the empty row above the oldest and below the newest loaded message.
+pub const EDGE_HEIGHT: f32 = 160.0
+
+const HEADER_H: f32 = 50.0
+const ESTIMATE: f32 = 150.0
+const ROW_MAX_W: f32 = 760.0
+const ROW_PAD_X: f32 = 24.0
+const AVATAR: f32 = 34.0
+const AVATAR_GAP: f32 = 12.0
+
+const DEFAULT_COUNT: u64 = 400
+const DEFAULT_PAGE: u64 = 12
+// Slow on purpose: a fast answer hides every ordering mistake this example is about.
+const DEFAULT_DELAY: f64 = 1.6
+
+pub const LOADING_TEXT: String = "Loading older messages…"
+
+fn c_canvas() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x1A1A1A) }
+fn c_raised() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x232323) }
+fn c_border() -> ui_core.geom.Color noalloc { ui_core.geom.rgba_u8(0xE6, 0xEA, 0xF2, 0x12) }
+fn c_text() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xE2E2E2) }
+fn c_secondary() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xA3A3A3) }
+fn c_tertiary() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x7D7D7D) }
+fn c_accent() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0xE2795B) }
+fn c_avatar() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x343434) }
+fn c_idle_dot() -> ui_core.geom.Color noalloc { ui_core.geom.hex(0x3A3A3A) }
+
+// The theme the message bodies are drawn with: the example's graphite palette.
+fn theme() -> ui_widgets.theme.Theme noalloc {
+    let mut th = ui_widgets.theme.theme_dark()
+    th.bg = c_canvas()
+    th.surface = c_canvas()
+    th.surface_alt = c_raised()
+    th.surface_raised = c_raised()
+    th.border = c_border()
+    th.text = c_text()
+    th.text_muted = c_secondary()
+    th.accent = c_accent()
+    th
+}
+
+// ============================================================================
+// The history: every message is worked out from its index, so a page fetched twice is the
+// same page and a test reads what a run shows.
+// ============================================================================
+
+type Rng {
+    state: u64,
+}
+
+fn rng_new(seed: u64) -> Rng noalloc {
+    Rng(state: (seed * 2654435761) & 0xFFFFFFFF)
+}
+
+fn roll(mut r: Rng) -> u64 noalloc {
+    r.state = (r.state * 1664525 + 1013904223) & 0xFFFFFFFF
+    r.state
+}
+
+// A number below `n`.
+fn pick(mut r: Rng, n: u64) -> u64 noalloc {
+    (roll(mut r) * n) >> 32
+}
+
+fn coin(mut r: Rng) -> bool noalloc {
+    roll(mut r) > 0x80000000
+}
+
+fn subject(i: u64) -> String {
+    match i {
+        0 => "the scroll anchor",
+        1 => "the retained window",
+        2 => "this cursor",
+        3 => "the page cache",
+        4 => "the wheel handler",
+        5 => "the paint pass",
+        6 => "the layout budget",
+        7 => "that migration",
+        8 => "the row estimate",
+        9 => "the request guard",
+        10 => "the diff",
+        _ => "the frame loop",
+    }
+}
+
+fn verb(i: u64) -> String {
+    match i {
+        0 => "drifts whenever",
+        1 => "holds as long as",
+        2 => "breaks once",
+        3 => "settles after",
+        4 => "only matters while",
+        5 => "gets rebuilt when",
+        6 => "stays cheap until",
+        _ => "falls apart if",
+    }
+}
+
+fn object(i: u64) -> String {
+    match i {
+        0 => "a page lands mid gesture",
+        1 => "the viewport overflows",
+        2 => "two commits collapse into one",
+        3 => "the cache evicts from the far end",
+        4 => "a row is measured for the first time",
+        5 => "the user scrolls faster than the network",
+        6 => "heights are still estimates",
+        7 => "the anchor names a different message",
+        _ => "nothing is mounted above",
+    }
+}
+
+fn tail(i: u64) -> String {
+    match i {
+        0 => "so keep the two apart.",
+        1 => "which is the whole reason for the guard.",
+        2 => "and that is fine.",
+        3 => "though it rarely shows on a fast machine.",
+        4 => "and the test asserts exactly that.",
+        5 => "so measure before changing it.",
+        6 => "",
+        7 => "",
+        _ => "which nobody notices until production.",
+    }
+}
+
+fn title_tail(i: u64) -> String {
+    match i {
+        0 => "in practice",
+        1 => "after a splice",
+        2 => "under load",
+        3 => "on a slow network",
+        4 => "revisited",
+        5 => "and the anchor",
+        6 => "explained",
+        _ => "one more time",
+    }
+}
+
+// `s` with its first letter in upper case. Every phrase here starts with an ASCII letter.
+fn push_capitalized(mut out: String, s: String) {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    if n == 0 { return }
+    let b = raw[0]
+    if b >= b'a' && b <= b'z' {
+        let up: u32 = int.widen(b - 32)
+        match char.from_u32(up) {
+            Some(ch) => { string.push_char(mut out, ch) },
+            None => {},
+        }
+        string.push(mut out, string.slice(s, 1u64, n))
+    } else {
+        string.push(mut out, s)
+    }
+}
+
+fn push_sentence(mut out: String, mut r: Rng) {
+    let end = tail(pick(mut r, 9))
+    string.push(mut out, subject(pick(mut r, 12)))
+    string.push(mut out, " ")
+    string.push(mut out, verb(pick(mut r, 8)))
+    string.push(mut out, " ")
+    string.push(mut out, object(pick(mut r, 9)))
+    if string.byte_len(end) > 0 {
+        string.push(mut out, ", ")
+        string.push(mut out, end)
+    } else {
+        string.push(mut out, ".")
+    }
+}
+
+fn sentence_text(mut r: Rng) -> String {
+    let mut s = string.new()
+    push_sentence(mut s, mut r)
+    s
+}
+
+// Built from whole words, so a title never ends mid-word.
+fn push_heading(mut out: String, mut r: Rng) {
+    let mut h = string.from(subject(pick(mut r, 12)))
+    string.push(mut h, " ")
+    string.push(mut h, title_tail(pick(mut r, 8)))
+    push_capitalized(mut out, h)
+}
+
+// One to four sentences.
+fn push_paragraph(mut out: String, mut r: Rng) {
+    let n = 1 + pick(mut r, 4)
+    let mut p = string.new()
+    for i in 0 .. n {
+        if i > 0 { string.push(mut p, " ") }
+        push_sentence(mut p, mut r)
+    }
+    push_capitalized(mut out, p)
+}
+
+fn push_padded(mut out: String, v: u64, width: u64) {
+    let mut digits: u64 = 1
+    let mut rest = v
+    while rest >= 10 {
+        rest /= 10
+        digits += 1
+    }
+    for _ in digits .. width { string.push(mut out, "0") }
+    string.push_u64(mut out, v)
+}
+
+// "message-007": what the history calls message `index`.
+pub fn message_id(index: u64) -> String {
+    let mut s = "message-"
+    push_padded(mut s, index, 3)
+    s
+}
+
+// The message a link in message `index` opens, in a history of `count`.
+pub fn link_target(index: u64, count: u64) -> u64 noalloc {
+    (index * 7 + 13) % count
+}
+
+// "Open message 013": the words of the link in a message that opens message `target`.
+pub fn link_text(target: u64) -> String {
+    let mut s = "Open message "
+    push_padded(mut s, target, 3)
+    s
+}
+
+// The Markdown above the link of message `index`. Heights have to differ a lot: rows that
+// are all alike hide both the estimate-then-measure path and the anchoring this example is
+// about. A table, a code block, a quote with a list, one line, a titled piece, two paragraphs.
+fn message_text(index: u64, count: u64) -> String {
+    let mut r = rng_new(index + 1)
+    let kind = pick(mut r, 6)
+    let mut out = string.new()
+    if kind == 0 {
+        let rows = 2 + pick(mut r, 4)
+        let mut body = string.new()
+        for _ in 0 .. rows {
+            string.push(mut body, "\n| ")
+            push_capitalized(mut body, subject(pick(mut r, 12)))
+            string.push(mut body, " | ")
+            string.push_u64(mut body, pick(mut r, 900))
+            string.push(mut body, if coin(mut r) { " | bounded |" } else { " | viewport |" })
+        }
+        string.push(mut out, "### ")
+        push_heading(mut out, mut r)
+        string.push(mut out, "\n\n| Concern | Rows | Cost |\n|:--------|-----:|:-----|")
+        string.push(mut out, body)
+    } else if kind == 1 {
+        let lines = 1 + pick(mut r, 4)
+        let mut code = string.new()
+        for line in 0 .. lines {
+            string.push(mut code, "\nconst page")
+            string.push_u64(mut code, line)
+            string.push(mut code, " = await fetchMessages({ ")
+            string.push(mut code, if coin(mut r) { "before" } else { "after" })
+            string.push(mut code, ": '")
+            string.push(mut code, message_id(pick(mut r, count)))
+            string.push(mut code, "' })")
+        }
+        push_paragraph(mut out, mut r)
+        string.push(mut out, "\n\n```ts")
+        string.push(mut out, code)
+        string.push(mut out, "\n```")
+    } else if kind == 2 {
+        let n = 2 + pick(mut r, 5)
+        let mut bullets = string.new()
+        for i in 0 .. n {
+            if i > 0 { string.push(mut bullets, "\n") }
+            string.push(mut bullets, "- ")
+            push_capitalized(mut bullets, sentence_text(mut r))
+        }
+        string.push(mut out, "> ")
+        push_paragraph(mut out, mut r)
+        string.push(mut out, "\n\n")
+        string.push(mut out, bullets)
+    } else if kind == 3 {
+        push_capitalized(mut out, sentence_text(mut r))
+    } else if kind == 4 {
+        let n = 1 + pick(mut r, 3)
+        let mut blocks = string.new()
+        for i in 0 .. n {
+            if i > 0 { string.push(mut blocks, "\n\n") }
+            push_paragraph(mut blocks, mut r)
+        }
+        string.push(mut out, "## ")
+        push_heading(mut out, mut r)
+        string.push(mut out, "\n\n")
+        string.push(mut out, blocks)
+    } else {
+        push_paragraph(mut out, mut r)
+        string.push(mut out, "\n\n")
+        push_paragraph(mut out, mut r)
+    }
+    out
+}
+
+// The whole Markdown of message `index`: its text, then the link, on the same line when
+// the text is one sentence and under it otherwise.
+pub fn message_source(index: u64, count: u64) -> String {
+    let mut out = message_text(index, count)
+    let mut r = rng_new(index + 1)
+    let one_line = pick(mut r, 6) == 3
+    string.push(mut out, if one_line { " " } else { "\n\n" })
+    let target = link_target(index, count)
+    string.push(mut out, "[")
+    string.push(mut out, link_text(target))
+    string.push(mut out, "](/messages/")
+    string.push(mut out, message_id(target))
+    string.push(mut out, ")")
+    out
+}
+
+// "9:07": messages come twelve to the hour from nine o'clock.
+fn message_time(index: u64) -> String {
+    let mut s = string.new()
+    string.push_u64(mut s, 9 + index / 12)
+    string.push(mut s, ":")
+    push_padded(mut s, (index * 7) % 60, 2)
+    s
+}
+
+pub type Message {
+    index: u64,
+    // Every fourth message is the reader's own.
+    mine: bool,
+    time: String,
+    id: String,
+    // The text above the link, prepared once when the page arrives.
+    body: content.Body,
+    // The message the link under the text opens.
+    target: u64,
+}
+
+fn message_at(index: u64, count: u64) -> Message {
+    Message(
+        index: index,
+        mine: index % 4 == 0,
+        time: message_time(index),
+        id: message_id(index),
+        body: content.body_markdown(message_text(index, count)),
+        target: link_target(index, count),
+    )
+}
+
+// ============================================================================
+// State
+// ============================================================================
+
+// The messages `start .. end` of the history.
+pub type Page: key {
+    start: u64,
+    end: u64,
+}
+
+pub type Direction: key = DirPrevious | DirNext | DirAround
+
+// One call to the slow API. `cursor` is the message it was asked from: the page before it,
+// the page after it (neither holds the message itself), or the page around it.
+pub type Request: key {
+    direction: Direction,
+    cursor: u64,
+}
+
+pub type Loading: key = LoadNone | LoadPrevious | LoadNext | LoadRoute
+
+pub type State {
+    fonts: content.Fonts,
+    // Messages in the whole history.
+    count: u64,
+    page_size: u64,
+    // Seconds the API takes to answer.
+    delay: f64,
+    // The pages held, oldest first; together they are one unbroken run of the history.
+    pages: List[Page],
+    msgs: List[Message],
+    rows: ui_widgets.vrows.Rows,
+    // The address shown in the header: the message last opened, or the latest.
+    route: String,
+    // The request in flight; one at a time.
+    loading: Loading,
+    cursor: u64,
+    due: f64,
+    // Every request made, in order.
+    requests: List[Request],
+}
+
+pub type Msg = Navigate(u64)
+
+pub fn list_key() -> u64 noalloc {
+    ui_core.vnode.key_str("infinite_list")
+}
+
+fn first_index(st: State) -> u64 noalloc {
+    if list.len(st.pages) == 0 { 0 } else { st.pages[0].start }
+}
+
+fn end_index(st: State) -> u64 noalloc {
+    let n = list.len(st.pages)
+    if n == 0 { 0 } else { st.pages[n - 1].end }
+}
+
+// There is history before the oldest message held, so the empty row above it is there.
+pub fn has_before(st: State) -> bool noalloc {
+    first_index(st) > 0
+}
+
+pub fn has_after(st: State) -> bool noalloc {
+    end_index(st) < st.count
+}
+
+// Rows before the first message: the empty row, when it is there.
+fn lead_rows(st: State) -> u64 noalloc {
+    if has_before(st) { 1 } else { 0 }
+}
+
+// The row message `index` is on, when it is held.
+pub fn row_of_message(st: State, index: u64) -> Option[u64] noalloc {
+    if index < first_index(st) || index >= end_index(st) { return None }
+    Some(lead_rows(st) + (index - first_index(st)))
+}
+
+// The page of `page_size` around message `index`; without one, the latest page.
+fn page_around(count: u64, page_size: u64, index: Option[u64]) -> Page noalloc {
+    let size = if page_size < count { page_size } else { count }
+    let last_start = count - size
+    match index {
+        Some(i) => {
+            let half = size / 2
+            let want = if i > half { i - half } else { 0u64 }
+            let start = if want < last_start { want } else { last_start }
+            Page(start: start, end: start + size)
+        },
+        None => Page(start: last_start, end: count),
+    }
+}
+
+// Makes the list hold exactly `page`, as after opening a message.
+fn show_page(mut st: State, page: Page) {
+    let mut msgs: List[Message] = list.with_capacity(page.end - page.start)
+    for i in page.start .. page.end { list.push(mut msgs, message_at(i, st.count)) }
+    st.msgs = take msgs
+    st.pages = [page]
+    let lead = lead_rows(st)
+    let n = lead + (page.end - page.start) + (if has_after(st) { 1u64 } else { 0u64 })
+    // Emptied and filled again, so the list keeps the size it was last laid out at.
+    ui_widgets.vrows.set_count(mut st.rows, 0)
+    ui_widgets.vrows.set_count(mut st.rows, n)
+    if lead == 1 { let _ = ui_widgets.vrows.set_height(mut st.rows, 0, EDGE_HEIGHT) }
+    if has_after(st) { let _ = ui_widgets.vrows.set_height(mut st.rows, n - 1, EDGE_HEIGHT) }
+}
+
+fn route_of(index: Option[u64]) -> String {
+    let mut s = "/messages/"
+    match index {
+        Some(i) => { string.push(mut s, message_id(i)) },
+        None => { string.push(mut s, "latest") },
+    }
+    s
+}
+
+// A history of `turn_count` messages (400 for none), `page_size` to a page, behind an API
+// that takes `delay` seconds. It opens on the page around message `start`, that message at
+// the top, or without one on the latest page, scrolled to its end.
+pub fn init_with(turn_count: u64, fonts: content.Fonts, page_size: u64, delay: f64, start: Option[u64]) -> State {
+    let count = if turn_count == 0 { DEFAULT_COUNT } else { turn_count }
+    let size = if page_size == 0 { 1u64 } else { page_size }
+    let opened = match start {
+        Some(i) => Some(if i < count { i } else { count - 1 }),
+        None => None,
+    }
+    let mut st = State(
+        fonts: fonts,
+        count: count,
+        page_size: size,
+        delay: delay,
+        pages: list.new(),
+        msgs: list.new(),
+        // No overscan: a row built before it is on screen would start its fetch while the
+        // reader still has messages in front of them.
+        rows: ui_widgets.vrows.rows_new(0, ESTIMATE, 0),
+        route: route_of(opened),
+        loading: LoadNone,
+        cursor: 0u64,
+        due: 0.0f64,
+        requests: list.new(),
+    )
+    show_page(mut st, page_around(count, size, opened))
+    match opened {
+        Some(i) => {
+            match row_of_message(st, i) {
+                Some(row) => { ui_widgets.vrows.scroll_to_row(mut st.rows, row, AlignRowStart) },
+                None => {},
+            }
+        },
+        None => {
+            let n = ui_widgets.vrows.row_count(st.rows)
+            ui_widgets.vrows.scroll_to_row(mut st.rows, n - 1, AlignRowEnd)
+        },
+    }
+    st
+}
+
+pub fn init(turn_count: u64, fonts: content.Fonts) -> State {
+    init_with(turn_count, fonts, DEFAULT_PAGE, DEFAULT_DELAY, None)
+}
+
+// ============================================================================
+// Loading
+// ============================================================================
+
+fn ask(mut st: State, loading: Loading, direction: Direction, cursor: u64, now: f64) {
+    st.loading = loading
+    st.cursor = cursor
+    st.due = now + st.delay
+    list.push(mut st.requests, Request(direction: direction, cursor: cursor))
+}
+
+// The message whose place on screen a landing page must not change, and where its top is
+// below the top of the viewport.
+type Held {
+    index: u64,
+    dy: f32,
+}
+
+// The topmost message on screen. A reader waiting in the empty row above the messages is
+// held to the first message, one waiting in the empty row below them to the last: the row
+// they are in stands for the page about to take its place.
+fn hold(st: State) -> Held noalloc {
+    let y = ui_widgets.vrows.scroll_y(st.rows)
+    let lead = lead_rows(st)
+    let last = lead + list.len(st.msgs) - 1
+    let top = ui_widgets.vrows.row_at(st.rows, y).index
+    let row = if top < lead { lead } else if top > last { last } else { top }
+    Held(index: st.msgs[row - lead].index, dy: ui_widgets.vrows.offset_of(st.rows, row) - y)
+}
+
+fn restore(mut st: State, held: Held) noalloc {
+    match row_of_message(st, held.index) {
+        Some(row) => { ui_widgets.vrows.hold_row(mut st.rows, row, 0.0 - held.dy) },
+        None => {},
+    }
+}
+
+// The page before the oldest one held arrives: its rows go in under the empty row, which
+// leaves when this was the start of the history; the newest pages beyond the cache go.
+fn land_previous(mut st: State) {
+    let old_start = first_index(st)
+    if old_start == 0 { return }
+    let start = if old_start > st.page_size { old_start - st.page_size } else { 0u64 }
+    let n = old_start - start
+    ui_widgets.vrows.insert_rows(mut st.rows, 1, n)
+    if start == 0 { ui_widgets.vrows.remove_rows(mut st.rows, 0, 1) }
+    let room = list.len(st.msgs) + n
+    let old = replace(mut st.msgs, list.with_capacity(room))
+    for i in start .. old_start { list.push(mut st.msgs, message_at(i, st.count)) }
+    for take m in take old { list.push(mut st.msgs, take m) }
+    let mut pages: List[Page] = [Page(start: start, end: old_start)]
+    for p in st.pages { list.push(mut pages, p) }
+    st.pages = take pages
+
+    while list.len(st.pages) > PAGE_CACHE_SIZE {
+        let had_after = has_after(st)
+        let gone = match list.pop(mut st.pages) {
+            Some(p) => p.end - p.start,
+            None => 0u64,
+        }
+        for _ in 0 .. gone { let _ = list.pop(mut st.msgs) }
+        let at = lead_rows(st) + list.len(st.msgs)
+        ui_widgets.vrows.remove_rows(mut st.rows, at, gone)
+        if !had_after {
+            ui_widgets.vrows.insert_rows(mut st.rows, at, 1)
+            let _ = ui_widgets.vrows.set_height(mut st.rows, at, EDGE_HEIGHT)
+        }
+    }
+}
+
+// The page after the newest one held arrives: its rows go in above the empty row, which
+// leaves when this was the end of the history; the oldest pages beyond the cache go.
+fn land_next(mut st: State) {
+    let old_end = end_index(st)
+    if old_end >= st.count { return }
+    let end = if old_end + st.page_size < st.count { old_end + st.page_size } else { st.count }
+    let n = end - old_end
+    let at = lead_rows(st) + list.len(st.msgs)
+    ui_widgets.vrows.insert_rows(mut st.rows, at, n)
+    if end == st.count { ui_widgets.vrows.remove_rows(mut st.rows, at + n, 1) }
+    for i in old_end .. end { list.push(mut st.msgs, message_at(i, st.count)) }
+    list.push(mut st.pages, Page(start: old_end, end: end))
+
+    while list.len(st.pages) > PAGE_CACHE_SIZE {
+        let had_before = has_before(st)
+        let gone = st.pages[0].end - st.pages[0].start
+        let lead = lead_rows(st)
+        let mut pages: List[Page] = list.with_capacity(list.len(st.pages) - 1)
+        for i in 1 .. list.len(st.pages) { list.push(mut pages, st.pages[i]) }
+        st.pages = take pages
+        let room = list.len(st.msgs) - gone
+        let old = replace(mut st.msgs, list.with_capacity(room))
+        let mut i: u64 = 0
+        for take m in take old {
+            if i >= gone { list.push(mut st.msgs, take m) }
+            i += 1
+        }
+        ui_widgets.vrows.remove_rows(mut st.rows, lead, gone)
+        if !had_before {
+            ui_widgets.vrows.insert_rows(mut st.rows, 0, 1)
+            let _ = ui_widgets.vrows.set_height(mut st.rows, 0, EDGE_HEIGHT)
+        }
+    }
+}
+
+// The page around the opened message arrives: it replaces everything held, the message at
+// the top of the list.
+fn land_route(mut st: State) {
+    let target = st.cursor
+    let page = page_around(st.count, st.page_size, Some(target))
+    show_page(mut st, page)
+    match row_of_message(st, target) {
+        Some(row) => { ui_widgets.vrows.scroll_to_row(mut st.rows, row, AlignRowStart) },
+        None => {},
+    }
+    st.route = route_of(Some(target))
+}
+
+// Takes in the answer to the request in flight once its time has come. True when it did.
+fn land(mut st: State, now: f64) -> bool {
+    if st.loading == LoadNone || float.lt(now, st.due) { return false }
+    if st.loading == LoadRoute {
+        land_route(mut st)
+    } else {
+        let held = hold(st)
+        if st.loading == LoadPrevious { land_previous(mut st) } else { land_next(mut st) }
+        restore(mut st, held)
+    }
+    st.loading = LoadNone
+    true
+}
+
+// Asks for the page beyond an end of what is held once the empty row at that end is on
+// screen. Nothing is fetched ahead: the reader reaches the empty row first and waits in it.
+fn ask_at_edge(mut st: State, now: f64) -> bool {
+    if st.loading != LoadNone { return false }
+    let port = st.rows.viewport
+    let n = ui_widgets.vrows.row_count(st.rows)
+    if float.le(port, 0.0f32) || n == 0 { return false }
+    let y = ui_widgets.vrows.scroll_y(st.rows)
+    if has_before(st) && ui_widgets.vrows.row_at(st.rows, y).index == 0 {
+        ask(mut st, LoadPrevious, DirPrevious, first_index(st), now)
+        return true
+    }
+    if has_after(st) && ui_widgets.vrows.row_at(st.rows, y + port - 0.5).index == n - 1 {
+        ask(mut st, LoadNext, DirNext, end_index(st) - 1, now)
+        return true
+    }
+    false
+}
+
+pub fn update(mut st: State, take msg: Msg, now: f64) {
+    match msg {
+        Navigate(target) => {
+            // One request at a time: a link pressed while a page is on its way does nothing.
+            if st.loading != LoadNone || target >= st.count { return }
+            ask(mut st, LoadRoute, DirAround, target, now)
+        },
+    }
+}
+
+// Call after every layout, before building the view: reads the list's size, a scroll the
+// reader made and the heights of the rows built, takes in a page whose time has come, and
+// asks for one when an empty end is on screen. True while there is more to draw: the rows
+// changed, or a request is in flight and its answer will need a frame.
+pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = ui_widgets.vrows.sync(mut st.rows, rr, list_key())
+    if land(mut st, now) { changed = true }
+    if ask_at_edge(mut st, now) { changed = true }
+    changed || st.loading != LoadNone
+}
+
+// ============================================================================
+// The view
+// ============================================================================
+
+fn label[M](take s: String, font: u32, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[M] {
+    ui_core.vnode.text_v(take s, [FontId(font), FontSize(size), TextColor(color)])
+}
+
+// Width of the column a message's text is laid out in, in a window `w` wide.
+fn text_width(w: f32) -> f32 noalloc {
+    let inner = std.float.min_f32(ROW_MAX_W, w - ROW_PAD_X * 2.0)
+    std.float.max_f32(40.0f32, inner - AVATAR - AVATAR_GAP)
+}
+
+pub fn message_key(index: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("infinite_message", index)
+}
+
+pub fn link_key(index: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("infinite_link", index)
+}
+
+fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.View[Msg] {
+    let text_w = text_width(w)
+    let avatar: ui_core.vnode.View[Msg] = ui_core.vnode.box_v(
+        [W(AVATAR), H(AVATAR), Radius(AVATAR / 2.0), Bg(if m.mine { c_accent() } else { c_avatar() }),
+            AlignItems(AlignCenter), JustifyContent(JustifyCenter), SemHidden],
+        [label(if m.mine { "T" } else { "G" }, st.fonts.bold, 12.0, c_text())],
+    )
+    let head: ui_core.vnode.View[Msg] = ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [
+        label(if m.mine { "Tommy" } else { "GPUIX" }, st.fonts.bold, 14.0, c_text()),
+        label(string.from(m.time), st.fonts.regular, 12.0, c_tertiary()),
+        label(string.from(m.id), st.fonts.regular, 11.0, c_tertiary()),
+    ])
+    let link: ui_core.vnode.View[Msg] = ui_core.vnode.row([], [ui_core.vnode.clickable(
+        link_key(m.index),
+        [Cursor(CursorPointer), SemRole(RoleLink)],
+        [],
+        Navigate(m.target),
+        [label(link_text(m.target), st.fonts.regular, 14.0, c_accent())],
+    )])
+    let body = ui_core.vnode.col([W(text_w), Gap(7.0)], [
+        take head,
+        ui_core.vnode.col([W(text_w), Gap(16.0)], [
+            content.body_view(theme(), st.fonts, ui_core.vnode.key_indexed("infinite_body", m.index), m.body, text_w),
+            take link,
+        ]),
+    ])
+    let inner = ui_core.vnode.row([Gap(AVATAR_GAP), AlignItems(AlignStart)], [take avatar, take body])
+    let row = ui_core.vnode.keyed_box(
+        message_key(m.index),
+        [Row, W(w), JustifyContent(JustifyCenter), PadXY(x: ROW_PAD_X, y: 12.0)],
+        [take inner],
+    )
+    // A row shows nothing but its message at this width, so it is built anew only for those.
+    let w_bits: u64 = int.widen(float.to_bits32(w))
+    ui_core.vnode.memo(ui_core.vnode.key_indexed("infinite_memo", m.index), (w_bits << 32) ^ m.index, take row)
+}
+
+pub fn edge_key(before: bool) -> u64 noalloc {
+    ui_core.vnode.key_str(if before { "infinite_edge_previous" } else { "infinite_edge_next" })
+}
+
+// The empty end. It is a row like any other, so scrolling into it is ordinary scrolling and
+// the reader sees the gap while the request runs. It is there for as long as there is more
+// history beyond it, and gone at the true end, which is how the reader learns there is none.
+fn edge_row(st: State, before: bool, w: f32) -> ui_core.vnode.View[Msg] {
+    let loading = if before { st.loading == LoadPrevious } else { st.loading == LoadNext }
+    ui_core.vnode.keyed_box(
+        edge_key(before),
+        [W(w), H(EDGE_HEIGHT), AlignItems(AlignCenter), JustifyContent(JustifyCenter)],
+        [label(
+            if loading { LOADING_TEXT } else { "·" },
+            st.fonts.regular,
+            12.0,
+            if loading { c_tertiary() } else { c_idle_dot() },
+        )],
+    )
+}
+
+pub fn route_pill_key() -> u64 noalloc {
+    ui_core.vnode.key_str("infinite_loading_route")
+}
+
+// The window `w` by `h`: a header with the address, and the list under it.
+pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.View[Msg] {
+    let header: ui_core.vnode.View[Msg] = ui_core.vnode.row(
+        [W(w), H(HEADER_H - 1.0), PadXY(x: ROW_PAD_X, y: 0.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+        [
+            ui_core.vnode.box_v([SemRole(RoleHeading), SemLevel(1u32)], [label("Infinite history", st.fonts.bold, 14.0, c_text())]),
+            label(string.from(st.route), st.fonts.regular, 12.0, c_secondary()),
+        ],
+    )
+    let rule: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(w), H(1.0), Bg(c_border())], [])
+
+    let list_h = std.float.max_f32(0.0f32, h - HEADER_H)
+    let win = ui_widgets.vrows.window(st.rows)
+    let lead = lead_rows(st)
+    let held = list.len(st.msgs)
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(win.end - win.start)
+    for i in win.start .. win.end {
+        if i < lead {
+            list.push(mut rows, edge_row(st, true, w))
+        } else if i - lead < held {
+            list.push(mut rows, message_row(st, st.msgs[i - lead], w))
+        } else {
+            list.push(mut rows, edge_row(st, false, w))
+        }
+    }
+    let mut area: List[ui_core.vnode.View[Msg]] = [
+        ui_widgets.vrows.rows_view(list_key(), [W(w), H(list_h)], win, "Messages", take rows),
+    ]
+    if st.loading == LoadRoute {
+        let pill: ui_core.vnode.View[Msg] = ui_core.vnode.box_v(
+            [PadXY(x: 12.0, y: 6.0), Radius(14.0), Bg(c_raised()), Border(width: 1.0, color: c_border()), SemRole(RoleStatus)],
+            [label("● Jumping to message…", st.fonts.regular, 12.0, c_secondary())],
+        )
+        list.push(mut area, ui_core.vnode.overlay(
+            route_pill_key(),
+            ui_core.vnode.spec_inline(AnchorTopCenter, AnchorTopCenter, 0.0, 12.0),
+            [NoPointer],
+            take pill,
+        ))
+    }
+    ui_core.vnode.col([W(w), H(h), Bg(c_canvas())], [
+        take header,
+        take rule,
+        ui_core.vnode.box_v([W(w), H(list_h)], take area),
+    ])
+}
