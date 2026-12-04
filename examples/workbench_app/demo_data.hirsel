@@ -480,11 +480,15 @@ fn plain[Msg](th: ui_widgets.theme.Theme, take s: String, size: f32, strong: boo
     ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
 }
 
-fn tool_button(th: ui_widgets.theme.Theme, key_name: String, take label: String, lit: bool, take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
-    ui_core.vnode.button(
-        ui_core.vnode.key_str(key_name),
-        take label,
-        [
+// `held`: the button is a toggle, and whether it is down.
+fn tool_button(th: ui_widgets.theme.Theme, key_name: String, take label: String, held: Option[bool], take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    let lit = held == Some(true)
+    let mut ops: List[ui_core.style.StyleOp] = list.with_capacity(10u64)
+    match held {
+        Some(on) => { list.push(mut ops, SemPressed(on)) },
+        None => {},
+    }
+    list.append(mut ops, [
             PadXY(x: 10.0, y: 5.0),
             Radius(th.radius_sm),
             Bg(if lit { th.accent } else { th.surface_alt }),
@@ -493,7 +497,11 @@ fn tool_button(th: ui_widgets.theme.Theme, key_name: String, take label: String,
             FontId(th.font_ui),
             TextColor(if lit { th.text_inverse } else { th.text }),
             Cursor(CursorPointer),
-        ],
+    ])
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(key_name),
+        take label,
+        take ops,
         [Bg(if lit { th.accent_hover } else { th.surface_raised })],
         take msg,
     )
@@ -520,7 +528,7 @@ fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
     for i in win.start .. win.end {
         list.push(mut rows, log_row(th, d, i))
     }
-    let scroller = ui_widgets.vrows.rows_view(log_key(), [W(inner_w), H(inner_h)], win, take rows)
+    let scroller = ui_widgets.vrows.rows_view(log_key(), [W(inner_w), H(inner_h)], win, string.from("Log"), take rows)
     let pin = ui_widgets.vrows.pinned_header(d.log, d.log_headers)
     let header: ui_core.vnode.View[DemoMsg] = match pin {
         Some(p) => log_header(th, d.log_headers[p.section]),
@@ -542,8 +550,8 @@ fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
     if float.gt(inner_w, 330.0f32) {
         list.push(mut tools, plain(th, take count, 11.5f32, false))
     }
-    list.push(mut tools, tool_button(th, "data_jump", string.from("Jump to row"), false, LogJump))
-    list.push(mut tools, tool_button(th, "data_follow", string.from("Follow tail"), following, LogFollow))
+    list.push(mut tools, tool_button(th, "data_jump", string.from("Jump to row"), None, LogJump))
+    list.push(mut tools, tool_button(th, "data_follow", string.from("Follow tail"), Some(following), LogFollow))
     card(th, w, h, string.from("Log"), take tools, take body)
 }
 
@@ -561,6 +569,7 @@ fn table_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vn
         list.push(mut rows, ui_widgets.table.table_row(
             th,
             ui_core.vnode.key_indexed("data_grid_row", i),
+            at,
             d.grid,
             at % 2u64 == 1u64,
             d.picked_row == Some(i),
@@ -575,6 +584,7 @@ fn table_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vn
         d.grid,
         range,
         d.focus_key,
+        string.from("Packages"),
         sort_msg,
         take rows,
     )
@@ -601,7 +611,7 @@ fn command_title(d: Demo, id: u32) -> String {
 // Named `demo_view` because `view` is a reserved word.
 pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     let mut bar: List[ui_core.vnode.View[DemoMsg]] = list.new()
-    list.push(mut bar, tool_button(th, "data_palette_open", string.from("Command palette  Ctrl+K"), false, PaletteOpen))
+    list.push(mut bar, tool_button(th, "data_palette_open", string.from("Command palette  Ctrl+K"), None, PaletteOpen))
     let mut last = string.from("Last command: ")
     string.push(mut last, command_title(d, d.last_cmd))
     list.push(mut bar, plain(th, take last, 12.0f32, false))
@@ -615,7 +625,10 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
     list.push(mut cards, table_card(th, d, table_w, body_h))
 
     let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
-    list.push(mut kids, ui_core.vnode.row([H(TOOLBAR_H), Gap(12.0), AlignItems(AlignCenter), Clip], take bar))
+    list.push(mut kids, ui_core.vnode.named(
+        ui_core.vnode.row([H(TOOLBAR_H), Gap(12.0), AlignItems(AlignCenter), Clip, SemRole(RoleToolbar)], take bar),
+        string.from("Data"),
+    ))
     list.push(mut kids, ui_core.vnode.row([H(body_h), Gap(GAP)], take cards))
     list.push(mut kids, ui_widgets.palette_cmd.palette_view(th, pal_key(), d.pal, d.cmds, std.float.min_f32(460.0f32, w - 32.0f32), PaletteClose, pick_msg))
     ui_core.vnode.keyed_box(ui_core.vnode.key_str("data_demo"), [Col, W(w), H(h), Gap(GAP)], take kids)
@@ -879,5 +892,35 @@ fn data_demo_fits_a_small_pane() -> Result[(), ()] {
     frame(mut rr, mut d, 700.0f32, 420.0f32, 1.0f64)
     let pal = rect_of(rr, pal_key())
     assert(float.ge(pal.x, 0.0f32) && float.le(pal.x + pal.w, 700.0f32) && float.le(pal.y + pal.h, 420.0f32))
+    Ok(())
+}
+
+@test
+fn data_demo_tells_assistive_technology_what_its_lists_and_table_are() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 0.0f64)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let mut saw_log = false
+    let mut saw_table = false
+    let mut follow_up = false
+    for n in rr.a11y.nodes {
+        if n.role == RoleList && n.label == "Log" { saw_log = true }
+        if n.role == RoleTable && n.label == "Packages" && n.sem.count == 3000u32 { saw_table = true }
+        if n.role == RoleButton && n.label == "Follow tail" && n.sem.pressed == SemOff { follow_up = true }
+    }
+    assert(saw_log && saw_table && follow_up)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0u64)
+
+    // Following the tail is a toggle that says it is down.
+    click(mut rr, ui_core.vnode.key_str("data_follow"))
+    frame(mut rr, mut d, 1000.0f32, 600.0f32, 0.1f64)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let mut follow_down = false
+    for n in rr.a11y.nodes {
+        if n.role == RoleButton && n.label == "Follow tail" && n.sem.pressed == SemOn { follow_down = true }
+    }
+    assert(follow_down)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0u64)
     Ok(())
 }
