@@ -1,0 +1,890 @@
+// The Markdown demo: one document drawn by `ui_widgets.md_view`, which can be fed in pieces
+// on the clock (`ui_widgets.md_stream`), searched (`ui_widgets.md_find`) and selected with
+// the pointer for copying (`ui_widgets.md_select`). A second card reads out what is selected,
+// what was copied, the link last pressed and how much of the text the last piece made the
+// stream read again.
+//
+// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
+// keys to `on_key`, the document's drag to `on_drag` and `on_drag_end`, the find field's
+// text to `on_text`. `sync` runs after each layout and is where the pointer is turned into
+// places of the text, since that needs the laid out tree; `tick` each frame feeds the stream.
+
+pub type DemoMsg: key =
+    // Starts feeding the document in pieces; pressed again, shows it whole.
+    StreamIt
+    | FindNext
+    | FindPrevious
+    | CopyText
+    | CopyMarkdown
+    // The roomier sizes of a page, or those of a chat turn.
+    | PageSizes(bool)
+    // Steps what stands for an image that was not given.
+    | MissingStep
+
+pub type Demo {
+    stream: ui_widgets.md_stream.Stream,
+    // The document is arriving: how many bytes of the sample have, and when it began.
+    streaming: bool,
+    sent: u64,
+    started: f64,
+    find: ui_widgets.md_find.Find,
+    query: String,
+    // The active match is to be scrolled to.
+    jump: bool,
+    sel: ui_widgets.md_select.Selection,
+    // Characters selected, counted when the selection changes.
+    picked: u64,
+    // Steps of the pointer that `sync` has yet to place in the text, and its release.
+    drags: List[ui_core.root.PointerDrag],
+    released: bool,
+    // A copy that `sync` is to hand to the clipboard: 1 as text, 2 as Markdown.
+    copy_want: u32,
+    copied: String,
+    // Where the link last pressed goes.
+    link: String,
+    // The find field is to get the keyboard.
+    focus_find: bool,
+    page: bool,
+    missing: ui_widgets.md_view.MissingImage,
+    // The picture of the sample, once `sync` has given it to the root.
+    image_id: Option[u32],
+}
+
+const GAP: f32 = 12.0
+const CARD_PAD: f32 = 12.0
+const HEAD_H: f32 = 24.0
+const PICTURE_W: u32 = 320
+const PICTURE_H: u32 = 96
+// Bytes of the sample that arrive in a second.
+const STREAM_RATE: f64 = 520.0
+// Bytes of a copy the readout shows.
+const READOUT_MAX: u64 = 480
+
+// The sample: something of everything the reader knows.
+pub fn sample() -> String {
+    let lines: List[String] = [
+        "# Markdown, drawn natively",
+        "",
+        "A document is **read once** into blocks and *drawn* from them: `inline code`, ~~struck~~ text,",
+        "a [link to the guide](https://hirsel.example/guide), a bare address like https://hirsel.example/docs",
+        "and a [reference link][spec] all end up as runs of one text.",
+        "",
+        "## Lists and tasks",
+        "",
+        "- [x] Parse the text a block at a time",
+        "- [~] Keep the blocks that are settled",
+        "- [ ] Read only the tail again",
+        "",
+        "1. Feed the stream a piece",
+        "2. Draw what changed",
+        "",
+        "> Text can be selected across blocks with the pointer:",
+        "> a double press takes a word, a triple press the paragraph.",
+        "",
+        "<Callout title=\"Search\">",
+        "Every match is marked, and the arrows walk through them in order.",
+        "</Callout>",
+        "",
+        "| Part | Reads | Cost |",
+        "|:--|:-:|--:|",
+        "| Settled blocks | never again | 0 |",
+        "| The tail | every piece | small |",
+        "",
+        "```rust",
+        "pub fn push(mut s: Stream, piece: String) {",
+        "    string.push(mut s.src, piece)",
+        "    read_tail(mut s) // only the open block",
+        "}",
+        "```",
+        "",
+        "```diff",
+        "--- a/stream.hirsel",
+        "+++ b/stream.hirsel",
+        "@@ -1,3 +1,3 @@",
+        " fn settle(mut s: Stream) {",
+        "-    read_all(mut s)",
+        "+    read_tail(mut s)",
+        " }",
+        "```",
+        "",
+        "![A band of colour](band.png)",
+        "",
+        "![A chart that was not given](chart.png)",
+        "",
+        "Setext headings work too",
+        "------------------------",
+        "",
+        "Entities such as &copy; and &#8212; are read, and <span>tags</span> are left out.",
+        "",
+        "[spec]: https://hirsel.example/spec",
+    ]
+    let mut out = string.new()
+    for l in lines {
+        string.push(mut out, l)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn demo_new() -> Demo {
+    let mut stream = ui_widgets.md_stream.stream_new(ui_widgets.markdown.dialect_default())
+    ui_widgets.md_stream.push(mut stream, sample())
+    ui_widgets.md_stream.finish(mut stream)
+    Demo(
+        stream: take stream,
+        streaming: false,
+        sent: 0u64,
+        started: 0.0f64,
+        find: ui_widgets.md_find.find_new(),
+        query: string.new(),
+        jump: false,
+        sel: ui_widgets.md_select.selection_new(),
+        picked: 0u64,
+        drags: list.new(),
+        released: false,
+        copy_want: 0u32,
+        copied: string.new(),
+        link: string.new(),
+        focus_find: false,
+        page: false,
+        missing: MissingGlyph,
+        image_id: None,
+    )
+}
+
+fn picture_pixels() -> Bytes {
+    let w: u64 = int.widen(PICTURE_W)
+    let h: u64 = int.widen(PICTURE_H)
+    let mut px: Bytes = list.with_capacity(w * h * 4)
+    for y in 0 .. h {
+        for x in 0 .. w {
+            // Six bands of colour, lighter towards the top.
+            let band = x * 6 / w
+            let lift: u64 = 60 - y * 60 / h
+            let r: u64 = 30 + band * 30 + lift
+            let g: u64 = 150 - band * 14 + lift / 2
+            let b: u64 = 220 - band * 30
+            list.push(mut px, int.truncate(r))
+            list.push(mut px, int.truncate(g))
+            list.push(mut px, int.truncate(b))
+            list.push(mut px, 255u8)
+        }
+    }
+    px
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+pub fn doc_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_doc") }
+pub fn scroll_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_scroll") }
+pub fn find_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_find") }
+pub fn stream_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_stream") }
+pub fn next_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_next") }
+pub fn previous_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_previous") }
+pub fn copy_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_copy") }
+pub fn copy_markdown_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_copy_md") }
+pub fn page_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_page") }
+pub fn missing_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_missing") }
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color)])
+}
+
+// A small button. `toggle`: `on` says whether what it stands for is in force, which a screen
+// reader hears as pressed or not.
+fn pill(th: ui_widgets.theme.Theme, key: u64, take s: String, toggle: bool, on: bool, msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        PadXY(x: 9.0, y: 4.0),
+        Radius(th.radius_sm),
+        FontSize(11.5),
+        FontId(th.font_ui),
+        TextColor(if on { th.text_inverse } else { th.text }),
+        Bg(if on { th.accent } else { th.surface_alt }),
+        Border(width: 1.0, color: if on { th.accent } else { th.border }),
+        Cursor(CursorPointer),
+    ]
+    if toggle {
+        list.push(mut ops, SemPressed(on))
+    }
+    ui_core.vnode.button(key, take s, ops, [Bg(if on { th.accent_hover } else { th.surface_raised })], msg)
+}
+
+fn card(
+    th: ui_widgets.theme.Theme,
+    w: f32,
+    h: f32,
+    take title: String,
+    take tools: List[ui_core.vnode.View[DemoMsg]],
+    take body: List[ui_core.vnode.View[DemoMsg]],
+) -> ui_core.vnode.View[DemoMsg] {
+    let head: List[ui_core.vnode.View[DemoMsg]] = [
+        ui_core.vnode.text_v(
+            take title,
+            [FontSize(13.0), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)],
+        ),
+        ui_core.vnode.row([AlignItems(AlignCenter), Gap(4.0)], take tools),
+    ]
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.row([W(w - 2.0 * CARD_PAD), H(HEAD_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take head)]
+    for take v in take body { list.push(mut kids, take v) }
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(CARD_PAD), Gap(8.0), Clip, Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+// "2 of 7", "No matches", or nothing while nothing is looked for.
+pub fn find_status(d: Demo) -> String {
+    // A document that is arriving is searched once it is whole.
+    if string.byte_len(d.query) == 0 || d.streaming { return string.new() }
+    let n = ui_widgets.md_find.count(d.find)
+    if n == 0 { return "No matches" }
+    "\(ui_widgets.md_find.active_number(d.find)) of \(n)"
+}
+
+fn missing_name(m: ui_widgets.md_view.MissingImage) -> String {
+    match m {
+        MissingGlyph => "Missing image: frame",
+        MissingAlt => "Missing image: text",
+        MissingNothing => "Missing image: nothing",
+    }
+}
+
+fn document_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner = w - 2.0 * CARD_PAD
+    // Room for the scroll bar beside the text.
+    let doc_w = std.float.max_f32(inner - 14.0, 80.0f32)
+    let mut look = ui_widgets.md_view.look_dark(th, 0, 0)
+    if d.page { look.sizes = ui_widgets.md_view.sizes_page() }
+    let mut shown = ui_widgets.md_view.draw_plain()
+    shown.selectable = true
+    shown.sel = ui_widgets.md_select.span_in(d.sel, 0)
+    shown.marks = ui_widgets.md_find.marks_of(d.find, 0)
+    shown.missing = d.missing
+    shown.width = doc_w
+    if let Some(id) = d.image_id {
+        list.push(mut shown.images, ui_widgets.md_view.Picture(url: "band.png", image: id, w: float.from_int(PICTURE_W), h: float.from_int(PICTURE_H)))
+    }
+    let none: List[DemoMsg] = list.new()
+    let doc: ui_core.vnode.View[DemoMsg] = ui_widgets.md_view.doc_view_with(look, doc_key(), d.stream.doc, shown, none)
+
+    let no_match = ui_widgets.md_find.count(d.find) == 0
+    // A status with nothing to say would be a control without a name.
+    let said = find_status(d)
+    let mut status_ops: List[ui_core.style.StyleOp] = [FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted), MinW(70.0)]
+    if string.byte_len(said) > 0 { list.push(mut status_ops, SemRole(RoleStatus)) }
+    let status: ui_core.vnode.View[DemoMsg] = ui_core.vnode.text_v(take said, status_ops)
+    let find_row = ui_core.vnode.row([W(inner), AlignItems(AlignCenter), Gap(6.0)], [
+        ui_core.vnode.named(
+            ui_core.vnode.text_input(
+                find_key(),
+                string.from(d.query),
+                "Find in the document",
+                [WGrow(1.0), H(28.0), FontSize(12.5), FontId(th.font_ui), TextColor(th.text), Bg(th.bg), Radius(th.radius_sm), Border(width: 1.0, color: th.border), PadXY(x: 8.0, y: 6.0)],
+                [Border(width: 1.0, color: th.accent)],
+                Some(FindNext),
+            ),
+            "Find in the document",
+        ),
+        take status,
+        if no_match { ui_core.vnode.box_v([], []) } else { pill(th, previous_key(), "Previous", false, false, FindPrevious) },
+        if no_match { ui_core.vnode.box_v([], []) } else { pill(th, next_key(), "Next", false, false, FindNext) },
+    ])
+    card(th, w, h, "Document", [
+        pill(th, stream_key(), if d.streaming { "Show it whole" } else { "Stream it" }, true, d.streaming, StreamIt),
+        pill(th, page_key(), "Page sizes", true, d.page, PageSizes(!d.page)),
+        pill(th, missing_key(), missing_name(d.missing), false, false, MissingStep),
+    ], [
+        take find_row,
+        ui_core.vnode.named(
+            ui_core.vnode.scroll_free(scroll_key(), [W(inner), HGrow(1.0)], ui_core.vnode.col([W(doc_w), AlignItems(AlignStretch), PadEdges(ui_core.geom.Edges(top: 2.0, right: 0.0, bottom: 12.0, left: 0.0))], [take doc])),
+            "Document",
+        ),
+    ])
+}
+
+// A label over a value.
+fn fact(th: ui_widgets.theme.Theme, label: String, take value: String, mono: bool, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.col([W(w), Gap(2.0)], [
+        text(th, string.from(label), 11.0, th.text_muted),
+        ui_core.vnode.text_v(take value, [W(w), FontSize(12.0), FontId(if mono { th.font_mono } else { th.font_ui }), TextColor(th.text)]),
+    ])
+}
+
+// The first `READOUT_MAX` bytes of `s`, cut at a character.
+fn head_of(s: String) -> String {
+    let n = string.byte_len(s)
+    if n <= READOUT_MAX { return string.from(s) }
+    let raw = string.as_bytes(s)
+    let mut cut = READOUT_MAX
+    while cut > 0 && raw[cut] >= 0x80 && raw[cut] < 0xC0 { cut -= 1 }
+    let mut out = string.from(string.slice(s, 0, cut))
+    string.push(mut out, " ...")
+    out
+}
+
+fn readout_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner = w - 2.0 * CARD_PAD
+    let selected = if d.picked == 0 { "Nothing. Drag over the text." } else { "\(d.picked) bytes of text" }
+    let total = list.len(d.stream.doc.blocks)
+    let state = if d.streaming {
+        "\(d.stream.settled_blocks) of \(total) blocks settled, \(d.stream.last_read) bytes read for the last piece"
+    } else {
+        "Whole: \(total) blocks, \(string.byte_len(d.stream.src)) bytes"
+    }
+    card(th, w, h, "Selection", [
+        pill(th, copy_key(), "Copy", false, false, CopyText),
+        pill(th, copy_markdown_key(), "Copy Markdown", false, false, CopyMarkdown),
+    ], [
+        fact(th, "Selected", take selected, false, inner),
+        fact(th, "Copied", if string.byte_len(d.copied) == 0 { "Nothing yet. Ctrl+C or a button above." } else { head_of(d.copied) }, string.byte_len(d.copied) > 0, inner),
+        fact(th, "Link pressed", if string.byte_len(d.link) == 0 { "None" } else { string.from(d.link) }, false, inner),
+        fact(th, "Stream", take state, false, inner),
+    ])
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let right_w = std.float.clamp_f32(w * 0.32, 220.0f32, 340.0f32)
+    let left_w = std.float.max_f32(w - right_w - GAP, 160.0f32)
+    ui_core.vnode.row(
+        [W(w), H(h), Gap(GAP)],
+        [document_card(th, d, left_w, h), readout_card(th, d, right_w, h)],
+    )
+}
+
+// ============================================================================
+// Updates
+// ============================================================================
+
+fn search(mut d: Demo, jump: bool) {
+    let mut f = replace(mut d.find, ui_widgets.md_find.find_new())
+    ui_widgets.md_find.search(mut f, d.stream.doc, d.query, CaseInsensitive)
+    d.find = take f
+    d.jump = jump
+}
+
+fn count_picked(mut d: Demo) {
+    d.picked = string.byte_len(ui_widgets.md_select.copy_text(d.sel, 0, d.stream.doc))
+}
+
+// The whole sample at once, with what is looked for found in it.
+fn show_whole(mut d: Demo) {
+    let mut stream = ui_widgets.md_stream.stream_new(ui_widgets.markdown.dialect_default())
+    ui_widgets.md_stream.push(mut stream, sample())
+    ui_widgets.md_stream.finish(mut stream)
+    d.stream = take stream
+    d.streaming = false
+    search(mut d, false)
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        StreamIt => {
+            ui_widgets.md_select.clear(mut d.sel)
+            d.picked = 0
+            if d.streaming {
+                show_whole(mut d)
+            } else {
+                // An empty document that `tick` fills. Matches come back when it is whole.
+                d.stream = ui_widgets.md_stream.stream_new(ui_widgets.markdown.dialect_default())
+                d.streaming = true
+                d.sent = 0
+                d.started = now
+                ui_widgets.md_find.clear(mut d.find)
+            }
+        },
+        FindNext => {
+            ui_widgets.md_find.next(mut d.find)
+            d.jump = true
+        },
+        FindPrevious => {
+            ui_widgets.md_find.previous(mut d.find)
+            d.jump = true
+        },
+        CopyText => { d.copy_want = 1 },
+        CopyMarkdown => { d.copy_want = 2 },
+        PageSizes(on) => { d.page = on },
+        MissingStep => {
+            d.missing = match d.missing {
+                MissingGlyph => MissingAlt,
+                MissingAlt => MissingNothing,
+                MissingNothing => MissingGlyph,
+            }
+        },
+    }
+}
+
+// Ctrl or Cmd with F goes to the find field, with C copies the selection (as Markdown with
+// Shift) and with A selects the document; Escape drops the selection.
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if key_code == ui_core.root.KEY_ESCAPE {
+        if !d.sel.on { return false }
+        ui_widgets.md_select.clear(mut d.sel)
+        d.picked = 0
+        return true
+    }
+    let command = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 && (mods & ui_core.root.MOD_ALT) == 0
+    if !command { return false }
+    if key_code == ui_core.root.KEY_F || key_code == 102 {
+        d.focus_find = true
+        return true
+    }
+    // In the find field these two are the field's own.
+    if focus_key == find_key() { return false }
+    if key_code == ui_core.root.KEY_C || key_code == 99 {
+        if !d.sel.on { return false }
+        d.copy_want = if (mods & ui_core.root.MOD_SHIFT) != 0 { 2 } else { 1 }
+        return true
+    }
+    if key_code == ui_core.root.KEY_A || key_code == 97 {
+        let mut s = d.sel
+        ui_widgets.md_select.select_all(mut s, 0, 0, d.stream.doc)
+        d.sel = s
+        count_picked(mut d)
+        return true
+    }
+    false
+}
+
+// A step of a drag on the document. Where in the text it is can only be told from the laid
+// out tree, so the step is kept for `sync`.
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    if drag.key != doc_key() { return false }
+    list.push(mut d.drags, drag)
+    true
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    if key != doc_key() { return false }
+    d.released = true
+    true
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    if key != find_key() { return false }
+    d.query = string.from(value)
+    search(mut d, true)
+    true
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    if d.image_id == None {
+        match ui_core.image.register_rgba8(mut rr.images, PICTURE_W, PICTURE_H, picture_pixels()) {
+            Ok(id) => { d.image_id = Some(id); changed = true },
+            Error(_) => {},
+        }
+    }
+
+    // The pointer's steps, in the order they came, and then its release.
+    if list.len(d.drags) > 0 {
+        let steps = replace(mut d.drags, list.new())
+        let mut s = d.sel
+        let mut moved = false
+        for step in steps {
+            if ui_widgets.md_select.on_drag(mut s, rr, doc_key(), d.stream.doc, 0u64, step) { moved = true }
+        }
+        d.sel = s
+        if moved {
+            count_picked(mut d)
+            changed = true
+        }
+    }
+    if d.released {
+        d.released = false
+        let mut s = d.sel
+        if ui_widgets.md_select.release(mut s) {
+            // A press that selected nothing: on a link, it is followed.
+            let link = ui_widgets.md_select.link_at(d.stream.doc, s.head.leaf, s.head.byte)
+            if link != 0 { d.link = ui_widgets.markdown.link_url(d.stream.doc, link) }
+            d.picked = 0
+        }
+        d.sel = s
+        changed = true
+    }
+
+    if d.copy_want != 0 {
+        let copied = if d.copy_want == 2 {
+            ui_widgets.md_select.copy_markdown(d.sel, 0, d.stream.doc)
+        } else {
+            ui_widgets.md_select.copy_text(d.sel, 0, d.stream.doc)
+        }
+        d.copy_want = 0
+        if string.byte_len(copied) > 0 {
+            d.copied = string.from(copied)
+            ui_core.root.clipboard_store(mut rr, take copied)
+            changed = true
+        }
+    }
+
+    if d.focus_find {
+        d.focus_find = false
+        let _ = ui_core.root.focus_key(mut rr, find_key())
+        changed = true
+    }
+
+    if d.jump {
+        d.jump = false
+        if let Some(hit) = ui_widgets.md_find.active_hit(d.find) {
+            if ui_core.root.scroll_into_view(mut rr, scroll_key(), ui_widgets.md_view.leaf_key(doc_key(), hit.leaf)) { changed = true }
+        }
+    }
+
+    // A document that is arriving is followed to its end.
+    if d.streaming {
+        let node = ui_core.root.node_of_key(rr, scroll_key())
+        if node != ui_core.arena.NONE_NODE {
+            ui_core.root.set_scroll(mut rr, node, 0.0f32, 1.0e9f32)
+        }
+    }
+    changed
+}
+
+// The byte of `s` at or after `at` where a character begins.
+fn char_start(s: String, at: u64) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = if at > n { n } else { at }
+    while i < n && raw[i] >= 0x80 && raw[i] < 0xC0 { i += 1 }
+    i
+}
+
+// Feeds the stream what has arrived by `now`: only the end of the text is read again.
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    if !d.streaming { return false }
+    let whole = sample()
+    let total = string.byte_len(whole)
+    let elapsed = (now - d.started) * STREAM_RATE
+    let due_res: Result[u64, FloatError] = float.to_int(float.floor(if float.gt(elapsed, 0.0f64) { elapsed } else { 0.0f64 }))
+    let due: u64 = match due_res {
+        Ok(v) => if v >= total { total } else { char_start(whole, v) },
+        Error(_) => total,
+    }
+    if due <= d.sent { return false }
+    ui_widgets.md_stream.push(mut d.stream, string.from(string.slice(whole, d.sent, due)))
+    d.sent = due
+    if due >= total {
+        ui_widgets.md_stream.finish(mut d.stream)
+        d.streaming = false
+        search(mut d, false)
+    }
+    true
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    d.streaming
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0
+const TEST_H: f32 = 640.0
+
+fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(TEST_W), H(TEST_H)], [demo_view(th, d, TEST_W, TEST_H)]))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+}
+
+// Hands the root's signals to the demo as the app does, then lays the view out again.
+// What the demo put on the clipboard on the way comes back.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) -> String {
+    let mut stored = string.new()
+    for _ in 0u64 .. 2 {
+        let focus = ui_core.root.focused_key(rr)
+        for take s in ui_core.root.drain_signals(mut rr) {
+            match s {
+                SigAction(m) => { update(mut d, m, now) },
+                SigKey(codepoint, key_code, mods) => { let _ = on_key(mut d, focus, codepoint, key_code, mods, now) },
+                SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, now) },
+                SigPointerDragEnd(key, cancelled) => { let _ = on_drag_end(mut d, key, cancelled) },
+                SigTextChanged(key, value) => { let _ = on_text(mut d, key, value) },
+                SigClipboardStore(clip) => { stored = string.from(clip) },
+                _ => {},
+            }
+        }
+        let _ = sync(mut d, mut rr, now)
+        mount(mut rr, mut d)
+    }
+    stored
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, now: f64) -> String {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    press(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    release(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    route(mut rr, mut d, now)
+}
+
+fn type_text(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, s: String) {
+    let mut at: u64 = 0
+    while let Some((ch, next_at)) = string.next_scalar(s, at) {
+        let cp: u32 = char.to_u32(ch)
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: cp, key_code: cp, mods: 0u32))
+        at = next_at
+    }
+    let _ = route(mut rr, mut d, 0.0)
+}
+
+fn has_part(hay: String, needle: String) -> bool {
+    string.contains(hay, needle)
+}
+
+// Whether something on screen reads `s`, as assistive technology is told it.
+fn shows(mut rr: ui_core.root.RenderRoot[DemoMsg], s: String) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        if has_part(n.label, s) || has_part(n.value, s) { return true }
+    }
+    false
+}
+
+fn audit_clean(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+// Every text of `doc`, a line each.
+fn all_text(doc: ui_widgets.markdown.Doc) -> String {
+    let mut out = string.new()
+    for l in ui_widgets.markdown.leaves(doc) {
+        string.push(mut out, l.text)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+// The window box of text `leaf` of the document.
+fn leaf_rect(rr: ui_core.root.RenderRoot[DemoMsg], leaf: u64) -> ui_core.geom.Rect {
+    rect_of(rr, ui_widgets.md_view.leaf_key(doc_key(), leaf))
+}
+
+fn on_screen(rr: ui_core.root.RenderRoot[DemoMsg], leaf: u64) -> bool {
+    let r = leaf_rect(rr, leaf)
+    let v = rect_of(rr, scroll_key())
+    float.gt(r.h, 0.0f32) && float.ge(r.y, v.y - 0.5) && float.le(r.y + r.h, v.y + v.h + 0.5)
+}
+
+@test
+fn the_page_opens_on_the_whole_document_and_passes_the_audit() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d)
+    assert(audit_clean(mut rr))
+    assert(shows(mut rr, "Markdown, drawn natively"))
+    assert(shows(mut rr, "Lists and tasks"))
+    assert(!d.streaming && !wants_frames(d, 0.0))
+    // The picture that was given is drawn; the other is named by its alternative text.
+    let mut pictures: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.role == RoleImage { pictures += 1 }
+    }
+    assert(pictures == 2)
+    // The look options: page sizes make the document taller, and a missing image can be
+    // left out.
+    let chat_h = rect_of(rr, doc_key()).h
+    let _ = click_key(mut rr, mut d, page_key(), 0.0)
+    assert(d.page && float.gt(rect_of(rr, doc_key()).h, chat_h + 20.0))
+    let _ = click_key(mut rr, mut d, missing_key(), 0.0)
+    let _ = click_key(mut rr, mut d, missing_key(), 0.0)
+    assert(d.missing == MissingNothing)
+    assert(audit_clean(mut rr))
+    Ok(())
+}
+
+@test
+fn stream_it_feeds_the_document_in_pieces_on_the_clock() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d)
+    let whole_blocks = list.len(d.stream.doc.blocks)
+    let whole_text = all_text(d.stream.doc)
+
+    let _ = click_key(mut rr, mut d, stream_key(), 10.0)
+    assert(d.streaming && wants_frames(d, 10.0))
+    assert(list.len(d.stream.doc.blocks) == 0)
+    // No time has passed: nothing came.
+    assert(!tick(mut d, 10.0, 0.016))
+
+    // Half a second in, the head of the text is there and the rest is not.
+    assert(tick(mut d, 10.5, 0.016))
+    mount(mut rr, mut d)
+    assert(d.sent == 260 && d.streaming)
+    assert(shows(mut rr, "Markdown, drawn natively"))
+    assert(!shows(mut rr, "Setext headings work too"))
+    assert(list.len(d.stream.doc.blocks) < whole_blocks)
+    assert(audit_clean(mut rr))
+
+    // A frame later only the end of the text is read again, not what is settled.
+    let mut most: u64 = 0
+    let mut t: f64 = 10.5
+    while d.streaming && float.lt(t, 20.0f64) {
+        t += 0.016
+        let _ = tick(mut d, t, 0.016)
+        // Until the link definition in the last line, which has the whole text read again.
+        if d.sent < 1200 && d.stream.last_read > most { most = d.stream.last_read }
+    }
+    assert(!d.streaming && !wants_frames(d, t))
+    assert(most > 0 && most < 420)
+    assert(d.stream.whole_reads <= 2)
+    // Whole, it is the document the page opened on.
+    assert(list.len(d.stream.doc.blocks) == whole_blocks)
+    assert(all_text(d.stream.doc) == whole_text)
+    mount(mut rr, mut d)
+    assert(shows(mut rr, "Whole: "))
+
+    // Pressed while it streams, the control shows the document whole at once.
+    let _ = click_key(mut rr, mut d, stream_key(), 30.0)
+    let _ = tick(mut d, 30.1, 0.016)
+    assert(d.streaming && list.len(d.stream.doc.blocks) < whole_blocks)
+    let _ = click_key(mut rr, mut d, stream_key(), 30.2)
+    assert(!d.streaming && list.len(d.stream.doc.blocks) == whole_blocks)
+    Ok(())
+}
+
+@test
+fn the_find_field_counts_matches_and_steps_through_them() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d)
+    assert(find_status(d) == "")
+    // Ctrl+F gives the field the keyboard.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 102u32, key_code: ui_core.root.KEY_F, mods: ui_core.root.MOD_CTRL))
+    let _ = route(mut rr, mut d, 0.0)
+    assert(ui_core.root.focused_key(rr) == find_key())
+
+    type_text(mut rr, mut d, "TAIL")
+    let n = ui_widgets.md_find.count(d.find)
+    assert(n == 4)
+    assert(find_status(d) == "1 of 4")
+    assert(shows(mut rr, "1 of 4"))
+    let first = option.unwrap(ui_widgets.md_find.active_hit(d.find))
+    assert(on_screen(rr, first.leaf))
+    // The match is drawn apart from the text around it.
+    let node: u64 = int.widen(ui_core.root.node_of_key(rr, ui_widgets.md_view.leaf_key(doc_key(), first.leaf)))
+    assert(list.len(rr.tree.rich_spans[node]) >= 3)
+
+    // Enter and the buttons step through them; the one before the first is the last, which
+    // is further down than the view shows and is scrolled to.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ENTER, mods: 0u32))
+    let _ = route(mut rr, mut d, 0.0)
+    assert(find_status(d) == "2 of 4")
+    let _ = click_key(mut rr, mut d, next_key(), 0.0)
+    assert(find_status(d) == "3 of 4")
+    let _ = click_key(mut rr, mut d, previous_key(), 0.0)
+    let _ = click_key(mut rr, mut d, previous_key(), 0.0)
+    let _ = click_key(mut rr, mut d, previous_key(), 0.0)
+    assert(find_status(d) == "4 of 4")
+    let last = option.unwrap(ui_widgets.md_find.active_hit(d.find))
+    assert(last.leaf > first.leaf && on_screen(rr, last.leaf))
+    assert(float.gt(rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, scroll_key()))].offset_y, 10.0f32))
+    assert(audit_clean(mut rr))
+
+    // Nothing found: the count says so and the buttons go.
+    let _ = click_key(mut rr, mut d, find_key(), 0.0)
+    type_text(mut rr, mut d, "zzz")
+    assert(find_status(d) == "No matches")
+    assert(ui_core.root.node_of_key(rr, next_key()) == ui_core.arena.NONE_NODE)
+    assert(audit_clean(mut rr))
+    Ok(())
+}
+
+@test
+fn a_drag_selects_text_which_the_readout_counts_and_the_buttons_and_keys_copy() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d)
+    assert(shows(mut rr, "Nothing. Drag over the text."))
+    // From the heading into the paragraph under it.
+    let from = leaf_rect(rr, 0)
+    let to = leaf_rect(rr, 1)
+    press(mut rr, from.x + 1.0, from.y + from.h / 2.0)
+    let _ = route(mut rr, mut d, 0.0)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: to.x + 120.0, y: to.y + 6.0))
+    let _ = route(mut rr, mut d, 0.0)
+    release(mut rr, to.x + 120.0, to.y + 6.0)
+    let _ = route(mut rr, mut d, 0.0)
+    assert(d.sel.on && !d.sel.dragging && d.picked > 30)
+    assert(shows(mut rr, "\(d.picked) bytes of text"))
+    assert(audit_clean(mut rr))
+
+    // The button copies it as text, the other one as Markdown with its marks.
+    let plain = click_key(mut rr, mut d, copy_key(), 0.0)
+    assert(has_part(plain, "Markdown, drawn natively\n\nA docu"))
+    assert(d.copied == plain && shows(mut rr, "A docu"))
+    let marked = click_key(mut rr, mut d, copy_markdown_key(), 0.0)
+    assert(has_part(marked, "# Markdown, drawn natively\n\nA docu"))
+
+    // Ctrl+A takes the document and Ctrl+C copies it; Escape lets it go.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 97u32, key_code: ui_core.root.KEY_A, mods: ui_core.root.MOD_CTRL))
+    let _ = route(mut rr, mut d, 0.0)
+    assert(d.picked > 900)
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 99u32, key_code: ui_core.root.KEY_C, mods: ui_core.root.MOD_CTRL))
+    let all = route(mut rr, mut d, 0.0)
+    assert(has_part(all, "Markdown, drawn natively") && has_part(all, "are left out."))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    let _ = route(mut rr, mut d, 0.0)
+    assert(!d.sel.on && d.picked == 0)
+    Ok(())
+}
+
+@test
+fn a_press_on_a_link_reads_out_where_it_goes() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d)
+    assert(shows(mut rr, "None"))
+    // The paragraph's second line begins with the link.
+    let para = leaf_rect(rr, 1)
+    let para_text = ui_widgets.markdown.leaves(d.stream.doc)[1].text
+    let mut at: Option[(f32, f32)] = None
+    let mut y = para.y + 4.0
+    while float.lt(y, para.y + para.h) {
+        let mut x = para.x + 4.0
+        while float.lt(x, para.x + para.w) {
+            if let Some(p) = ui_widgets.md_select.locate(rr, doc_key(), d.stream.doc, 0u64, x, y) {
+                if ui_widgets.md_select.link_at(d.stream.doc, p.leaf, p.byte) == 1 {
+                    if let None = at { at = Some((x, y)) }
+                }
+            }
+            x += 12.0
+        }
+        y += 8.0
+    }
+    assert(string.contains(para_text, "link to the guide"))
+    let (x, y2) = option.unwrap(at)
+    press(mut rr, x, y2)
+    let _ = route(mut rr, mut d, 0.0)
+    release(mut rr, x, y2)
+    let _ = route(mut rr, mut d, 0.0)
+    assert(d.link == "https://hirsel.example/guide")
+    assert(!d.sel.on && shows(mut rr, "https://hirsel.example/guide"))
+    Ok(())
+}

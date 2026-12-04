@@ -76,9 +76,9 @@ fn kind_at(text: String, at: u64, end: u64, back: bool) -> u8 noalloc {
     }
     match string.next_scalar(text, from) {
         Some((c, _)) => {
-            if std.char.is_whitespace(c) { 0u8 } else if std.char.is_alphanumeric(c) { 2u8 } else { 1u8 }
+            if std.char.is_whitespace(c) { 0 } else if std.char.is_alphanumeric(c) { 2 } else { 1 }
         },
-        None => 0u8,
+        None => 0,
     }
 }
 
@@ -240,15 +240,15 @@ fn tail_run(text: String, end: u64) -> Option[(u64, Scope)] noalloc {
     let raw = string.as_bytes(text)
     if end == 0 { return None }
     // The last line, and the lines above it up to a blank one.
-    let mut first = line_start_of(raw, 0u64, end)
+    let mut first = line_start_of(raw, 0, end)
     if line_blank(raw, first, end) {
         // The text ends with a line break: the line before it is the last.
         if first == 0 { return None }
-        let above = line_start_of(raw, 0u64, first - 1)
+        let above = line_start_of(raw, 0, first - 1)
         if line_blank(raw, above, first - 1) { return None }
     }
     while first > 0 {
-        let above = line_start_of(raw, 0u64, first - 1)
+        let above = line_start_of(raw, 0, first - 1)
         if line_blank(raw, above, first - 1) { break }
         first = above
     }
@@ -266,6 +266,20 @@ fn tail_run(text: String, end: u64) -> Option[(u64, Scope)] noalloc {
         at = line_end_of(raw, at, end) + 1
     }
     Some((start, scope))
+}
+
+// Whether the `<` at `i` begins a tag whose end has not come: a letter or `/` follows it
+// (or nothing yet), and neither `>` nor a line break is in what there is.
+fn tag_arriving(raw: Bytes, i: u64, end: u64) -> bool noalloc {
+    if i + 1 < end {
+        let c = raw[i + 1]
+        let name = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'/'
+        if !name { return false }
+    }
+    for j in i + 1 .. end {
+        if raw[j] == b'>' || raw[j] == 0x0A { return false }
+    }
+    true
 }
 
 // What ends the text `text[base..end]`, the last of a stream: nothing when nothing is open
@@ -304,6 +318,12 @@ fn close_tail(text: String, base: u64, end: u64, scope: Scope) -> Option[Patch] 
                 },
             }
             continue
+        }
+        // A tag that is still arriving is hidden until its line or its `>` has come. This
+        // is not in Rune, which shows the tag's first characters as text for a moment.
+        if c == b'<' && tag_arriving(raw, i, end) {
+            cut = i
+            break
         }
         // At the very end: hidden while it may still open an image.
         if c == b'!' && i + 1 == end && kind_at(text, i, end, true) != 2 {
@@ -478,20 +498,20 @@ fn held_table(text: String) -> Option[u64] noalloc {
     let len = list.len(raw)
     let open = len == 0 || raw[len - 1] != 0x0A
     let body = if open { len } else { len - 1 }
-    let line = line_start_of(raw, 0u64, body)
+    let line = line_start_of(raw, 0, body)
     if !starts_piped(raw, line, body) { return None }
     if open {
         // A delimiter row arriving under a header: both wait.
         if line > 0 && is_delim(raw, line, body) {
-            let s = line_start_of(raw, 0u64, line - 1)
+            let s = line_start_of(raw, 0, line - 1)
             let piped = starts_piped(raw, s, line - 1) && !is_delim(raw, s, line - 1)
-            let above_piped = s > 0 && starts_piped(raw, line_start_of(raw, 0u64, s - 1), s - 1)
+            let above_piped = s > 0 && starts_piped(raw, line_start_of(raw, 0, s - 1), s - 1)
             if piped && !above_piped { return Some(s) }
         }
         return Some(line)
     }
     // A finished line under another `|` line is no header: that one would be, and is not.
-    if line == 0 || !starts_piped(raw, line_start_of(raw, 0u64, line - 1), line - 1) { return Some(line) }
+    if line == 0 || !starts_piped(raw, line_start_of(raw, 0, line - 1), line - 1) { return Some(line) }
     None
 }
 
@@ -505,7 +525,7 @@ fn columns(doc: markdown.Doc) -> u64 noalloc {
     if n == 0 { return 0 }
     match doc.blocks[n - 1] {
         MdTable(aligns, widths: _, head: _, rows: _) => list.len(aligns),
-        _ => 0u64,
+        _ => 0,
     }
 }
 
