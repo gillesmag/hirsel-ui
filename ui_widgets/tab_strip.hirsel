@@ -1,0 +1,1516 @@
+// A browser-style strip of tabs: closable, pinned, grouped, reordered by dragging, and
+// pulled off the strip.
+//
+// The app keeps a `TabStrip` (it owns the tabs and groups) and hands it what happens:
+// - `update` for the messages its nodes send (`StripMsg`, mapped into the app's own by `wrap`),
+// - `dragged` and `drag_ended` for `SigPointerDrag` and `SigPointerDragEnd`: a press on a
+//   tab is the first step of its drag, so these carry the pointer's selection too,
+// - `key_pressed` for `SigKey` while `focused`,
+// - `middle_clicked` for `SigMiddleClick`, and `tab_at_key` to find the tab a
+//   `SigRightClick` landed on, for a menu of its own,
+// - `sync` after each layout, `tick` each frame while `wants_frames`.
+// Each returns what it did as a `StripEvent`. The strip never closes a tab by itself: it
+// reports `StripCloseAsked` and the app calls `close` (or asks the user first).
+//
+// Widths: unpinned tabs share the strip, between `TAB_MIN_WIDTH` and `TAB_MAX_WIDTH`; once
+// they are at the minimum the strip scrolls. Pinned tabs come first, are `PINNED_WIDTH` wide,
+// show only their icon and have no close button. A narrow tab drops its close button
+// (`DensityCompact`) and then its title (`DensityIconOnly`). After a tab is closed with the
+// pointer the others keep their width until the pointer leaves the strip, so the next close
+// button lands under it.
+//
+// Dragging: a tab follows the pointer along the strip after `SLOP` pixels and the tabs it
+// passes step aside on springs. It stays among its own kind: pinned among pinned, a grouped
+// tab inside its group, an ungrouped one between groups. A group's chip drags the whole group
+// past the tabs and groups beside it. With `tear_out`, dragging `DETACH` pixels across the
+// strip pulls the tab or group off: it follows the pointer freely, the rest close the gap,
+// and letting go reports where (`StripTornOut`). Brought back within `REATTACH` it joins the
+// reorder again. Near an end of a scrolled strip a drag scrolls it. Escape puts everything
+// back.
+//
+// Keyboard: the strip is one tab stop, on the active tab. Left, Right, Home and End move to
+// another tab and select it; Delete or Backspace asks to close it.
+//
+// Past `BAND_PAST` tabs only those near what the strip shows are built, with the active tab
+// and one being dragged.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/shell/tab_strip.rs and tab_strip/{drag,layout,tab,group,auto_scroll}.rs.
+
+pub const TAB_HEIGHT: f32 = 28.0
+pub const TAB_GAP: f32 = 6.0
+pub const TAB_MIN_WIDTH: f32 = 28.0
+pub const TAB_MAX_WIDTH: f32 = 224.0
+pub const PINNED_WIDTH: f32 = 36.0
+// The new-tab button at the strip's end, outside what scrolls.
+pub const TRAILING_WIDTH: f32 = 28.0
+// Pixels the pointer travels before a press becomes a drag.
+pub const SLOP: f32 = 4.0
+// Pixels across the strip at which a drag pulls the tab off, and within which it rejoins.
+pub const DETACH: f32 = 36.0
+pub const REATTACH: f32 = 24.0
+// Tabs past which only those near what shows are built.
+pub const BAND_PAST: u64 = 40
+
+// Auto-scroll: the share of the strip at each end that scrolls, and the fastest speed in
+// pixels a second.
+const EDGE_SHARE: f32 = 0.05
+const EDGE_SPEED: f32 = 480.0
+
+pub type TabStatus: key =
+    TabQuiet
+    | TabBusy
+    | TabAttention
+    | TabUnread
+    | TabFailed
+
+// How much of itself a tab shows at its width.
+pub type TabDensity: key =
+    DensityFull
+    // No close button unless it is the active tab.
+    | DensityCompact
+    // Only the icon.
+    | DensityIconOnly
+
+pub fn density_for(width: f32) -> TabDensity noalloc {
+    if float.le(width, 44.0f32) {
+        DensityIconOnly
+    } else if float.le(width, 64.0f32) {
+        DensityCompact
+    } else {
+        DensityFull
+    }
+}
+
+// The width of each unpinned tab when `unpinned` of them and `pinned` pinned ones share
+// `available` pixels with `gap` between neighbours.
+pub fn tab_width(available: f32, unpinned: u64, pinned: u64, gap: f32) -> f32 noalloc {
+    if unpinned == 0 { return TAB_MAX_WIDTH }
+    let u: f32 = float.from_int(unpinned)
+    let p: f32 = float.from_int(pinned)
+    let gaps = (u + p - 1.0) * gap
+    std.float.clamp_f32((available - p * PINNED_WIDTH - gaps) / u, TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+}
+
+pub type Tab {
+    // The app's own number for the tab; unique in the strip and not 0.
+    id: u64,
+    title: String,
+    // A `ui_text.outline` icon; 0 for an empty mark.
+    icon: u32,
+    status: TabStatus,
+    pinned: bool,
+    closable: bool,
+}
+
+pub fn tab_new(id: u64, take title: String, icon: u32) -> Tab {
+    Tab(id: id, title: take title, icon: icon, status: TabQuiet, pinned: false, closable: true)
+}
+
+// A run of neighbouring unpinned tabs under one chip.
+pub type TabGroup {
+    id: u64,
+    title: String,
+    // Its tabs: `start` up to but not including `end` in `tabs`.
+    start: u64,
+    end: u64,
+    // Folded: only the chip shows.
+    collapsed: bool,
+    color: ui_core.geom.Color,
+    // The chip's width.
+    chip_w: f32,
+}
+
+pub fn group_new(id: u64, take title: String, start: u64, end: u64, color: ui_core.geom.Color) -> TabGroup {
+    let chars: f32 = float.from_int(string.byte_len(title))
+    TabGroup(id: id, title: take title, start: start, end: end, collapsed: false, color: color, chip_w: std.float.clamp_f32(26.0 + chars * 6.5, 40.0f32, 140.0f32))
+}
+
+// What the strip's nodes send.
+pub type StripMsg: key =
+    // The close button of the tab with this id.
+    StripClose(u64)
+    // The new-tab button.
+    | StripNew
+
+// What a step did, for the app to act on.
+pub type StripEvent =
+    StripNothing
+    | StripSelected(u64)
+    // The user asked to close this tab: call `close`.
+    | StripCloseAsked(u64)
+    | StripNewAsked
+    // The tab was moved from index `from` to index `to` (already done in `tabs`).
+    | StripMoved(id: u64, from: u64, to: u64)
+    // A torn-out tab is at window point (`x`, `y`): a host with several windows shows it
+    // there in a window of its own.
+    | StripTearMove(id: u64, x: f32, y: f32)
+    // A torn-out tab was let go at window point (`x`, `y`). It is still in `tabs` at `index`.
+    | StripTornOut(id: u64, index: u64, x: f32, y: f32)
+    // The group's `count` tabs, which started at index `from`, now start at `to` (already
+    // done in `tabs` and `groups`).
+    | StripGroupMoved(group: u64, from: u64, to: u64, count: u64)
+    | StripGroupTearMove(group: u64, x: f32, y: f32)
+    | StripGroupTornOut(group: u64, x: f32, y: f32)
+    // A press on the group's chip folded or unfolded it (already done).
+    | StripGroupToggled(group: u64, collapsed: bool)
+
+pub type StripResult {
+    // The step was the strip's and the view must be rebuilt.
+    handled: bool,
+    event: StripEvent,
+}
+
+fn nothing() -> StripResult noalloc { StripResult(handled: false, event: StripNothing) }
+fn did(event: StripEvent) -> StripResult noalloc { StripResult(handled: true, event: event) }
+
+// The pointer's gesture. `tx`, `ty`: its travel since the press. `scrolled`: how far the
+// strip was scrolled at the press, so a drag that scrolls it keeps the tab under the pointer.
+type Gesture =
+    GIdle
+    | GPressedTab(index: u64, tx: f32, ty: f32, scrolled: f32)
+    // Along the strip: `delta` is the travel held inside the tab's lane.
+    | GReorder(from: u64, to: u64, delta: f32, pitch: f32, tx: f32, ty: f32, scrolled: f32)
+    | GTorn(from: u64, pitch: f32, tx: f32, ty: f32, scrolled: f32)
+    | GPressedGroup(group: u64, tx: f32, ty: f32, scrolled: f32)
+    // `to_tab`: where the group's first tab lands once its tabs are taken out.
+    | GGroupReorder(group: u64, from_unit: u64, to_unit: u64, to_tab: u64, delta: f32, span: f32, tx: f32, ty: f32, scrolled: f32)
+    | GGroupTorn(group: u64, from_unit: u64, span: f32, tx: f32, ty: f32, scrolled: f32)
+
+// Where a gesture stands, for an app that shows it.
+pub type StripPhase: key =
+    PhaseIdle
+    | PhasePressed
+    | PhaseReordering
+    | PhaseTornOut
+
+pub type TabStrip {
+    key: u64,
+    // Pinned tabs first. After changing `tabs` or `groups` by hand, call `tabs_changed`.
+    tabs: List[Tab],
+    // In the order of their tabs, none overlapping, none among the pinned tabs, none empty.
+    groups: List[TabGroup],
+    // The active tab's id.
+    active: Option[u64],
+    // A drag across the strip pulls a tab or group off it.
+    tear_out: bool,
+    // The strip's only tab tears out too.
+    tear_lone: bool,
+    // The strip ends in a new-tab button.
+    new_button: bool,
+    // A tab or its close button has the keyboard, as of the last `sync`.
+    focused: bool,
+    gesture: Gesture,
+    // The width tabs keep while the pointer closes them one after another.
+    width_lock: Option[f32],
+    // The close in flight came from the pointer: `close` locks the width.
+    lock_armed: bool,
+    // The tab whose close button the press in flight landed on: that press selects nothing.
+    close_pressed: u64,
+    pinned: u64,
+    shifts: springs.Springs,
+    // Where the strip and its scrolling part are, as of the last `sync`.
+    strip_w: f32,
+    view_x: f32,
+    view_y: f32,
+    view_w: f32,
+    scroll: f32,
+    max_scroll: f32,
+    // Things `sync` is to do.
+    focus_want: bool,
+    reveal_want: bool,
+    scroll_want: Option[f32],
+    // The node a drag is on and where the pointer last was.
+    drag_key: u64,
+    pointer_x: f32,
+    pointer_y: f32,
+}
+
+pub fn strip_new(key: u64, take tabs: List[Tab]) -> TabStrip {
+    let mut st = TabStrip(
+        key: key,
+        tabs: take tabs,
+        groups: list.new(),
+        active: None,
+        tear_out: false,
+        tear_lone: false,
+        new_button: true,
+        focused: false,
+        gesture: GIdle,
+        width_lock: None,
+        lock_armed: false,
+        close_pressed: 0u64,
+        pinned: 0u64,
+        shifts: springs.springs_new(),
+        strip_w: 0.0f32,
+        view_x: 0.0f32,
+        view_y: 0.0f32,
+        view_w: 0.0f32,
+        scroll: 0.0f32,
+        max_scroll: 0.0f32,
+        focus_want: false,
+        reveal_want: false,
+        scroll_want: None,
+        drag_key: 0u64,
+        pointer_x: 0.0f32,
+        pointer_y: 0.0f32,
+    )
+    tabs_changed(mut st)
+    if list.len(st.tabs) > 0 { st.active = Some(st.tabs[0].id) }
+    st
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+// The whole strip, and the part of it that scrolls.
+pub fn strip_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip", key) }
+pub fn scroll_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_scroll", key) }
+pub fn tab_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_tab", key ^ ui_core.vnode.key_indexed("strip_id", id)) }
+// The node that holds the keyboard for the tab with `id`.
+pub fn tab_focus_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_focus", key ^ ui_core.vnode.key_indexed("strip_id", id)) }
+pub fn close_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_close", key ^ ui_core.vnode.key_indexed("strip_id", id)) }
+pub fn chip_key(key: u64, group: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_chip", key ^ ui_core.vnode.key_indexed("strip_id", group)) }
+pub fn new_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("strip_new", key) }
+
+// ============================================================================
+// The tabs and groups
+// ============================================================================
+
+// Puts `tabs` and `groups` in order after the app changed them: pinned tabs first (keeping
+// their order), groups sorted, held clear of the pinned tabs and of each other, empty ones
+// dropped, and the active tab one that exists.
+pub fn tabs_changed(mut st: TabStrip) {
+    let count = list.len(st.tabs)
+    let mut pinned: u64 = 0
+    let mut sorted = true
+    for i in 0 .. count {
+        if st.tabs[i].pinned {
+            if i != pinned { sorted = false }
+            pinned += 1
+        }
+    }
+    if !sorted {
+        // Stable: each pinned tab moves up to the end of the pinned ones before it.
+        let mut at: u64 = 0
+        for i in 0 .. count {
+            if st.tabs[i].pinned {
+                if i != at {
+                    let t = list.remove(mut st.tabs, i)
+                    list.insert(mut st.tabs, at, take t)
+                }
+                at += 1
+            }
+        }
+    }
+    st.pinned = pinned
+    let mut kept: List[TabGroup] = list.new()
+    let mut cursor = pinned
+    let was = replace(mut st.groups, list.new())
+    // Sorted by where they start: a few groups, so by repeated selection.
+    let mut used: List[bool] = list.new()
+    for _ in 0u64 .. list.len(was) { list.push(mut used, false) }
+    for _ in 0u64 .. list.len(was) {
+        let mut best: Option[u64] = None
+        for j in 0u64 .. list.len(was) {
+            if used[j] { continue }
+            match best {
+                Some(b) => { if was[j].start < was[b].start { best = Some(j) } },
+                None => { best = Some(j) },
+            }
+        }
+        let j = match best {
+            Some(b) => b,
+            None => break,
+        }
+        used[j] = true
+        let lo = if was[j].start > cursor { was[j].start } else { cursor }
+        let start = if lo < count { lo } else { count }
+        let hi = if was[j].end < count { was[j].end } else { count }
+        let end = if hi > start { hi } else { start }
+        if end > start {
+            list.push(mut kept, TabGroup(id: was[j].id, title: string.from(was[j].title), start: start, end: end, collapsed: was[j].collapsed, color: was[j].color, chip_w: was[j].chip_w))
+            cursor = end
+        }
+    }
+    st.groups = take kept
+    let alive = match st.active {
+        Some(id) => index_of(st, id) != None,
+        None => true,
+    }
+    if !alive { st.active = None }
+}
+
+pub fn index_of(st: TabStrip, id: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(st.tabs) {
+        if st.tabs[i].id == id { return Some(i) }
+    }
+    None
+}
+
+// The group tab `i` is in, as an index into `groups`.
+fn group_of(st: TabStrip, i: u64) -> Option[u64] noalloc {
+    for g in 0u64 .. list.len(st.groups) {
+        if st.groups[g].start <= i && i < st.groups[g].end { return Some(g) }
+    }
+    None
+}
+
+fn group_index(st: TabStrip, id: u64) -> Option[u64] noalloc {
+    for g in 0u64 .. list.len(st.groups) {
+        if st.groups[g].id == id { return Some(g) }
+    }
+    None
+}
+
+// Tab `i` is inside a folded group.
+fn hidden(st: TabStrip, i: u64) -> bool noalloc {
+    match group_of(st, i) {
+        Some(g) => st.groups[g].collapsed,
+        None => false,
+    }
+}
+
+// The unpinned tabs that show.
+fn shown_unpinned(st: TabStrip) -> u64 noalloc {
+    let mut n = list.len(st.tabs) - st.pinned
+    for g in st.groups {
+        if g.collapsed { n -= g.end - g.start }
+    }
+    n
+}
+
+// What the group chips and the new-tab button take from the strip.
+fn taken(st: TabStrip) -> f32 noalloc {
+    let mut t = if st.new_button { TRAILING_WIDTH + TAB_GAP } else { 0.0f32 }
+    for g in st.groups { t += g.chip_w + TAB_GAP }
+    t
+}
+
+// The tabs are keeping their width after a close with the pointer.
+pub fn is_locked(st: TabStrip) -> bool noalloc {
+    match st.width_lock {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The width of an unpinned tab now.
+pub fn tab_w(st: TabStrip) -> f32 noalloc {
+    match st.width_lock {
+        Some(w) => std.float.max_f32(w, TAB_MIN_WIDTH),
+        None => {
+            // Before the first layout the strip's width is not known.
+            if !float.gt(st.strip_w, 0.0f32) { return TAB_MAX_WIDTH }
+            // Whole pixels, so that where the tabs are worked out to be is where layout puts them.
+            float.floor(tab_width(st.strip_w - taken(st), shown_unpinned(st), st.pinned, TAB_GAP))
+        },
+    }
+}
+
+fn pitch_of(st: TabStrip, pinned: bool) -> f32 noalloc {
+    (if pinned { PINNED_WIDTH } else { tab_w(st) }) + TAB_GAP
+}
+
+// Where tab `i` starts along the strip's content. A hidden tab is where its group's chip ends.
+fn tab_x(st: TabStrip, i: u64) -> f32 noalloc {
+    let pin_before = if i < st.pinned { i } else { st.pinned }
+    let mut unpinned_before = i - pin_before
+    let mut x: f32 = 0.0
+    for g in st.groups {
+        if g.start > i { break }
+        x += g.chip_w + TAB_GAP
+        if g.collapsed {
+            let upto = if i < g.end { i } else { g.end }
+            unpinned_before -= upto - g.start
+        }
+    }
+    let p: f32 = float.from_int(pin_before)
+    let u: f32 = float.from_int(unpinned_before)
+    x + p * (PINNED_WIDTH + TAB_GAP) + u * (tab_w(st) + TAB_GAP)
+}
+
+// A run of neighbouring tabs of one kind: the pinned ones, a stretch outside groups, or a
+// group's tabs.
+type Run {
+    start: u64,
+    end: u64,
+    // The group whose chip stands before the run.
+    group: Option[u64],
+    hidden: bool,
+    pitch: f32,
+    // Where its first tab starts.
+    x: f32,
+}
+
+fn runs(st: TabStrip) -> List[Run] {
+    let mut out: List[Run] = list.new()
+    let count = list.len(st.tabs)
+    let wide = tab_w(st) + TAB_GAP
+    let mut x: f32 = 0.0
+    if st.pinned > 0 {
+        list.push(mut out, Run(start: 0u64, end: st.pinned, group: None, hidden: false, pitch: PINNED_WIDTH + TAB_GAP, x: x))
+        let p: f32 = float.from_int(st.pinned)
+        x += p * (PINNED_WIDTH + TAB_GAP)
+    }
+    let mut i = st.pinned
+    for g in 0u64 .. list.len(st.groups) {
+        let start = st.groups[g].start
+        let end = st.groups[g].end
+        if start > i {
+            list.push(mut out, Run(start: i, end: start, group: None, hidden: false, pitch: wide, x: x))
+            let n: f32 = float.from_int(start - i)
+            x += n * wide
+        }
+        x += st.groups[g].chip_w + TAB_GAP
+        let folded = st.groups[g].collapsed
+        list.push(mut out, Run(start: start, end: end, group: Some(g), hidden: folded, pitch: wide, x: x))
+        if !folded {
+            let n: f32 = float.from_int(end - start)
+            x += n * wide
+        }
+        i = end
+    }
+    if count > i {
+        list.push(mut out, Run(start: i, end: count, group: None, hidden: false, pitch: wide, x: x))
+    }
+    out
+}
+
+fn whole(v: f32) -> u64 noalloc {
+    let r: Result[u64, FloatError] = float.to_int(std.float.max_f32(v, 0.0f32))
+    match r {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+}
+
+// The tabs of `r` that are built: all of them in a short strip, those near what shows in a
+// long one.
+fn built(st: TabStrip, r: Run) -> (u64, u64) noalloc {
+    if r.hidden { return (r.start, r.start) }
+    if list.len(st.tabs) <= BAND_PAST { return (r.start, r.end) }
+    let shows = if float.gt(st.view_w, 0.0f32) { st.view_w } else { 2000.0f32 }
+    let over = r.pitch * 4.0
+    let first = r.start + whole(float.floor((st.scroll - over - r.x) / r.pitch))
+    let last = r.start + whole(float.ceil((st.scroll + shows + over - r.x) / r.pitch))
+    (if first < r.end { first } else { r.end }, if last < r.end { last } else { r.end })
+}
+
+// ============================================================================
+// The gesture
+// ============================================================================
+
+pub fn phase(st: TabStrip) -> StripPhase noalloc {
+    match st.gesture {
+        GIdle => PhaseIdle,
+        GPressedTab(..) => PhasePressed,
+        GPressedGroup(..) => PhasePressed,
+        GReorder(..) => PhaseReordering,
+        GGroupReorder(..) => PhaseReordering,
+        GTorn(..) => PhaseTornOut,
+        GGroupTorn(..) => PhaseTornOut,
+    }
+}
+
+// The tab a drag has lifted, by its index.
+pub fn dragging(st: TabStrip) -> Option[u64] noalloc {
+    match st.gesture {
+        GReorder(from, ..) => Some(from),
+        GTorn(from, ..) => Some(from),
+        _ => None,
+    }
+}
+
+// The group a drag has lifted, as an index into `groups`.
+fn dragging_group(st: TabStrip) -> Option[u64] noalloc {
+    match st.gesture {
+        GGroupReorder(group, ..) => Some(group),
+        GGroupTorn(group, ..) => Some(group),
+        _ => None,
+    }
+}
+
+// The range tab `index` reorders in: its own kind, and inside its group or between groups.
+fn lane_of(st: TabStrip, index: u64) -> (u64, u64) noalloc {
+    if index < st.pinned { return (0u64, st.pinned) }
+    let mut lo = st.pinned
+    let mut hi = list.len(st.tabs)
+    for g in st.groups {
+        if g.start <= index && index < g.end { return (g.start, g.end) }
+        if g.end <= index { lo = g.end }
+        if g.start > index && g.start < hi { hi = g.start }
+    }
+    (lo, hi)
+}
+
+fn can_tear(st: TabStrip) -> bool noalloc {
+    st.tear_out && (list.len(st.tabs) > 1 || st.tear_lone)
+}
+
+// The pointer has travelled (`tx`, `ty`) since the press on tab `index`. True when the
+// gesture's phase changed or the lifted tab moved.
+fn follow_tab(mut st: TabStrip, index: u64, tx: f32, ty: f32, scrolled: f32) -> bool {
+    let (was_torn, was_reordering) = match st.gesture {
+        GTorn(..) => (true, false),
+        GReorder(..) => (false, true),
+        _ => (false, false),
+    }
+    let (lo, hi) = lane_of(st, index)
+    let pitch = std.float.max_f32(pitch_of(st, index < st.pinned), 1.0f32)
+    let along = tx + (st.scroll - scrolled)
+    let across = ty
+    let at: f32 = float.from_int(index)
+    let lo_f: f32 = float.from_int(lo)
+    let hi_f: f32 = float.from_int(hi)
+    // A torn-out tab docks again only back over the strip: near it across, and along it
+    // within a tab of its lane's ends.
+    let over = float.ge(along, (lo_f - at - 1.0) * pitch) && float.le(along, (hi_f - at) * pitch)
+    let detach = can_tear(st) && (if was_torn { float.gt(float.abs(across), REATTACH) || !over } else { float.ge(float.abs(across), DETACH) })
+    if detach {
+        st.gesture = GTorn(from: index, pitch: pitch, tx: tx, ty: ty, scrolled: scrolled)
+        return true
+    }
+    if !was_torn && !was_reordering && float.lt(along * along + across * across, SLOP * SLOP) {
+        st.gesture = GPressedTab(index: index, tx: tx, ty: ty, scrolled: scrolled)
+        return false
+    }
+    let min = std.float.min_f32((lo_f - at) * pitch, 0.0f32)
+    let max = std.float.max_f32((hi_f - 1.0 - at) * pitch, 0.0f32)
+    let delta = std.float.clamp_f32(along, min, max)
+    let to = whole(at + float.round(delta / pitch))
+    st.gesture = GReorder(from: index, to: to, delta: delta, pitch: pitch, tx: tx, ty: ty, scrolled: scrolled)
+    true
+}
+
+// One thing a group drags past: a tab outside groups, or a whole group with its chip.
+type Unit {
+    start: u64,
+    end: u64,
+    grouped: bool,
+    // What it takes along the strip, with the gap after it.
+    span: f32,
+}
+
+fn units(st: TabStrip) -> List[Unit] {
+    let mut out: List[Unit] = list.new()
+    let wide = tab_w(st) + TAB_GAP
+    let mut i = st.pinned
+    for g in st.groups {
+        while i < g.start {
+            list.push(mut out, Unit(start: i, end: i + 1, grouped: false, span: wide))
+            i += 1
+        }
+        let n: f32 = float.from_int(g.end - g.start)
+        list.push(mut out, Unit(start: g.start, end: g.end, grouped: true, span: g.chip_w + TAB_GAP + (if g.collapsed { 0.0f32 } else { n * wide })))
+        i = g.end
+    }
+    while i < list.len(st.tabs) {
+        list.push(mut out, Unit(start: i, end: i + 1, grouped: false, span: wide))
+        i += 1
+    }
+    out
+}
+
+// Which unit tab `i` (unpinned) belongs to.
+fn unit_of_tab(st: TabStrip, i: u64) -> u64 noalloc {
+    let mut u = i - st.pinned
+    for g in st.groups {
+        if g.end <= i {
+            u -= g.end - g.start - 1
+        } else if g.start <= i {
+            u -= i - g.start
+        }
+    }
+    u
+}
+
+fn unit_of_group(st: TabStrip, g: u64) -> u64 noalloc {
+    unit_of_tab(st, st.groups[g].start)
+}
+
+// The pointer has travelled (`tx`, `ty`) since the press on group `g`'s chip.
+fn follow_group(mut st: TabStrip, g: u64, tx: f32, ty: f32, scrolled: f32) -> bool {
+    let (was_torn, was_reordering) = match st.gesture {
+        GGroupTorn(..) => (true, false),
+        GGroupReorder(..) => (false, true),
+        _ => (false, false),
+    }
+    let all = units(st)
+    let n = list.len(all)
+    let unit = unit_of_group(st, g)
+    if unit >= n { return false }
+    let span = all[unit].span
+    let along = tx + (st.scroll - scrolled)
+    let across = ty
+    let mut min: f32 = 0.0
+    for u in 0 .. unit { min -= all[u].span }
+    let mut max: f32 = 0.0
+    for u in unit + 1 .. n { max += all[u].span }
+    let margin = std.float.max_f32(st.groups[g].chip_w + TAB_GAP, 1.0f32)
+    let over = float.ge(along, min - margin) && float.le(along, max + margin)
+    // The strip's only unit tears out only where a lone tab would.
+    let tears = st.tear_out && (n + st.pinned > 1 || st.tear_lone)
+    let detach = tears && (if was_torn { float.gt(float.abs(across), REATTACH) || !over } else { float.ge(float.abs(across), DETACH) })
+    if detach {
+        st.gesture = GGroupTorn(group: g, from_unit: unit, span: span, tx: tx, ty: ty, scrolled: scrolled)
+        return true
+    }
+    if !was_torn && !was_reordering && float.lt(along * along + across * across, SLOP * SLOP) {
+        st.gesture = GPressedGroup(group: g, tx: tx, ty: ty, scrolled: scrolled)
+        return false
+    }
+    // A neighbour is crossed once the travel reaches half its span past those already crossed.
+    let delta = std.float.clamp_f32(along, min, max)
+    let mut to_unit = unit
+    let mut acc: f32 = 0.0
+    if float.gt(delta, 0.0f32) {
+        let mut u = unit + 1
+        while u < n && float.ge(delta, acc + all[u].span * 0.5) {
+            acc += all[u].span
+            to_unit = u
+            u += 1
+        }
+    } else if float.lt(delta, 0.0f32) {
+        let mut u = unit
+        while u > 0 && float.le(delta, 0.0 - (acc + all[u - 1].span * 0.5)) {
+            acc += all[u - 1].span
+            to_unit = u - 1
+            u -= 1
+        }
+    }
+    let len = st.groups[g].end - st.groups[g].start
+    let to_tab = if to_unit == unit {
+        st.groups[g].start
+    } else if to_unit > unit {
+        all[to_unit].end - len
+    } else {
+        all[to_unit].start
+    }
+    st.gesture = GGroupReorder(group: g, from_unit: unit, to_unit: to_unit, to_tab: to_tab, delta: delta, span: span, tx: tx, ty: ty, scrolled: scrolled)
+    true
+}
+
+// How far tab `i` is drawn from where it rests while a gesture is in flight.
+fn tab_shift(st: TabStrip, i: u64) -> (f32, f32) noalloc {
+    match st.gesture {
+        GReorder(from, to, delta, pitch, ..) => {
+            if i == from {
+                (delta, 0.0f32)
+            } else if from < i && i <= to {
+                (0.0 - pitch, 0.0f32)
+            } else if to <= i && i < from {
+                (pitch, 0.0f32)
+            } else {
+                (0.0f32, 0.0f32)
+            }
+        },
+        GTorn(from, pitch, tx, ty, scrolled) => {
+            if i == from {
+                (tx + (st.scroll - scrolled), ty)
+            } else if i > from {
+                (0.0 - pitch, 0.0f32)
+            } else {
+                (0.0f32, 0.0f32)
+            }
+        },
+        GGroupReorder(from_unit, to_unit, delta, span, ..) => {
+            if i < st.pinned { return (0.0f32, 0.0f32) }
+            (unit_shift(unit_of_tab(st, i), from_unit, to_unit, delta, span), 0.0f32)
+        },
+        GGroupTorn(from_unit, span, tx, ty, scrolled, ..) => {
+            if i < st.pinned { return (0.0f32, 0.0f32) }
+            let u = unit_of_tab(st, i)
+            if u == from_unit {
+                (tx + (st.scroll - scrolled), ty)
+            } else if u > from_unit {
+                (0.0 - span, 0.0f32)
+            } else {
+                (0.0f32, 0.0f32)
+            }
+        },
+        _ => (0.0f32, 0.0f32),
+    }
+}
+
+fn unit_shift(u: u64, from_unit: u64, to_unit: u64, delta: f32, span: f32) -> f32 noalloc {
+    if u == from_unit {
+        delta
+    } else if from_unit < u && u <= to_unit {
+        0.0 - span
+    } else if to_unit <= u && u < from_unit {
+        span
+    } else {
+        0.0
+    }
+}
+
+// How far group `g`'s chip is drawn from where it rests.
+fn chip_shift(st: TabStrip, g: u64) -> (f32, f32) noalloc {
+    match st.gesture {
+        GTorn(from, pitch, ..) => if st.groups[g].start > from { (0.0 - pitch, 0.0f32) } else { (0.0f32, 0.0f32) },
+        GGroupReorder(..) => tab_shift(st, st.groups[g].start),
+        GGroupTorn(..) => tab_shift(st, st.groups[g].start),
+        _ => (0.0f32, 0.0f32),
+    }
+}
+
+// Tab `i` is the one a drag has lifted, or is in the group it has lifted.
+fn lifted(st: TabStrip, i: u64) -> bool noalloc {
+    if dragging(st) == Some(i) { return true }
+    match dragging_group(st) {
+        Some(g) => g < list.len(st.groups) && st.groups[g].start <= i && i < st.groups[g].end,
+        None => false,
+    }
+}
+
+// Aims the springs of the chips and of the tabs that are built at where the gesture puts
+// them. What the drag has lifted follows the pointer with no spring.
+fn retarget(mut st: TabStrip) {
+    for g in 0u64 .. list.len(st.groups) {
+        let k = chip_key(st.key, st.groups[g].id)
+        if dragging_group(st) == Some(g) {
+            springs.drop_key(mut st.shifts, k)
+        } else {
+            let (dx, _) = chip_shift(st, g)
+            springs.aim(mut st.shifts, k, dx)
+        }
+    }
+    for r in runs(st) {
+        let (first, last) = built(st, r)
+        for i in first .. last {
+            let k = tab_key(st.key, st.tabs[i].id)
+            if lifted(st, i) {
+                springs.drop_key(mut st.shifts, k)
+            } else {
+                let (dx, _) = tab_shift(st, i)
+                springs.aim(mut st.shifts, k, dx)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Changing the tabs
+// ============================================================================
+
+// Makes the tab with `id` the active one and brings it into view. True when that changed.
+pub fn select(mut st: TabStrip, id: u64) -> bool {
+    if index_of(st, id) == None { return false }
+    let changed = st.active != Some(id)
+    st.active = Some(id)
+    st.reveal_want = true
+    changed
+}
+
+// Adds a tab at the end, makes it active and brings it into view.
+pub fn add(mut st: TabStrip, take t: Tab) {
+    let id = t.id
+    list.push(mut st.tabs, take t)
+    tabs_changed(mut st)
+    let _ = select(mut st, id)
+}
+
+// The tab that shows nearest to index `i`, itself left out: the next one, else the one before.
+fn neighbour(st: TabStrip, i: u64) -> Option[u64] noalloc {
+    let mut j = i + 1
+    while j < list.len(st.tabs) {
+        if !hidden(st, j) { return Some(j) }
+        j += 1
+    }
+    let mut k = i
+    while k > 0 {
+        k -= 1
+        if !hidden(st, k) { return Some(k) }
+    }
+    None
+}
+
+// Closes the tab with `id`: the tab after it (or before it) becomes active when it was, and
+// after a close with the pointer the tabs keep their width until the pointer leaves the strip.
+// True when the tab existed.
+pub fn close(mut st: TabStrip, id: u64) -> bool {
+    let i = match index_of(st, id) {
+        Some(i) => i,
+        None => return false,
+    }
+    if replace(mut st.lock_armed, false) && !st.tabs[i].pinned && !is_locked(st) {
+        st.width_lock = Some(tab_w(st))
+    }
+    let next = if st.active == Some(id) {
+        match neighbour(st, i) {
+            Some(n) => Some(st.tabs[n].id),
+            None => None,
+        }
+    } else {
+        st.active
+    }
+    st.gesture = GIdle
+    st.drag_key = 0
+    springs.clear(mut st.shifts)
+    let _ = list.remove(mut st.tabs, i)
+    for g in 0u64 .. list.len(st.groups) {
+        if i < st.groups[g].start {
+            st.groups[g].start -= 1
+            st.groups[g].end -= 1
+        } else if i < st.groups[g].end {
+            st.groups[g].end -= 1
+        }
+    }
+    st.active = next
+    tabs_changed(mut st)
+    if st.focused { st.focus_want = true }
+    st.reveal_want = true
+    true
+}
+
+// Pins or unpins the tab with `id`: it moves to the end of the pinned tabs, or to the start
+// of the others, and leaves any group it was in.
+pub fn set_pinned(mut st: TabStrip, id: u64, pinned: bool) -> bool {
+    let i = match index_of(st, id) {
+        Some(i) => i,
+        None => return false,
+    }
+    if st.tabs[i].pinned == pinned { return false }
+    st.gesture = GIdle
+    springs.clear(mut st.shifts)
+    let mut t = list.remove(mut st.tabs, i)
+    for g in 0u64 .. list.len(st.groups) {
+        if i < st.groups[g].start {
+            st.groups[g].start -= 1
+            st.groups[g].end -= 1
+        } else if i < st.groups[g].end {
+            st.groups[g].end -= 1
+        }
+    }
+    t.pinned = pinned
+    // Unpinned, it lands just after the pinned tabs, before any group that starts there.
+    let to = if pinned { st.pinned } else { st.pinned - 1 }
+    for g in 0u64 .. list.len(st.groups) {
+        if st.groups[g].start >= to {
+            st.groups[g].start += 1
+            st.groups[g].end += 1
+        }
+    }
+    list.insert(mut st.tabs, to, take t)
+    tabs_changed(mut st)
+    st.reveal_want = true
+    true
+}
+
+fn move_tab(mut st: TabStrip, from: u64, to: u64) -> StripEvent {
+    if from >= list.len(st.tabs) || to >= list.len(st.tabs) || from == to { return StripNothing }
+    let t = list.remove(mut st.tabs, from)
+    let id = t.id
+    list.insert(mut st.tabs, to, take t)
+    springs.clear(mut st.shifts)
+    StripMoved(id: id, from: from, to: to)
+}
+
+// Moves group `g`'s tabs so that they start at `to_tab` once taken out, and its range and
+// the ranges of the groups it passed with them.
+fn move_group(mut st: TabStrip, g: u64, to_tab: u64) -> StripEvent {
+    let start = st.groups[g].start
+    let end = st.groups[g].end
+    let len = end - start
+    let id = st.groups[g].id
+    if to_tab == start { return StripNothing }
+    let mut held: List[Tab] = list.new()
+    for _ in 0 .. len {
+        list.push(mut held, list.remove(mut st.tabs, start))
+    }
+    for j in 0u64 .. list.len(st.groups) {
+        if j == g { continue }
+        if st.groups[j].start >= end {
+            st.groups[j].start -= len
+            st.groups[j].end -= len
+        }
+        if st.groups[j].start >= to_tab {
+            st.groups[j].start += len
+            st.groups[j].end += len
+        }
+    }
+    let mut at = to_tab
+    for take t in take held {
+        list.insert(mut st.tabs, at, take t)
+        at += 1
+    }
+    st.groups[g].start = to_tab
+    st.groups[g].end = to_tab + len
+    tabs_changed(mut st)
+    springs.clear(mut st.shifts)
+    StripGroupMoved(group: id, from: start, to: to_tab, count: len)
+}
+
+// Folds or unfolds the group with `id`. The active tab inside a group that folds stays
+// active, out of sight.
+pub fn set_group_collapsed(mut st: TabStrip, id: u64, collapsed: bool) -> bool {
+    match group_index(st, id) {
+        Some(g) => {
+            if st.groups[g].collapsed == collapsed { return false }
+            st.groups[g].collapsed = collapsed
+            true
+        },
+        None => false,
+    }
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+// The tab whose node, or whose close button, has `key`: where a right click or a middle
+// click landed.
+pub fn tab_at_key(st: TabStrip, key: u64) -> Option[u64] noalloc {
+    for t in st.tabs {
+        if tab_key(st.key, t.id) == key || close_key(st.key, t.id) == key || tab_focus_key(st.key, t.id) == key { return Some(t.id) }
+    }
+    None
+}
+
+fn group_at_key(st: TabStrip, key: u64) -> Option[u64] noalloc {
+    for g in 0u64 .. list.len(st.groups) {
+        if chip_key(st.key, st.groups[g].id) == key { return Some(g) }
+    }
+    None
+}
+
+// A message from one of the strip's nodes.
+pub fn update(mut st: TabStrip, msg: StripMsg) -> StripResult {
+    match msg {
+        StripClose(id) => {
+            if index_of(st, id) == None { return nothing() }
+            st.close_pressed = id
+            st.lock_armed = true
+            did(StripCloseAsked(id))
+        },
+        StripNew => did(StripNewAsked),
+    }
+}
+
+// A middle click on the node with `key` (`SigMiddleClick`): asks to close the tab under it.
+pub fn middle_clicked(mut st: TabStrip, key: u64) -> StripResult {
+    let id = match tab_at_key(st, key) {
+        Some(id) => id,
+        None => return nothing(),
+    }
+    let i = match index_of(st, id) {
+        Some(i) => i,
+        None => return nothing(),
+    }
+    if !st.tabs[i].closable || st.tabs[i].pinned { return did(StripNothing) }
+    st.lock_armed = true
+    did(StripCloseAsked(id))
+}
+
+// One step of a pointer drag (`SigPointerDrag`): the press on a tab, which selects it, or on
+// a group's chip, or a move of the pointer with it held. `handled` false means the drag is
+// not on the strip.
+pub fn dragged(mut st: TabStrip, drag: ui_core.root.PointerDrag) -> StripResult {
+    st.pointer_x = drag.x
+    st.pointer_y = drag.y
+    let held = st.drag_key != 0 && st.drag_key == drag.key
+    if !held {
+        match tab_at_key(st, drag.key) {
+            Some(id) => {
+                // A press on the close button selects nothing.
+                if replace(mut st.close_pressed, 0u64) == id { return did(StripNothing) }
+                let index = match index_of(st, id) {
+                    Some(i) => i,
+                    None => return nothing(),
+                }
+                let changed = select(mut st, id)
+                st.focus_want = true
+                st.drag_key = drag.key
+                st.gesture = GPressedTab(index: index, tx: 0.0f32, ty: 0.0f32, scrolled: st.scroll)
+                retarget(mut st)
+                return did(if changed { StripSelected(id) } else { StripNothing })
+            },
+            None => {},
+        }
+        match group_at_key(st, drag.key) {
+            Some(g) => {
+                st.drag_key = drag.key
+                st.gesture = GPressedGroup(group: g, tx: 0.0f32, ty: 0.0f32, scrolled: st.scroll)
+                retarget(mut st)
+                return did(StripNothing)
+            },
+            None => {},
+        }
+        return nothing()
+    }
+    let was = st.gesture
+    let moved = match was {
+        GPressedTab(index, tx, ty, scrolled) => follow_tab(mut st, index, tx + drag.dx, ty + drag.dy, scrolled),
+        GReorder(from, tx, ty, scrolled, ..) => follow_tab(mut st, from, tx + drag.dx, ty + drag.dy, scrolled),
+        GTorn(from, tx, ty, scrolled, ..) => follow_tab(mut st, from, tx + drag.dx, ty + drag.dy, scrolled),
+        GPressedGroup(group, tx, ty, scrolled) => follow_group(mut st, group, tx + drag.dx, ty + drag.dy, scrolled),
+        GGroupReorder(group, tx, ty, scrolled, ..) => follow_group(mut st, group, tx + drag.dx, ty + drag.dy, scrolled),
+        GGroupTorn(group, tx, ty, scrolled, ..) => follow_group(mut st, group, tx + drag.dx, ty + drag.dy, scrolled),
+        GIdle => false,
+    }
+    if moved { retarget(mut st) }
+    let event = match st.gesture {
+        GTorn(from, ..) => if from < list.len(st.tabs) { StripTearMove(id: st.tabs[from].id, x: drag.x, y: drag.y) } else { StripNothing },
+        GGroupTorn(group, ..) => if group < list.len(st.groups) { StripGroupTearMove(group: st.groups[group].id, x: drag.x, y: drag.y) } else { StripNothing },
+        _ => StripNothing,
+    }
+    StripResult(handled: moved, event: event)
+}
+
+// The drag on the node with `drag_key` ended (`SigPointerDragEnd`): a reorder lands, a
+// torn-out tab is reported, a press on a chip folds its group. `cancelled` puts it all back.
+pub fn drag_ended(mut st: TabStrip, drag_key: u64, cancelled: bool) -> StripResult {
+    if drag_key == 0 || drag_key != st.drag_key { return nothing() }
+    st.drag_key = 0
+    let was = replace(mut st.gesture, GIdle)
+    let x = st.pointer_x
+    let y = st.pointer_y
+    let event = match was {
+        GIdle => return nothing(),
+        GPressedTab(..) => StripNothing,
+        GReorder(from, to, delta, ..) => {
+            if cancelled || from == to {
+                // It springs back, or settles into its own place.
+                if from < list.len(st.tabs) {
+                    springs.release(mut st.shifts, tab_key(st.key, st.tabs[from].id), delta)
+                }
+                StripNothing
+            } else {
+                move_tab(mut st, from, to)
+            }
+        },
+        GTorn(from, ..) => {
+            if cancelled || from >= list.len(st.tabs) { StripNothing } else { StripTornOut(id: st.tabs[from].id, index: from, x: x, y: y) }
+        },
+        GPressedGroup(group, ..) => {
+            if cancelled || group >= list.len(st.groups) {
+                StripNothing
+            } else {
+                let next = !st.groups[group].collapsed
+                st.groups[group].collapsed = next
+                springs.clear(mut st.shifts)
+                StripGroupToggled(group: st.groups[group].id, collapsed: next)
+            }
+        },
+        GGroupReorder(group, from_unit, to_unit, to_tab, ..) => {
+            if cancelled || from_unit == to_unit || group >= list.len(st.groups) { StripNothing } else { move_group(mut st, group, to_tab) }
+        },
+        GGroupTorn(group, ..) => {
+            if cancelled || group >= list.len(st.groups) { StripNothing } else { StripGroupTornOut(group: st.groups[group].id, x: x, y: y) }
+        },
+    }
+    retarget(mut st)
+    did(event)
+}
+
+// The tab that shows next to index `i` on the side of `key_code`, or the first or last.
+fn stepped(st: TabStrip, i: u64, key_code: u32) -> Option[u64] noalloc {
+    let n = list.len(st.tabs)
+    if key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_RIGHT {
+        let mut j = if key_code == ui_core.root.KEY_HOME { 0u64 } else { i + 1 }
+        while j < n {
+            if !hidden(st, j) { return Some(j) }
+            j += 1
+        }
+        return None
+    }
+    let mut j = if key_code == ui_core.root.KEY_END { n } else { i }
+    while j > 0 {
+        j -= 1
+        if !hidden(st, j) { return Some(j) }
+    }
+    None
+}
+
+// A key press (`SigKey`) while the strip is `focused`. `handled` false means the key is
+// someone else's.
+pub fn key_pressed(mut st: TabStrip, key_code: u32, mods: u32) -> StripResult {
+    if !st.focused || (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0 { return nothing() }
+    let at = match st.active {
+        Some(id) => index_of(st, id),
+        None => None,
+    }
+    let moves = key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
+    if moves {
+        let from = match at {
+            Some(i) => i,
+            None => 0u64,
+        }
+        return match stepped(st, from, key_code) {
+            Some(j) => {
+                let id = st.tabs[j].id
+                let changed = select(mut st, id)
+                st.focus_want = true
+                did(if changed { StripSelected(id) } else { StripNothing })
+            },
+            None => did(StripNothing),
+        }
+    }
+    if key_code == ui_core.root.KEY_DELETE || key_code == ui_core.root.KEY_BACKSPACE {
+        return match at {
+            Some(i) => if st.tabs[i].closable && !st.tabs[i].pinned { did(StripCloseAsked(st.tabs[i].id)) } else { did(StripNothing) },
+            None => nothing(),
+        }
+    }
+    nothing()
+}
+
+// ============================================================================
+// Sync and frames
+// ============================================================================
+
+// Runs the gesture again where the pointer already is: the strip scrolled under it.
+fn refollow(mut st: TabStrip) {
+    let was = st.gesture
+    let moved = match was {
+        GReorder(from, tx, ty, scrolled, ..) => follow_tab(mut st, from, tx, ty, scrolled),
+        GTorn(from, tx, ty, scrolled, ..) => follow_tab(mut st, from, tx, ty, scrolled),
+        GGroupReorder(group, tx, ty, scrolled, ..) => follow_group(mut st, group, tx, ty, scrolled),
+        GGroupTorn(group, tx, ty, scrolled, ..) => follow_group(mut st, group, tx, ty, scrolled),
+        _ => false,
+    }
+    if moved { retarget(mut st) }
+}
+
+// Reads the strip back from the last layout and does what was put off until there was one:
+// scrolling, bringing the active tab into view, moving the keyboard, letting go of the
+// width kept after a close. True when the view must be rebuilt.
+pub fn sync[Msg](mut st: TabStrip, mut rr: ui_core.root.RenderRoot[Msg]) -> bool {
+    let node = ui_core.root.node_of_key(rr, scroll_key(st.key))
+    if node == ui_core.arena.NONE_NODE { return false }
+    let idx: u64 = int.widen(node)
+    let mut changed = false
+    st.close_pressed = 0
+    if let Some(outer) = ui_core.root.rect_of_key(rr, strip_key(st.key)) {
+        if float.gt(float.abs(outer.w - st.strip_w), 0.5f32) {
+            st.strip_w = outer.w
+            changed = true
+        }
+    }
+    let rect = rr.tree.window_rects[idx]
+    if float.gt(float.abs(rect.w - st.view_w), 0.5f32) || float.gt(float.abs(rect.x - st.view_x), 0.5f32) || float.gt(float.abs(rect.y - st.view_y), 0.5f32) {
+        st.view_w = rect.w
+        st.view_x = rect.x
+        st.view_y = rect.y
+        changed = true
+    }
+    if is_locked(st) && !ui_core.root.hover_within(rr, strip_key(st.key)) {
+        // The pointer left the strip: the tabs take their new width.
+        st.width_lock = None
+        changed = true
+    }
+    if let Some(x) = replace(mut st.scroll_want, None) {
+        ui_core.root.set_scroll(mut rr, node, x, 0.0f32)
+    }
+    if replace(mut st.reveal_want, false) {
+        let at = match st.active {
+            Some(id) => index_of(st, id),
+            None => None,
+        }
+        match at {
+            Some(i) => {
+                if !hidden(st, i) {
+                    let x = tab_x(st, i)
+                    let w = if i < st.pinned { PINNED_WIDTH } else { tab_w(st) }
+                    let now = rr.tree.scrolls[idx].offset_x
+                    let shows = rr.tree.local_rects[idx].w
+                    if float.lt(x, now) {
+                        ui_core.root.set_scroll(mut rr, node, x, 0.0f32)
+                    } else if float.gt(x + w, now + shows) {
+                        ui_core.root.set_scroll(mut rr, node, x + w - shows, 0.0f32)
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+    let sc = rr.tree.scrolls[idx]
+    let max_scroll = std.float.max_f32(0.0f32, sc.content_w - rr.tree.local_rects[idx].w)
+    if float.gt(float.abs(sc.offset_x - st.scroll), 0.01f32) || float.gt(float.abs(max_scroll - st.max_scroll), 0.5f32) {
+        st.scroll = sc.offset_x
+        st.max_scroll = max_scroll
+        changed = true
+        refollow(mut st)
+    }
+    if replace(mut st.focus_want, false) {
+        match st.active {
+            Some(id) => { if ui_core.root.focus_key(mut rr, tab_focus_key(st.key, id)) { changed = true } },
+            None => {},
+        }
+    }
+    let focused = ui_core.root.focus_within(rr, strip_key(st.key))
+    // The keyboard belongs on the active tab. A rebuilt strip can leave it on the node of
+    // another tab (nodes are matched by their place), and a press on a close button or the
+    // new-tab button puts it there.
+    if focused {
+        match st.active {
+            Some(id) => {
+                let want = tab_focus_key(st.key, id)
+                if ui_core.root.focused_key(rr) != want && ui_core.root.focus_key(mut rr, want) { changed = true }
+            },
+            None => {},
+        }
+    }
+    if focused != st.focused {
+        st.focused = focused
+        changed = true
+    }
+    changed
+}
+
+// How fast a drag at the pointer's place scrolls the strip, in pixels a second: toward the
+// end it is near, faster the nearer.
+fn edge_speed(st: TabStrip) -> f32 noalloc {
+    let dragging_along = match st.gesture {
+        GReorder(..) => true,
+        GGroupReorder(..) => true,
+        _ => false,
+    }
+    if !dragging_along || !float.gt(st.view_w, 0.0f32) || !float.gt(st.max_scroll, 0.0f32) { return 0.0 }
+    let band = st.view_w * EDGE_SHARE
+    let pos = st.pointer_x - st.view_x
+    if float.le(pos, band) && float.gt(st.scroll, 0.0f32) {
+        return 0.0 - EDGE_SPEED * std.float.clamp_f32((band - pos) / band, 0.0f32, 1.0f32)
+    }
+    if float.ge(pos, st.view_w - band) && float.lt(st.scroll, st.max_scroll) {
+        return EDGE_SPEED * std.float.clamp_f32((pos - (st.view_w - band)) / band, 0.0f32, 1.0f32)
+    }
+    0.0
+}
+
+// A frame passed, `dt` seconds after the last: the springs move, and a drag held near an
+// end of a scrolled strip goes on scrolling it. True when the view must be rebuilt.
+pub fn tick(mut st: TabStrip, dt: f32) -> bool {
+    let mut changed = springs.step(mut st.shifts, dt)
+    let speed = edge_speed(st)
+    if float.gt(float.abs(speed), 0.0f32) {
+        st.scroll_want = Some(std.float.clamp_f32(st.scroll + speed * dt, 0.0f32, st.max_scroll))
+        changed = true
+    }
+    changed
+}
+
+pub fn wants_frames(st: TabStrip) -> bool noalloc {
+    springs.moving(st.shifts) || float.gt(float.abs(edge_speed(st)), 0.0f32)
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn status_word(status: TabStatus) -> String {
+    match status {
+        TabQuiet => "",
+        TabBusy => "Working",
+        TabAttention => "Needs attention",
+        TabUnread => "Unread",
+        TabFailed => "Failed",
+    }
+}
+
+fn status_mark[Msg](th: theme.Theme, status: TabStatus) -> ui_core.vnode.View[Msg] {
+    let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    match status {
+        TabQuiet => ui_core.vnode.empty(),
+        TabBusy => ui_core.vnode.box_v([W(10.0), H(10.0), Radius(5.0), Border(width: 2.0, color: th.text_muted), Shrink(0.0), SemHidden], take no_kids),
+        TabAttention => ui_core.vnode.box_v([W(7.0), H(7.0), Radius(3.5), Bg(th.warning), Shrink(0.0), SemHidden], take no_kids),
+        TabUnread => ui_core.vnode.box_v([W(7.0), H(7.0), Radius(3.5), Bg(th.accent), Shrink(0.0), SemHidden], take no_kids),
+        TabFailed => ui_core.vnode.box_v([W(7.0), H(7.0), Radius(3.5), Bg(th.danger), Shrink(0.0), SemHidden], take no_kids),
+    }
+}
+
+fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    let key = tab_key(st.key, tab.id)
+    let on = st.active == Some(tab.id)
+    let up = lifted(st, i)
+    let torn = up && phase(st) == PhaseTornOut
+    let width = if tab.pinned { PINNED_WIDTH } else { tab_w(st) }
+    let density = if tab.pinned { DensityIconOnly } else { density_for(width) }
+    let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let lead: ui_core.vnode.View[Msg] = if tab.icon != 0 {
+        ui_core.vnode.icon(tab.icon, 14.0f32, if on { th.text } else { th.text_muted })
+    } else {
+        ui_core.vnode.box_v([W(12.0), H(12.0), Radius(3.0), Border(width: 1.0, color: th.border)], take no_kids)
+    }
+    let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([W(16.0), H(16.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Shrink(0.0), SemHidden], [take lead])]
+    if density != DensityIconOnly {
+        list.push(mut kids, ui_core.vnode.col(
+            [WGrow(1.0), MinW(0.0), Clip, SemHidden],
+            [ui_core.vnode.text_v(string.from(tab.title), [FontSize(13.0), FontId(th.font_ui), TextColor(if on { th.text } else { th.text_muted }), NoWrap])],
+        ))
+    }
+    if tab.status != TabQuiet {
+        list.push(mut kids, status_mark(th, tab.status))
+    }
+    let closes = tab.closable && !tab.pinned && (density == DensityFull || (density == DensityCompact && on))
+    if closes {
+        let mut close_name = "Close "
+        string.push(mut close_name, tab.title)
+        list.push(mut kids, ui_core.vnode.named(ui_core.vnode.clickable(
+            close_key(st.key, tab.id),
+            [W(18.0), H(18.0), Row, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0), Shrink(0.0), Cursor(CursorPointer), NoTabStop],
+            [Bg(th.border)],
+            wrap(StripClose(tab.id)),
+            [ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 8.0f32, th.text_muted)],
+        ), take close_name))
+    }
+    let fill = if on || up { th.surface_raised } else { ui_core.geom.transparent() }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, AlignItems(AlignCenter), Gap(6.0), W(width), H(TAB_HEIGHT), Shrink(0.0), Radius(6.0), Bg(fill), Draggable,
+        SemRole(RoleTab), SemSelected(on), SemPos(pos: int.truncate(i + 1), count: int.truncate(list.len(st.tabs))),
+    ]
+    if density == DensityIconOnly {
+        list.push(mut ops, JustifyContent(JustifyCenter))
+    } else {
+        list.push(mut ops, PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 5.0f32, bottom: 0.0f32, left: 7.0f32)))
+    }
+    // A grouped tab is outlined in its group's colour.
+    match group_of(st, i) {
+        Some(g) => { list.push(mut ops, Border(width: 1.0, color: ui_core.geom.color_scale_alpha(st.groups[g].color, 0.55))) },
+        None => {},
+    }
+    let (ax, ay) = tab_shift(st, i)
+    let dx = if up { ax } else { springs.value(st.shifts, key, ax) }
+    let dy = if up { ay } else { 0.0f32 }
+    if float.gt(float.abs(dx), 0.0f32) || float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: dx, y: dy)) }
+    if up {
+        list.push(mut ops, Raise)
+        list.push(mut ops, Shadow(blur: if torn { 22.0f32 } else { 12.0f32 }, dy: if torn { 8.0f32 } else { 3.0f32 }, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)))
+        if torn { list.push(mut ops, Border(width: 1.0, color: th.border_focus)) }
+    }
+    let base = ui_core.style.resolve_ops(ops)
+    let hover: List[ui_core.style.StyleOp] = if on || up { [] } else { [Bg(th.surface_alt)] }
+    let body: ui_core.vnode.View[Msg] = BoxNode(
+        key: key,
+        style: base,
+        hover_style: Some(ui_core.style.resolve_ops_base(base, hover)),
+        on_click: None,
+        label: string.from(tab.title),
+        value: status_word(tab.status),
+        children: take kids,
+    )
+    // The active tab is the strip's one tab stop; with none active every tab is one.
+    let stop: i32 = if on || st.active == None { 0 } else { -1 }
+    ui_core.vnode.focusable(tab_focus_key(st.key, tab.id), stop, 0u64, take body)
+}
+
+fn chip_view[Msg](th: theme.Theme, st: TabStrip, g: u64) -> ui_core.vnode.View[Msg] {
+    let key = chip_key(st.key, st.groups[g].id)
+    let up = dragging_group(st) == Some(g)
+    let color = st.groups[g].color
+    let collapsed = st.groups[g].collapsed
+    let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.col(
+        [WGrow(1.0), MinW(0.0), Clip, SemHidden],
+        [ui_core.vnode.text_v(string.from(st.groups[g].title), [FontSize(11.5), FontId(th.font_ui), TextColor(th.text), NoWrap])],
+    )]
+    if collapsed {
+        let mut count = string.new()
+        string.push_u64(mut count, st.groups[g].end - st.groups[g].start)
+        list.push(mut kids, ui_core.vnode.text_v(take count, [FontSize(10.5), FontId(th.font_ui), TextColor(th.text_muted), NoWrap, SemHidden]))
+    }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, AlignItems(AlignCenter), Gap(4.0), W(st.groups[g].chip_w), H(22.0), Shrink(0.0), Radius(11.0), PadXY(x: 9.0, y: 0.0),
+        Bg(ui_core.geom.color_scale_alpha(color, 0.28)), Border(width: 1.0, color: color), Draggable, Cursor(CursorPointer),
+        SemRole(RoleButton), SemExpanded(!collapsed),
+    ]
+    let (ax, ay) = chip_shift(st, g)
+    let dx = if up { ax } else { springs.value(st.shifts, key, ax) }
+    let dy = if up { ay } else { 0.0f32 }
+    if float.gt(float.abs(dx), 0.0f32) || float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: dx, y: dy)) }
+    if up {
+        list.push(mut ops, Raise)
+        list.push(mut ops, Shadow(blur: 12.0, dy: 3.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)))
+    }
+    let mut name = string.from(st.groups[g].title)
+    string.push(mut name, " group")
+    ui_core.vnode.named(ui_core.vnode.keyed_box(key, ops, take kids), take name)
+}
+
+// Room for `count` tabs that are not built.
+fn unbuilt[Msg](count: u64, pitch: f32) -> ui_core.vnode.View[Msg] {
+    let n: f32 = float.from_int(count)
+    let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    ui_core.vnode.box_v([W(n * pitch - TAB_GAP), H(TAB_HEIGHT), Shrink(0.0), SemHidden], take no_kids)
+}
+
+// The strip. `name` says what the tabs switch between ("Open files"). It takes the width it
+// is given and is `TAB_HEIGHT` high.
+pub fn strip_view[Msg](th: theme.Theme, st: TabStrip, take name: String, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let active_at = match st.active {
+        Some(id) => index_of(st, id),
+        None => None,
+    }
+    for r in runs(st) {
+        match r.group {
+            Some(g) => { list.push(mut kids, chip_view(th, st, g)) },
+            None => {},
+        }
+        if r.hidden { continue }
+        let (first, last) = built(st, r)
+        // Built wherever they are: the active tab (it holds the keyboard) and a dragged one.
+        let mut extra: List[u64] = list.new()
+        for at in [active_at, dragging(st)] {
+            match at {
+                Some(i) => {
+                    let outside = i < first || i >= last
+                    if i >= r.start && i < r.end && outside && !list.contains(extra, i) { list.push(mut extra, i) }
+                },
+                None => {},
+            }
+        }
+        if list.len(extra) == 2 && extra[0] > extra[1] {
+            let low = extra[1]
+            extra[1] = extra[0]
+            extra[0] = low
+        }
+        let mut next = r.start
+        let mut e: u64 = 0
+        while e < list.len(extra) && extra[e] < first {
+            if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, r.pitch)) }
+            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], wrap))
+            next = extra[e] + 1
+            e += 1
+        }
+        if first < last {
+            if first > next { list.push(mut kids, unbuilt(first - next, r.pitch)) }
+            for i in first .. last {
+                list.push(mut kids, tab_view(th, st, i, st.tabs[i], wrap))
+            }
+            next = last
+        }
+        while e < list.len(extra) {
+            if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, r.pitch)) }
+            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], wrap))
+            next = extra[e] + 1
+            e += 1
+        }
+        if r.end > next { list.push(mut kids, unbuilt(r.end - next, r.pitch)) }
+    }
+    let line = ui_core.vnode.row([AlignItems(AlignCenter), Gap(TAB_GAP), H(TAB_HEIGHT)], take kids)
+    // A row, so that its one child keeps its full width and the strip scrolls along it.
+    let mut scroll_style = ui_core.style.resolve_ops([Row, WGrow(1.0), Shrink(1.0), MinW(0.0), H(TAB_HEIGHT), SemRole(RoleTabList)])
+    scroll_style.layout.overflow_x = OverflowScroll
+    scroll_style.layout.overflow_y = OverflowClip
+    let scroller: ui_core.vnode.View[Msg] = ScrollNode(
+        key: scroll_key(st.key),
+        style: scroll_style,
+        scroll_x: ui_core.vnode.SCROLL_KEEP,
+        scroll_y: ui_core.vnode.SCROLL_KEEP,
+        label: take name,
+        child: box.new(take line),
+    )
+    let mut parts: List[ui_core.vnode.View[Msg]] = [take scroller]
+    if st.new_button {
+        list.push(mut parts, ui_core.vnode.named(ui_core.vnode.clickable(
+            new_key(st.key),
+            [W(TRAILING_WIDTH), H(TAB_HEIGHT), Row, AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(6.0), Shrink(0.0), Cursor(CursorPointer)],
+            [Bg(th.surface_alt)],
+            wrap(StripNew),
+            [ui_core.vnode.text_v("+", [FontSize(17.0), FontId(th.font_ui), TextColor(th.text_muted), SemHidden])],
+        ), "New tab"))
+    }
+    ui_core.vnode.keyed_box(strip_key(st.key), [Row, AlignItems(AlignCenter), Gap(TAB_GAP), WGrow(1.0), Shrink(1.0), MinW(0.0), H(TAB_HEIGHT)], take parts)
+}

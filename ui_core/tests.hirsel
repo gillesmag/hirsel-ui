@@ -696,6 +696,22 @@ fn text_input_cut_redo_multiclick_scrolling_and_right_click() -> Result[(), ()] 
     }
     assert(saw_rc)
 
+    // A middle press goes to the same keyed node as its own signal, and to nothing else: no
+    // right click, no focus change.
+    let focus_before = root.focused_key(rr)
+    root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: root.BUTTON_MIDDLE, mods: 0u32, clicks: 1u32))
+    let mut middles: u64 = 0
+    let mut others: u64 = 0
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigMiddleClick(key, x, y: _) => { if key == k_area && float.gt(x, 23.0f32) { middles += 1 } },
+            SigRightClick(..) => { others += 1 },
+            SigAction(_) => { others += 1 },
+            _ => {},
+        }
+    }
+    assert(middles == 1 && others == 0 && root.focused_key(rr) == focus_before)
+
     // Double-click on "hello" selects "hello"; Ctrl+X cuts it & emits SigClipboardStore("hello").
     root.handle_pointer_event(mut rr, PointerDown(x: 24.0f32, y: 14.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
     root.handle_pointer_event(mut rr, PointerUp(x: 24.0f32, y: 14.0f32, button: 0u32, mods: 0u32))
@@ -797,6 +813,46 @@ fn punctuation_types_text_and_shift_click_extends_the_selection() -> Result[(), 
     assert(saw_end_ime)
     root.handle_window_focus(mut rr, true)
     assert(rr.tree.flags[fidx].focused)
+    Ok(())
+}
+
+// A row of draggable boxes 40 wide with the keys given, in order.
+fn drag_row(keys: List[u64]) -> vnode.View[TestMsg] {
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    for k in keys {
+        let none: List[vnode.View[TestMsg]] = list.new()
+        list.push(mut kids, vnode.keyed_box(k, [W(40.0), H(30.0), Draggable], take none))
+    }
+    vnode.row([W(300.0), H(30.0)], take kids)
+}
+
+@test
+fn a_drag_stays_with_its_keyed_node_when_a_rebuilt_view_moves_it_among_its_siblings() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 60.0f32, 1.0f32)
+    let a = vnode.key_str("drag_a")
+    let b = vnode.key_str("drag_b")
+    let c = vnode.key_str("drag_c")
+    let extra = vnode.key_str("drag_extra")
+    root.set_view(mut rr, drag_row([a, b, c]))
+    root.redraw(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 60.0f32, y: 15.0f32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 60.0f32, y: 15.0f32, button: 0u32, mods: 0u32, clicks: 1u32))
+    let _ = root.drain_signals(mut rr)
+    // The next view has a node before it: `b` is now the third child, in another node.
+    root.set_view(mut rr, drag_row([extra, a, b, c]))
+    root.redraw(mut rr)
+    root.handle_pointer_event(mut rr, PointerMove(x: 70.0f32, y: 15.0f32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 70.0f32, y: 15.0f32, button: 0u32, mods: 0u32))
+    let mut moves: u64 = 0
+    let mut ends: u64 = 0
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigPointerDrag(d) => { if d.key == b && float.gt(d.dx, 9.0f32) { moves += 1 } },
+            SigPointerDragEnd(key, cancelled) => { if key == b && !cancelled { ends += 1 } },
+            _ => {},
+        }
+    }
+    assert(moves == 1 && ends == 1)
     Ok(())
 }
 

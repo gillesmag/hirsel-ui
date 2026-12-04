@@ -1,0 +1,405 @@
+// A resizable, collapsible side pane's state: its width, whether it is docked open, the
+// hover peek of a closed one, and the drag on its grip. The app keeps one per pane (and may
+// save `width` and `is_open` between runs); `ui_widgets.shell_page` draws the panes and feeds
+// the pointer and keys through here.
+//
+// A closed pane can peek: it floats over the content while the pointer is in one of the
+// zones that hold it (`PEEK_*`), and leaves when the last zone is left. Opening a pane while
+// it peeks docks it in place.
+//
+// Dragging the grip resizes between `min` and `max`; dragged below half the minimum the pane
+// closes and keeps its width, and it opens again when dragged back. Escape during the drag
+// puts back the width and the dock it started with.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/shell/pane.rs.
+
+pub const PANE_MIN: f32 = 160.0
+pub const PANE_MAX: f32 = 480.0
+pub const PANE_DEFAULT: f32 = 248.0
+
+// Keyboard steps of the grip: an arrow, and an arrow with Shift.
+pub const FINE_STEP: f32 = 8.0
+pub const COARSE_STEP: f32 = 32.0
+
+// Seconds within which a second press on the grip resets the width.
+pub const DOUBLE_PRESS: f64 = 0.4
+
+// The zones that hold a peek open: a caller's own (a menu opened from the pane), the pane
+// itself with its margin, and the toggle button.
+pub const PEEK_HOLD: u32 = 1
+pub const PEEK_PANE: u32 = 2
+pub const PEEK_TOGGLE: u32 = 4
+
+// Where a closed pane's peek stands.
+pub type PeekPhase: key =
+    PeekNone
+    // Floating over the content.
+    | PeekShown
+    // The pointer left it: it is on its way out.
+    | PeekLeft
+    // Opened while it was showing: it stays where it floated.
+    | PeekDocked
+
+type Dock: key =
+    DockOpen(from_peek: bool)
+    | DockRest
+    | DockPeek(zones: u32)
+    | DockLeft
+
+type Grip =
+    GripIdle
+    // Held since the pane was `width` wide and `open`, having travelled `travel` since.
+    | GripHeld(width: f32, open: bool, travel: f32)
+
+// A value that eases to a new one by the clock.
+pub type Ease {
+    from: f32,
+    to: f32,
+    started: f64,
+    secs: f64,
+}
+
+pub fn ease_new(at: f32) -> Ease noalloc {
+    Ease(from: at, to: at, started: 0.0f64, secs: 0.0f64)
+}
+
+pub fn ease_at(e: Ease, now: f64) -> f32 noalloc {
+    if !float.gt(e.secs, 0.0f64) || float.ge(now - e.started, e.secs) { return e.to }
+    let t = std.float.clamp_f32(float.narrow((now - e.started) / e.secs), 0.0f32, 1.0f32)
+    let back = 1.0 - t
+    e.from + (e.to - e.from) * (1.0f32 - back * back * back)
+}
+
+pub fn ease_moving(e: Ease, now: f64) -> bool noalloc {
+    float.gt(e.secs, 0.0f64) && float.lt(now - e.started, e.secs) && float.gt(float.abs(e.to - e.from), 0.25f32)
+}
+
+// Sends it to `to` over `secs` from wherever it is at `now`. True when that is a new target.
+pub fn ease_to(mut e: Ease, to: f32, secs: f64, now: f64) -> bool noalloc {
+    if float.lt(float.abs(e.to - to), 0.01f32) { return false }
+    e.from = ease_at(e, now)
+    e.to = to
+    e.started = now
+    e.secs = secs
+    true
+}
+
+// Puts it at `to` at once.
+pub fn ease_set(mut e: Ease, to: f32) noalloc {
+    e.from = to
+    e.to = to
+    e.secs = 0.0
+}
+
+pub type Pane {
+    width: f32,
+    dock: Dock,
+    min: f32,
+    max: f32,
+    grip: Grip,
+    // The width last asked for, before the range held it in, and the one first asked for,
+    // which a reset goes back to.
+    asked: f32,
+    asked_default: f32,
+    // When the grip was last pressed, for the double press.
+    pressed_at: f64,
+    // The width the pane's slot is drawn at, easing to `shown_width`.
+    slot: Ease,
+    // How much of a peek shows, 0 to 1.
+    peek: Ease,
+    // The slot has been given its first width.
+    placed: bool,
+}
+
+fn held_in(width: f32, min: f32, max: f32) -> f32 noalloc {
+    std.float.clamp_f32(float.round(width), min, max)
+}
+
+pub fn pane_new(width: f32) -> Pane noalloc {
+    let w = held_in(width, PANE_MIN, PANE_MAX)
+    Pane(
+        width: w,
+        dock: DockOpen(from_peek: false),
+        min: PANE_MIN,
+        max: PANE_MAX,
+        grip: GripIdle,
+        asked: width,
+        asked_default: width,
+        pressed_at: -1.0f64,
+        slot: ease_new(w),
+        peek: ease_new(0.0),
+        placed: false,
+    )
+}
+
+// A pane that starts closed.
+pub fn pane_collapsed(width: f32) -> Pane noalloc {
+    let mut p = pane_new(width)
+    p.dock = DockRest
+    p
+}
+
+// Sets the widths the pane may take. The width asked for is held in the new range.
+pub fn set_range(mut p: Pane, min: f32, max: f32) noalloc {
+    p.min = std.float.max_f32(min, 1.0f32)
+    p.max = std.float.max_f32(max, p.min)
+    p.width = held_in(p.asked, p.min, p.max)
+}
+
+pub fn is_open(p: Pane) -> bool noalloc {
+    match p.dock {
+        DockOpen(..) => true,
+        _ => false,
+    }
+}
+
+// The width a reset goes back to.
+pub fn default_width(p: Pane) -> f32 noalloc {
+    held_in(p.asked_default, p.min, p.max)
+}
+
+pub fn is_resizing(p: Pane) -> bool noalloc {
+    match p.grip {
+        GripHeld(..) => true,
+        GripIdle => false,
+    }
+}
+
+// The room the pane takes beside the content: its width when open, nothing when closed.
+pub fn shown_width(p: Pane) -> f32 noalloc {
+    if is_open(p) { p.width } else { 0.0 }
+}
+
+// A width that is not a number is ignored.
+pub fn set_width(mut p: Pane, width: f32) noalloc {
+    if float.is_finite(float.widen(width)) {
+        p.asked = width
+        p.width = held_in(width, p.min, p.max)
+    }
+}
+
+pub fn set_open(mut p: Pane, open: bool) noalloc {
+    let was = p.dock
+    match was {
+        DockOpen(..) => { if !open { p.dock = DockRest } },
+        DockPeek(..) => { if open { p.dock = DockOpen(from_peek: true) } },
+        _ => { if open { p.dock = DockOpen(from_peek: false) } },
+    }
+}
+
+pub fn toggle(mut p: Pane) noalloc {
+    set_open(mut p, !is_open(p))
+}
+
+pub fn is_peeking(p: Pane) -> bool noalloc {
+    match p.dock {
+        DockPeek(..) => true,
+        _ => false,
+    }
+}
+
+pub fn end_peek(mut p: Pane) noalloc {
+    if is_peeking(p) { p.dock = DockLeft }
+}
+
+// Shows a closed pane floating, held open by `zone` (0: by nothing, until `end_peek`).
+pub fn peek_from(mut p: Pane, zone: u32) noalloc {
+    if !is_open(p) { p.dock = DockPeek(zones: zone) }
+}
+
+// The pointer is `inside` a zone that holds the peek, or has left it. True when leaving the
+// last zone ended the peek.
+pub fn peek_hover(mut p: Pane, zone: u32, inside: bool) -> bool noalloc {
+    let was = p.dock
+    match was {
+        DockPeek(zones) => {
+            if inside {
+                p.dock = DockPeek(zones: zones | zone)
+                return false
+            }
+            let left = zones & (0xFFFFFFFF ^ zone)
+            if left == 0 {
+                p.dock = DockLeft
+                return true
+            }
+            p.dock = DockPeek(zones: left)
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn peek_phase(p: Pane) -> PeekPhase noalloc {
+    match p.dock {
+        DockOpen(from_peek) => if from_peek { PeekDocked } else { PeekNone },
+        DockRest => PeekNone,
+        DockPeek(..) => PeekShown,
+        DockLeft => PeekLeft,
+    }
+}
+
+pub fn reset_width(mut p: Pane) noalloc {
+    p.width = default_width(p)
+    p.asked = p.width
+}
+
+// The grip has been dragged to where the pane would be `width` wide: below half the minimum
+// it closes and keeps its width, otherwise it is open at that width.
+pub fn drag_to(mut p: Pane, width: f32) noalloc {
+    if float.lt(width, p.min * 0.5) {
+        set_open(mut p, false)
+    } else {
+        set_open(mut p, true)
+        set_width(mut p, width)
+    }
+}
+
+// One step of a drag on the grip: the press (`travel` zero while the grip is free) or a move
+// by `travel` pixels toward a wider pane. A second press within `DOUBLE_PRESS` resets the
+// width. True when the pane changed.
+pub fn grip_dragged(mut p: Pane, travel: f32, now: f64) -> bool noalloc {
+    let was = p.grip
+    match was {
+        GripIdle => {
+            let again = float.ge(p.pressed_at, 0.0f64) && float.lt(now - p.pressed_at, DOUBLE_PRESS)
+            p.pressed_at = if again { -1.0 } else { now }
+            p.grip = GripHeld(width: p.width, open: is_open(p), travel: 0.0f32)
+            if again {
+                let before = p.width
+                reset_width(mut p)
+                set_open(mut p, true)
+                return float.gt(float.abs(before - p.width), 0.0f32)
+            }
+            // The line under the grip lights up.
+            true
+        },
+        GripHeld(width, open, travel: so_far) => {
+            let total = so_far + travel
+            p.grip = GripHeld(width: width, open: open, travel: total)
+            let before_w = p.width
+            let before_open = is_open(p)
+            drag_to(mut p, width + total)
+            // A drag is not the first half of a double press.
+            if float.gt(float.abs(total), 2.0f32) { p.pressed_at = -1.0 }
+            float.gt(float.abs(before_w - p.width), 0.0f32) || before_open != is_open(p)
+        },
+    }
+}
+
+// The drag on the grip ended. `cancelled` puts back the width and the dock it started with.
+pub fn grip_released(mut p: Pane, cancelled: bool) noalloc {
+    let was = p.grip
+    p.grip = GripIdle
+    match was {
+        GripHeld(width, open, ..) => {
+            if cancelled {
+                set_width(mut p, width)
+                set_open(mut p, open)
+            }
+        },
+        GripIdle => {},
+    }
+}
+
+// The window lost the pointer or the keyboard: a held grip lets go where it is and a peek
+// ends. True when either happened.
+pub fn blur_clear(mut p: Pane) -> bool noalloc {
+    let mut changed = is_resizing(p)
+    p.grip = GripIdle
+    if is_peeking(p) {
+        end_peek(mut p)
+        changed = true
+    }
+    changed
+}
+
+// A key press with the grip focused: Left and Right move it 8 pixels (32 with Shift) toward
+// a narrower or wider pane, Home, Enter and Space reset it, End takes the maximum. `wider`
+// is the arrow that widens the pane: `KEY_RIGHT` for a pane on the left.
+pub fn grip_key_pressed(mut p: Pane, key_code: u32, mods: u32, wider: u32) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META)) != 0 { return false }
+    let step = if (mods & ui_core.root.MOD_SHIFT) != 0 { COARSE_STEP } else { FINE_STEP }
+    if key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_RIGHT {
+        let by = if key_code == wider { step } else { 0.0 - step }
+        set_open(mut p, true)
+        set_width(mut p, p.width + by)
+        return true
+    }
+    if key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE {
+        set_open(mut p, true)
+        reset_width(mut p)
+        return true
+    }
+    if key_code == ui_core.root.KEY_END {
+        set_open(mut p, true)
+        set_width(mut p, p.max)
+        return true
+    }
+    false
+}
+
+// The key that shows and hides the sidebar: Shift+Cmd+B on macOS (and Ctrl+Cmd+S there),
+// Ctrl+Shift+B elsewhere.
+pub fn is_sidebar_toggle(key_code: u32, mods: u32, mac: bool) -> bool noalloc {
+    let b: u32 = 66
+    let s: u32 = 83
+    if mac {
+        (key_code == b && mods == (ui_core.root.MOD_SHIFT | ui_core.root.MOD_META)) || (key_code == s && mods == (ui_core.root.MOD_CTRL | ui_core.root.MOD_META))
+    } else {
+        key_code == b && mods == (ui_core.root.MOD_SHIFT | ui_core.root.MOD_CTRL)
+    }
+}
+
+// ============================================================================
+// Motion
+// ============================================================================
+
+// Seconds a pane `width` wide takes to dock or undock: a quarter second at the default
+// width, longer for a wider pane and shorter for a narrower one by the root of the ratio.
+pub fn dock_secs(width: f32) -> f64 noalloc {
+    let ratio = float.sqrt(std.float.max_f32(width, 0.0f32) / PANE_DEFAULT)
+    float.widen(std.float.clamp_f32(0.25 * ratio, 0.15f32, 0.4f32))
+}
+
+// Seconds a peek takes to slide in or out.
+pub const PEEK_SECS: f64 = 0.16
+
+// Takes in the pane as it stands at `now`: the slot eases to the shown width (at once while
+// the grip is held, so the edge stays under the pointer) and the peek slides in or out. True
+// when what is drawn changed or is still moving.
+pub fn pane_step(mut p: Pane, now: f64) -> bool noalloc {
+    let goal = shown_width(p)
+    let mut changed = false
+    if !p.placed || is_resizing(p) {
+        if float.gt(float.abs(ease_at(p.slot, now) - goal), 0.01f32) { changed = true }
+        ease_set(mut p.slot, goal)
+        p.placed = true
+    } else if ease_to(mut p.slot, goal, dock_secs(p.width), now) {
+        changed = true
+    }
+    let peek_goal = if is_peeking(p) { 1.0f32 } else { 0.0f32 }
+    // A peek that docks stays where it is: nothing slides.
+    if peek_phase(p) == PeekDocked {
+        ease_set(mut p.peek, 0.0)
+        ease_set(mut p.slot, goal)
+    } else if ease_to(mut p.peek, peek_goal, PEEK_SECS, now) {
+        changed = true
+    }
+    changed || pane_moving(p, now)
+}
+
+pub fn pane_moving(p: Pane, now: f64) -> bool noalloc {
+    ease_moving(p.slot, now) || float.lt(now - p.peek.started, p.peek.secs)
+}
+
+// The width the pane's slot is drawn at.
+pub fn slot_width(p: Pane, now: f64) -> f32 noalloc {
+    if !p.placed { return shown_width(p) }
+    ease_at(p.slot, now)
+}
+
+// How much of the peek shows at `now`, 0 to 1.
+pub fn peek_shown(p: Pane, now: f64) -> f32 noalloc {
+    ease_at(p.peek, now)
+}

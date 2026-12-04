@@ -1,0 +1,148 @@
+// A title bar the app draws where the system lets it: controls at its start, a slot that
+// grows in its middle (a tab strip), controls at its end, and the window's own buttons where
+// nothing else offers them.
+//
+// - An empty part of the bar moves the window: it is a `WindowDrag` region, the root sends
+//   `SigWindowDrag` and the host starts the move, or on a double click does what the
+//   platform's title bars do (maximise, on most). Controls on the bar keep their own presses.
+// - Where the system draws its window buttons over the content (the macOS traffic lights),
+//   the bar leaves `leading_inset` or `trailing_inset` free for them and takes the height
+//   they are centred in.
+// - Where the system draws none and no system title bar (`app_draws_window_buttons`), the bar
+//   ends in minimise, maximise or restore, and close buttons. `on_button` makes the app's
+//   message for each; `button_command` gives the window command the host carries out.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/shell/titlebar.rs. Rune leaves the window buttons to the system; the
+// app-drawn ones here are what hirsel-ui's workbench drew for hosts with no decorations.
+
+pub const TITLEBAR_HEIGHT: f32 = 44.0
+// Space at the bar's start and end, and between its parts.
+pub const LEADING_PAD: f32 = 14.0
+pub const TRAILING_PAD: f32 = 12.0
+pub const TITLEBAR_GAP: f32 = 6.0
+
+// The room the system's window buttons take at each end of the bar, and the bar's height.
+pub type TitlebarInsets {
+    leading: f32,
+    trailing: f32,
+    height: f32,
+}
+
+// The insets for a window as its host reports it: the system's own where it gives any, else
+// none and the default height.
+pub fn insets_of(chrome: ui_core.window.WindowChrome) -> TitlebarInsets noalloc {
+    TitlebarInsets(
+        leading: std.float.max_f32(chrome.leading_inset, 0.0f32),
+        trailing: std.float.max_f32(chrome.trailing_inset, 0.0f32),
+        height: if float.gt(chrome.titlebar_height, 0.0f32) { chrome.titlebar_height } else { TITLEBAR_HEIGHT },
+    )
+}
+
+pub type WindowButton: key =
+    WinMinimize
+    // Maximise, or restore a maximised window.
+    | WinToggleMaximize
+    | WinClose
+
+// The `ui_core.window` command a host carries out for `button`. Closing has none: the app
+// ends its own loop.
+pub fn button_command(button: WindowButton) -> Option[u32] noalloc {
+    match button {
+        WinMinimize => Some(ui_core.window.CMD_MINIMIZE),
+        WinToggleMaximize => Some(ui_core.window.CMD_TOGGLE_MAXIMIZE),
+        WinClose => None,
+    }
+}
+
+pub fn button_key(button: WindowButton) -> u64 noalloc {
+    match button {
+        WinMinimize => ui_core.vnode.key_str("win_minimize"),
+        WinToggleMaximize => ui_core.vnode.key_str("win_maximize"),
+        WinClose => ui_core.vnode.key_str("win_close"),
+    }
+}
+
+fn window_button[Msg](
+    th: theme.Theme,
+    button: WindowButton,
+    take name: String,
+    hover: ui_core.geom.Color,
+    take glyph: ui_core.vnode.View[Msg],
+    take msg: Msg,
+) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(
+            button_key(button),
+            [W(30.0), H(26.0), Row, JustifyContent(JustifyCenter), AlignItems(AlignCenter), Radius(th.radius_sm), Shrink(0.0)],
+            [Bg(hover)],
+            take msg,
+            [take glyph],
+        ),
+        take name,
+    )
+}
+
+// The minimise, maximise or restore, and close buttons, for a window with none of its own,
+// each with the message it sends.
+pub fn window_buttons[Msg](
+    th: theme.Theme,
+    chrome: ui_core.window.WindowChrome,
+    take minimize: Msg,
+    take maximize: Msg,
+    take close: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let min_glyph: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(10.0), H(1.5), Bg(th.text)], list.new())
+    // A restored window shows the outline of a full one; a maximised window a smaller one.
+    let side = if chrome.maximized { 7.0f32 } else { 10.0f32 }
+    let max_glyph: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(side), H(side), Radius(2.0), Border(width: 1.5, color: th.text)], list.new())
+    let close_glyph: ui_core.vnode.View[Msg] = ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 11.0f32, th.text)
+    ui_core.vnode.row([Gap(2.0), AlignItems(AlignCenter), Shrink(0.0)], [
+        window_button(th, WinMinimize, "Minimize", th.surface_alt, take min_glyph, take minimize),
+        window_button(th, WinToggleMaximize, if chrome.maximized { "Restore" } else { "Maximize" }, th.surface_alt, take max_glyph, take maximize),
+        window_button(th, WinClose, "Close", th.danger, take close_glyph, take close),
+    ])
+}
+
+// The bar with `key`, as wide as the row or column it is in. `tabs` is what grows in its
+// middle (`ui_core.vnode.empty()` for nothing: the room still moves the window).
+pub fn titlebar_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    chrome: ui_core.window.WindowChrome,
+    take leading: List[ui_core.vnode.View[Msg]],
+    take tabs: ui_core.vnode.View[Msg],
+    take trailing: List[ui_core.vnode.View[Msg]],
+    on_button: fn(WindowButton) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let insets = insets_of(chrome)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if list.len(leading) > 0 {
+        list.push(mut kids, ui_core.vnode.row([Gap(TITLEBAR_GAP), AlignItems(AlignCenter), Shrink(0.0)], take leading))
+    }
+    list.push(mut kids, ui_core.vnode.row([WGrow(1.0), Shrink(1.0), MinW(0.0), AlignItems(AlignCenter)], [take tabs]))
+    let mut tail: List[ui_core.vnode.View[Msg]] = take trailing
+    if ui_core.window.app_draws_window_buttons(chrome) {
+        list.push(mut tail, window_buttons(th, chrome, on_button(WinMinimize), on_button(WinToggleMaximize), on_button(WinClose)))
+    }
+    if list.len(tail) > 0 {
+        list.push(mut kids, ui_core.vnode.row([Gap(TITLEBAR_GAP), AlignItems(AlignCenter), Shrink(0.0)], take tail))
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.keyed_box(
+            key,
+            [
+                Row, WGrow(1.0), H(insets.height), Shrink(0.0), Gap(TITLEBAR_GAP), AlignItems(AlignCenter), Bg(th.bg),
+                PadEdges(ui_core.geom.Edges(
+                    top: 0.0f32,
+                    right: std.float.max_f32(TRAILING_PAD, insets.trailing),
+                    bottom: 0.0f32,
+                    left: std.float.max_f32(LEADING_PAD, insets.leading),
+                )),
+                WindowDrag, SemRole(RoleToolbar),
+            ],
+            take kids,
+        ),
+        "Window",
+    )
+}
