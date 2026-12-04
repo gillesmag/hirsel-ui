@@ -81,6 +81,8 @@ enum {
     EV_IME_PREEDIT   = 13,
     EV_IME_COMMIT    = 14,
     EV_WINDOW_STATE  = 15,
+    EV_NOTIFY_CLICK  = 16, // a notification was clicked: hdarw_notify_take_click has it
+    EV_NOTIFY_PERMISSION = 17, // a0: ui_core.notify permission code
 };
 
 // EV_WINDOW_STATE a0 bits (ui_core.window).
@@ -837,6 +839,11 @@ static void install_main_menu(id app) {
     MSG0(void, bar, sel_registerName("release"));
 }
 
+// System notifications (defined below).
+typedef struct { uint8_t *bytes; uint32_t len; } NotifyClick;
+static uint32_t g_click_count;
+static void notify_install_delegate(void);
+
 void *hdarw_open(
     const uint8_t *title_ptr, uint64_t title_len,
     uint32_t width, uint32_t height,
@@ -957,6 +964,10 @@ void *hdarw_open(
 
     g_active_win = st;
     emit_window_state(st);
+    // The delegate is in place before the first event is read, so the click that started the
+    // app is not lost; clicks that came before there was a window are announced now.
+    notify_install_delegate();
+    for (uint32_t k = 0; k < g_click_count; k++) push_event(st, EV_NOTIFY_CLICK, 0, 0, 0, 0);
     if (out_meta_ptr && out_meta_len >= 4u) {
         out_meta_ptr[0] = (uint64_t)(uintptr_t)st->metal_layer;
         // Wake token for hdarg_wake_pump: the NSApplication that receives its wake event.
@@ -1834,6 +1845,594 @@ uint32_t hdarw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
     if (type) MSG0(void, type, sel_registerName("release"));
     objc_autoreleasePoolPop(pool);
     return len;
+}
+
+// ============================================================================
+// System notifications (UNUserNotificationCenter), ported from Rune's rune-notify
+// ============================================================================
+// macOS shows notifications only for a bundled app, so outside a .app bundle nothing posts and
+// the permission is Unavailable. The first post asks the user for permission; until it is
+// given, posts are dropped. The buttons and the text box of a notification are a category of
+// its own (one per set of actions, registered with the centre before the post).
+//
+// The centre calls its delegate and its completion handlers on queues of its own. Nothing
+// here touches this module's state from those: each hands an object to the main thread
+// (performSelectorOnMainThread:) and posts an application-defined event so the pump returns.
+// The completion handlers are blocks. They capture nothing, so each is one static block
+// literal built by hand (flag BLOCK_IS_GLOBAL: copying it is a no-op).
+
+// libSystem's blocks runtime: the class of a block that captures nothing.
+extern void *_NSConcreteGlobalBlock[32];
+
+// ui_core.notify permission codes.
+enum {
+    PERM_ALLOWED = 0,
+    PERM_PROVISIONAL = 1,
+    PERM_NOT_DETERMINED = 2,
+    PERM_DENIED = 3,
+    PERM_UNAVAILABLE = 4,
+};
+
+// UNAuthorizationOptionBadge | Alert; sound only when a notification asks for it.
+#define UN_AUTH_OPTIONS ((1ull << 0) | (1ull << 2))
+#define UN_AUTH_SOUND (1ull << 1)
+// UNNotificationPresentationOptionList | Banner: shown even while the app is in front.
+#define UN_PRESENT_LIST_BANNER ((1ull << 3) | (1ull << 4))
+#define UN_PRESENT_SOUND (1ull << 1)
+
+#define NOTIFY_PENDING_MAX 16u
+#define NOTIFY_CLICKS_MAX 16u
+#define NOTIFY_ACTIONS_MAX 10u
+#define NOTIFY_CATEGORIES_MAX 64u
+
+typedef struct {
+    void *isa;
+    int32_t flags;
+    int32_t reserved;
+    void *invoke;
+    const void *descriptor;
+} HdarwBlock;
+
+static const struct { unsigned long reserved; unsigned long size; } g_block_desc = { 0ul, sizeof(HdarwBlock) };
+
+// The clicks waiting for hdarw_notify_take_click, in ui_core.notify.decode_click's wire form.
+static NotifyClick g_clicks[NOTIFY_CLICKS_MAX];
+static uint32_t g_click_head = 0u;
+static uint32_t g_click_count = 0u;
+
+// Notifications posted while the answer about permission is on its way (their wire form).
+typedef struct { uint8_t *bytes; uint64_t len; } NotifyPending;
+static NotifyPending g_pending[NOTIFY_PENDING_MAX];
+static uint32_t g_pending_count = 0u;
+
+// The categories registered this run. The centre holds one set, replaced whole, so each new
+// one is sent with all the others; past the limit the oldest goes.
+typedef struct { uint64_t hash; id category; } NotifyCategory;
+static NotifyCategory g_categories[NOTIFY_CATEGORIES_MAX];
+static uint32_t g_category_count = 0u;
+
+static id g_notify_delegate = NULL;
+static int g_notify_checked = 0;
+static BOOL g_notify_bundled = 0;
+
+static id auto_nsstring(const uint8_t *ptr, uint64_t len) {
+    id str = make_nsstring(ptr, len);
+    if (!str) str = make_nsstring((const uint8_t *)"", 0u);
+    return str ? MSG0(id, str, sel_registerName("autorelease")) : NULL;
+}
+
+// A bundled app with a bundle identifier, and the UserNotifications classes loaded.
+static BOOL notify_bundled(void) {
+    if (g_notify_checked) return g_notify_bundled;
+    g_notify_checked = 1;
+    id bundle = MSG0(id, (id)objc_getClass("NSBundle"), sel_registerName("mainBundle"));
+    id ident = bundle ? MSG0(id, bundle, sel_registerName("bundleIdentifier")) : NULL;
+    id path = bundle ? MSG0(id, bundle, sel_registerName("bundlePath")) : NULL;
+    if (!ident || !path) return 0;
+    if (!MSG1(BOOL, path, sel_registerName("hasSuffix:"), id, auto_nsstring((const uint8_t *)".app", 4u))) return 0;
+    if (!objc_getClass("UNUserNotificationCenter")) {
+        const char *fw = "/System/Library/Frameworks/UserNotifications.framework";
+        id fw_bundle = MSG1(id, (id)objc_getClass("NSBundle"), sel_registerName("bundleWithPath:"),
+                            id, auto_nsstring((const uint8_t *)fw, strlen(fw)));
+        if (fw_bundle) MSG0(BOOL, fw_bundle, sel_registerName("load"));
+    }
+    g_notify_bundled = objc_getClass("UNUserNotificationCenter") != NULL
+        && objc_getClass("UNMutableNotificationContent") != NULL
+        && objc_getClass("UNNotificationRequest") != NULL;
+    return g_notify_bundled;
+}
+
+static id notify_center(void) {
+    return MSG0(id, (id)objc_getClass("UNUserNotificationCenter"), sel_registerName("currentNotificationCenter"));
+}
+
+// Wakes the pump out of its wait for an event (thread-safe).
+static void notify_wake(void) {
+    id app = MSG0(id, (id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    if (!app) return;
+    CGPoint origin = { 0.0, 0.0 };
+    id ev = ((id (*)(id, SEL, uint64_t, CGPoint, uint64_t, double, int64_t, id, int16_t, int64_t, int64_t))(void *)objc_msgSend)(
+        (id)objc_getClass("NSEvent"),
+        sel_registerName("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        15ull /* NSEventTypeApplicationDefined */, origin, 0ull, 0.0, 0, NULL, 0, 0, 0);
+    if (ev) MSG2(void, app, sel_registerName("postEvent:atStart:"), id, ev, BOOL, 0);
+}
+
+// Hands `object` to `selector` of the delegate on the main thread. Any thread.
+static void notify_to_main(const char *selector, id object) {
+    if (!g_notify_delegate) return;
+    MSG3(void, g_notify_delegate, sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+         SEL, sel_registerName(selector), id, object, BOOL, 0);
+    notify_wake();
+}
+
+static id notify_number(uint32_t v) {
+    return MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithUnsignedInt:"), uint32_t, v);
+}
+
+// ---- wire form (ui_core.notify.encode) --------------------------------------------------
+
+typedef struct { const uint8_t *p; uint64_t at; uint64_t end; int ok; } WireIn;
+
+static uint32_t wire_u32(WireIn *w) {
+    if (!w->ok || w->at + 4u > w->end) { w->ok = 0; return 0u; }
+    const uint8_t *b = w->p + w->at;
+    w->at += 4u;
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+// The next text as an autoreleased NSString (empty when the bytes are short or not UTF-8).
+static id wire_text(WireIn *w) {
+    uint64_t n = wire_u32(w);
+    if (!w->ok || w->at + n > w->end) { w->ok = 0; return auto_nsstring((const uint8_t *)"", 0u); }
+    id str = auto_nsstring(w->p + w->at, n);
+    w->at += n;
+    return str;
+}
+
+typedef struct { uint8_t *p; uint64_t len; uint64_t cap; int ok; } WireOut;
+
+static void out_bytes(WireOut *o, const void *src, uint64_t n) {
+    if (!o->ok) return;
+    if (o->len + n > o->cap) {
+        uint64_t cap = o->cap ? o->cap * 2u : 256u;
+        while (cap < o->len + n) cap *= 2u;
+        uint8_t *grown = (uint8_t *)realloc(o->p, (size_t)cap);
+        if (!grown) { o->ok = 0; return; }
+        o->p = grown;
+        o->cap = cap;
+    }
+    if (n) memcpy(o->p + o->len, src, (size_t)n);
+    o->len += n;
+}
+
+static void out_u32(WireOut *o, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    out_bytes(o, b, 4u);
+}
+
+static void out_cstr(WireOut *o, const char *text) {
+    uint64_t n = text ? strlen(text) : 0u;
+    out_u32(o, (uint32_t)n);
+    out_bytes(o, text, n);
+}
+
+static void out_nsstring(WireOut *o, id str) {
+    out_cstr(o, str ? MSG0(const char *, str, sel_registerName("UTF8String")) : NULL);
+}
+
+// ---- posting ----------------------------------------------------------------------------
+
+// The category for the actions at `w` (made and registered the first time), or NULL when
+// there are none. Leaves `w` after the actions.
+static id notify_category(WireIn *w) {
+    uint64_t start = w->at;
+    uint32_t count = wire_u32(w);
+    if (!w->ok || count == 0u) return NULL;
+    id made[NOTIFY_ACTIONS_MAX];
+    uint32_t n_made = 0u;
+    Class action_cls = objc_getClass("UNNotificationAction");
+    Class reply_cls = objc_getClass("UNTextInputNotificationAction");
+    for (uint32_t i = 0; i < count && w->ok; i++) {
+        uint32_t reply = wire_u32(w);
+        id ident = wire_text(w);
+        id label = wire_text(w);
+        id placeholder = wire_text(w);
+        if (!w->ok || n_made >= NOTIFY_ACTIONS_MAX) continue;
+        id action = NULL;
+        // Options 0: no foreground, no authentication, not destructive.
+        if (reply && reply_cls) {
+            action = ((id (*)(id, SEL, id, id, uint64_t, id, id))(void *)objc_msgSend)(
+                (id)reply_cls,
+                sel_registerName("actionWithIdentifier:title:options:textInputButtonTitle:textInputPlaceholder:"),
+                ident, label, 0ull, label, placeholder);
+        } else if (!reply && action_cls) {
+            action = MSG3(id, (id)action_cls, sel_registerName("actionWithIdentifier:title:options:"),
+                          id, ident, id, label, uint64_t, 0ull);
+        }
+        if (action) made[n_made++] = action;
+    }
+    if (!w->ok || n_made == 0u) return NULL;
+
+    // The category is named by its actions' bytes (FNV-1a), so the same buttons share one.
+    uint64_t hash = 1469598103934665603ull;
+    for (uint64_t k = start; k < w->at; k++) hash = (hash ^ w->p[k]) * 1099511628211ull;
+    char name[32];
+    static const char hex[] = "0123456789abcdef";
+    memcpy(name, "hirsel.", 7u);
+    for (uint32_t k = 0; k < 16u; k++) name[7u + k] = hex[(hash >> (60u - 4u * k)) & 0xfu];
+    name[23] = 0;
+    id name_str = auto_nsstring((const uint8_t *)name, 23u);
+    for (uint32_t k = 0; k < g_category_count; k++) {
+        if (g_categories[k].hash == hash) return name_str;
+    }
+
+    Class array_cls = objc_getClass("NSArray");
+    id actions = MSG2(id, (id)array_cls, sel_registerName("arrayWithObjects:count:"), id *, made, uint64_t, (uint64_t)n_made);
+    id none = MSG0(id, (id)array_cls, sel_registerName("array"));
+    id category = MSG4(id, (id)objc_getClass("UNNotificationCategory"),
+                       sel_registerName("categoryWithIdentifier:actions:intentIdentifiers:options:"),
+                       id, name_str, id, actions, id, none, uint64_t, 0ull);
+    if (!category) return NULL;
+    if (g_category_count >= NOTIFY_CATEGORIES_MAX) {
+        MSG0(void, g_categories[0].category, sel_registerName("release"));
+        memmove(&g_categories[0], &g_categories[1], (NOTIFY_CATEGORIES_MAX - 1u) * sizeof(NotifyCategory));
+        g_category_count -= 1u;
+    }
+    g_categories[g_category_count].hash = hash;
+    g_categories[g_category_count].category = MSG0(id, category, sel_registerName("retain"));
+    g_category_count += 1u;
+    id all[NOTIFY_CATEGORIES_MAX];
+    for (uint32_t k = 0; k < g_category_count; k++) all[k] = g_categories[k].category;
+    id set = MSG2(id, (id)objc_getClass("NSSet"), sel_registerName("setWithObjects:count:"),
+                  id *, all, uint64_t, (uint64_t)g_category_count);
+    MSG1(void, notify_center(), sel_registerName("setNotificationCategories:"), id, set);
+    return name_str;
+}
+
+// Hands the notification in `bytes` to the centre. Main thread, inside a pool.
+static void notify_add(const uint8_t *bytes, uint64_t len) {
+    WireIn w = { bytes, 0u, len, 1 };
+    uint32_t sound = wire_u32(&w);
+    id ident = wire_text(&w);
+    id title = wire_text(&w);
+    id body = wire_text(&w);
+    uint32_t pairs = wire_u32(&w);
+    if (!w.ok) return;
+    id info = MSG0(id, (id)objc_getClass("NSMutableDictionary"), sel_registerName("dictionary"));
+    for (uint32_t i = 0; i < pairs && w.ok; i++) {
+        id key = wire_text(&w);
+        id value = wire_text(&w);
+        if (w.ok && info) MSG2(void, info, sel_registerName("setObject:forKey:"), id, value, id, key);
+    }
+    if (!w.ok) return;
+    id category = notify_category(&w);
+    if (!w.ok) return;
+
+    id content = MSG0(id, (id)objc_getClass("UNMutableNotificationContent"), sel_registerName("new"));
+    if (!content) return;
+    MSG1(void, content, sel_registerName("setTitle:"), id, title);
+    MSG1(void, content, sel_registerName("setBody:"), id, body);
+    if (info) MSG1(void, content, sel_registerName("setUserInfo:"), id, info);
+    if (sound) {
+        id snd = MSG0(id, (id)objc_getClass("UNNotificationSound"), sel_registerName("defaultSound"));
+        if (snd) MSG1(void, content, sel_registerName("setSound:"), id, snd);
+    }
+    if (category) MSG1(void, content, sel_registerName("setCategoryIdentifier:"), id, category);
+    id request = MSG3(id, (id)objc_getClass("UNNotificationRequest"),
+                      sel_registerName("requestWithIdentifier:content:trigger:"),
+                      id, ident, id, content, id, NULL);
+    if (request) {
+        MSG2(void, notify_center(), sel_registerName("addNotificationRequest:withCompletionHandler:"),
+             id, request, id, NULL);
+    }
+    MSG0(void, content, sel_registerName("release"));
+}
+
+// ---- blocks the centre calls back (any thread) --------------------------------------------
+
+// requestAuthorization for a post: the answer decides what happens to the waiting posts.
+static void block_post_authorized(void *block, BOOL granted, id error) {
+    (void)block; (void)error;
+    void *pool = objc_autoreleasePoolPush();
+    notify_to_main("hdarwNotifyAuthorized:", notify_number(granted ? 1u : 0u));
+    objc_autoreleasePoolPop(pool);
+}
+
+// requestAuthorization for hdarw_notify_permission(ask).
+static void block_permission_asked(void *block, BOOL granted, id error) {
+    (void)block; (void)error;
+    void *pool = objc_autoreleasePoolPush();
+    notify_to_main("hdarwNotifyPermission:", notify_number(granted ? PERM_ALLOWED : PERM_DENIED));
+    objc_autoreleasePoolPop(pool);
+}
+
+// getNotificationSettings: UNAuthorizationStatus to the ui_core.notify code.
+static void block_settings(void *block, id settings) {
+    (void)block;
+    void *pool = objc_autoreleasePoolPush();
+    uint32_t code = PERM_UNAVAILABLE;
+    if (settings) {
+        int64_t status = MSG0(int64_t, settings, sel_registerName("authorizationStatus"));
+        if (status == 0) code = PERM_NOT_DETERMINED;
+        else if (status == 1) code = PERM_DENIED;
+        else if (status == 2 || status == 4) code = PERM_ALLOWED; // authorized, ephemeral
+        else if (status == 3) code = PERM_PROVISIONAL;
+    }
+    notify_to_main("hdarwNotifyPermission:", notify_number(code));
+    objc_autoreleasePoolPop(pool);
+}
+
+static HdarwBlock g_block_post_authorized;
+static HdarwBlock g_block_permission_asked;
+static HdarwBlock g_block_settings;
+
+static void notify_make_block(HdarwBlock *b, void *invoke) {
+    b->isa = _NSConcreteGlobalBlock;
+    b->flags = 1 << 28; // BLOCK_IS_GLOBAL
+    b->reserved = 0;
+    b->invoke = invoke;
+    b->descriptor = &g_block_desc;
+}
+
+// ---- the delegate ---------------------------------------------------------------------------
+
+// The click of a UNNotificationResponse in decode_click's wire form: id, action, input, an
+// empty token, then the string pairs of the user info. Any thread, inside a pool.
+static id notify_click_data(id response) {
+    id notification = response ? MSG0(id, response, sel_registerName("notification")) : NULL;
+    id request = notification ? MSG0(id, notification, sel_registerName("request")) : NULL;
+    if (!request) return NULL;
+    Class str_cls = objc_getClass("NSString");
+    SEL is_kind = sel_registerName("isKindOfClass:");
+    id ident = MSG0(id, request, sel_registerName("identifier"));
+    id content = MSG0(id, request, sel_registerName("content"));
+    id info = content ? MSG0(id, content, sel_registerName("userInfo")) : NULL;
+
+    // A button: its identifier, not the notification's own default or dismiss action.
+    id action = MSG0(id, response, sel_registerName("actionIdentifier"));
+    const char *action_utf8 = action ? MSG0(const char *, action, sel_registerName("UTF8String")) : NULL;
+    static const char own[] = "com.apple.UNNotification";
+    if (action_utf8 && strncmp(action_utf8, own, sizeof(own) - 1u) == 0) action_utf8 = NULL;
+    id typed = NULL;
+    Class text_cls = objc_getClass("UNTextInputNotificationResponse");
+    if (action_utf8 && text_cls && MSG1(BOOL, response, is_kind, Class, text_cls)) {
+        typed = MSG0(id, response, sel_registerName("userText"));
+    }
+
+    WireOut o = { NULL, 0u, 0u, 1 };
+    out_nsstring(&o, ident);
+    out_cstr(&o, action_utf8);
+    out_nsstring(&o, typed);
+    out_cstr(&o, NULL);
+    uint64_t count_at = o.len;
+    out_u32(&o, 0u);
+    uint32_t pairs = 0u;
+    id keys = info ? MSG0(id, info, sel_registerName("allKeys")) : NULL;
+    uint64_t n = keys ? MSG0(uint64_t, keys, sel_registerName("count")) : 0u;
+    for (uint64_t i = 0; i < n; i++) {
+        id key = MSG1(id, keys, sel_registerName("objectAtIndex:"), uint64_t, i);
+        id value = key ? MSG1(id, info, sel_registerName("objectForKey:"), id, key) : NULL;
+        if (!key || !value) continue;
+        if (!MSG1(BOOL, key, is_kind, Class, str_cls) || !MSG1(BOOL, value, is_kind, Class, str_cls)) continue;
+        out_nsstring(&o, key);
+        out_nsstring(&o, value);
+        pairs += 1u;
+    }
+    id data = NULL;
+    if (o.ok && o.p) {
+        o.p[count_at] = (uint8_t)pairs;
+        o.p[count_at + 1u] = (uint8_t)(pairs >> 8);
+        o.p[count_at + 2u] = (uint8_t)(pairs >> 16);
+        o.p[count_at + 3u] = (uint8_t)(pairs >> 24);
+        data = MSG2(id, (id)objc_getClass("NSData"), sel_registerName("dataWithBytes:length:"),
+                    const void *, o.p, uint64_t, o.len);
+    }
+    free(o.p);
+    return data;
+}
+
+// userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:
+static void delegate_did_receive(id self, SEL _cmd, id center, id response, HdarwBlock *done) {
+    (void)self; (void)_cmd; (void)center;
+    void *pool = objc_autoreleasePoolPush();
+    id data = notify_click_data(response);
+    if (data) notify_to_main("hdarwNotifyClick:", data);
+    objc_autoreleasePoolPop(pool);
+    if (done && done->invoke) ((void (*)(void *))done->invoke)(done);
+}
+
+// userNotificationCenter:willPresentNotification:withCompletionHandler: shown as a banner and
+// in the list while the app is in front, with its sound when it has one.
+static void delegate_will_present(id self, SEL _cmd, id center, id notification, HdarwBlock *done) {
+    (void)self; (void)_cmd; (void)center;
+    void *pool = objc_autoreleasePoolPush();
+    id request = notification ? MSG0(id, notification, sel_registerName("request")) : NULL;
+    id content = request ? MSG0(id, request, sel_registerName("content")) : NULL;
+    id sound = content ? MSG0(id, content, sel_registerName("sound")) : NULL;
+    uint64_t options = sound ? (UN_PRESENT_LIST_BANNER | UN_PRESENT_SOUND) : UN_PRESENT_LIST_BANNER;
+    objc_autoreleasePoolPop(pool);
+    if (done && done->invoke) ((void (*)(void *, uint64_t))done->invoke)(done, options);
+}
+
+// Main thread: a click arrived. `data` holds its wire form.
+static void delegate_on_click(id self, SEL _cmd, id data) {
+    (void)self; (void)_cmd;
+    if (!data) return;
+    uint64_t len = MSG0(uint64_t, data, sel_registerName("length"));
+    const void *bytes = MSG0(const void *, data, sel_registerName("bytes"));
+    if (!bytes || len == 0u || len > 0xffffffffull) return;
+    if (g_click_count >= NOTIFY_CLICKS_MAX) {
+        free(g_clicks[g_click_head].bytes);
+        g_click_head = (g_click_head + 1u) % NOTIFY_CLICKS_MAX;
+        g_click_count -= 1u;
+    }
+    uint8_t *copy = (uint8_t *)malloc((size_t)len);
+    if (!copy) return;
+    memcpy(copy, bytes, (size_t)len);
+    uint32_t slot = (g_click_head + g_click_count) % NOTIFY_CLICKS_MAX;
+    g_clicks[slot].bytes = copy;
+    g_clicks[slot].len = (uint32_t)len;
+    g_click_count += 1u;
+    // With no window yet the click waits; hdarw_open announces it.
+    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_NOTIFY_CLICK, 0, 0, 0, 0);
+}
+
+// Main thread: the answer about permission, as a ui_core.notify code.
+static void delegate_on_permission(id self, SEL _cmd, id number) {
+    (void)self; (void)_cmd;
+    uint32_t code = number ? MSG0(uint32_t, number, sel_registerName("unsignedIntValue")) : PERM_UNAVAILABLE;
+    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_NOTIFY_PERMISSION, code, 0, 0, 0);
+}
+
+// Main thread: the answer to the authorization a post asked for. The waiting posts go to the
+// centre when it was given and are dropped when it was not.
+static void delegate_on_authorized(id self, SEL _cmd, id number) {
+    (void)self; (void)_cmd;
+    BOOL granted = number && MSG0(uint32_t, number, sel_registerName("unsignedIntValue")) != 0u;
+    void *pool = objc_autoreleasePoolPush();
+    for (uint32_t k = 0; k < g_pending_count; k++) {
+        if (granted) notify_add(g_pending[k].bytes, g_pending[k].len);
+        free(g_pending[k].bytes);
+        g_pending[k].bytes = NULL;
+    }
+    g_pending_count = 0u;
+    objc_autoreleasePoolPop(pool);
+}
+
+// The centre holds its delegate weakly: this one lives as long as the process.
+static void notify_install_delegate(void) {
+    if (g_notify_delegate || !notify_bundled()) return;
+    Class cls = objc_getClass("hdarw_NotifyDelegate");
+    if (!cls) {
+        cls = objc_allocateClassPair(objc_getClass("NSObject"), "hdarw_NotifyDelegate", 0);
+        if (!cls) return;
+        class_addMethod(cls, sel_registerName("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+                        (IMP)delegate_did_receive, "v@:@@@?");
+        class_addMethod(cls, sel_registerName("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+                        (IMP)delegate_will_present, "v@:@@@?");
+        class_addMethod(cls, sel_registerName("hdarwNotifyClick:"), (IMP)delegate_on_click, "v@:@");
+        class_addMethod(cls, sel_registerName("hdarwNotifyPermission:"), (IMP)delegate_on_permission, "v@:@");
+        class_addMethod(cls, sel_registerName("hdarwNotifyAuthorized:"), (IMP)delegate_on_authorized, "v@:@");
+        void *proto = objc_getProtocol("UNUserNotificationCenterDelegate");
+        if (proto) class_addProtocol(cls, proto);
+        objc_registerClassPair(cls);
+    }
+    notify_make_block(&g_block_post_authorized, (void *)block_post_authorized);
+    notify_make_block(&g_block_permission_asked, (void *)block_permission_asked);
+    notify_make_block(&g_block_settings, (void *)block_settings);
+    g_notify_delegate = MSG0(id, (id)cls, sel_registerName("new"));
+    if (g_notify_delegate) MSG1(void, notify_center(), sel_registerName("setDelegate:"), id, g_notify_delegate);
+}
+
+// ---- foreign entry points -------------------------------------------------------------------
+
+// 1 when this process can post: it runs from a .app bundle with a bundle identifier.
+uint32_t hdarw_notify_available(void *win) {
+    (void)win;
+    void *pool = objc_autoreleasePoolPush();
+    uint32_t ok = notify_bundled() ? 1u : 0u;
+    objc_autoreleasePoolPop(pool);
+    return ok;
+}
+
+// Posts the notification in `wire` (ui_core.notify.encode). The first post asks the user for
+// permission; the notification goes to the centre once it is given. Returns 1 when it was
+// taken, 0 when there is no notification service here or no room.
+uint32_t hdarw_notify_post(void *win, const uint8_t *wire_ptr, uint64_t wire_len) {
+    (void)win;
+    void *pool = objc_autoreleasePoolPush();
+    uint32_t taken = 0u;
+    notify_install_delegate();
+    if (g_notify_delegate && wire_len >= 4u && g_pending_count < NOTIFY_PENDING_MAX) {
+        uint8_t *copy = (uint8_t *)malloc((size_t)wire_len);
+        if (copy) {
+            memcpy(copy, wire_ptr, (size_t)wire_len);
+            g_pending[g_pending_count].bytes = copy;
+            g_pending[g_pending_count].len = wire_len;
+            g_pending_count += 1u;
+            uint32_t sound = (uint32_t)wire_ptr[0];
+            uint64_t options = sound ? (UN_AUTH_OPTIONS | UN_AUTH_SOUND) : UN_AUTH_OPTIONS;
+            MSG2(void, notify_center(), sel_registerName("requestAuthorizationWithOptions:completionHandler:"),
+                 uint64_t, options, void *, &g_block_post_authorized);
+            taken = 1u;
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return taken;
+}
+
+// Takes the notifications whose ids are in `wire` (ui_core.notify.encode_ids) back out of
+// the system's list, delivered or still waiting.
+void hdarw_notify_remove(void *win, const uint8_t *wire_ptr, uint64_t wire_len) {
+    (void)win;
+    void *pool = objc_autoreleasePoolPush();
+    if (notify_bundled()) {
+        WireIn w = { wire_ptr, 0u, wire_len, 1 };
+        uint32_t count = wire_u32(&w);
+        id ids = MSG0(id, (id)objc_getClass("NSMutableArray"), sel_registerName("array"));
+        for (uint32_t i = 0; i < count && w.ok; i++) {
+            id ident = wire_text(&w);
+            if (w.ok && ids && ident) MSG1(void, ids, sel_registerName("addObject:"), id, ident);
+        }
+        if (w.ok && ids) {
+            id center = notify_center();
+            MSG1(void, center, sel_registerName("removeDeliveredNotificationsWithIdentifiers:"), id, ids);
+            MSG1(void, center, sel_registerName("removePendingNotificationRequestsWithIdentifiers:"), id, ids);
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+// Reads the permission to post, or with `ask` puts the question to the user first. The answer
+// comes as EV_NOTIFY_PERMISSION: at once when there is no notification service here.
+void hdarw_notify_permission(void *win, uint32_t ask) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    void *pool = objc_autoreleasePoolPush();
+    notify_install_delegate();
+    if (!g_notify_delegate) {
+        push_event(st, EV_NOTIFY_PERMISSION, PERM_UNAVAILABLE, 0, 0, 0);
+    } else if (ask) {
+        MSG2(void, notify_center(), sel_registerName("requestAuthorizationWithOptions:completionHandler:"),
+             uint64_t, UN_AUTH_OPTIONS, void *, &g_block_permission_asked);
+    } else {
+        MSG1(void, notify_center(), sel_registerName("getNotificationSettingsWithCompletionHandler:"),
+             void *, &g_block_settings);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+// Copies the oldest pending click (ui_core.notify.decode_click's wire form) into `out` and
+// returns its length in bytes; 0 when there is none or it does not fit.
+uint32_t hdarw_notify_take_click(void *win, uint8_t *out_ptr, uint64_t out_len) {
+    (void)win;
+    if (g_click_count == 0u) return 0u;
+    NotifyClick click = g_clicks[g_click_head];
+    g_clicks[g_click_head].bytes = NULL;
+    g_click_head = (g_click_head + 1u) % NOTIFY_CLICKS_MAX;
+    g_click_count -= 1u;
+    uint32_t len = 0u;
+    if (click.bytes && (uint64_t)click.len <= out_len) {
+        memcpy(out_ptr, click.bytes, click.len);
+        len = click.len;
+    }
+    free(click.bytes);
+    return len;
+}
+
+// Brings the window forward and focuses it, restoring it when it is miniaturized: what a
+// click on a notification asks for.
+void hdarw_window_activate(void *win) {
+    DarwinWinState *st = (DarwinWinState *)win;
+    if (!st || !st->window || st->closed) return;
+    void *pool = objc_autoreleasePoolPush();
+    id app = MSG0(id, (id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    if (MSG0(BOOL, st->window, sel_registerName("isMiniaturized"))) {
+        MSG1(void, st->window, sel_registerName("deminiaturize:"), id, NULL);
+    }
+    MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
+    if (app) MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
+    objc_autoreleasePoolPop(pool);
 }
 
 void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
