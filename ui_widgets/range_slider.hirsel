@@ -1,0 +1,388 @@
+// A slider with two handles for the low and the high end of a range, after the WAI-ARIA
+// multi-thumb slider: one rail, a fill between the knobs, and two focusable sliders named
+// "Minimum" and "Maximum" in a group.
+//
+// The pointer: each handle owns its side of the rail up to the midpoint between the knobs. A
+// press on a knob (or within `GRAB_SLOP` of it) takes hold of it where it was pressed, without
+// moving it; a press elsewhere brings the nearer handle to the pointer. A handle stops
+// `min_gap` short of the other. Escape during a drag puts both values back.
+//
+// The keyboard, on the focused handle: Right and Up add a step, Left and Down take one off,
+// Page Up and Page Down move ten, Home and End go as far as the handle may. Without a `step`
+// the keys move a twentieth of the range and a drag is continuous.
+//
+// The app keeps a `RangeSlider`, hands it the rail's drags (`on_drag`, `on_drag_end`) and the
+// keys of a focused handle (`on_key`), calls `sync` after each layout so a pressed handle takes
+// the keyboard, and shows it with `range_slider_view`.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/controls/range_slider.rs, with the metrics of controls/slider.rs.
+// Right-to-left mirroring and the screen reader's set-value actions are not ported: this
+// library has neither.
+
+pub const HIT_H: f32 = 24.0
+pub const KNOB: f32 = 18.0
+const BAR: f32 = 4.0
+// How far outside a knob a press still takes hold of it.
+pub const GRAB_SLOP: f32 = 2.0
+
+pub type Handle: key =
+    HandleLow
+    | HandleHigh
+
+pub type RangeSlider {
+    min: f64,
+    max: f64,
+    low: f64,
+    high: f64,
+    // None: continuous.
+    step: Option[f64],
+    // The least distance between the handles, at most the whole range.
+    gap: f64,
+    // The handle a drag has hold of, where on the knob it was pressed (pixels right of its
+    // centre), and the values the drag started from.
+    dragging: Option[Handle],
+    grab: f32,
+    from_low: f64,
+    from_high: f64,
+    // The handle the last press took: `sync` gives it the keyboard.
+    want_focus: Option[Handle],
+}
+
+fn finite(x: f64) -> bool noalloc {
+    float.eq(x, x) && float.lt(float.abs(x), 1.0e300f64)
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 noalloc {
+    if float.lt(x, lo) { lo } else if float.gt(x, hi) { hi } else { x }
+}
+
+// A slider over `min` to `max` with its handles at `low` and `high`. Ends that are not finite
+// give 0 to 1, and a `max` under `min` an empty range at `min`. `step` and `min_gap` count
+// when they are positive. Values outside the range are brought in, a `low` that is not a
+// number starts at `min` and such a `high` at `max`, and handles closer than the gap are
+// moved apart.
+pub fn range_new(min: f64, max: f64, low: f64, high: f64, step: f64, min_gap: f64) -> RangeSlider noalloc {
+    let lo_end = if finite(min) && finite(max) { min } else { 0.0f64 }
+    let hi_end = if finite(min) && finite(max) { if float.le(min, max) { max } else { min } } else { 1.0f64 }
+    let span = hi_end - lo_end
+    let gap = if finite(min_gap) && float.gt(min_gap, 0.0f64) { if float.lt(min_gap, span) { min_gap } else { span } } else { 0.0f64 }
+    let mut lo = if float.eq(low, low) { clamp(low, lo_end, hi_end) } else { lo_end }
+    let mut hi = if float.eq(high, high) { clamp(high, lo_end, hi_end) } else { hi_end }
+    if float.lt(hi - lo, gap) {
+        hi = if float.lt(lo + gap, hi_end) { lo + gap } else { hi_end }
+        lo = if float.gt(hi - gap, lo_end) { hi - gap } else { lo_end }
+    }
+    lo = clamp(lo, lo_end, hi_end)
+    hi = clamp(hi, lo, hi_end)
+    let stepped: Option[f64] = if finite(step) && float.gt(step, 0.0f64) { Some(step) } else { None }
+    let none: Option[Handle] = None
+    RangeSlider(
+        min: lo_end, max: hi_end, low: lo, high: hi, step: stepped, gap: gap,
+        dragging: none, grab: 0.0f32, from_low: lo, from_high: hi, want_focus: none,
+    )
+}
+
+pub fn value_of(s: RangeSlider, h: Handle) -> f64 noalloc {
+    match h {
+        HandleLow => s.low,
+        HandleHigh => s.high,
+    }
+}
+
+// What one arrow key moves a handle by.
+pub fn key_step(s: RangeSlider) -> f64 noalloc {
+    match s.step {
+        Some(st) => st,
+        None => if float.gt(s.max - s.min, 0.0f64) { (s.max - s.min) / 20.0 } else { 0.0 },
+    }
+}
+
+// Where handle `h` may go: the low one from `min` to the gap under the high one, the high
+// one from the gap over the low one to `max`.
+pub fn bounds(s: RangeSlider, h: Handle) -> (f64, f64) noalloc {
+    match h {
+        HandleLow => (s.min, clamp(s.high - s.gap, s.min, s.max)),
+        HandleHigh => (clamp(s.low + s.gap, s.min, s.max), s.max),
+    }
+}
+
+// `target` brought inside `lo`..`hi` and onto a step counted from `min`. When the nearest
+// step is outside the bounds the next one inside is taken, and the bound itself when there is
+// none.
+pub fn snap_in(s: RangeSlider, target: f64, lo: f64, hi: f64) -> f64 noalloc {
+    let a = if float.lt(lo, hi) { lo } else { hi }
+    let b = if float.lt(lo, hi) { hi } else { lo }
+    let c = clamp(if float.eq(target, target) { target } else { a }, a, b)
+    match s.step {
+        None => c,
+        Some(st) => {
+            let n = float.round((c - s.min) / st)
+            if !finite(n) { return c }
+            let cand = clamp(s.min + n * st, s.min, s.max)
+            // Steps such as 0.1 do not add up exactly: a hair over a bound is still on it.
+            let slack = st * 1.0e-9
+            if float.gt(cand, b + slack) {
+                let down = clamp(s.min + (n - 1.0) * st, s.min, s.max)
+                if float.ge(down, a - slack) && float.le(down, b + slack) { clamp(down, a, b) } else { b }
+            } else if float.lt(cand, a - slack) {
+                let up = clamp(s.min + (n + 1.0) * st, s.min, s.max)
+                if float.ge(up, a - slack) && float.le(up, b + slack) { clamp(up, a, b) } else { a }
+            } else {
+                clamp(cand, a, b)
+            }
+        },
+    }
+}
+
+fn differs(a: f64, b: f64) -> bool noalloc {
+    !float.eq(a, b)
+}
+
+fn put(mut s: RangeSlider, h: Handle, v: f64) -> bool noalloc {
+    match h {
+        HandleLow => {
+            let changed = differs(s.low, v)
+            s.low = v
+            changed
+        },
+        HandleHigh => {
+            let changed = differs(s.high, v)
+            s.high = v
+            changed
+        },
+    }
+}
+
+// Moves handle `h` by `steps` key steps. Returns true when its value changed.
+pub fn step_by(mut s: RangeSlider, h: Handle, steps: i32) -> bool noalloc {
+    let ks = key_step(s)
+    if !float.gt(s.max - s.min, 0.0f64) || !float.gt(ks, 0.0f64) { return false }
+    let (lo, hi) = bounds(s, h)
+    let d: f64 = float.from_int(steps)
+    let next = snap_in(s, value_of(s, h) + d * ks, lo, hi)
+    put(mut s, h, next)
+}
+
+// Sends handle `h` as far as it may go: down (Home) or, with `to_max`, up (End).
+pub fn to_limit(mut s: RangeSlider, h: Handle, to_max: bool) -> bool noalloc {
+    let (lo, hi) = bounds(s, h)
+    let next = match h {
+        HandleLow => if to_max { snap_in(s, hi, lo, hi) } else { s.min },
+        HandleHigh => if to_max { s.max } else { snap_in(s, lo, lo, hi) },
+    }
+    put(mut s, h, next)
+}
+
+// A key press with handle `h` focused. Returns true when the key was the slider's.
+pub fn key_pressed(mut s: RangeSlider, h: Handle, key_code: u32, mods: u32) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0 { return false }
+    if key_code == ui_core.root.KEY_RIGHT || key_code == ui_core.root.KEY_UP { let _ = step_by(mut s, h, 1) }
+    else if key_code == ui_core.root.KEY_LEFT || key_code == ui_core.root.KEY_DOWN { let _ = step_by(mut s, h, -1) }
+    else if key_code == ui_core.root.KEY_PAGE_UP { let _ = step_by(mut s, h, 10) }
+    else if key_code == ui_core.root.KEY_PAGE_DOWN { let _ = step_by(mut s, h, -10) }
+    else if key_code == ui_core.root.KEY_HOME { let _ = to_limit(mut s, h, false) }
+    else if key_code == ui_core.root.KEY_END { let _ = to_limit(mut s, h, true) }
+    else { return false }
+    true
+}
+
+fn unit_of(s: RangeSlider, v: f64) -> f32 noalloc {
+    let span = s.max - s.min
+    if float.gt(span, 0.0f64) && float.eq(v, v) { float.narrow(clamp((v - s.min) / span, 0.0, 1.0)) } else { 0.0 }
+}
+
+fn travel(width: f32) -> f32 noalloc {
+    std.float.max_f32(std.float.max_f32(width, KNOB) - KNOB, 0.0f32)
+}
+
+// Where the centre of handle `h`'s knob is, in pixels from the left end of a rail `width`
+// wide.
+pub fn knob_center(s: RangeSlider, h: Handle, width: f32) -> f32 noalloc {
+    KNOB * 0.5 + unit_of(s, value_of(s, h)) * travel(width)
+}
+
+// The handle a press `x` pixels along the rail is for: the low one left of the midpoint
+// between the knobs, the high one right of it. With both knobs at one end only one of them
+// can move, and that one is taken.
+pub fn handle_at(s: RangeSlider, x: f32, width: f32) -> Handle noalloc {
+    if !differs(s.low, s.high) {
+        if !float.gt(s.low, s.min) { return HandleHigh }
+        if !float.lt(s.high, s.max) { return HandleLow }
+    }
+    let mid = (knob_center(s, HandleLow, width) + knob_center(s, HandleHigh, width)) / 2.0
+    if float.lt(x, mid) { HandleLow } else { HandleHigh }
+}
+
+fn value_at(s: RangeSlider, h: Handle, x: f32, width: f32) -> f64 noalloc {
+    let t = travel(width)
+    let f = if float.gt(t, 0.0f32) { std.float.clamp_f32((x - KNOB * 0.5) / t, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let (lo, hi) = bounds(s, h)
+    snap_in(s, s.min + float.widen(f) * (s.max - s.min), lo, hi)
+}
+
+// One step of a drag: the pointer is `x` pixels along a rail `width` wide. The first step
+// chooses the handle. Returns true when a value changed.
+pub fn dragged(mut s: RangeSlider, x: f32, width: f32) -> bool noalloc {
+    match s.dragging {
+        Some(h) => {
+            let next = value_at(s, h, x - s.grab, width)
+            put(mut s, h, next)
+        },
+        None => {
+            let h = handle_at(s, x, width)
+            s.dragging = Some(h)
+            s.want_focus = Some(h)
+            s.from_low = s.low
+            s.from_high = s.high
+            let off = x - knob_center(s, h, width)
+            if float.le(float.abs(off), KNOB * 0.5 + GRAB_SLOP) {
+                s.grab = off
+                false
+            } else {
+                s.grab = 0.0
+                let next = value_at(s, h, x, width)
+                put(mut s, h, next)
+            }
+        },
+    }
+}
+
+// The drag ended; a cancelled one puts back the values it started from. Returns true when
+// that changed one.
+pub fn drag_ended(mut s: RangeSlider, cancelled: bool) -> bool noalloc {
+    let none: Option[Handle] = None
+    match s.dragging {
+        None => false,
+        Some(_) => {
+            s.dragging = none
+            if !cancelled { return false }
+            let changed = differs(s.low, s.from_low) || differs(s.high, s.from_high)
+            s.low = s.from_low
+            s.high = s.from_high
+            changed
+        },
+    }
+}
+
+// Key of the rail of the slider with `key`: its `Draggable` node.
+pub fn rail_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("range_rail", key) }
+
+// Key of the node that takes the keyboard for handle `h`.
+pub fn handle_key(key: u64, h: Handle) -> u64 noalloc {
+    match h {
+        HandleLow => ui_core.vnode.key_indexed("range_low", key),
+        HandleHigh => ui_core.vnode.key_indexed("range_high", key),
+    }
+}
+
+// The handle a focused key is, if it is one of the slider with `key`.
+pub fn handle_of_key(key: u64, node_key: u64) -> Option[Handle] noalloc {
+    if node_key == handle_key(key, HandleLow) { return Some(HandleLow) }
+    if node_key == handle_key(key, HandleHigh) { return Some(HandleHigh) }
+    None
+}
+
+// A drag signal. Returns true when it was for the slider with `key`, drawn `width` wide.
+pub fn on_drag(mut s: RangeSlider, key: u64, drag: ui_core.root.PointerDrag, width: f32) -> bool noalloc {
+    if drag.key != rail_key(key) { return false }
+    let _ = dragged(mut s, drag.rel_x * std.float.max_f32(width, KNOB), width)
+    true
+}
+
+pub fn on_drag_end(mut s: RangeSlider, key: u64, node_key: u64, cancelled: bool) -> bool noalloc {
+    if node_key != rail_key(key) { return false }
+    let _ = drag_ended(mut s, cancelled)
+    true
+}
+
+// A key press with `focus_key` focused. Returns true when the key was the slider's.
+pub fn on_key(mut s: RangeSlider, key: u64, focus_key: u64, key_code: u32, mods: u32) -> bool noalloc {
+    match handle_of_key(key, focus_key) {
+        Some(h) => key_pressed(mut s, h, key_code, mods),
+        None => false,
+    }
+}
+
+// After a layout: the handle a press took gets the keyboard. Returns the handle that has it
+// now, for `range_slider_view`.
+pub fn sync[Msg](mut s: RangeSlider, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> Option[Handle] {
+    let none: Option[Handle] = None
+    if let Some(h) = s.want_focus {
+        if ui_core.root.focus_key(mut rr, handle_key(key, h)) { s.want_focus = none }
+    }
+    handle_of_key(key, ui_core.root.focused_key(rr))
+}
+
+fn knob[Msg](th: theme.Theme, key: u64, s: RangeSlider, h: Handle, width: f32, focused: bool, disabled: bool) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut ops: List[ui_core.style.StyleOp] = [
+        W(KNOB), H(KNOB), Radius(KNOB / 2.0), Bg(ui_core.geom.hex(0xFFFFFF)),
+        Border(width: if focused { 2.0f32 } else { 1.0f32 }, color: if focused { th.border_focus } else { th.border }),
+        Shadow(blur: 3.0, dy: 1.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.35)),
+        SemRole(RoleSlider), SemRange(now: float.narrow(value_of(s, h)), min: float.narrow(s.min), max: float.narrow(s.max)),
+    ]
+    if disabled { list.push(mut ops, SemDisabled) }
+    let name = match h {
+        HandleLow => "Minimum",
+        HandleHigh => "Maximum",
+    }
+    // The rail takes the presses; the knob only shows where the handle is and takes the keys.
+    ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("range_knob", handle_key(key, h)),
+        ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenter, knob_center(s, h, width), 0.0),
+        [NoPointer],
+        ui_core.vnode.focusable(handle_key(key, h), if disabled { -1 } else { 0 }, 0u64, ui_core.vnode.named(ui_core.vnode.box_v(ops, take none), take name)),
+    )
+}
+
+// The slider, `width` wide. `label` names the group and is drawn over the rail when it is
+// not blank. `focus`: the handle with the keyboard (what `sync` returned).
+pub fn range_slider_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    s: RangeSlider,
+    label: String,
+    width: f32,
+    focus: Option[Handle],
+    disabled: bool,
+) -> ui_core.vnode.View[Msg] {
+    let w = std.float.max_f32(width, KNOB)
+    let low_x = knob_center(s, HandleLow, w)
+    let high_x = knob_center(s, HandleHigh, w)
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let none2: List[ui_core.vnode.View[Msg]] = list.new()
+    let track = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("range_track", key),
+        ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenterLeft, 0.0, 0.0),
+        [SemHidden, NoPointer],
+        ui_core.vnode.box_v([W(w), H(BAR), Radius(BAR / 2.0), Bg(th.surface_raised)], take none),
+    )
+    let fill = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("range_fill", key),
+        ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenterLeft, low_x, 0.0),
+        [SemHidden, NoPointer],
+        ui_core.vnode.box_v([W(std.float.max_f32(high_x - low_x, 0.0f32)), H(BAR), Bg(th.accent)], take none2),
+    )
+    let on_low = match focus { Some(h) => h == HandleLow, None => false }
+    let on_high = match focus { Some(h) => h == HandleHigh, None => false }
+    let mut rail_ops: List[ui_core.style.StyleOp] = [W(w), H(HIT_H)]
+    if disabled {
+        list.push(mut rail_ops, Opacity(0.5))
+    } else {
+        list.push(mut rail_ops, Draggable)
+        list.push(mut rail_ops, Cursor(CursorPointer))
+    }
+    let rail = ui_core.vnode.keyed_box(
+        rail_key(key),
+        rail_ops,
+        [take track, take fill, knob(th, key, s, HandleLow, w, on_low, disabled), knob(th, key, s, HandleHigh, w, on_high, disabled)],
+    )
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if string.byte_len(label) > 0 {
+        list.push(mut kids, ui_core.vnode.text_v(string.from(label), [FontSize(12.0), FontId(th.font_ui), TextColor(th.text_muted), SemHidden]))
+    }
+    list.push(mut kids, take rail)
+    let group = ui_core.vnode.col([W(w), Gap(4.0), SemRole(RoleGroup)], take kids)
+    if string.byte_len(label) > 0 { ui_core.vnode.named(take group, string.from(label)) } else { group }
+}

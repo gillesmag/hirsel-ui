@@ -1,0 +1,231 @@
+// Small signs that something is going on: a spinner, a loader ring and a progress circle.
+//
+// `spinner` is a 5 by 5 grid of dots whose lit head sweeps clockwise round each square ring
+// every 1.8 seconds and leaves a fading trail, with the centre dot steady. `loader` is a ring
+// with a third of it lit, turning once in 0.9 seconds. Both are drawn for a `phase`, 0 to 1
+// through their loop, which the app takes from its clock with `loop_phase`; while one is on
+// screen the app keeps drawing frames. `SPINNER_STILL` is the phase to show when motion is
+// not wanted. `progress_circle` is a ring filled clockwise from 12 o'clock in steps of 2%.
+//
+// Each is a progress bar to a screen reader, named by the caller; the circle also says its
+// value.
+//
+// The arcs are short straight pieces drawn with the `Stroke` style.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/feedback.rs (Spinner, Loader, ProgressCircle) and feedback/radar.rs.
+
+pub const SPINNER_LOOP_S: f64 = 1.8
+pub const LOADER_LOOP_S: f64 = 0.9
+// The spinner's pose when it stands still: the sweep a fifth of the way in.
+pub const SPINNER_STILL: f32 = 0.22
+// Opacity of an unlit dot, and of the ring behind an arc.
+const DIM: f32 = 0.2
+const TAU: f32 = 6.2831855
+
+// How far through a loop of `period` seconds the time `now` is, 0 to 1.
+pub fn loop_phase(now: f64, period: f64) -> f32 noalloc {
+    if !float.gt(period, 0.0f64) || !float.eq(now, now) { return 0.0 }
+    let t = now / period
+    float.narrow(t - float.floor(t))
+}
+
+fn frac(v: f32) -> f32 noalloc {
+    v - float.floor(v)
+}
+
+// Clockwise from 12 o'clock, 0 to 1, of the grid cell `gx` right of and `gy` below the centre.
+fn angle(gx: i32, gy: i32) -> f32 noalloc {
+    let x: f32 = float.from_int(gx)
+    let y: f32 = float.from_int(gy)
+    frac(std.float.atan2_f32(x, 0.0 - y) / TAU)
+}
+
+fn abs_i(v: i32) -> i32 noalloc { if v < 0 { 0 - v } else { v } }
+
+fn ring_of(gx: i32, gy: i32) -> i32 noalloc {
+    if abs_i(gx) > abs_i(gy) { abs_i(gx) } else { abs_i(gy) }
+}
+
+// A level at a percent of the loop.
+type Stop {
+    at: f32,
+    level: f32,
+}
+
+// The trail a dot leaves once the head has passed: an ease-in-out fade over 48% of the loop,
+// sampled every 4%, from a level below the head's.
+fn trail() -> List[Stop] {
+    let fade: List[f32] = [1.0, 0.987, 0.934, 0.812, 0.599, 0.384, 0.238, 0.143, 0.081, 0.041, 0.017, 0.004, 0.0]
+    let mut out: List[Stop] = list.new()
+    for i in 0u64 .. list.len(fade) {
+        let fi: f32 = float.from_int(i)
+        list.push(mut out, Stop(at: fi * 4.0, level: 0.55 * fade[i]))
+    }
+    list.push(mut out, Stop(at: 100.0f32, level: 0.0f32))
+    out
+}
+
+fn level_at(stops: List[Stop], percent: f32) -> f32 noalloc {
+    let n = list.len(stops)
+    if n == 0 { return 0.0 }
+    for i in 0 .. n {
+        if float.ge(stops[i].at, percent) {
+            if i == 0 { return stops[0].level }
+            let a = stops[i - 1]
+            let b = stops[i]
+            let span = if float.eq(b.at, a.at) { 1.0f32 } else { b.at - a.at }
+            return a.level + (b.level - a.level) * (percent - a.at) / span
+        }
+    }
+    stops[0].level
+}
+
+// One dot's level through the loop, 0% being the moment the head passes it, with `behind` and
+// `ahead` the percent of the loop to its neighbours on its ring. It is lit while it is the
+// dot nearest the head, then the trail takes over.
+fn head_stops(tr: List[Stop], behind: f32, ahead: f32) -> List[Stop] {
+    let edge = 1.5f32
+    let off = ahead / 2.0 + edge
+    let on = 100.0f32 - behind / 2.0
+    let mut stops: List[Stop] = [Stop(at: 0.0f32, level: 1.0f32), Stop(at: ahead / 2.0, level: 1.0f32), Stop(at: off, level: level_at(tr, off))]
+    for s in tr {
+        if float.gt(s.at, off) && float.lt(s.at, 100.0f32) && float.lt(s.at, on - edge) { list.push(mut stops, s) }
+    }
+    list.push(mut stops, Stop(at: on - edge, level: 0.0f32))
+    list.push(mut stops, Stop(at: on, level: 1.0f32))
+    list.push(mut stops, Stop(at: 100.0f32, level: 1.0f32))
+    stops
+}
+
+// The opacity of the spinner's dot `gx` right of and `gy` below the centre (each -2 to 2) at
+// `phase` of the loop.
+pub fn spinner_level(gx: i32, gy: i32, phase: f32) -> f32 {
+    let tr = trail()
+    // The steady centre glows like the fresh trail, so the head stays the brightest dot.
+    if gx == 0 && gy == 0 { return DIM + (1.0 - DIM) * tr[0].level }
+    let here = angle(gx, gy)
+    let lap = ring_of(gx, gy)
+    let mut behind = 1.0f32
+    let mut ahead = 1.0f32
+    for oy in -2i32 .. 3 {
+        for ox in -2i32 .. 3 {
+            if ring_of(ox, oy) == lap && (ox != gx || oy != gy) {
+                let other = angle(ox, oy)
+                let b = frac(here - other)
+                let a = frac(other - here)
+                if float.lt(b, behind) { behind = b }
+                if float.lt(a, ahead) { ahead = a }
+            }
+        }
+    }
+    let stops = head_stops(tr, behind * 100.0, ahead * 100.0)
+    DIM + (1.0 - DIM) * level_at(stops, frac(phase - here) * 100.0)
+}
+
+fn blank[Msg](ops: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    ui_core.vnode.box_v(ops, take none)
+}
+
+// The dot-grid spinner, `size` pixels square (18 is its usual size), at `phase` of its loop.
+pub fn spinner[Msg](th: theme.Theme, size: f32, phase: f32, take name: String) -> ui_core.vnode.View[Msg] {
+    // Dots two units a side on a pitch of three, in a box of sixteen.
+    let u = size / 16.0
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+    for gy in -2i32 .. 3 {
+        let mut dots: List[ui_core.vnode.View[Msg]] = list.new()
+        for gx in -2i32 .. 3 {
+            list.push(mut dots, blank([
+                W(2.0 * u), H(2.0 * u), Radius(0.48 * u),
+                Bg(ui_core.geom.color_scale_alpha(th.text, spinner_level(gx, gy, phase))),
+            ]))
+        }
+        list.push(mut rows, ui_core.vnode.row([Gap(u)], take dots))
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.col([W(size), H(size), Pad(u), Gap(u), SemRole(RoleProgressBar)], take rows),
+        take name,
+    )
+}
+
+// A straight piece from (x0, y0) to (x1, y1) inside the box it is put in.
+fn piece[Msg](key: u64, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    let forward = float.le(x0, x1)
+    let left = if forward { x0 } else { x1 }
+    let ya = if forward { y0 } else { y1 }
+    let yb = if forward { y1 } else { y0 }
+    ui_core.vnode.overlay(
+        key,
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, left, 0.0),
+        [SemHidden, NoPointer],
+        blank([W(float.abs(x1 - x0)), H(1.0), Stroke(y0: ya, y1: yb, width: width, color: color)]),
+    )
+}
+
+// A ring of 12 units across and 2 thick in a box of 16, dim, with an arc over it from `from`
+// through `sweep` (both in turns, clockwise from 12 o'clock) in pieces of at most `step`.
+fn ring[Msg](th: theme.Theme, key: u64, size: f32, from: f32, sweep: f32, step: f32, color: ui_core.geom.Color) -> List[ui_core.vnode.View[Msg]] {
+    let u = size / 16.0
+    let c = size / 2.0
+    let r = 6.0 * u
+    let mut out: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("ring_base", key),
+        ui_core.vnode.spec_inline(AnchorCenter, AnchorCenter, 0.0, 0.0),
+        [SemHidden, NoPointer],
+        blank([W(14.0 * u), H(14.0 * u), Radius(7.0 * u), Border(width: 2.0 * u, color: ui_core.geom.color_scale_alpha(th.text, DIM))]),
+    )]
+    if !float.gt(sweep, 0.0f32) { return out }
+    let res: Result[u32, FloatError] = float.to_int(float.ceil(sweep / step - 0.001))
+    let count: u32 = match res {
+        Ok(n) => if n < 1 { 1 } else { n },
+        Error(_) => 1,
+    }
+    let cf: f32 = float.from_int(count)
+    for i in 0 .. count {
+        let fi: f32 = float.from_int(i)
+        let (s0, c0) = std.float.sin_cos_f32((from + sweep * fi / cf) * TAU)
+        let (s1, c1) = std.float.sin_cos_f32((from + sweep * (fi + 1.0) / cf) * TAU)
+        list.push(mut out, piece(
+            ui_core.vnode.key_indexed("ring_arc", int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), int.widen(i))),
+            c + r * s0, c - r * c0, c + r * s1, c - r * c1, 2.0 * u, color,
+        ))
+    }
+    out
+}
+
+// The loader ring, `size` pixels square (16 is its usual size), at `phase` of its turn.
+pub fn loader[Msg](th: theme.Theme, key: u64, size: f32, phase: f32, take name: String) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.named(
+        ui_core.vnode.box_v([W(size), H(size), SemRole(RoleProgressBar)], ring(th, key, size, frac(phase), 1.0f32 / 3.0, 1.0f32 / 36.0, th.text)),
+        take name,
+    )
+}
+
+// `value` (0 to 1) as the percent the circle shows: a whole number of 2% steps.
+pub fn circle_percent(value: f32) -> u32 noalloc {
+    let v = if float.eq(value, value) { std.float.clamp_f32(value, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let res: Result[u32, FloatError] = float.to_int(float.round(v * 50.0))
+    match res {
+        Ok(n) => n * 2,
+        Error(_) => 0,
+    }
+}
+
+// A ring filled clockwise from 12 o'clock as far as `value`, 0 to 1; `size` pixels square (16
+// is its usual size).
+pub fn progress_circle[Msg](th: theme.Theme, key: u64, size: f32, value: f32, take name: String) -> ui_core.vnode.View[Msg] {
+    let pct = circle_percent(value)
+    let pf: f32 = float.from_int(pct)
+    let mut said = string.new()
+    string.push_u64(mut said, int.widen(pct))
+    string.push(mut said, "%")
+    ui_core.vnode.described(
+        ui_core.vnode.box_v(
+            [W(size), H(size), SemRole(RoleProgressBar), SemRange(now: pf, min: 0.0, max: 100.0)],
+            ring(th, key, size, 0.0, pf / 100.0, 0.02, th.accent),
+        ),
+        take name,
+        take said,
+    )
+}

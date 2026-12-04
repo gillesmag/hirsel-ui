@@ -1,0 +1,315 @@
+// A field that records a keyboard shortcut: press it, then press the keys.
+//
+// While it records, Escape cancels and Backspace asks to clear the shortcut. A chord needs
+// Ctrl, Alt or Super unless the recorder allows bare keys; one without is refused and shown
+// with the reason, and the recording goes on. A chord that passes is a proposal the app
+// answers (`resolve`): it may refuse it, say because another command has it, and then the
+// chord and the reason are shown until another modifier is pressed or the recording ends.
+// Pressing the chord the recorder already has ends the recording with nothing to answer.
+// Losing the keyboard cancels.
+//
+// The app keeps a `Recorder`, calls `pressed` when the field is pressed, hands it the keys while
+// it is focused (`key_pressed`), calls `sync` after each layout (held modifiers show as they
+// are pressed; a lost focus cancels) and shows it with `recorder_view`.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/controls/shortcut_recorder.rs. Rune swallows the repeats and the release
+// of the key that ended a recording; key releases are not routed to views here, so that is
+// left out. Keys a host has no name for (which is how a modifier pressed alone arrives) are
+// taken and ignored rather than refused. Enter and Space on a field focused with the keyboard
+// press it, as they do any button, so they cannot be recorded from there.
+
+pub type Chord: key {
+    key_code: u32,
+    // `ui_core.root.MOD_*` bits.
+    mods: u32,
+}
+
+// Why a chord, or a clearing, did not go through.
+pub type Refusal: key =
+    // Another command has the chord.
+    RefusedInUse
+    // The chord has no Ctrl, Alt or Super.
+    | RefusedNeedsModifier
+    // The key cannot be part of a shortcut.
+    | RefusedKey
+    // The chord could not be registered for another reason.
+    | RefusedOther
+
+// What a key press came to.
+pub type Heard: key =
+    // The recorder is not recording: the key is someone else's.
+    HeardNothing
+    // The recorder dealt with it.
+    | HeardTaken
+    // The app is asked to set the shortcut to this chord, or with None to clear it; answer
+    // with `resolve`.
+    | HeardProposal(Option[Chord])
+
+pub type Recorder {
+    shortcut: Option[Chord],
+    recording: bool,
+    // The chord last refused and why; the chord is None when it was a clearing.
+    refusal: Option[Refusal],
+    refused: Option[Chord],
+    // Modifiers held now, shown while recording.
+    held: u32,
+    // A chord without Ctrl, Alt or Super is allowed.
+    allow_unmodified: bool,
+    // The shortcut shown is not in force (registering it failed earlier): recording the same
+    // chord again is proposed rather than taken as no change.
+    unregistered: bool,
+}
+
+pub fn recorder_new(shortcut: Option[Chord], allow_unmodified: bool) -> Recorder noalloc {
+    let no_refusal: Option[Refusal] = None
+    let no_chord: Option[Chord] = None
+    Recorder(shortcut: shortcut, recording: false, refusal: no_refusal, refused: no_chord, held: 0, allow_unmodified: allow_unmodified, unregistered: false)
+}
+
+fn clear_refusal(mut r: Recorder) noalloc {
+    let no_refusal: Option[Refusal] = None
+    let no_chord: Option[Chord] = None
+    r.refusal = no_refusal
+    r.refused = no_chord
+}
+
+// The field was pressed: recording starts. A press while it records changes nothing.
+pub fn pressed(mut r: Recorder) noalloc {
+    if r.recording { return }
+    r.recording = true
+    r.held = 0
+    clear_refusal(mut r)
+}
+
+// Stops recording and keeps the shortcut as it is.
+pub fn cancel(mut r: Recorder) noalloc {
+    r.recording = false
+    r.held = 0
+    clear_refusal(mut r)
+}
+
+pub fn mark_unregistered(mut r: Recorder) noalloc {
+    r.unregistered = true
+}
+
+// The modifiers held are now `mods`. Pressing another one starts a new chord: the refused one
+// and its reason go. Returns true when what the recorder shows changed.
+pub fn hold(mut r: Recorder, mods: u32) -> bool noalloc {
+    let known = mods & (ui_core.root.MOD_SHIFT | ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META)
+    if known == r.held { return false }
+    if (known & (r.held ^ 0xFFFFFFFF)) != 0 { clear_refusal(mut r) }
+    r.held = known
+    r.recording
+}
+
+fn refuse(mut r: Recorder, why: Refusal, chord: Option[Chord]) noalloc {
+    r.refusal = Some(why)
+    r.refused = chord
+}
+
+// The name on the keycap of `key_code`, or None for a key that cannot be in a shortcut.
+pub fn key_name(key_code: u32) -> Option[String] {
+    if key_code == ui_core.root.KEY_SPACE { return Some("Space") }
+    if key_code == ui_core.root.KEY_ENTER { return Some("Enter") }
+    if key_code == ui_core.root.KEY_TAB { return Some("Tab") }
+    if key_code == ui_core.root.KEY_DELETE { return Some("Delete") }
+    if key_code == ui_core.root.KEY_PAGE_UP { return Some("Page Up") }
+    if key_code == ui_core.root.KEY_PAGE_DOWN { return Some("Page Down") }
+    if key_code == ui_core.root.KEY_END { return Some("End") }
+    if key_code == ui_core.root.KEY_HOME { return Some("Home") }
+    if key_code == ui_core.root.KEY_LEFT { return Some("Left") }
+    if key_code == ui_core.root.KEY_UP { return Some("Up") }
+    if key_code == ui_core.root.KEY_RIGHT { return Some("Right") }
+    if key_code == ui_core.root.KEY_DOWN { return Some("Down") }
+    if key_code > 32 && key_code < 127 {
+        match char.from_u32(key_code) {
+            Some(ch) => {
+                let mut s = string.new()
+                string.push_char(mut s, ch)
+                return Some(s)
+            },
+            None => { return None },
+        }
+    }
+    None
+}
+
+// The keycaps of the modifiers in `mods`, in the order they are written.
+pub fn modifier_keycaps(mods: u32) -> List[String] {
+    let mut out: List[String] = list.new()
+    if (mods & ui_core.root.MOD_CTRL) != 0 { list.push(mut out, "Ctrl") }
+    if (mods & ui_core.root.MOD_ALT) != 0 { list.push(mut out, "Alt") }
+    if (mods & ui_core.root.MOD_SHIFT) != 0 { list.push(mut out, "Shift") }
+    if (mods & ui_core.root.MOD_META) != 0 { list.push(mut out, "Super") }
+    out
+}
+
+pub fn chord_keycaps(c: Chord) -> List[String] {
+    let mut out = modifier_keycaps(c.mods)
+    match key_name(c.key_code) {
+        Some(name) => { list.push(mut out, take name) },
+        None => {},
+    }
+    out
+}
+
+// The chord as it is written: "Ctrl+Shift+K".
+pub fn chord_text(c: Chord) -> String {
+    let mut s = string.new()
+    for cap in chord_keycaps(c) {
+        if string.byte_len(s) > 0 { string.push(mut s, "+") }
+        string.push(mut s, cap)
+    }
+    s
+}
+
+// What the field shows: the refused chord, else the held modifiers while recording, else the
+// shortcut.
+pub fn keycaps(r: Recorder) -> List[String] {
+    if let Some(c) = r.refused { return chord_keycaps(c) }
+    if r.recording { return modifier_keycaps(r.held) }
+    match r.shortcut {
+        Some(c) => chord_keycaps(c),
+        None => list.new(),
+    }
+}
+
+// The app's answer to a proposal: None takes it (the shortcut becomes `next` and the recording
+// ends), a refusal shows it with `next` and the recording goes on.
+pub fn resolve(mut r: Recorder, next: Option[Chord], verdict: Option[Refusal]) noalloc {
+    match verdict {
+        None => {
+            r.shortcut = next
+            r.unregistered = false
+            cancel(mut r)
+        },
+        Some(why) => { refuse(mut r, why, next) },
+    }
+}
+
+// A key press while the field has the keyboard.
+pub fn key_pressed(mut r: Recorder, key_code: u32, mods: u32) -> Heard {
+    if !r.recording { return HeardNothing }
+    let _ = hold(mut r, mods)
+    if key_code == ui_core.root.KEY_ESCAPE {
+        cancel(mut r)
+        return HeardTaken
+    }
+    let none: Option[Chord] = None
+    let next: Option[Chord] = if key_code == ui_core.root.KEY_BACKSPACE {
+        none
+    } else {
+        match key_name(key_code) {
+            // A key without a name: a modifier on its own, or one no shortcut can have.
+            None => { return HeardTaken },
+            Some(_) => Some(Chord(key_code: key_code, mods: r.held)),
+        }
+    }
+    if let Some(c) = next {
+        let strong = ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_META
+        if !r.allow_unmodified && (c.mods & strong) == 0 {
+            refuse(mut r, RefusedNeedsModifier, next)
+            return HeardTaken
+        }
+    }
+    if r.shortcut == next && !r.unregistered {
+        resolve(mut r, next, None)
+        return HeardTaken
+    }
+    HeardProposal(next)
+}
+
+// The sentence shown under the field for the refusal, or None when there is none.
+pub fn error_text(r: Recorder) -> Option[String] {
+    match r.refusal {
+        None => None,
+        Some(why) => match r.refused {
+            None => Some(if why == RefusedKey { "That key can't be part of a shortcut." } else { "The shortcut couldn't be cleared." }),
+            Some(c) => {
+                if why == RefusedNeedsModifier { return Some("Add Ctrl, Alt or Super.") }
+                if why == RefusedKey { return Some("That key can't be part of a shortcut.") }
+                let mut s = chord_text(c)
+                string.push(mut s, if why == RefusedInUse { " is already in use." } else { " couldn't be registered." })
+                Some(s)
+            },
+        },
+    }
+}
+
+// After a layout: the modifiers held and whether the field (the node with `key`) still has
+// the keyboard. Returns true when what the recorder shows changed.
+pub fn sync[Msg](mut r: Recorder, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool noalloc {
+    if !r.recording { return false }
+    if ui_core.root.focused_key(rr) != key {
+        cancel(mut r)
+        return true
+    }
+    hold(mut r, ui_core.root.held_mods(rr))
+}
+
+fn keycap[Msg](th: theme.Theme, take s: String) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.row(
+        [H(20.0), MinW(20.0), PadXY(x: 5.0, y: 0.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Radius(4.0), Bg(th.surface_raised), Border(width: 1.0, color: th.border)],
+        [ui_core.vnode.text_v(take s, [FontSize(11.0), FontId(th.font_ui), TextColor(th.text), NoWrap])],
+    )
+}
+
+// The field, `width` wide and focusable under `key`; a press sends `on_press`, which the app
+// answers with `pressed`. `label` names it for a screen reader, which hears the keys as its
+// value.
+pub fn recorder_view[Msg](
+    th: theme.Theme,
+    key: u64,
+    r: Recorder,
+    label: String,
+    width: f32,
+    disabled: bool,
+    take on_press: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let caps = keycaps(r)
+    let mut said = string.new()
+    let mut inner: List[ui_core.vnode.View[Msg]] = list.new()
+    for cap in caps {
+        if string.byte_len(said) > 0 { string.push(mut said, "+") }
+        string.push(mut said, cap)
+        list.push(mut inner, keycap(th, string.from(cap)))
+    }
+    if list.len(inner) == 0 {
+        let hint = if r.recording { "Press shortcut" } else { "Record shortcut" }
+        string.push(mut said, hint)
+        list.push(mut inner, ui_core.vnode.text_v(take hint, [FontSize(12.0), FontId(th.font_ui), TextColor(th.text_muted), NoWrap]))
+    }
+    let failed = match r.refusal {
+        Some(_) => true,
+        None => false,
+    }
+    let edge = if failed { th.danger } else if r.recording { th.border_focus } else { th.border }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, W(width), H(32.0), PadXY(x: 8.0, y: 0.0), Gap(4.0), AlignItems(AlignCenter), Clip,
+        Radius(th.radius_sm), Bg(th.surface_alt), Border(width: if r.recording || failed { 2.0f32 } else { 1.0f32 }, color: edge),
+        SemRole(RoleButton), SemPressed(r.recording),
+    ]
+    if disabled {
+        list.push(mut ops, SemDisabled)
+        list.push(mut ops, Opacity(0.5))
+        list.push(mut ops, NoTabStop)
+    } else {
+        list.push(mut ops, Cursor(CursorPointer))
+    }
+    let name = if string.byte_len(label) > 0 { string.from(label) } else { "Shortcut" }
+    let hover: List[ui_core.style.StyleOp] = if disabled { [] } else { [Bg(th.surface_raised)] }
+    let field = ui_core.vnode.described(ui_core.vnode.clickable(key, ops, hover, take on_press, take inner), take name, take said)
+    let mut kids: List[ui_core.vnode.View[Msg]] = [take field]
+    match error_text(r) {
+        Some(text) => {
+            list.push(mut kids, ui_core.vnode.text_v(take text, [FontSize(11.5), FontId(th.font_ui), TextColor(th.danger), SemRole(RoleAlert)]))
+        },
+        None => {
+            if r.recording {
+                list.push(mut kids, ui_core.vnode.text_v("Escape cancels; Backspace clears.", [FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted)]))
+            }
+        },
+    }
+    ui_core.vnode.col([W(width), Gap(4.0)], take kids)
+}
