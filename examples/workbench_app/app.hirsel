@@ -2,15 +2,34 @@
 // Host-independent: the view, its messages and state, and the per-frame glue a host loop calls
 // (`animate`, `sync_from_root`, `snapshot`, `handle_key`, `tick`). Each host package supplies `main`.
 //
-//   - Overview (live KPI cards, an editable code panel, a 10,000-row virtual list), Scene Tree
-//     (the retained node tree of this very window; hover a row to outline its node), Pass
-//     Metrics (pass counters, a frame-time graph, a table with resizable columns), Widgets and
-//     Lists, then one tab per demo page (`demo_*.hirsel`).
+//   - The sidebar lists the pages by category of widget (`nav.hirsel`); the main column shows
+//     the open one. Overview (live KPI cards, an editable code panel, a 10,000-row virtual
+//     list), Scene tree (the retained node tree of this very window; hover a row to outline its
+//     node), Pass metrics (pass counters, a frame-time graph, a table with resizable columns),
+//     "Toasts and dialogs" and "Lists and trees" are drawn here; the others by a demo module
+//     (`demo_*.hirsel`).
 //   - ui_widgets themes and controls: theme switch, a select, a right-click menu with a
 //     submenu, modal dialogs, a progress bar, a draggable slider and delayed tooltips.
 //   - Spring animations (toggle knobs, the sidebar selection, the status toast).
 //   - The layout follows the window; the divider, slider, scrollbars and editor caret follow
 //     pointer drags (`Draggable` nodes, `SigPointerDrag`), each with its own cursor style.
+//
+// Adding a page
+//
+// A page drawn by a module that is already wired (or by this file, `ModStudio`): add a
+// `PAGE_*` id and one `entry(...)` line to `pages()` in `nav.hirsel`. The sidebar, the
+// breadcrumb, the filter, the headless screenshots and the audit test all read that table.
+//
+// A page drawn by a new module `demo_x.hirsel` (it has the functions the other demo modules
+// have: `demo_new`, `demo_view`, `update`, `on_key`, `on_drag`, `on_drag_end`, `on_text`,
+// `on_right_click`, `sync`, `tick`, `wants_frames`):
+//   1. `hirsel.hcfg`: list `("demo_x.hirsel", "demo_x")` before `nav.hirsel`.
+//   2. `nav.hirsel`: a `PAGE_*` id, a `Module` variant `ModX`, and the page's `entry(...)`.
+//   3. Here: a message `PgX(demo_x.DemoMsg)`, a state field `pg_x` (set in `initial_state`),
+//      and under "Demo pages" below a `wrap_x` and one arm in each `match
+//      nav.module_of(st.page)`. The compiler names every match that lacks the arm; `page_msg`
+//      and the `Pg*` arm of `apply_msg` are the two it also asks for through the message.
+// Nothing else changes: not the title bar, not the hosts, not the tests.
 
 pub type FontSet {
     regular: u32,
@@ -21,7 +40,10 @@ pub type FontSet {
 
 pub type WorkbenchMsg =
     SelectPackage(u32)
-    | SelectTab(u32)
+    | SelectPage(u32)
+    // From the sidebar: a page row, a category heading, Enter in the filter field.
+    | Nav(nav.NavMsg)
+    | ToggleSidebar
     | SelectFilter(u32)
     | ToggleEarlyZ
     | ToggleSquircle
@@ -81,18 +103,6 @@ pub const WINDOW_REQ_CLOSE: u32 = 3
 
 pub const ACTION_RUN_SUITE: u32 = 1
 
-pub const TAB_OVERVIEW: u32 = 0
-pub const TAB_TREE: u32 = 1
-pub const TAB_METRICS: u32 = 2
-pub const TAB_WIDGETS: u32 = 3
-pub const TAB_LISTS: u32 = 4
-// The demo pages (`demo_*.hirsel`).
-pub const TAB_MENUS: u32 = 5
-pub const TAB_CONTROLS: u32 = 6
-pub const TAB_INPUTS: u32 = 7
-pub const TAB_DATA: u32 = 8
-pub const TAB_VIEWS: u32 = 9
-
 // Which list on the Lists tab the keys go to: the one last clicked.
 pub const LISTS_NONE: u32 = 0
 pub const LISTS_FAV: u32 = 1
@@ -120,12 +130,9 @@ pub const GAL_MOVE_INBOX: u32 = 4
 pub const GAL_MOVE_ARCHIVE: u32 = 5
 pub const GAL_MOVE_SHARED: u32 = 6
 
-const SIDEBAR_W: f32 = 228.0
 const TITLEBAR_PAD_X: f32 = 18.0
 const TITLEBAR_H: f32 = 48.0
 const MAIN_PAD: f32 = 20.0
-const NAV_ROW_H: f32 = 32.0
-const NAV_GAP: f32 = 3.0
 const LIST_TOTAL: u64 = 10000
 const HISTORY_MAX: u64 = 90
 // Editor geometry, shared by the view and the caret placement in `handle_drag`.
@@ -135,14 +142,15 @@ const EDITOR_GUTTER: f32 = 32.0
 
 pub type WorkbenchState {
     selected_pkg: u32,
-    active_tab: u32,
+    page: u32,
+    // The sidebar: which categories are folded, the filter, the row the keys act on.
+    nav: nav.NavState,
     filter_mode: u32,
     early_z: bool,
     squircle_cards: bool,
     memo_enabled: bool,
     runs_completed: u64,
     scroll_y: f32,
-    search_query: String,
     // Window size in points; the whole layout derives from it.
     view_w: f32,
     view_h: f32,
@@ -197,7 +205,6 @@ pub type WorkbenchState {
     // The host's monotonic clock in seconds, as of its last `set_clock`.
     now_s: f64,
     editor_gen: u64,
-    search_gen: u64,
     // Who draws the title bar and window buttons, as the host last reported it.
     chrome: ui_core.window.WindowChrome,
     window_request: u32,
@@ -423,9 +430,14 @@ fn list_total(st: WorkbenchState) -> u64 {
     if st.filter_mode == 1 { 7500 } else if st.filter_mode == 2 { 2500 } else { LIST_TOTAL }
 }
 
+// What the sidebar takes of the window's width: nothing while it is put away.
+fn sidebar_w(st: WorkbenchState) -> f32 {
+    if st.nav.hidden { 0.0 } else { nav.SIDEBAR_W }
+}
+
 // Width left for the main column's content.
 fn main_inner_w(st: WorkbenchState) -> f32 {
-    std.float.max_f32(st.view_w - SIDEBAR_W - MAIN_PAD * 2.0, 320.0f32)
+    std.float.max_f32(st.view_w - sidebar_w(st) - MAIN_PAD * 2.0, 320.0f32)
 }
 
 // What the editor panel and the pipeline panel share: the main column less the divider.
@@ -441,38 +453,6 @@ fn split_first_px(st: WorkbenchState) -> f32 {
 // ============================================================================
 // Title bar
 // ============================================================================
-
-fn tab_name(idx: u32) -> String {
-    if idx == TAB_TREE { "Tree" }
-    else if idx == TAB_METRICS { "Metrics" }
-    else if idx == TAB_WIDGETS { "Widgets" }
-    else if idx == TAB_LISTS { "Lists" }
-    else if idx == TAB_MENUS { "Menus" }
-    else if idx == TAB_CONTROLS { "Controls" }
-    else if idx == TAB_INPUTS { "Inputs" }
-    else if idx == TAB_DATA { "Data" }
-    else if idx == TAB_VIEWS { "Views" }
-    else { "Overview" }
-}
-
-const TAB_COUNT: u32 = 10
-
-fn tab_pill(idx: u32, active: u32, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let is_on = idx == active
-    let bg = if is_on { p.th.surface_raised } else { ui_core.geom.transparent() }
-    let fg = if is_on { p.th.text } else { p.th.text_muted }
-    let f = if is_on { fonts.bold } else { fonts.regular }
-    ui_core.vnode.button(
-        ui_core.vnode.key_indexed("tab", int.widen(idx)),
-        tab_name(idx),
-        [
-            PadXY(x: 8.0, y: 5.0), Radius(6.0), Bg(bg), TextColor(fg), FontSize(11.5), FontId(f),
-            SemRole(RoleTab), SemSelected(is_on), SemPos(pos: idx + 1, count: TAB_COUNT),
-        ],
-        [Bg(p.th.surface_alt)],
-        SelectTab(idx),
-    )
-}
 
 // One of the window buttons the app draws when nothing else in the window offers them.
 fn window_button(
@@ -513,6 +493,7 @@ fn window_buttons(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg
 // The tooltip targets of the title bar.
 fn tip_theme_key() -> u64 noalloc { ui_core.vnode.key_str("tip_theme") }
 fn tip_run_key() -> u64 noalloc { ui_core.vnode.key_str("tip_run") }
+fn sidebar_toggle_key() -> u64 noalloc { ui_core.vnode.key_str("btn_sidebar") }
 
 fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
@@ -521,22 +502,22 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     if float.gt(lead, 0.0f32) {
         list.push(mut left, ui_core.vnode.box_v([W(lead), H(1.0)], no_kids()))
     }
+    list.push(mut left, ui_widgets.controls.icon_button(
+        p.th, sidebar_toggle_key(), if st.nav.hidden { "Show sidebar" } else { "Hide sidebar" },
+        ui_text.outline.ICON_PANEL_LEFT, 15.0f32, if st.nav.hidden { p.th.text_muted } else { p.th.text }, ToggleSidebar,
+    ))
     if fonts.logo_img != 0 {
         list.push(mut left, ui_core.vnode.image(ui_core.vnode.key_str("studio_emblem"), fonts.logo_img, [W(22.0), H(22.0), Squircle(6.0)]))
     }
     list.push(mut left, label("Hirsel Studio", 14.0, fonts.bold, p.th.text))
 
-    let mut tabs: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    for idx in 0 .. TAB_COUNT {
-        list.push(mut tabs, tab_pill(idx, st.active_tab, p, fonts))
-    }
-    let tabs_box = ui_core.vnode.named(
-        ui_core.vnode.row(
-            [Gap(2.0), Pad(3.0), Radius(8.0), Bg(p.well), Border(width: 1.0, color: p.th.border), SemRole(RoleTabList)],
-            take tabs,
-        ),
-        "Pages",
-    )
+    // Where the open page sits in the sidebar: its category, then its title.
+    let mut crumb: List[ui_core.vnode.View[WorkbenchMsg]] = [
+        label(nav.category_title(nav.page_category(st.page)), 12.5, fonts.regular, p.th.text_muted),
+        ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_RIGHT, 9.0f32, p.th.text_muted),
+        label(nav.page_title(st.page), 12.5, fonts.bold, p.th.text),
+    ]
+    let crumb_row = ui_core.vnode.row([Gap(7.0), AlignItems(AlignCenter)], take crumb)
 
     // The title bar has no room above it, so its tips open below.
     let theme_btn = ui_widgets.tooltip.tooltip_view(
@@ -581,7 +562,7 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
     }
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(14.0), AlignItems(AlignCenter)], take left),
-        take tabs_box, ui_core.vnode.row([Gap(10.0), AlignItems(AlignCenter)], take right)]
+        take crumb_row, ui_core.vnode.row([Gap(10.0), AlignItems(AlignCenter)], take right)]
     ui_core.vnode.row(
         [H(TITLEBAR_H), PadXY(x: TITLEBAR_PAD_X, y: 8.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter), Bg(p.th.surface), Border(width: 1.0, color: p.th.border), WindowDrag],
         take kids,
@@ -592,93 +573,13 @@ fn titlebar(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[Wo
 // Sidebar
 // ============================================================================
 
-fn nav_item(idx: u32, selected: u32, take count_label: String, dot_color: ui_core.geom.Color, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
-    let is_sel = idx == selected
-    let text_col = if is_sel { p.th.text } else { p.th.text_muted }
-    let label_font = if is_sel { fonts.bold } else { fonts.regular }
+fn nav_wrap(take m: nav.NavMsg) -> WorkbenchMsg { Nav(m) }
 
-    let mut left: List[ui_core.vnode.View[WorkbenchMsg]] = [spacer(3.0, 16.0), dot(7.0, dot_color),
-        label(pkg_name(idx), 13.0, label_font, text_col)]
-
-    let mut row: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
-    list.push(mut row, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take left))
-    list.push(mut row, chip(take count_label, p.th.text_muted, p.th.surface_alt, fonts.mono))
-
-    ui_core.vnode.clickable(
-        ui_core.vnode.key_indexed("nav", int.widen(idx)),
-        [
-            Row, H(NAV_ROW_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0), Radius(8.0),
-            SemRole(RoleOption), SemSelected(is_sel), SemPos(pos: idx + 1, count: 7u32),
-        ],
-        [Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.55))],
-        SelectPackage(idx),
-        take row,
-    )
-}
-
+// The navigation is `nav.hirsel`'s: this only hands it the look and the open page.
 fn sidebar(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
-    let search_input = ui_core.vnode.text_input(
-        ui_core.vnode.key_str("pkg_search"),
-        string.from(st.search_query),
-        "Filter packages...",
-        [
-            WGrow(1.0),
-            H(32.0),
-            PadXY(x: 8.0, y: 6.0),
-            Radius(7.0),
-            Bg(p.well),
-            Border(width: 1.0, color: p.th.border),
-            FontSize(12.0),
-            FontId(fonts.mono),
-            TextColor(p.th.text),
-        ],
-        [Border(width: 1.5, color: p.th.border_focus)],
-        Some(RunSuite),
-    )
-    let mut search_row: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_SEARCH, 14.0f32, p.th.text_muted),
-        take search_input]
-
-    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_FOLDER, 12.0f32, p.th.text_muted),
-        label("PACKAGES", 10.5, fonts.bold, p.th.text_muted)]
-
-    // The selection is a pill that slides between rows on a spring; the rows themselves only
-    // change their text weight.
-    let mut items: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.overlay(
-        ui_core.vnode.key_str("nav_pill"),
-        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0, anim.nav_y),
-        [W(SIDEBAR_W - 28.0), H(NAV_ROW_H), Row, AlignItems(AlignCenter), Radius(8.0), Bg(ui_core.geom.color_scale_alpha(p.th.accent, 0.16)), SemHidden],
-        ui_core.vnode.box_v([W(3.0), H(16.0), Radius(2.0), Bg(p.th.accent)], no_kids()),
-    ),
-        nav_item(0, st.selected_pkg, "7", p.th.success, p, fonts),
-        nav_item(1, st.selected_pkg, "16", p.th.success, p, fonts),
-        nav_item(2, st.selected_pkg, "3", p.th.success, p, fonts),
-        nav_item(3, st.selected_pkg, "8", p.th.success, p, fonts),
-        nav_item(4, st.selected_pkg, "VK", p.th.accent, p, fonts),
-        nav_item(5, st.selected_pkg, "MTL", p.violet, p, fonts),
-        nav_item(6, st.selected_pkg, "VK", p.num, p, fonts)]
-
-    let mut nav: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take search_row),
-        ui_core.vnode.row([Gap(6.0), PadXY(x: 6.0, y: 5.0), AlignItems(AlignCenter)], take hdr),
-        ui_core.vnode.named(ui_core.vnode.col([Gap(NAV_GAP), SemRole(RoleListBox)], take items), "Packages")]
-
-    // Memoized static card (MemoNode O(1) skip + dashed border SDF). The hash carries the theme.
-    let mut tier: List[ui_core.vnode.View[WorkbenchMsg]] = [label("RENDER TIER", 10.5, fonts.bold, p.th.text_muted),
-        label("128 B uber-quad stream", 11.5, fonts.mono, p.th.text),
-        label("ImageStore + A11yTree", 11.5, fonts.mono, p.th.text),
-        label("GPOS kern + GSUB liga", 11.5, fonts.mono, p.th.accent)]
-    let tier_card: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.col(
-        [Pad(12.0), Gap(6.0), Radius(10.0), Bg(p.panel_top), DashedBorder(width: 1.25, dash: 6.0, gap: 4.0, color: p.th.text_muted)],
-        take tier,
-    )
-    let memo_hash: u64 = if st.light { 0xA1B2C3D5 } else { 0xA1B2C3D4 }
-    let memo_tier = ui_core.vnode.memo(ui_core.vnode.key_str("tier_memo"), memo_hash, take tier_card)
-
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.col([Gap(3.0)], take nav),
-        take memo_tier]
-    ui_core.vnode.col(
-        [W(SIDEBAR_W), Pad(14.0), JustifyContent(JustifyBetween), Bg(p.th.surface), Border(width: 1.0, color: p.th.border)],
-        take kids,
-    )
+    let look = nav.NavLook(th: p.th, regular: fonts.regular, bold: fonts.bold, well: p.well)
+    let h = std.float.max_f32(st.view_h - TITLEBAR_H, 0.0f32)
+    ui_core.vnode.map_msg(nav.nav_view(look, st.nav, st.page, st.focus_key == nav.list_key(), anim.nav_y, h), nav_wrap)
 }
 
 // ============================================================================
@@ -1095,11 +996,11 @@ fn ctx_menu_model() -> ui_widgets.menu.MenuModel {
     ui_widgets.menu.set_shortcut(mut m, notify, "Info")
     let _ = ui_widgets.menu.add_action(mut m, None, CTX_THEME, "Toggle Theme")
     let go = ui_widgets.menu.add_submenu(mut m, None, "Go To")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_OVERVIEW, "Overview")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_TREE, "Scene Tree")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_METRICS, "Pass Metrics")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_WIDGETS, "Widgets")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + TAB_LISTS, "Lists")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_OVERVIEW, "Overview")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_TREE, "Scene Tree")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_METRICS, "Pass Metrics")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_WIDGETS, "Widgets")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_LISTS, "Lists")
     let _ = ui_widgets.menu.add_separator(mut m, None)
     let shut = ui_widgets.menu.add_action(mut m, None, CTX_CLOSE, "Close Menu")
     ui_widgets.menu.set_shortcut(mut m, shut, "Esc")
@@ -1118,13 +1019,14 @@ fn hash_mix(h: u64, v: u64) -> u64 noalloc {
 
 fn titlebar_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 noalloc {
     let mut h: u64 = 0xcbf29ce484222325
-    let tab_u: u64 = int.widen(st.active_tab)
+    let tab_u: u64 = int.widen(st.page)
     let tip_u: u64 = st.tips.open
     let f0: u64 = int.widen(fonts.regular)
     let f1: u64 = int.widen(fonts.bold)
     let f2: u64 = int.widen(fonts.mono)
     let f3: u64 = int.widen(fonts.logo_img)
     h = hash_mix(h, tab_u)
+    h = hash_mix(h, if st.nav.hidden { 1 } else { 0 })
     h = hash_mix(h, if st.light { 1 } else { 0 })
     h = hash_mix(h, tip_u)
     h = hash_mix(h, st.runs_completed)
@@ -1171,18 +1073,19 @@ fn code_panel_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 {
 
 fn sidebar_memo_hash(st: WorkbenchState, fonts: FontSet, anim: Anim) -> u64 noalloc {
     let mut h: u64 = 0x517cc1b727220a95
-    let pkg_u: u64 = int.widen(st.selected_pkg)
+    let page_u: u64 = int.widen(st.page)
     let nav_u: u64 = int.widen(float.to_bits32(anim.nav_y))
+    let h_u: u64 = int.widen(float.to_bits32(st.view_h))
     let f0: u64 = int.widen(fonts.regular)
     let f1: u64 = int.widen(fonts.bold)
-    let f2: u64 = int.widen(fonts.mono)
-    h = hash_mix(h, pkg_u)
+    h = hash_mix(h, page_u)
+    h = hash_mix(h, st.nav.gen)
+    h = hash_mix(h, if st.focus_key == nav.list_key() { 1 } else { 0 })
     h = hash_mix(h, if st.light { 1 } else { 0 })
     h = hash_mix(h, nav_u)
-    h = hash_mix(h, st.search_gen)
+    h = hash_mix(h, h_u)
     h = hash_mix(h, f0)
     h = hash_mix(h, f1)
-    h = hash_mix(h, f2)
     if h == 0 { 1 } else { h }
 }
 
@@ -1236,6 +1139,37 @@ fn kpi_row_memo_hash(st: WorkbenchState, fonts: FontSet, live: Live) -> u64 noal
     if h == 0 { 1 } else { h }
 }
 
+// The packages of the library: the one picked names the file the editor panel shows.
+fn package_chip(idx: u32, dot_color: ui_core.geom.Color, st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let is_sel = idx == st.selected_pkg
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [dot(7.0, dot_color),
+        label(pkg_name(idx), 11.5, if is_sel { fonts.bold } else { fonts.regular }, if is_sel { p.th.text } else { p.th.text_muted })]
+    ui_core.vnode.clickable(
+        ui_core.vnode.key_indexed("pkg", int.widen(idx)),
+        [
+            Row, H(24.0), Gap(6.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0), Radius(12.0),
+            Bg(if is_sel { ui_core.geom.color_scale_alpha(p.th.accent, 0.16) } else { p.well }),
+            Border(width: 1.0, color: if is_sel { p.th.accent } else { p.th.border }),
+            SemRole(RoleOption), SemSelected(is_sel), SemPos(pos: idx + 1, count: 7u32),
+        ],
+        [Bg(p.th.surface_alt)],
+        SelectPackage(idx),
+        take kids,
+    )
+}
+
+fn packages_strip(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
+    let mut chips: List[ui_core.vnode.View[WorkbenchMsg]] = [
+        package_chip(0, p.th.success, st, p, fonts),
+        package_chip(1, p.th.success, st, p, fonts),
+        package_chip(2, p.th.success, st, p, fonts),
+        package_chip(3, p.th.success, st, p, fonts),
+        package_chip(4, p.th.accent, st, p, fonts),
+        package_chip(5, p.violet, st, p, fonts),
+        package_chip(6, p.num, st, p, fonts)]
+    ui_core.vnode.named(ui_core.vnode.row([Gap(6.0), Wrap, AlignItems(AlignCenter), SemRole(RoleListBox)], take chips), "Packages")
+}
+
 fn overview_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, memos: MountedMemos, anim: Anim) -> List[ui_core.vnode.View[WorkbenchMsg]] {
     let code_key = ui_core.vnode.key_str("memo_code_panel")
     let code_h = code_panel_memo_hash(st, fonts)
@@ -1269,7 +1203,7 @@ fn overview_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live, memos: M
     } else {
         kpi_row(st, p, fonts, live)
     }
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [take kpi_v, take lower]
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [take kpi_v, packages_strip(st, p, fonts), take lower]
     kids
 }
 
@@ -2156,11 +2090,6 @@ fn metrics_table() -> ui_widgets.table.Table {
 fn toast(st: WorkbenchState, p: Pal, fonts: FontSet, anim: Anim) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut msg = "Selected "
     string.push(mut msg, pkg_name(st.selected_pkg))
-    if string.byte_len(st.search_query) > 0 {
-        string.push(mut msg, " · query \"")
-        string.push(mut msg, st.search_query)
-        string.push(mut msg, "\"")
-    }
     string.push(mut msg, " · ")
     if st.filter_mode == 0 { string.push(mut msg, "All") }
     else if st.filter_mode == 1 { string.push(mut msg, "Passed") }
@@ -2256,22 +2185,22 @@ fn render_with_memos(
     anim: Anim,
 ) -> ui_core.vnode.View[WorkbenchMsg] {
     let p = pal_of(st.light, fonts)
-    let content = if st.active_tab == TAB_TREE {
+    let content = if st.page == nav.PAGE_TREE {
         tree_tab(st, p, fonts, live)
-    } else if st.active_tab == TAB_METRICS {
+    } else if st.page == nav.PAGE_METRICS {
         metrics_tab(st, p, fonts, live)
-    } else if st.active_tab == TAB_WIDGETS {
+    } else if st.page == nav.PAGE_WIDGETS {
         widgets_tab(st, p, fonts)
-    } else if st.active_tab == TAB_LISTS {
+    } else if st.page == nav.PAGE_LISTS {
         lists_tab(st, p, fonts)
-    } else if is_page_tab(st.active_tab) {
+    } else if is_demo_page(st) {
         one_kid(page_view(st, p))
     } else {
         overview_tab(st, p, fonts, live, memos, anim)
     }
     let main_col = ui_core.vnode.named(
-        ui_core.vnode.col([WGrow(1.0), Pad(MAIN_PAD), Gap(16.0), SemRole(RoleTabPanel)], take content),
-        tab_name(st.active_tab),
+        ui_core.vnode.col([WGrow(1.0), Pad(MAIN_PAD), Gap(16.0), SemRole(RoleGroup)], take content),
+        nav.page_title(st.page),
     )
 
     let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
@@ -2284,7 +2213,7 @@ fn render_with_memos(
     } else {
         sidebar(st, p, fonts, anim)
     }
-    list.push(mut body, take sb_v)
+    if !st.nav.hidden { list.push(mut body, take sb_v) }
     list.push(mut body, take main_col)
 
     let mut root: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
@@ -2301,10 +2230,11 @@ fn render_with_memos(
     list.push(mut root, ui_core.vnode.row([HGrow(1.0)], take body))
     if list.len(st.toasts.entries) > 0 {
         list.push(mut root, ui_widgets.toast.toast_stack(p.th, ui_core.vnode.key_str("wb_toasts"), st.toasts, 300.0f32, dismiss_toast_msg))
-    } else {
+    } else if st.page == nav.PAGE_OVERVIEW {
+        // What the package strip and the pipeline's filter last chose: the Overview page's own.
         list.push(mut root, toast(st, p, fonts, anim))
     }
-    if st.inspect_on && st.active_tab == TAB_TREE {
+    if st.inspect_on && st.page == nav.PAGE_TREE {
         list.push(mut root, inspect_outline(st, p))
     }
     // Empty unless the menu is open or fading out.
@@ -2351,8 +2281,11 @@ pub fn render_live(
 }
 
 fn nav_target_y(st: WorkbenchState) -> f32 {
-    let idx: f32 = float.from_int(st.selected_pkg)
-    idx * (NAV_ROW_H + NAV_GAP)
+    // The pill stays where it was while the open page's row is folded away or filtered out.
+    match nav.pill_y(st.nav, st.page) {
+        Some(y) => y,
+        None => 0.0,
+    }
 }
 
 // The animated values at rest, for a host loop that does not run springs.
@@ -2459,8 +2392,8 @@ fn editor_look_in(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState)
 // `demo_views`) with its own state and messages. The app shows the one whose tab is open and
 // hands it the signals, the clock and the root.
 
-fn is_page_tab(tab: u32) -> bool noalloc {
-    tab >= TAB_MENUS && tab <= TAB_VIEWS
+fn is_demo_page(st: WorkbenchState) -> bool {
+    nav.module_of(st.page) != ModStudio
 }
 
 // Height left for the main column's content.
@@ -2475,163 +2408,134 @@ fn wrap_data(take m: demo_data.DemoMsg) -> WorkbenchMsg { PgData(m) }
 fn wrap_views(take m: demo_views.DemoMsg) -> WorkbenchMsg { PgViews(m) }
 
 fn page_view(st: WorkbenchState, p: Pal) -> ui_core.vnode.View[WorkbenchMsg] {
-    let tab = st.active_tab
     let w = main_inner_w(st)
     let h = main_inner_h(st)
-    if tab == TAB_MENUS {
-        ui_core.vnode.map_msg(demo_menus.demo_view(p.th, st.pg_menus, w, h), wrap_menus)
-    } else if tab == TAB_CONTROLS {
-        ui_core.vnode.map_msg(demo_controls.demo_view(p.th, st.pg_controls, w, h), wrap_controls)
-    } else if tab == TAB_INPUTS {
-        ui_core.vnode.map_msg(demo_inputs.demo_view(p.th, st.pg_inputs, w, h), wrap_inputs)
-    } else if tab == TAB_DATA {
-        ui_core.vnode.map_msg(demo_data.demo_view(p.th, st.pg_data, w, h), wrap_data)
-    } else if tab == TAB_VIEWS {
-        ui_core.vnode.map_msg(demo_views.demo_view(p.th, st.pg_views, w, h), wrap_views)
-    } else {
-        empty_view()
+    match nav.module_of(st.page) {
+        ModStudio => empty_view(),
+        ModMenus => ui_core.vnode.map_msg(demo_menus.demo_view(p.th, st.pg_menus, w, h), wrap_menus),
+        ModControls => ui_core.vnode.map_msg(demo_controls.demo_view(p.th, st.pg_controls, w, h), wrap_controls),
+        ModInputs => ui_core.vnode.map_msg(demo_inputs.demo_view(p.th, st.pg_inputs, w, h), wrap_inputs),
+        ModData => ui_core.vnode.map_msg(demo_data.demo_view(p.th, st.pg_data, w, h), wrap_data),
+        ModViews => ui_core.vnode.map_msg(demo_views.demo_view(p.th, st.pg_views, w, h), wrap_views),
     }
 }
 
 fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
-    let tab = st.active_tab
     let now = st.now_s
     let focus = st.focus_key
-    if tab == TAB_MENUS {
-        demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.on_key(mut st.pg_controls, focus, codepoint, key_code, mods, now)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.on_key(mut st.pg_inputs, focus, codepoint, key_code, mods, now)
-    } else if tab == TAB_DATA {
-        demo_data.on_key(mut st.pg_data, focus, codepoint, key_code, mods, now)
-    } else if tab == TAB_VIEWS {
-        demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now),
+        ModControls => demo_controls.on_key(mut st.pg_controls, focus, codepoint, key_code, mods, now),
+        ModInputs => demo_inputs.on_key(mut st.pg_inputs, focus, codepoint, key_code, mods, now),
+        ModData => demo_data.on_key(mut st.pg_data, focus, codepoint, key_code, mods, now),
+        ModViews => demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now),
     }
 }
 
 fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
-    let tab = st.active_tab
     let now = st.now_s
-    if tab == TAB_MENUS {
-        demo_menus.on_drag(mut st.pg_menus, d, now)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.on_drag(mut st.pg_controls, d, now)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.on_drag(mut st.pg_inputs, d, now)
-    } else if tab == TAB_DATA {
-        demo_data.on_drag(mut st.pg_data, d, now)
-    } else if tab == TAB_VIEWS {
-        demo_views.on_drag(mut st.pg_views, d, now)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.on_drag(mut st.pg_menus, d, now),
+        ModControls => demo_controls.on_drag(mut st.pg_controls, d, now),
+        ModInputs => demo_inputs.on_drag(mut st.pg_inputs, d, now),
+        ModData => demo_data.on_drag(mut st.pg_data, d, now),
+        ModViews => demo_views.on_drag(mut st.pg_views, d, now),
     }
 }
 
 fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
-    let tab = st.active_tab
-    if tab == TAB_MENUS {
-        demo_menus.on_drag_end(mut st.pg_menus, key, cancelled)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.on_drag_end(mut st.pg_controls, key, cancelled)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.on_drag_end(mut st.pg_inputs, key, cancelled)
-    } else if tab == TAB_DATA {
-        demo_data.on_drag_end(mut st.pg_data, key, cancelled)
-    } else if tab == TAB_VIEWS {
-        demo_views.on_drag_end(mut st.pg_views, key, cancelled)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.on_drag_end(mut st.pg_menus, key, cancelled),
+        ModControls => demo_controls.on_drag_end(mut st.pg_controls, key, cancelled),
+        ModInputs => demo_inputs.on_drag_end(mut st.pg_inputs, key, cancelled),
+        ModData => demo_data.on_drag_end(mut st.pg_data, key, cancelled),
+        ModViews => demo_views.on_drag_end(mut st.pg_views, key, cancelled),
     }
 }
 
 fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
-    let tab = st.active_tab
-    if tab == TAB_MENUS {
-        demo_menus.on_text(mut st.pg_menus, key, value)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.on_text(mut st.pg_controls, key, value)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.on_text(mut st.pg_inputs, key, value)
-    } else if tab == TAB_DATA {
-        demo_data.on_text(mut st.pg_data, key, value)
-    } else if tab == TAB_VIEWS {
-        demo_views.on_text(mut st.pg_views, key, value)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.on_text(mut st.pg_menus, key, value),
+        ModControls => demo_controls.on_text(mut st.pg_controls, key, value),
+        ModInputs => demo_inputs.on_text(mut st.pg_inputs, key, value),
+        ModData => demo_data.on_text(mut st.pg_data, key, value),
+        ModViews => demo_views.on_text(mut st.pg_views, key, value),
     }
 }
 
 fn page_right_click(mut st: WorkbenchState, key: u64, x: f32, y: f32) -> bool {
-    let tab = st.active_tab
-    if tab == TAB_MENUS {
-        demo_menus.on_right_click(mut st.pg_menus, key, x, y)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.on_right_click(mut st.pg_controls, key, x, y)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.on_right_click(mut st.pg_inputs, key, x, y)
-    } else if tab == TAB_DATA {
-        demo_data.on_right_click(mut st.pg_data, key, x, y)
-    } else if tab == TAB_VIEWS {
-        demo_views.on_right_click(mut st.pg_views, key, x, y)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.on_right_click(mut st.pg_menus, key, x, y),
+        ModControls => demo_controls.on_right_click(mut st.pg_controls, key, x, y),
+        ModInputs => demo_inputs.on_right_click(mut st.pg_inputs, key, x, y),
+        ModData => demo_data.on_right_click(mut st.pg_data, key, x, y),
+        ModViews => demo_views.on_right_click(mut st.pg_views, key, x, y),
     }
 }
 
 // After layout: the open page reads rects, hover, focus and scroll back from the root.
 fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState) -> bool {
-    let tab = st.active_tab
     let now = st.now_s
-    if tab == TAB_MENUS {
-        demo_menus.sync(mut st.pg_menus, mut rr, now)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.sync(mut st.pg_controls, mut rr, now)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.sync(mut st.pg_inputs, mut rr, now)
-    } else if tab == TAB_DATA {
-        demo_data.sync(mut st.pg_data, mut rr, now)
-    } else if tab == TAB_VIEWS {
-        demo_views.sync(mut st.pg_views, mut rr, now)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.sync(mut st.pg_menus, mut rr, now),
+        ModControls => demo_controls.sync(mut st.pg_controls, mut rr, now),
+        ModInputs => demo_inputs.sync(mut st.pg_inputs, mut rr, now),
+        ModData => demo_data.sync(mut st.pg_data, mut rr, now),
+        ModViews => demo_views.sync(mut st.pg_views, mut rr, now),
     }
 }
 
 fn page_tick(mut st: WorkbenchState, dt_s: f32) -> bool {
-    let tab = st.active_tab
     let now = st.now_s
-    if tab == TAB_MENUS {
-        demo_menus.tick(mut st.pg_menus, now, dt_s)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.tick(mut st.pg_controls, now, dt_s)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.tick(mut st.pg_inputs, now, dt_s)
-    } else if tab == TAB_DATA {
-        demo_data.tick(mut st.pg_data, now, dt_s)
-    } else if tab == TAB_VIEWS {
-        demo_views.tick(mut st.pg_views, now, dt_s)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.tick(mut st.pg_menus, now, dt_s),
+        ModControls => demo_controls.tick(mut st.pg_controls, now, dt_s),
+        ModInputs => demo_inputs.tick(mut st.pg_inputs, now, dt_s),
+        ModData => demo_data.tick(mut st.pg_data, now, dt_s),
+        ModViews => demo_views.tick(mut st.pg_views, now, dt_s),
     }
 }
 
 fn page_wants_frames(st: WorkbenchState) -> bool {
-    let tab = st.active_tab
-    if tab == TAB_MENUS {
-        demo_menus.wants_frames(st.pg_menus, st.now_s)
-    } else if tab == TAB_CONTROLS {
-        demo_controls.wants_frames(st.pg_controls, st.now_s)
-    } else if tab == TAB_INPUTS {
-        demo_inputs.wants_frames(st.pg_inputs, st.now_s)
-    } else if tab == TAB_DATA {
-        demo_data.wants_frames(st.pg_data, st.now_s)
-    } else if tab == TAB_VIEWS {
-        demo_views.wants_frames(st.pg_views, st.now_s)
-    } else {
-        false
+    match nav.module_of(st.page) {
+        ModStudio => false,
+        ModMenus => demo_menus.wants_frames(st.pg_menus, st.now_s),
+        ModControls => demo_controls.wants_frames(st.pg_controls, st.now_s),
+        ModInputs => demo_inputs.wants_frames(st.pg_inputs, st.now_s),
+        ModData => demo_data.wants_frames(st.pg_data, st.now_s),
+        ModViews => demo_views.wants_frames(st.pg_views, st.now_s),
+    }
+}
+
+// Whether the open page wants this wheel turn for itself (the zoom stage does); one it has no
+// use for scrolls whatever is around it.
+fn page_wheel_wanted(st: WorkbenchState, turn: ui_core.root.WheelTurn) -> bool {
+    match nav.module_of(st.page) {
+        ModViews => demo_views.wheel_wanted(st.pg_views, turn),
+        ModStudio => false,
+        ModMenus => false,
+        ModControls => false,
+        ModInputs => false,
+        ModData => false,
+    }
+}
+
+fn page_wheel(mut st: WorkbenchState, turn: ui_core.root.WheelTurn) -> bool {
+    let now = st.now_s
+    match nav.module_of(st.page) {
+        ModViews => demo_views.on_wheel(mut st.pg_views, turn, now),
+        ModStudio => false,
+        ModMenus => false,
+        ModControls => false,
+        ModInputs => false,
+        ModData => false,
     }
 }
 
@@ -2678,12 +2582,9 @@ pub fn on_signal(
         SigTextChanged(key: k, value: take v) => RoutedApp(changed: handle_text_changed(mut st, k, take v)),
         SigPaste(take t) => RoutedApp(changed: handle_paste(mut st, t)),
         SigDoubleClick(key: k) => RoutedApp(changed: handle_double_click(mut st, k)),
-        // Only the zoom stage on the Views page takes the wheel; a turn it has no use for
-        // scrolls whatever is around it.
         SigWheel(turn) => {
-            let now = st.now_s
-            if st.active_tab == TAB_VIEWS && demo_views.wheel_wanted(st.pg_views, turn) {
-                RoutedApp(changed: demo_views.on_wheel(mut st.pg_views, turn, now))
+            if page_wheel_wanted(st, turn) {
+                RoutedApp(changed: page_wheel(mut st, turn))
             } else {
                 ui_core.root.pass_wheel(mut rr, turn)
                 RoutedApp(changed: false)
@@ -2738,11 +2639,11 @@ pub fn handle_drag(
     live: Live,
     d: ui_core.root.PointerDrag,
 ) -> bool {
-    if is_page_tab(st.active_tab) { return page_drag(mut st, d) }
+    if is_demo_page(st) { return page_drag(mut st, d) }
     let key = d.key
     let now = st.now_s
     // A column handle of the metrics table, or the bar under it.
-    if st.active_tab == TAB_METRICS && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d, now) { return true }
+    if st.page == nav.PAGE_METRICS && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d, now) { return true }
     if key == ui_core.vnode.key_str("split_divider") {
         let shared = split_shared(st)
         return ui_widgets.split.dragged(mut st.split, shared, d.dx)
@@ -2800,7 +2701,7 @@ pub fn handle_drag(
         st.editor_focused = true
         return !was_focused || before != ui_widgets.textarea.textarea_selection(st.editor)
     }
-    if st.active_tab != TAB_LISTS { return false }
+    if st.page != nav.PAGE_LISTS { return false }
     let favs = list.len(st.fav)
     for i in 0 .. favs {
         if key == ui_core.vnode.key_indexed("fav_row", i) {
@@ -2825,7 +2726,7 @@ pub fn handle_drag(
 // The drag on the node with `key` is over (`SigPointerDragEnd`); a cancelled one puts back
 // what it moved. Returns true when the view must be rebuilt.
 pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
-    if is_page_tab(st.active_tab) { return page_drag_end(mut st, key, cancelled) }
+    if is_demo_page(st) { return page_drag_end(mut st, key, cancelled) }
     if ui_widgets.table.on_drag_end(mut st.metrics_tbl, metrics_tbl_key(), key, cancelled) { return true }
     if key == ui_core.vnode.key_str("split_divider") {
         // Rebuilt either way: the divider drops its dragging colour.
@@ -2936,6 +2837,10 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     // Which node has the keyboard: the divider shows it and takes the arrow keys.
     let focus_key = ui_core.root.focused_key(rr)
     if focus_key != st.focus_key { st.focus_key = focus_key; changed = true }
+    // A key moved the sidebar's cursor: its row comes into view.
+    if nav.take_reveal(mut st.nav) && !st.nav.hidden {
+        if ui_core.root.scroll_into_view(mut rr, nav.scroll_key(), nav.row_key(st.nav.cursor)) { changed = true }
+    }
     // What the editor cut or copied goes to the system clipboard, and its paste is asked for;
     // the answer comes back as `SigPaste`.
     if let Some(take text) = replace(mut st.clipboard_out, None) {
@@ -2948,7 +2853,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     }
     // The editor takes its text from keys, so the input method is on while it has the
     // keyboard: what it commits (a dead-key pair, a composed word) comes as keys too.
-    let typing = st.editor_focused && !st.native_textarea_mode && st.active_tab == TAB_OVERVIEW
+    let typing = st.editor_focused && !st.native_textarea_mode && st.page == nav.PAGE_OVERVIEW
     ui_core.root.set_text_entry(mut rr, typing)
     if st.editor_focused && !st.native_textarea_mode {
         let look = editor_look_in(rr, st)
@@ -2958,7 +2863,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
             ui_core.root.set_ime_rect(mut rr, at)
         }
     }
-    if st.active_tab == TAB_LISTS && sync_lists(mut rr, mut st) { changed = true }
+    if st.page == nav.PAGE_LISTS && sync_lists(mut rr, mut st) { changed = true }
     if page_sync(mut rr, mut st) { changed = true }
     st.board_moved = false
     st.fav_moved = false
@@ -3043,7 +2948,7 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     let mut inspect_rect = st.inspect_rect
     let hov = rr.hovered_node
     if hov != ui_core.arena.NONE_NODE {
-        if st.active_tab == TAB_TREE {
+        if st.page == nav.PAGE_TREE {
             let total = list.len(live.tree_rows)
             let vr = ui_widgets.vlist.visible_range(total, tree_row_height(st), st.tree_h, st.tree_scroll, 2)
             for i in vr.start .. vr.end {
@@ -3066,11 +2971,11 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
         let gal_menu_at = gal_menu_key(st.gal_menu_shown)
         if ui_widgets.menu.sync(st.gal_menu_model, mut st.gal_menu_st, mut rr, gal_menu_at, now_s) { changed = true }
     }
-    if st.active_tab == TAB_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key(), now_s) { changed = true }
+    if st.page == nav.PAGE_TREE && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key(), now_s) { changed = true }
     if st.gal_modal && ui_widgets.select.sync(mut st.gal_choice_sel, mut rr, gal_choice_key(), now_s) { changed = true }
-    if st.active_tab == TAB_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key(), now_s) { changed = true }
+    if st.page == nav.PAGE_METRICS && ui_widgets.table.sync(mut st.metrics_tbl, rr, metrics_tbl_key(), now_s) { changed = true }
     let metrics_node = find_key(rr, metrics_scroll_key())
-    if st.active_tab == TAB_METRICS && metrics_node != ui_core.arena.NONE_NODE {
+    if st.page == nav.PAGE_METRICS && metrics_node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
         if differs(off, st.metrics_scroll) { st.metrics_scroll = off; changed = true }
     }
@@ -3112,7 +3017,7 @@ pub fn snapshot(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, m
         if rr.tree.links[i].alive { alive += 1 }
     }
     live.nodes = alive
-    if st.active_tab == TAB_TREE {
+    if st.page == nav.PAGE_TREE {
         let mut rows: List[TreeRow] = list.with_capacity(alive)
         if rr.tree.root != ui_core.arena.NONE_NODE {
             push_tree_rows(rr, rr.tree.root, 0, mut rows)
@@ -3178,7 +3083,7 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
     // And any of those popups fading in or out.
     let fading = ui_widgets.tooltip.tips_moving(st.tips) || ui_widgets.menu.moving(st.ctx) || ui_widgets.menu.moving(st.gal_menu_st)
         || ui_widgets.select.moving(st.density_sel) || ui_widgets.select.moving(st.gal_choice_sel)
-    let metrics_bars = st.active_tab == TAB_METRICS && ui_widgets.table.animating(st.metrics_tbl, st.now_s)
+    let metrics_bars = st.page == nav.PAGE_METRICS && ui_widgets.table.animating(st.metrics_tbl, st.now_s)
     st.modal == MODAL_RUNNING || toast_due || bars || ui_widgets.toast.animating(st.toasts) || lists || st.paste_pending || page_wants_frames(st) || tip_due || ctx_due || gal_due || fading || metrics_bars
 }
 
@@ -3239,9 +3144,9 @@ pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
 
 // Handles secondary/right clicks (`SigRightClick`) to open a context menu on Scene Tree rows or the canvas.
 pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, y: f32) -> bool {
-    if is_page_tab(st.active_tab) { return page_right_click(mut st, key, x, y) }
+    if is_demo_page(st) { return page_right_click(mut st, key, x, y) }
     let mut matched_row = st.inspect_row
-    if st.active_tab == TAB_TREE {
+    if st.page == nav.PAGE_TREE {
         let total = list.len(live.tree_rows)
         let vr = ui_widgets.vlist.visible_range(total, tree_row_height(st), st.tree_h, st.tree_scroll, 2)
         for i in vr.start .. vr.end {
@@ -3264,9 +3169,14 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
     true
 }
 
-// Routes `SigTextChanged` from either the sidebar search input or the native `vnode.text_area`.
+// Routes `SigTextChanged`: the sidebar's filter, the open page's fields, the native
+// `vnode.text_area`.
 pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String) -> bool {
-    if is_page_tab(st.active_tab) { return page_text(mut st, key, value) }
+    if key == nav.filter_key() {
+        nav.set_filter(mut st.nav, take value)
+        return true
+    }
+    if is_demo_page(st) { return page_text(mut st, key, value) }
     if key == ui_core.vnode.key_str("code_textarea") {
         st.editor = ui_widgets.textarea.textarea_from_string(string.from(value))
         st.notes_text = take value
@@ -3278,9 +3188,7 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
         apply_file_filter(mut st)
         return true
     }
-    st.search_query = take value
-    st.search_gen += 1
-    true
+    false
 }
 
 fn lower_byte(b: u8) -> u8 {
@@ -3400,9 +3308,10 @@ fn set_density(mut st: WorkbenchState, d: u32) {
     st.tree_scroll = 0.0
 }
 
-// Opens tab `i` and shuts what belonged to the one before.
-fn select_tab(mut st: WorkbenchState, i: u32) {
-    st.active_tab = i
+// Opens page `i` and shuts what belonged to the one before.
+pub fn select_page(mut st: WorkbenchState, i: u32) {
+    st.page = i
+    nav.opened(mut st.nav, i)
     ui_widgets.select.close_select(mut st.density_sel)
     st.inspect_on = false
     ui_widgets.menu.close_menu(mut st.gal_menu_st)
@@ -3413,7 +3322,7 @@ fn select_tab(mut st: WorkbenchState, i: u32) {
 // Carries out row `id` of the right-click menu.
 fn ctx_chosen(mut st: WorkbenchState, id: u32) {
     if id == CTX_OUTLINE {
-        st.active_tab = TAB_TREE
+        select_page(mut st, nav.PAGE_TREE)
         st.inspect_on = true
         st.inspect_row = st.ctx_row
     } else if id == CTX_NOTIFY {
@@ -3425,7 +3334,7 @@ fn ctx_chosen(mut st: WorkbenchState, id: u32) {
     } else if id == CTX_THEME {
         st.light = !st.light
     } else if id >= CTX_GO {
-        select_tab(mut st, id - CTX_GO)
+        select_page(mut st, id - CTX_GO)
     }
 }
 
@@ -3471,6 +3380,18 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         let o = ui_widgets.menu.key_pressed(st.gal_menu_model, mut st.gal_menu_st, codepoint, key_code, mods, now)
         return gal_menu_outcome(mut st, o)
     }
+    // The sidebar's tree, while it holds the keyboard: the arrows, Home, End, Enter, Space and
+    // typed letters are its own, whatever page is open.
+    if st.focus_key == nav.list_key() && st.modal == MODAL_NONE && !st.gal_modal && key_code != ui_core.root.KEY_ESCAPE {
+        return match nav.on_key(mut st.nav, codepoint, key_code, mods, now) {
+            KeyGo(id) => {
+                select_page(mut st, id)
+                true
+            },
+            KeyMoved => true,
+            KeyIgnored => false,
+        }
+    }
     // A select takes them while its list is open or its trigger has the keyboard. Escape
     // closes an open list through the popup's own dismissal.
     if key_code != ui_core.root.KEY_ESCAPE {
@@ -3487,7 +3408,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
                 SelectIgnored => {},
             }
         }
-        if st.active_tab == TAB_TREE && st.modal == MODAL_NONE && (st.density_sel.open || st.focus_key == density_key()) {
+        if st.page == nav.PAGE_TREE && st.modal == MODAL_NONE && (st.density_sel.open || st.focus_key == density_key()) {
             let cur: u64 = int.widen(st.density)
             match ui_widgets.select.key_pressed(mut st.density_sel, Some(cur), density_labels(), none_off, codepoint, key_code, mods, now) {
                 SelectPicked(i) => {
@@ -3500,23 +3421,23 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
             }
         }
         // A focused column handle of the metrics table takes the arrows, Home, End and Enter.
-        if st.active_tab == TAB_METRICS && st.modal == MODAL_NONE {
+        if st.page == nav.PAGE_METRICS && st.modal == MODAL_NONE {
             let focus = st.focus_key
             if ui_widgets.table.on_key(mut st.metrics_tbl, metrics_tbl_key(), focus, key_code, mods) { return true }
         }
     }
     // An open demo page has first refusal on the keys.
-    if is_page_tab(st.active_tab) && st.modal == MODAL_NONE {
+    if is_demo_page(st) && st.modal == MODAL_NONE {
         if page_key(mut st, codepoint, key_code, mods) { return true }
     }
     // The focused divider takes the arrows, Home, End and Enter.
-    if st.active_tab == TAB_OVERVIEW && key_code != ui_core.root.KEY_ESCAPE && st.focus_key == ui_widgets.split.focus_key(ui_core.vnode.key_str("split_divider")) {
+    if st.page == nav.PAGE_OVERVIEW && key_code != ui_core.root.KEY_ESCAPE && st.focus_key == ui_widgets.split.focus_key(ui_core.vnode.key_str("split_divider")) {
         let shared = split_shared(st)
         if ui_widgets.split.key_pressed(mut st.split, shared, true, key_code, mods) { return true }
     }
     // On the Lists tab the list last clicked takes the keys. A card lifted by the keyboard
     // also takes Escape, which puts it back.
-    if st.active_tab == TAB_LISTS && st.modal == MODAL_NONE {
+    if st.page == nav.PAGE_LISTS && st.modal == MODAL_NONE {
         if st.lists_focus == LISTS_FAV && (key_code != ui_core.root.KEY_ESCAPE || ui_widgets.reorder.carried(st.fav_drag) != None) {
             let out = ui_widgets.reorder.key_pressed(mut st.fav_drag, st.fav_at, list.len(st.fav), FAV_ROW_H, key_code, mods)
             if out.handled {
@@ -3537,7 +3458,7 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         }
     }
     // On the Widgets tab the list takes the keys, unless a popup or a dialog is up.
-    let gal_keys = st.active_tab == TAB_WIDGETS && st.modal == MODAL_NONE && !st.gal_modal
+    let gal_keys = st.page == nav.PAGE_WIDGETS && st.modal == MODAL_NONE && !st.gal_modal
     if gal_keys && key_code != ui_core.root.KEY_ESCAPE {
         let mut cfg = ui_widgets.list_nav.roving_menu()
         cfg.wrap = false
@@ -3608,7 +3529,18 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
     if !keep_ctx { ui_widgets.menu.close_menu(mut st.ctx) }
     match msg {
         SelectPackage(i) => { st.selected_pkg = i; st.toast_gen += 1; clear_toasts(mut st) },
-        SelectTab(i) => { select_tab(mut st, i) },
+        SelectPage(i) => { select_page(mut st, i) },
+        Nav(m) => {
+            match m {
+                NavGo(i) => { select_page(mut st, i) },
+                NavToggle(c) => { nav.toggle_category(mut st.nav, c) },
+                // Enter in the filter field opens the first page the filter leaves.
+                NavSubmit => {
+                    if let Some(id) = nav.first_match(st.nav) { select_page(mut st, id) }
+                },
+            }
+        },
+        ToggleSidebar => { nav.toggle_hidden(mut st.nav) },
         SelectFilter(i) => { st.filter_mode = i; st.scroll_y = 0.0; st.toast_gen += 1; clear_toasts(mut st) },
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
@@ -3803,14 +3735,14 @@ pub fn initial_state() -> WorkbenchState {
     ui_widgets.sortable.set_cancel_x(mut board_sort, 260.0)
     WorkbenchState(
         selected_pkg: 0u32,
-        active_tab: TAB_OVERVIEW,
+        page: nav.PAGE_OVERVIEW,
+        nav: nav.nav_new(),
         filter_mode: 0u32,
         early_z: true,
         squircle_cards: true,
         memo_enabled: true,
         runs_completed: 0u64,
         scroll_y: 0.0f32,
-        search_query: string.new(),
         view_w: 1040.0f32,
         view_h: 640.0f32,
         light: false,
@@ -3850,7 +3782,6 @@ pub fn initial_state() -> WorkbenchState {
         toasts: ui_widgets.toast.stack_new(),
         now_s: 0.0f64,
         editor_gen: 0u64,
-        search_gen: 0u64,
         chrome: ui_core.window.chrome_default(),
         window_request: WINDOW_REQ_NONE,
         gal_popup: 0u32,
@@ -4054,7 +3985,7 @@ fn widgets_tab_menus_flip_and_shift_at_the_window_edges() -> Result[(), ()] {
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
     let mut st = initial_state()
     let live = live_new()
-    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+    apply_msg(mut st, SelectPage(nav.PAGE_WIDGETS))
 
     // With room below, the menu hangs under its button.
     apply_msg(mut st, GalOpenPopup(1u32))
@@ -4088,7 +4019,7 @@ fn widgets_tab_menus_flip_and_shift_at_the_window_edges() -> Result[(), ()] {
     let mut clip = string.new()
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.gal_popup == 0 && !st.gal_menu_st.open && st.active_tab == TAB_WIDGETS)
+    assert(st.gal_popup == 0 && !st.gal_menu_st.open && st.page == nav.PAGE_WIDGETS)
     Ok(())
 }
 
@@ -4098,7 +4029,7 @@ fn widgets_tab_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
     let mut st = initial_state()
     let live = live_new()
-    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+    apply_msg(mut st, SelectPage(nav.PAGE_WIDGETS))
     apply_msg(mut st, GalOpenModal)
     apply_msg(mut st, GalToggleChoice)
     settle(mut rr, mut st, fonts, live)
@@ -4132,7 +4063,7 @@ fn widgets_tab_list_follows_the_keys_and_scrolls_the_row_into_view() -> Result[(
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
     let mut st = initial_state()
     let live = live_new()
-    apply_msg(mut st, SelectTab(TAB_WIDGETS))
+    apply_msg(mut st, SelectPage(nav.PAGE_WIDGETS))
     settle(mut rr, mut st, fonts, live)
     // The list is shorter than its 24 rows, so its bar shows, and stays.
     assert(float.lt(st.gal_h, 24.0 * GAL_ROW_H))
@@ -4203,7 +4134,7 @@ fn lists_tab_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(), 
     let mut st = initial_state()
     let live = live_new()
     let mut clip = string.new()
-    apply_msg(mut st, SelectTab(TAB_LISTS))
+    apply_msg(mut st, SelectPage(nav.PAGE_LISTS))
     settle(mut rr, mut st, fonts, live)
 
     // The first row, dragged two rows down, lands third.
@@ -4249,7 +4180,7 @@ fn lists_tab_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[(),
     let mut st = initial_state()
     let live = live_new()
     let mut clip = string.new()
-    apply_msg(mut st, SelectTab(TAB_LISTS))
+    apply_msg(mut st, SelectPage(nav.PAGE_LISTS))
     settle(mut rr, mut st, fonts, live)
     let pitch = FAV_ROW_H + FAV_GAP
 
@@ -4309,7 +4240,7 @@ fn lists_tab_board_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Re
     let mut st = initial_state()
     let live = live_new()
     let mut clip = string.new()
-    apply_msg(mut st, SelectTab(TAB_LISTS))
+    apply_msg(mut st, SelectPage(nav.PAGE_LISTS))
     settle(mut rr, mut st, fonts, live)
 
     // A click picks the first card; Space lifts it, Down twice carries it, Space drops it.
@@ -4373,7 +4304,7 @@ fn lists_tab_tree_selects_a_range_filters_and_follows_the_keys() -> Result[(), (
     let mut st = initial_state()
     let live = live_new()
     let mut clip = string.new()
-    apply_msg(mut st, SelectTab(TAB_LISTS))
+    apply_msg(mut st, SelectPage(nav.PAGE_LISTS))
     settle(mut rr, mut st, fonts, live)
 
     // A click, then a Shift+click two rows on: three files selected.
@@ -4726,7 +4657,7 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     assert(float.lt(float.abs(panel.x - 420.0), 1.0f32) && float.lt(float.abs(panel.y - 260.0), 1.0f32))
 
     // Resting on Go To opens its submenu after the delay, beside the row.
-    let overview_row = ctx_row_of(st, CTX_GO + TAB_OVERVIEW)
+    let overview_row = ctx_row_of(st, CTX_GO + nav.PAGE_OVERVIEW)
     let go = st.ctx_model.items[overview_row].parent
     let go_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), go))
     move_to(mut rr, mid_x(go_rect), mid_y(go_rect))
@@ -4741,12 +4672,12 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     assert(float.ge(sub.x, go_rect.x + go_rect.w))
 
     // A press on one of its rows goes to that tab and closes the whole menu.
-    let metrics_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), ctx_row_of(st, CTX_GO + TAB_METRICS)))
+    let metrics_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), ctx_row_of(st, CTX_GO + nav.PAGE_METRICS)))
     assert(float.gt(metrics_rect.w, 0.0f32))
     press(mut rr, mid_x(metrics_rect), mid_y(metrics_rect), 0)
     release(mut rr, mid_x(metrics_rect), mid_y(metrics_rect))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.active_tab == TAB_METRICS && !st.ctx.open)
+    assert(st.page == nav.PAGE_METRICS && !st.ctx.open)
     // It fades out, asking for frames meanwhile, and is then gone.
     let leaving = ui_widgets.menu.leaving_key(ctx_key())
     assert(!mounted(rr, ctx_key()) && mounted(rr, leaving) && wants_frames(st))
@@ -4845,7 +4776,7 @@ fn metrics_page_keeps_its_graph_inside_its_panel_and_scrolls_in_a_short_window()
     let mut st = initial_state()
     let live = live_new()
     let mut clip = string.new()
-    apply_msg(mut st, SelectTab(TAB_METRICS))
+    apply_msg(mut st, SelectPage(nav.PAGE_METRICS))
     settle(mut rr, mut st, fonts, live)
     settle(mut rr, mut st, fonts, live)
     // At 1040 by 640 the whole page is in the window: the graph inside its panel, the panel
@@ -4893,7 +4824,7 @@ fn metrics_table_columns_resize_by_drag_reset_on_a_double_press_and_sort() -> Re
     let live = live_new()
     let mut clip = string.new()
     set_clock(mut st, 1.0)
-    apply_msg(mut st, SelectTab(TAB_METRICS))
+    apply_msg(mut st, SelectPage(nav.PAGE_METRICS))
     settle(mut rr, mut st, fonts, live)
     assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 220.0), 0.01f32))
 
@@ -4971,17 +4902,17 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
         ui_core.vnode.key_str("views_diff"),
     ]
     for i in 0u64 .. 5 {
-        let tab: u32 = TAB_MENUS + int.narrow(i)
-        apply_msg(mut st, SelectTab(tab))
+        let tab: u32 = nav.PAGE_MENUS + int.narrow(i)
+        apply_msg(mut st, SelectPage(tab))
         settle(mut rr, mut st, fonts, live)
         let r = rect_of(rr, marks[i])
         assert(float.gt(r.w, 100.0f32) && float.gt(r.h, 40.0f32))
-        assert(float.ge(r.x, SIDEBAR_W) && float.ge(r.y, TITLEBAR_H))
+        assert(float.ge(r.x, nav.SIDEBAR_W) && float.ge(r.y, TITLEBAR_H))
         assert(float.le(r.x + r.w, 1040.0f32 + 0.5))
     }
 
     // Menus: a click on the File button opens its menu, Escape closes it and leaves the tab.
-    apply_msg(mut st, SelectTab(TAB_MENUS))
+    apply_msg(mut st, SelectPage(nav.PAGE_MENUS))
     settle(mut rr, mut st, fonts, live)
     let file = rect_of(rr, ui_core.vnode.key_str("menus_file_trigger"))
     press(mut rr, mid_x(file), mid_y(file), 0)
@@ -4990,10 +4921,10 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
     assert(st.pg_menus.file_state.open)
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!st.pg_menus.file_state.open && st.active_tab == TAB_MENUS)
+    assert(!st.pg_menus.file_state.open && st.page == nav.PAGE_MENUS)
 
     // Data: Ctrl+K opens the command palette, and typing reaches its field.
-    apply_msg(mut st, SelectTab(TAB_DATA))
+    apply_msg(mut st, SelectPage(nav.PAGE_DATA))
     settle(mut rr, mut st, fonts, live)
     key_down(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
@@ -5006,7 +4937,7 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
     assert(!st.pg_data.pal.open)
 
     // Views: a Ctrl+wheel over the image zooms it.
-    apply_msg(mut st, SelectTab(TAB_VIEWS))
+    apply_msg(mut st, SelectPage(nav.PAGE_VIEWS))
     settle(mut rr, mut st, fonts, live)
     settle(mut rr, mut st, fonts, live)
     let stage = rect_of(rr, ui_core.vnode.key_str("views_zoom"))
@@ -5035,38 +4966,230 @@ fn a11y_issues(mut rr: ui_core.root.RenderRoot[WorkbenchMsg]) -> u64 {
     list.len(ui_core.a11y.audit(rr.a11y))
 }
 
+fn click_key(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, fonts: FontSet, live: Live, key: u64) {
+    let mut clip = string.new()
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 0.0f32) && float.gt(r.h, 0.0f32))
+    press(mut rr, mid_x(r), mid_y(r), 0)
+    release(mut rr, mid_x(r), mid_y(r))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+}
+
+fn tap_key(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchState, fonts: FontSet, live: Live, codepoint: u32, key_code: u32, mods: u32) {
+    let mut clip = string.new()
+    key_down(mut rr, codepoint, key_code, mods)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+}
+
 @test
-fn every_workbench_tab_passes_the_accessibility_audit() -> Result[(), ()] {
+fn sidebar_rows_open_pages_and_headings_fold_their_category_under_the_pointer() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    settle(mut rr, mut st, fonts, live)
+    // The title bar has no page tabs: the pages are the sidebar's.
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes { assert(n.role != RoleTab && n.role != RoleTabList) }
+
+    // A press on a page's row opens it; the pill sits behind that row and the title bar names
+    // the category and the page.
+    let data_row = nav.row_key(RowPage(nav.PAGE_DATA))
+    click_key(mut rr, mut st, fonts, live, data_row)
+    assert(st.page == nav.PAGE_DATA)
+    assert(mounted(rr, ui_core.vnode.key_str("data_log")))
+    let pill = rect_of(rr, ui_core.vnode.key_str("nav_pill"))
+    assert(float.lt(float.abs(pill.y - rect_of(rr, data_row).y), 0.5f32))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(a11y_node(rr, RoleGroup, "Log and table") != None)
+    assert(a11y_node(rr, RoleLabel, "Data") != None)
+
+    // A press on its category's heading folds the category: its rows and the pill go, the
+    // page stays open, and the rows below move up.
+    let cat = nav.page_category(nav.PAGE_DATA)
+    let below = nav.row_key(RowPage(nav.PAGE_VIEWS))
+    let y_open = rect_of(rr, below).y
+    click_key(mut rr, mut st, fonts, live, nav.row_key(RowCat(cat)))
+    assert(!mounted(rr, data_row) && !mounted(rr, nav.row_key(RowPage(nav.PAGE_LISTS))))
+    assert(!mounted(rr, ui_core.vnode.key_str("nav_pill")))
+    assert(st.page == nav.PAGE_DATA)
+    assert(float.lt(rect_of(rr, below).y, y_open - 30.0))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let heading = option.unwrap(a11y_node(rr, RoleTreeItem, nav.category_title(cat)))
+    assert(rr.a11y.nodes[heading].sem.expanded == SemOff)
+    // A second press unfolds it.
+    click_key(mut rr, mut st, fonts, live, nav.row_key(RowCat(cat)))
+    assert(mounted(rr, data_row))
+    assert(float.lt(float.abs(rect_of(rr, below).y - y_open), 0.5f32))
+
+    // The button in the title bar puts the sidebar away and gives its width to the page.
+    let log_w = rect_of(rr, ui_core.vnode.key_str("data_log")).w
+    click_key(mut rr, mut st, fonts, live, sidebar_toggle_key())
+    assert(st.nav.hidden && !mounted(rr, nav.list_key()) && !mounted(rr, nav.filter_key()))
+    let wide = rect_of(rr, ui_core.vnode.key_str("data_log"))
+    assert(float.lt(wide.x, nav.SIDEBAR_W) && float.gt(wide.w, log_w + 100.0))
+    assert(a11y_issues(mut rr) == 0)
+    click_key(mut rr, mut st, fonts, live, sidebar_toggle_key())
+    assert(!st.nav.hidden && mounted(rr, data_row))
+    Ok(())
+}
+
+@test
+fn sidebar_tree_is_one_tab_stop_and_takes_arrows_enter_and_typed_letters() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    settle(mut rr, mut st, fonts, live)
+
+    // Tab reaches the filter field, then the tree, then leaves the sidebar: no row is a stop.
+    let mut reached = false
+    for _ in 0u64 .. 12 {
+        if st.focus_key == nav.list_key() { reached = true; break }
+        tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_TAB, 0)
+    }
+    assert(reached)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_TAB, ui_core.root.MOD_SHIFT)
+    assert(st.focus_key == nav.filter_key())
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_TAB, 0)
+    assert(st.focus_key == nav.list_key())
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_TAB, 0)
+    assert(st.focus_key != nav.list_key() && st.focus_key != nav.filter_key())
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_TAB, ui_core.root.MOD_SHIFT)
+    assert(st.focus_key == nav.list_key())
+
+    // The cursor starts on the open page. Down moves it without opening anything; Enter opens.
+    assert(st.nav.cursor == RowPage(nav.PAGE_OVERVIEW))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_DOWN, 0)
+    assert(st.nav.cursor == RowPage(nav.PAGE_TREE) && st.page == nav.PAGE_OVERVIEW)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let at = option.unwrap(a11y_node(rr, RoleTreeItem, "Scene tree"))
+    assert(rr.a11y.focused_id == rr.a11y.nodes[at].node_id)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ENTER, 0)
+    assert(st.page == nav.PAGE_TREE)
+
+    // Left steps out to the category, Left again folds it, Right unfolds, Right steps in.
+    let studio = nav.page_category(nav.PAGE_TREE)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_LEFT, 0)
+    assert(st.nav.cursor == RowCat(studio))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_LEFT, 0)
+    assert(!mounted(rr, nav.row_key(RowPage(nav.PAGE_TREE))))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_RIGHT, 0)
+    assert(mounted(rr, nav.row_key(RowPage(nav.PAGE_TREE))))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_RIGHT, 0)
+    assert(st.nav.cursor == RowPage(nav.PAGE_OVERVIEW))
+    // Space on a heading folds it too.
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_LEFT, 0)
+    tap_key(mut rr, mut st, fonts, live, 32, ui_core.root.KEY_SPACE, 0)
+    assert(!mounted(rr, nav.row_key(RowPage(nav.PAGE_TREE))))
+    tap_key(mut rr, mut st, fonts, live, 32, ui_core.root.KEY_SPACE, 0)
+    assert(mounted(rr, nav.row_key(RowPage(nav.PAGE_TREE))))
+
+    // End and Home go to the last and the first row; a typed letter to the row that starts so.
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_END, 0)
+    assert(st.nav.cursor == RowPage(nav.PAGE_VIEWS))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_HOME, 0)
+    assert(st.nav.cursor == RowCat(studio))
+    tap_key(mut rr, mut st, fonts, live, 102, 70, 0)
+    assert(st.nav.cursor == RowPage(nav.PAGE_INPUTS) && st.page == nav.PAGE_TREE)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ENTER, 0)
+    assert(st.page == nav.PAGE_INPUTS)
+
+    // The keys stay the tree's on a page that has a list of its own.
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_END, 0)
+    apply_msg(mut st, SelectPage(nav.PAGE_WIDGETS))
+    settle(mut rr, mut st, fonts, live)
+    assert(st.focus_key == nav.list_key() && st.nav.cursor == RowPage(nav.PAGE_WIDGETS))
+    let gal_before = st.gal_at
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_DOWN, 0)
+    assert(st.gal_at == gal_before && st.nav.cursor != RowPage(nav.PAGE_WIDGETS))
+    Ok(())
+}
+
+@test
+fn sidebar_filter_narrows_the_pages_and_enter_opens_the_first_match() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    settle(mut rr, mut st, fonts, live)
+    // Fold a category first: a filter shows its matches all the same.
+    click_key(mut rr, mut st, fonts, live, nav.row_key(RowCat(nav.page_category(nav.PAGE_CONTROLS))))
+    assert(!mounted(rr, nav.row_key(RowPage(nav.PAGE_CONTROLS))))
+
+    // "tool" is on no title, but tooltips are among the widgets of one page.
+    click_key(mut rr, mut st, fonts, live, nav.filter_key())
+    assert(st.focus_key == nav.filter_key())
+    tap_key(mut rr, mut st, fonts, live, 116, 84, 0)
+    tap_key(mut rr, mut st, fonts, live, 111, 79, 0)
+    tap_key(mut rr, mut st, fonts, live, 111, 79, 0)
+    tap_key(mut rr, mut st, fonts, live, 108, 76, 0)
+    assert(st.nav.filter == "tool")
+    assert(list.len(nav.rows(st.nav)) == 2)
+    assert(mounted(rr, nav.row_key(RowPage(nav.PAGE_CONTROLS))) && !mounted(rr, nav.row_key(RowPage(nav.PAGE_OVERVIEW))))
+    assert(a11y_issues(mut rr) == 0)
+    // Enter opens it; the filter stays.
+    assert(st.page == nav.PAGE_OVERVIEW)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ENTER, 0)
+    assert(st.page == nav.PAGE_CONTROLS && st.nav.filter == "tool")
+
+    // Text that is nowhere leaves a line saying so, and Enter does nothing.
+    tap_key(mut rr, mut st, fonts, live, 122, 90, 0)
+    assert(nav.first_match(st.nav) == None && !mounted(rr, nav.list_key()))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(a11y_node(rr, RoleLabel, "No page matches.") != None)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ENTER, 0)
+    assert(st.page == nav.PAGE_CONTROLS)
+    // Emptied, the field gives every page back.
+    for _ in 0u64 .. 5 { tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_BACKSPACE, 0) }
+    assert(string.byte_len(st.nav.filter) == 0)
+    assert(mounted(rr, nav.row_key(RowPage(nav.PAGE_OVERVIEW))) && mounted(rr, nav.row_key(RowPage(nav.PAGE_VIEWS))))
+    Ok(())
+}
+
+@test
+fn every_workbench_page_passes_the_accessibility_audit() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32)
     let mut st = initial_state()
     let mut live = live_new()
     let mut clip = string.new()
-    for tab in 0 .. TAB_COUNT {
-        apply_msg(mut st, SelectTab(tab))
+    let table = nav.pages()
+    assert(list.len(table) == int.widen(nav.PAGE_COUNT))
+    for pg in table {
+        apply_msg(mut st, SelectPage(pg.id))
         settle(mut rr, mut st, fonts, live)
-        // The Tree tab lists the nodes of the frame before.
+        // The Scene tree page lists the nodes of the frame before.
         snapshot(rr, st, mut live)
         settle(mut rr, mut st, fonts, live)
         assert(a11y_issues(mut rr) == 0)
 
-        // The title bar is a tab list of all ten pages, and the pane is the chosen one's panel.
-        let strip = option.unwrap(a11y_node(rr, RoleTabList, "Pages"))
-        assert(list.len(rr.a11y.nodes[strip].children) == 10)
+        // The sidebar is a tree of every page under its category, the open one selected, and
+        // the main column a group named after it.
+        let tree = option.unwrap(a11y_node(rr, RoleTree, "Pages"))
+        assert(list.len(rr.a11y.nodes[tree].children) == list.len(nav.rows(st.nav)))
         let mut chosen: u64 = 0
         for n in rr.a11y.nodes {
-            if n.role == RoleTab && n.sem.count == TAB_COUNT && n.label == tab_name(tab) {
+            if n.role == RoleTreeItem && n.sem.selected == SemOn {
                 chosen += 1
-                assert(n.sem.selected == SemOn && n.sem.pos == tab + 1)
+                assert(n.label == pg.title)
             }
         }
         assert(chosen == 1)
-        assert(a11y_node(rr, RoleTabPanel, tab_name(tab)) != None)
-        assert(a11y_node(rr, RoleListBox, "Packages") != None)
+        assert(a11y_node(rr, RoleGroup, string.from(pg.title)) != None)
+        assert(a11y_node(rr, RoleTextInput, "Filter pages") != None)
     }
 
+    // The packages are the Overview page's own.
+    apply_msg(mut st, SelectPage(nav.PAGE_OVERVIEW))
+    settle(mut rr, mut st, fonts, live)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(a11y_node(rr, RoleListBox, "Packages") != None)
+    click_key(mut rr, mut st, fonts, live, ui_core.vnode.key_indexed("pkg", 2))
+    assert(st.selected_pkg == 2)
+
     // Overview: the toggles are switches, the filters radio buttons, the radius a slider.
-    apply_msg(mut st, SelectTab(TAB_OVERVIEW))
+    apply_msg(mut st, SelectPage(nav.PAGE_OVERVIEW))
     settle(mut rr, mut st, fonts, live)
     let _ = ui_core.root.sync_a11y(mut rr)
     let ez = option.unwrap(a11y_node(rr, RoleSwitch, "Early-Z opaque split"))
@@ -5090,7 +5213,7 @@ fn every_workbench_tab_passes_the_accessibility_audit() -> Result[(), ()] {
     assert(list.len(st.toasts.entries) == 0 && status == 1)
 
     // Lists: a pressed favourite is the selected option and the one reported as focused.
-    apply_msg(mut st, SelectTab(TAB_LISTS))
+    apply_msg(mut st, SelectPage(nav.PAGE_LISTS))
     settle(mut rr, mut st, fonts, live)
     let fb = option.unwrap(ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("fav_row", 1)))
     press(mut rr, mid_x(fb), mid_y(fb), 0)

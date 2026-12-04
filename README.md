@@ -20,7 +20,8 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, and `web/a11y_dom.js`, the ARIA mirror of the accessibility tree).
 - **`examples/workbench_app`**: Hirsel Studio, the host-independent app (`app.hirsel`): its view, messages and state, and the one `on_signal` function every host hands the root's signals to.
 - **`examples/workbench`**, **`examples/workbench_darwin`** & **`examples/workbench_web`**: the hosts' entry points for it on Linux (Wayland + Vulkan, or headless 2x HiDPI PNG output when there is no compositor), macOS (AppKit + Metal) and the browser (`./examples/workbench_web/build.sh` builds `dist/`, `serve.py` serves it on port 8787).
-  The workbench inspects its own UI: ten tabs (Overview with an editable code panel and a 10,000-row virtual list, Scene Tree, Pass Metrics, Widgets, Lists, and the demo pages Menus, Controls, Inputs, Data and Views), light and dark themes, spring animations, a draggable divider, slider and scrollbars, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle.
+  The workbench inspects its own UI. Its sidebar lists the pages by category of widget (Studio, Inputs, Menus and selection, Overlays and controls, Data, Views): sections fold, a filter field finds a page by its title or by a widget on it, and the tree is one tab stop with arrow keys and type-ahead; a button in the title bar puts the sidebar away. The title bar names the open page's category and title. The pages: Overview (an editable code panel and a 10,000-row virtual list), Scene tree, Pass metrics, Fields, Menus, Popovers and tabs, Toasts and dialogs, Log and table, Lists and trees, Diff and zoom. Light and dark themes, spring animations, a draggable divider, slider and scrollbars, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle.
+  The pages come from one table in `examples/workbench_app/nav.hirsel`; the comment at the top of `app.hirsel` says how to add one.
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
 - **`examples/gpu_diff`**: Differential Vulkan-vs-CPU golden test harness rendering every scene primitive (including `BackdropBlur` and `KIND_LAYER`) through both `ui_test.raster` and `ui_host_linux.host.render_offscreen_rgba`, emitting visual diff heatmaps.
 - **`examples/gpu_diff_darwin`**: The same golden scene (`examples/gpu_diff/scene.hirsel`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff_{cpu,gpu,heatmap}.png` and `out/gpu_diff_status.txt`, and fails below 99% pixel parity (currently 99.79%, 102 of 49,152 pixels differ).
@@ -85,7 +86,7 @@ Compile SPIR-V shaders (requires `naga-cli` or `glslc`):
 ./shaders/build.sh
 ```
 
-Rebuild and verify the Linux FFI-3 native archives and run the Linux workbench (opens a Wayland + Vulkan window when available, or writes `out/workbench.png` headlessly):
+Rebuild and verify the Linux FFI-3 native archives and run the Linux workbench (opens a Wayland + Vulkan window when available, or writes `out/workbench.png` and one `out/workbench_<page>.png` per page headlessly):
 
 ```bash
 ./ui_host_linux/native/build.sh
