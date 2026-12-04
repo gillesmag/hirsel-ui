@@ -21,6 +21,8 @@ pub const EV_FOCUS: u32 = 12
 pub const EV_IME_PREEDIT: u32 = 13
 pub const EV_IME_COMMIT: u32 = 14
 pub const EV_WINDOW_STATE: u32 = 15
+pub const EV_NOTIFY_CLICK: u32 = 16
+pub const EV_NOTIFY_PERMISSION: u32 = 17
 
 pub const EVENT_WORDS: u64 = 8
 pub const RING_CAP_EVENTS: u64 = 128
@@ -196,6 +198,12 @@ pub fn set_ime_rect(w: DarwinWindow, r: ui_core.geom.Rect) waits {
     win_native.set_ime_rect(w.win_cap, w.win, r.x, r.y, r.w, r.h)
 }
 
+// Whether system notifications can be posted: the app runs from a .app bundle.
+// hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
+pub fn notify_available(w: DarwinWindow) -> bool waits {
+    win_native.notify_available(w.win_cap, w.win) != 0
+}
+
 pub fn clipboard_set(w: DarwinWindow, text: String) waits {
     let _ = win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text))
 }
@@ -242,6 +250,18 @@ pub fn handle_host_signal[Msg](
                 ui_core.root.handle_paste(mut rr, clip)
             }
         },
+        // System notifications (UNUserNotificationCenter): posted only from a .app bundle,
+        // and after the user allowed them; the first post asks.
+        SigNotifyPost(n) => {
+            let _ = win_native.notify_post(w.win_cap, w.win, ui_core.notify.encode(n))
+        },
+        SigNotifyRemove(ids) => {
+            win_native.notify_remove(w.win_cap, w.win, ui_core.notify.encode_ids(ids))
+        },
+        SigNotifyPermission(ask: ask) => {
+            win_native.notify_permission(w.win_cap, w.win, if ask { 1 } else { 0 })
+        },
+        SigWindowActivate(..) => { win_native.window_activate(w.win_cap, w.win) },
         _ => {},
     }
 }
@@ -344,6 +364,15 @@ pub fn pump_into_root[Msg: plain](
             needs_redraw = true
         } else if kind == EV_CLOSE_REQ {
             w.should_close = true
+        } else if kind == EV_NOTIFY_CLICK {
+            let n_bytes = win_native.notify_take_click(w.win_cap, w.win, mut w.io_buf)
+            if let Some(take click) = ui_core.notify.decode_click(w.io_buf, int.widen(n_bytes)) {
+                ui_core.root.handle_notify_click(mut rr, take click)
+                needs_redraw = true
+            }
+        } else if kind == EV_NOTIFY_PERMISSION {
+            ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(a0))
+            needs_redraw = true
         }
     }
     needs_redraw
