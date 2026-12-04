@@ -1865,3 +1865,129 @@ fn a11y_an_inline_overlay_only_places_its_child_and_a_top_layer_one_is_a_dialog(
     assert(a11y_has(rr, RoleLabel, "3 new") && a11y_has(rr, RoleLabel, "Details"))
     Ok(())
 }
+
+fn height_of(rr: root.RenderRoot[TestMsg], key: u64) -> f32 {
+    match root.rect_of_key(rr, key) {
+        Some(r) => r.h,
+        None => -1.0,
+    }
+}
+
+fn rect_count(rr: root.RenderRoot[TestMsg]) -> u32 {
+    let mut n: u32 = 0
+    for i in 0u64 .. int.widen(scene.scene_instance_count(rr.scene)) {
+        if rr.scene.words[i * scene.INSTANCE_WORDS + 17] == scene.KIND_RECT { n += 1 }
+    }
+    n
+}
+
+fn text_probe(ops: List[style.StyleOp], w: f32) -> vnode.View[TestMsg] {
+    let ink = geom.hex(0xCDD6F4)
+    let spans: List[vnode.RichSpan] = [vnode.span("aaaa bbbb cccc dddd", 0, 14.0, ink, false)]
+    vnode.col([AlignItems(AlignStart)], [
+        vnode.keyed_box(vnode.key_str("rich"), [Col, W(w), AlignItems(AlignStretch)], [vnode.rich_text(take spans, ops)]),
+        vnode.keyed_box(vnode.key_str("plain"), [Col, W(w), AlignItems(AlignStretch)], [vnode.text_v("aaaa bbbb cccc dddd", ops)]),
+    ])
+}
+
+@test
+fn text_wraps_to_its_place_with_a_set_line_height_unless_told_not_to() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(600.0f32, 400.0f32, 1.0f32)
+    root.set_view(mut rr, text_probe([LineHeight(30.0)], 500.0))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("rich")) - 30.0), 0.01f32))
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("plain")) - 30.0), 0.01f32))
+    // The line height alone changing lays the text out again.
+    root.set_view(mut rr, text_probe([LineHeight(40.0)], 500.0))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("rich")) - 40.0), 0.01f32))
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("plain")) - 40.0), 0.01f32))
+    // In a narrow place both wrap at their spaces, to whole lines.
+    root.set_view(mut rr, text_probe([LineHeight(30.0)], 60.0))
+    root.redraw(mut rr)
+    let rich_h = height_of(rr, vnode.key_str("rich"))
+    assert(float.ge(rich_h, 59.99f32))
+    assert(float.lt(float.abs(rich_h - 30.0 * float.round(rich_h / 30.0)), 0.01f32))
+    assert(float.ge(height_of(rr, vnode.key_str("plain")), 59.99f32))
+    // `NoWrap` keeps the one line.
+    root.set_view(mut rr, text_probe([LineHeight(30.0), NoWrap], 60.0))
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("rich")) - 30.0), 0.01f32))
+    assert(float.lt(float.abs(height_of(rr, vnode.key_str("plain")) - 30.0), 0.01f32))
+    Ok(())
+}
+
+@test
+fn struck_and_boxed_spans_are_drawn_and_recoloured_without_a_new_layout() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 200.0f32, 1.0f32)
+    let ink = geom.hex(0xCDD6F4)
+    root.set_view(mut rr, vnode.col([], [vnode.rich_text([vnode.span("plain ", 0, 14.0, ink, false)], [])]))
+    root.redraw(mut rr)
+    let bare = rect_count(rr)
+    let marked: List[vnode.RichSpan] = [
+        vnode.span("plain ", 0, 14.0, ink, false),
+        vnode.span_struck("gone", 0, 14.0, ink),
+        vnode.span(" ", 0, 14.0, ink, false),
+        vnode.span_boxed("code", 0, 14.0, ink, geom.hex(0x313244)),
+    ]
+    root.set_view(mut rr, vnode.col([], [vnode.rich_text(take marked, [])]))
+    root.redraw(mut rr)
+    // One line through "gone" and one box behind "code".
+    assert(rect_count(rr) == bare + 2)
+    Ok(())
+}
+
+fn nest_probe() -> vnode.View[TestMsg] {
+    // A page that scrolls up and down holding a strip that scrolls both ways and a list
+    // that scrolls up and down.
+    let strip: vnode.View[TestMsg] = vnode.scroll_free(
+        vnode.key_str("strip"),
+        [W(200.0), H(40.0), ScrollXY],
+        vnode.box_v([W(500.0), H(40.0), Shrink(0.0)], []),
+    )
+    let inner: vnode.View[TestMsg] = vnode.scroll_free(vnode.key_str("inner"), [W(200.0), H(60.0)], vnode.box_v([H(100.0), Shrink(0.0)], []))
+    vnode.col([], [vnode.scroll_free(vnode.key_str("page"), [W(200.0), H(100.0)], vnode.col([AlignItems(AlignStart)], [
+        take strip,
+        take inner,
+        vnode.box_v([W(200.0), H(400.0), Shrink(0.0)], []),
+    ]))])
+}
+
+fn offset_of(rr: root.RenderRoot[TestMsg], name: String) -> geom.Point {
+    let sc = rr.tree.scrolls[int.widen(root.node_of_key(rr, vnode.key_str(name)))]
+    geom.pt(sc.offset_x, sc.offset_y)
+}
+
+@test
+fn a_free_scroll_keeps_its_place_and_a_wheel_goes_to_the_nearest_one_that_can_move() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 200.0f32, 1.0f32)
+    root.set_view(mut rr, nest_probe())
+    root.redraw(mut rr)
+    // Sideways over the strip: the strip moves, since the page cannot.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 20.0, dx: -70.0, dy: 0.0))
+    assert(float.lt(float.abs(offset_of(rr, "strip").x - 70.0), 0.01f32))
+    // Up and down over the strip: it has nowhere to go that way, so the page moves.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 20.0, dx: 0.0, dy: -10.0))
+    assert(float.lt(float.abs(offset_of(rr, "page").y - 10.0), 0.01f32))
+    assert(float.lt(float.abs(offset_of(rr, "strip").y), 0.01f32))
+    // One wheel with both parts is shared out.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 20.0, dx: -5.0, dy: -5.0))
+    assert(float.lt(float.abs(offset_of(rr, "strip").x - 75.0), 0.01f32))
+    assert(float.lt(float.abs(offset_of(rr, "page").y - 15.0), 0.01f32))
+    // The view built again leaves every one of them where it was.
+    root.set_view(mut rr, nest_probe())
+    root.redraw(mut rr)
+    assert(float.lt(float.abs(offset_of(rr, "strip").x - 75.0), 0.01f32))
+    assert(float.lt(float.abs(offset_of(rr, "page").y - 15.0), 0.01f32))
+
+    // Over the inner list (now at y 25 to 85): it moves until its end, then the page does.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 50.0, dx: 0.0, dy: -30.0))
+    assert(float.lt(float.abs(offset_of(rr, "inner").y - 30.0), 0.01f32))
+    assert(float.lt(float.abs(offset_of(rr, "page").y - 15.0), 0.01f32))
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 50.0, dx: 0.0, dy: -30.0))
+    assert(float.lt(float.abs(offset_of(rr, "inner").y - 40.0), 0.01f32))
+    root.handle_pointer_event(mut rr, PointerWheel(x: 50.0, y: 50.0, dx: 0.0, dy: -30.0))
+    assert(float.lt(float.abs(offset_of(rr, "inner").y - 40.0), 0.01f32))
+    assert(float.lt(float.abs(offset_of(rr, "page").y - 45.0), 0.01f32))
+    Ok(())
+}

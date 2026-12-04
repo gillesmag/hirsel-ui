@@ -603,6 +603,8 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && color_eq(a.text_color, b.text_color)
         && float.to_bits32(a.font_size) == float.to_bits32(b.font_size)
         && a.font_id == b.font_id
+        && float.to_bits32(a.line_height) == float.to_bits32(b.line_height)
+        && a.no_wrap == b.no_wrap
 }
 
 fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
@@ -612,6 +614,9 @@ fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> boo
     }
     for i in 0 .. n {
         if a[i].text != b[i].text
+            || a[i].underline != b[i].underline
+            || a[i].strike != b[i].strike
+            || (float.gt(a[i].bg.a, 0.0f32) != float.gt(b[i].bg.a, 0.0f32))
             || a[i].font_id != b[i].font_id
             || float.to_bits32(a[i].size_px) != float.to_bits32(b[i].size_px)
         {
@@ -627,7 +632,7 @@ fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> boo
         return false
     }
     for i in 0 .. n {
-        if !color_eq(a[i].color, b[i].color) || a[i].underline != b[i].underline {
+        if !color_eq(a[i].color, b[i].color) || !color_eq(a[i].bg, b[i].bg) {
             return false
         }
     }
@@ -745,6 +750,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             }
             let font_changed = t.visuals[idx].font_id != rs.visual.font_id
                 || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
+                || float.to_bits32(t.visuals[idx].line_height) != float.to_bits32(rs.visual.line_height)
+                || t.visuals[idx].no_wrap != rs.visual.no_wrap
             if !compact_style_eq(t.styles[idx], rs.layout) || text_changed || font_changed {
                 t.styles[idx] = rs.layout
                 t.texts[idx] = take content
@@ -760,6 +767,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
         RichTextNode(key: _, spans: take spans, style: rs) => {
             set_sem(mut t, id, rs.sem, string.new(), string.new())
             let lay_changed = !rich_spans_layout_eq(t.rich_spans[idx], spans)
+                || float.to_bits32(t.visuals[idx].line_height) != float.to_bits32(rs.visual.line_height)
+                || t.visuals[idx].no_wrap != rs.visual.no_wrap
             let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
             if !compact_style_eq(t.styles[idx], rs.layout) || lay_changed {
                 t.styles[idx] = rs.layout
@@ -851,9 +860,11 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }
+            // `vnode.scroll_free` leaves the offsets to the wheel.
+            let kept = float.to_bits32(scroll_x) == float.to_bits32(vnode.SCROLL_KEEP)
             let scroll_changed = float.to_bits32(t.scrolls[idx].offset_x) != float.to_bits32(scroll_x)
                 || float.to_bits32(t.scrolls[idx].offset_y) != float.to_bits32(scroll_y)
-            if scroll_changed {
+            if scroll_changed && !kept {
                 t.scrolls[idx].offset_x = scroll_x
                 t.scrolls[idx].offset_y = scroll_y
                 // Zero-repaint scrolling: compose pass only!

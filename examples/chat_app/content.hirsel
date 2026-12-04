@@ -1,39 +1,104 @@
-// What a chat turn shows: Markdown, a code block or a patch, prepared once when the turn is
-// made and drawn from the prepared form on every frame.
+// What a chat turn shows: Markdown, a code block or a patch. A body is prepared once, when
+// the turn is made (the Markdown parsed, the code coloured, the patch read), and drawn from
+// the prepared form on every frame.
 
 pub type Fonts {
     regular: u32,
     bold: u32,
+    // 0 where there is no italic face: emphasis is then drawn muted.
     italic: u32,
     mono: u32,
 }
 
 pub type BodyKind: key = BodyMarkdown | BodyCode | BodyPatch
 
+type Prepared =
+    PrepDoc(doc: ui_widgets.markdown.Doc)
+    | PrepCode(code: ui_widgets.code.Code)
+    | PrepPatch(patch: ui_widgets.diff.Patch)
+
 pub type Body {
     kind: BodyKind,
     // The language of a code block; empty otherwise.
     lang: String,
     text: String,
+    prepared: Prepared,
 }
 
 pub fn body_markdown(take src: String) -> Body {
-    Body(kind: BodyMarkdown, lang: string.new(), text: take src)
+    let doc = ui_widgets.markdown.parse(src)
+    Body(kind: BodyMarkdown, lang: string.new(), text: take src, prepared: PrepDoc(doc: take doc))
 }
 
 pub fn body_code(take lang: String, take src: String) -> Body {
-    Body(kind: BodyCode, lang: take lang, text: take src)
+    let c = ui_widgets.code.highlight(lang, src)
+    Body(kind: BodyCode, lang: take lang, text: take src, prepared: PrepCode(code: take c))
 }
 
-// `patch`: a unified diff of one file.
+// `patch`: a unified diff of one file. A text that is not one is shown as it is, as code.
 pub fn body_patch(take patch: String) -> Body {
-    Body(kind: BodyPatch, lang: string.new(), text: take patch)
+    let prepared = match ui_widgets.diff.parse_patch(patch) {
+        Some(p) => PrepPatch(patch: take p),
+        None => PrepCode(code: ui_widgets.code.highlight("", patch)),
+    }
+    Body(kind: BodyPatch, lang: string.new(), text: take patch, prepared: take prepared)
+}
+
+// The theme with the body's own fonts in it.
+fn with_fonts(th: ui_widgets.theme.Theme, fonts: Fonts) -> ui_widgets.theme.Theme noalloc {
+    let mut out = th
+    out.font_ui = fonts.regular
+    out.font_mono = fonts.mono
+    out
+}
+
+fn draw[Msg](th: ui_widgets.theme.Theme, fonts: Fonts, key: u64, b: Body, width: f32, on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+    let t = with_fonts(th, fonts)
+    let inner: ui_core.vnode.View[Msg] = match b.prepared {
+        PrepDoc(doc) => ui_widgets.markdown.doc_view(ui_widgets.markdown.look_dark(t, fonts.bold, fonts.italic), key, doc, on_link),
+        PrepCode(code) => {
+            let none: Option[Msg] = None
+            ui_widgets.code.code_block(ui_widgets.code.look_dark(t), key, code, false, take none)
+        },
+        PrepPatch(patch) => ui_widgets.diff.patch_card(t, key, patch, width),
+    }
+    ui_core.vnode.col([W(width), AlignItems(AlignStretch)], [take inner])
 }
 
 // The body laid out `width` pixels wide. `key` must be unique among the bodies on screen.
 pub fn body_view[Msg](th: ui_widgets.theme.Theme, fonts: Fonts, key: u64, b: Body, width: f32) -> ui_core.vnode.View[Msg] {
-    let font = if b.kind == BodyMarkdown { fonts.regular } else { fonts.mono }
-    ui_core.vnode.keyed_box(key, [W(width)], [
-        ui_core.vnode.text_v(string.from(b.text), [FontId(font), FontSize(14.0), TextColor(th.text), W(width)]),
-    ])
+    let none: Option[fn(u32) -> Msg] = None
+    draw(th, fonts, key, b, width, none)
+}
+
+// The same with links that can be pressed: `on_link` makes the message from a link's number,
+// and `body_link` says where that link goes.
+pub fn body_view_linked[Msg](
+    th: ui_widgets.theme.Theme,
+    fonts: Fonts,
+    key: u64,
+    b: Body,
+    width: f32,
+    on_link: fn(u32) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    draw(th, fonts, key, b, width, Some(on_link))
+}
+
+// Roughly how tall the body is at `width`, before it has been laid out: exact for code and
+// patches, a guess from the amount of text for Markdown. For a virtual list's first pass.
+pub fn body_height_estimate(b: Body, width: f32) -> f32 noalloc {
+    let sizes = ui_widgets.markdown.sizes_default()
+    match b.prepared {
+        PrepDoc(doc) => ui_widgets.markdown.height_estimate(sizes, doc, width),
+        PrepCode(code) => ui_widgets.code.block_height(code, sizes.code_line),
+        PrepPatch(patch) => ui_widgets.diff.patch_card_height(patch),
+    }
+}
+
+// Where the link numbered `link` of a Markdown body goes; nothing for other bodies.
+pub fn body_link(b: Body, link: u32) -> String {
+    match b.prepared {
+        PrepDoc(doc) => ui_widgets.markdown.link_url(doc, link),
+        _ => string.new(),
+    }
 }

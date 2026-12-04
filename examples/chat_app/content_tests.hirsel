@@ -1,0 +1,148 @@
+// The bodies of chat turns: prepared once, drawn by kind, and cheap enough to draw many.
+
+type BMsg = Link(u32)
+
+fn link(n: u32) -> BMsg {
+    Link(n)
+}
+
+fn fonts() -> content.Fonts {
+    content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
+}
+
+fn has(rr: ui_core.root.RenderRoot[BMsg], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == label { return true }
+    }
+    false
+}
+
+fn show(mut rr: ui_core.root.RenderRoot[BMsg], take v: ui_core.vnode.View[BMsg]) {
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+fn live_nodes(rr: ui_core.root.RenderRoot[BMsg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1 }
+    }
+    n
+}
+
+fn body_key() -> u64 { ui_core.vnode.key_str("body") }
+
+// One body, `width` wide, in the window.
+fn one(b: content.Body, width: f32) -> ui_core.vnode.View[BMsg] {
+    let body: ui_core.vnode.View[BMsg] = content.body_view(ui_widgets.theme.theme_dark(), fonts(), body_key(), b, width)
+    ui_core.vnode.col([AlignItems(AlignStart)], [ui_core.vnode.keyed_box(ui_core.vnode.key_str("frame"), [Col], [take body])])
+}
+
+fn frame_height(rr: ui_core.root.RenderRoot[BMsg]) -> f32 {
+    match ui_core.root.rect_of_key(rr, ui_core.vnode.key_str("frame")) {
+        Some(r) => r.h,
+        None => -1.0,
+    }
+}
+
+fn sample_markdown() -> String {
+    "## Plan\n\nRead the [guide](https://docs.test/guide) first, then:\n\n- parse **once**\n- draw `many` times\n\n| Step | Cost |\n|:--|--:|\n| parse | 1 |\n\n```rust\nfn main() {}\n```"
+}
+
+fn sample_patch() -> String {
+    "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old();\n+    new();\n }\n"
+}
+
+@test
+fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[BMsg] = ui_core.root.root_new(800.0f32, 900.0f32, 1.0f32)
+
+    let md = content.body_markdown(sample_markdown())
+    assert(md.kind == BodyMarkdown && md.text == sample_markdown() && md.lang == "")
+    show(mut rr, one(md, 520.0))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(has(rr, RoleHeading, "Plan"))
+    assert(has(rr, RoleTable, "Table: Step, Cost"))
+    assert(has(rr, RoleGroup, "rust code"))
+    // Markdown's height is a guess; it is close where no paragraph wraps.
+    assert(float.lt(float.abs(frame_height(rr) - content.body_height_estimate(md, 520.0)), 12.0f32))
+    // Links are pressed only in the linked view, which tells them by number.
+    assert(!has(rr, RoleLink, "guide"))
+    let linked: ui_core.vnode.View[BMsg] = content.body_view_linked(ui_widgets.theme.theme_dark(), fonts(), body_key(), md, 520.0, link)
+    show(mut rr, ui_core.vnode.col([AlignItems(AlignStart)], [take linked]))
+    assert(has(rr, RoleLink, "guide"))
+    assert(content.body_link(md, 1) == "https://docs.test/guide")
+    assert(content.body_link(md, 2) == "")
+
+    let src = "fn area(w: f32, h: f32) -> f32 {\n    w * h\n}"
+    let cb = content.body_code("rust", string.from(src))
+    assert(cb.kind == BodyCode && cb.lang == "rust" && cb.text == src)
+    show(mut rr, one(cb, 520.0))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(has(rr, RoleGroup, "rust code"))
+    assert(float.lt(float.abs(frame_height(rr) - content.body_height_estimate(cb, 520.0)), 0.51f32))
+    assert(content.body_link(cb, 1) == "")
+
+    let pb = content.body_patch(sample_patch())
+    assert(pb.kind == BodyPatch && pb.text == sample_patch())
+    show(mut rr, one(pb, 520.0))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(has(rr, RoleList, "Changes to src/lib.rs"))
+    assert(has(rr, RoleListItem, "removed line 2:     old();"))
+    assert(float.lt(float.abs(frame_height(rr) - content.body_height_estimate(pb, 520.0)), 0.51f32))
+
+    // A patch that cannot be read is shown as the text it is.
+    let odd = content.body_patch("not a patch at all")
+    assert(odd.kind == BodyPatch)
+    show(mut rr, one(odd, 520.0))
+    assert(has(rr, RoleGroup, "Code"))
+    assert(float.lt(float.abs(frame_height(rr) - content.body_height_estimate(odd, 520.0)), 0.51f32))
+    Ok(())
+}
+
+fn mixed(n: u64) -> List[content.Body] {
+    let mut out: List[content.Body] = list.with_capacity(n)
+    for i in 0 .. n {
+        let kind = i % 4
+        if kind == 0 {
+            list.push(mut out, content.body_markdown(sample_markdown()))
+        } else if kind == 1 {
+            list.push(mut out, content.body_code("typescript", "export function add(a: number, b: number): number {\n  // sum\n  return a + b\n}"))
+        } else if kind == 2 {
+            list.push(mut out, content.body_patch(sample_patch()))
+        } else {
+            list.push(mut out, content.body_markdown("A short answer with *some* emphasis and `code`, long enough that it has to wrap onto a second line in the column."))
+        }
+    }
+    out
+}
+
+fn all_of(bodies: List[content.Body]) -> ui_core.vnode.View[BMsg] {
+    let mut kids: List[ui_core.vnode.View[BMsg]] = list.with_capacity(list.len(bodies))
+    for i in 0 .. list.len(bodies) {
+        list.push(mut kids, content.body_view(ui_widgets.theme.theme_dark(), fonts(), ui_core.vnode.key_indexed("turn", i), bodies[i], 520.0))
+    }
+    ui_core.vnode.col([], [ui_core.vnode.scroll_free(ui_core.vnode.key_str("all"), [W(560.0), H(800.0)], ui_core.vnode.col([Gap(12.0), AlignItems(AlignStart)], take kids))])
+}
+
+@test
+fn a_thousand_mixed_bodies_lay_out_in_one_root_with_few_nodes_each() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[BMsg] = ui_core.root.root_new(600.0f32, 800.0f32, 1.0f32)
+    let bodies = mixed(1000)
+    ui_core.root.set_view(mut rr, all_of(bodies))
+    ui_core.root.redraw(mut rr)
+    let first = live_nodes(rr)
+    // Text is one node per paragraph or code block, not one per word or character: the
+    // four kinds here come to 25 nodes a body on average, tables and patch lines included.
+    assert(first < 1000 * 30)
+    assert(first > 1000 * 4)
+    // All of them were laid out, one under the other.
+    let sc = rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, ui_core.vnode.key_str("all")))]
+    assert(float.gt(sc.content_h, 1000.0 * 60.0))
+    // Drawn again from the same prepared bodies, the tree is the same size.
+    ui_core.root.set_view(mut rr, all_of(bodies))
+    ui_core.root.redraw(mut rr)
+    assert(live_nodes(rr) == first)
+    Ok(())
+}

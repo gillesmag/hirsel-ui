@@ -1,0 +1,589 @@
+// Source code with its syntax coloured, and the card a chat or a document shows it on.
+//
+// `highlight` reads the text once and keeps it as runs of one colour class each; the views
+// draw from those runs and never look at the characters again. The whole block is one rich
+// text node (plus one for line numbers), so a block costs the same few nodes whatever its
+// length. Lines are never wrapped: a block wider than its place scrolls sideways under the
+// wheel and keeps its own position (`ui_core.vnode.scroll_free`).
+//
+// The lexer is a small one of its own, driven by a table per language: it knows comments,
+// strings, numbers, keywords, capitalised type names and names that are called. It does not
+// parse, so it can be wrong where a language needs context (a regex literal, a generic
+// bracket); it is never wrong about where a token's bytes are, so the text always reads
+// back whole.
+
+pub type TokenClass: key =
+    TokPlain
+    | TokKeyword
+    | TokType
+    | TokFunction
+    | TokString
+    | TokNumber
+    | TokComment
+    | TokPunct
+
+// A stretch of the text in one colour. White space belongs to the token before it, and
+// neighbours of one class are one token, so a token may run over several lines.
+pub type Token {
+    class: TokenClass,
+    text: String,
+}
+
+pub type Code {
+    // The language as the caller named it; empty for none.
+    lang: String,
+    tokens: List[Token],
+    lines: u64,
+    // Characters in the longest line.
+    widest: u64,
+    // The line numbers, one per line, right-aligned with spaces.
+    numbers: String,
+}
+
+// What a language's lexer needs to know.
+type Spec {
+    keywords: List[String],
+    types: List[String],
+    // `//` to the end of the line and `/* */`.
+    slash_comments: bool,
+    // `#` to the end of the line.
+    hash_comments: bool,
+    single_quotes: bool,
+    backticks: bool,
+    // Python's `"""` and `'''`.
+    triple_quotes: bool,
+    // Rust's `'a`, which is not the start of a character.
+    lifetimes: bool,
+    // A name starting with a capital is a type.
+    capital_types: bool,
+    // A name followed by `(` is a function.
+    calls: bool,
+    // A string followed by `:` is a key (JSON).
+    keys: bool,
+    // `$name` and `${..}` are variables (shell).
+    dollars: bool,
+}
+
+fn plain_spec() -> Spec {
+    Spec(
+        keywords: [], types: [], slash_comments: false, hash_comments: false, single_quotes: false, backticks: false,
+        triple_quotes: false, lifetimes: false, capital_types: false, calls: false, keys: false, dollars: false,
+    )
+}
+
+fn rust_spec() -> Spec {
+    Spec(
+        keywords: [
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+            "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+            "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+        ],
+        types: [
+            "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16", "u32", "u64",
+            "u128", "usize",
+        ],
+        slash_comments: true, hash_comments: false, single_quotes: true, backticks: false, triple_quotes: false,
+        lifetimes: true, capital_types: true, calls: true, keys: false, dollars: false,
+    )
+}
+
+fn script_spec() -> Spec {
+    Spec(
+        keywords: [
+            "abstract", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+            "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from",
+            "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "of",
+            "private", "protected", "public", "readonly", "return", "set", "static", "super", "switch", "this", "throw",
+            "true", "try", "type", "typeof", "undefined", "var", "void", "while", "with", "yield",
+        ],
+        types: ["any", "bigint", "boolean", "never", "number", "object", "string", "symbol", "unknown"],
+        slash_comments: true, hash_comments: false, single_quotes: true, backticks: true, triple_quotes: false,
+        lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+    )
+}
+
+fn python_spec() -> Spec {
+    Spec(
+        keywords: [
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
+            "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not",
+            "or", "pass", "raise", "return", "True", "try", "while", "with", "yield",
+        ],
+        types: ["bool", "bytes", "dict", "float", "int", "list", "object", "set", "str", "tuple"],
+        slash_comments: false, hash_comments: true, single_quotes: true, backticks: false, triple_quotes: true,
+        lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+    )
+}
+
+fn json_spec() -> Spec {
+    Spec(
+        keywords: ["false", "null", "true"], types: [], slash_comments: true, hash_comments: false, single_quotes: false,
+        backticks: false, triple_quotes: false, lifetimes: false, capital_types: false, calls: false, keys: true,
+        dollars: false,
+    )
+}
+
+fn shell_spec() -> Spec {
+    Spec(
+        keywords: [
+            "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if", "in", "local",
+            "return", "then", "until", "while",
+        ],
+        types: [], slash_comments: false, hash_comments: true, single_quotes: true, backticks: true, triple_quotes: false,
+        lifetimes: false, capital_types: false, calls: false, keys: false, dollars: true,
+    )
+}
+
+fn hirsel_spec() -> Spec {
+    Spec(
+        keywords: [
+            "as", "break", "const", "continue", "else", "false", "fn", "for", "if", "import", "in", "key", "let", "match",
+            "mut", "noalloc", "opaque", "plain", "pub", "return", "take", "true", "type", "waits", "while",
+        ],
+        types: [
+            "bool", "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        ],
+        slash_comments: true, hash_comments: false, single_quotes: true, backticks: false, triple_quotes: false,
+        lifetimes: false, capital_types: true, calls: true, keys: false, dollars: false,
+    )
+}
+
+fn lower_ascii(s: String) -> String {
+    let mut out = string.new()
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(c)
+        if cp >= 65 && cp <= 90 {
+            if let Some(l) = char.from_u32(cp + 32) { string.push_char(mut out, l) }
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+    out
+}
+
+fn spec_of(lang: String) -> Spec {
+    let l = lower_ascii(lang)
+    if l == "rust" || l == "rs" { return rust_spec() }
+    if l == "typescript" || l == "ts" || l == "tsx" || l == "javascript" || l == "js" || l == "jsx" { return script_spec() }
+    if l == "python" || l == "py" { return python_spec() }
+    if l == "json" || l == "jsonc" { return json_spec() }
+    if l == "bash" || l == "sh" || l == "shell" || l == "zsh" { return shell_spec() }
+    if l == "hirsel" { return hirsel_spec() }
+    plain_spec()
+}
+
+fn is_space(c: u8) -> bool noalloc {
+    c == b' ' || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+fn is_digit(c: u8) -> bool noalloc {
+    c >= b'0' && c <= b'9'
+}
+
+// Letters, `_`, `$` and every byte of a scalar outside ASCII start a name.
+fn is_name_start(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || c == b'$' || c >= 0x80
+}
+
+fn is_name(c: u8) -> bool noalloc {
+    is_name_start(c) || is_digit(c)
+}
+
+fn word_is(raw: Bytes, a: u64, b: u64, w: String) -> bool noalloc {
+    let wb = string.as_bytes(w)
+    if list.len(wb) != b - a { return false }
+    for i in 0 .. b - a {
+        if raw[a + i] != wb[i] { return false }
+    }
+    true
+}
+
+fn word_in(raw: Bytes, a: u64, b: u64, words: List[String]) -> bool noalloc {
+    for w in words {
+        if word_is(raw, a, b, w) { return true }
+    }
+    false
+}
+
+// Where the string that opens with `quote` at `at` ends: after its closing quote, at the
+// end of the line for one that may not cross it, or at the end of the text.
+fn string_end(raw: Bytes, at: u64, quote: u8, multiline: bool) -> u64 noalloc {
+    let n = list.len(raw)
+    let mut i = at + 1
+    while i < n {
+        let c = raw[i]
+        if c == b'\\' {
+            i += 2
+        } else if c == quote {
+            return i + 1
+        } else if c == 0x0A && !multiline {
+            return i
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+fn triple_end(raw: Bytes, at: u64, quote: u8) -> u64 noalloc {
+    let n = list.len(raw)
+    let mut i = at + 3
+    while i + 2 < n {
+        if raw[i] == b'\\' {
+            i += 2
+        } else if raw[i] == quote && raw[i + 1] == quote && raw[i + 2] == quote {
+            return i + 3
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+fn line_end(raw: Bytes, at: u64) -> u64 noalloc {
+    match std.list.find_byte(raw, at, list.len(raw), 0x0Au8) {
+        Some(i) => i,
+        None => list.len(raw),
+    }
+}
+
+// The first byte at or after `at` that is not a space or a tab.
+fn skip_blanks(raw: Bytes, at: u64) -> u64 noalloc {
+    let n = list.len(raw)
+    let mut i = at
+    while i < n && (raw[i] == b' ' || raw[i] == 0x09) { i += 1 }
+    i
+}
+
+type Cut {
+    class: TokenClass,
+    end: u64,
+}
+
+// The token that starts at `at`, which is not white space.
+fn next_cut(raw: Bytes, at: u64, sp: Spec) -> Cut {
+    let n = list.len(raw)
+    let c = raw[at]
+    let c1: u8 = if at + 1 < n { raw[at + 1] } else { 0 }
+    if sp.slash_comments && c == b'/' && c1 == b'/' {
+        return Cut(class: TokComment, end: line_end(raw, at))
+    }
+    if sp.slash_comments && c == b'/' && c1 == b'*' {
+        let mut i = at + 2
+        while i + 1 < n && !(raw[i] == b'*' && raw[i + 1] == b'/') { i += 1 }
+        return Cut(class: TokComment, end: if i + 1 < n { i + 2 } else { n })
+    }
+    if sp.hash_comments && c == b'#' {
+        return Cut(class: TokComment, end: line_end(raw, at))
+    }
+    if c == b'"' || (c == b'\'' && sp.single_quotes) {
+        if sp.triple_quotes && at + 2 < n && c1 == c && raw[at + 2] == c {
+            return Cut(class: TokString, end: triple_end(raw, at, c))
+        }
+        if c == b'\'' && sp.lifetimes {
+            // `'a` with no closing quote right after the name is a lifetime.
+            let mut i = at + 1
+            while i < n && is_name(raw[i]) { i += 1 }
+            let closed = i < n && raw[i] == b'\''
+            if i > at + 1 && !closed {
+                return Cut(class: TokType, end: i)
+            }
+        }
+        let end = string_end(raw, at, c, false)
+        if sp.keys && c == b'"' {
+            let after = skip_blanks(raw, end)
+            if after < n && raw[after] == b':' {
+                return Cut(class: TokType, end: end)
+            }
+        }
+        return Cut(class: TokString, end: end)
+    }
+    if c == b'`' && sp.backticks {
+        return Cut(class: TokString, end: string_end(raw, at, c, true))
+    }
+    if sp.dollars && c == b'$' && at + 1 < n {
+        if c1 == b'{' {
+            let mut i = at + 2
+            while i < n && raw[i] != b'}' && raw[i] != 0x0A { i += 1 }
+            return Cut(class: TokType, end: if i < n && raw[i] == b'}' { i + 1 } else { i })
+        }
+        let mut i = at + 1
+        while i < n && is_name(raw[i]) && raw[i] != b'$' { i += 1 }
+        if i > at + 1 {
+            return Cut(class: TokType, end: i)
+        }
+        return Cut(class: TokPunct, end: at + 1)
+    }
+    if is_digit(c) {
+        let mut i = at + 1
+        while i < n && (is_name(raw[i]) || (raw[i] == b'.' && i + 1 < n && is_digit(raw[i + 1]))) && raw[i] != b'$' { i += 1 }
+        return Cut(class: TokNumber, end: i)
+    }
+    if is_name_start(c) {
+        let mut i = at + 1
+        while i < n && is_name(raw[i]) { i += 1 }
+        if word_in(raw, at, i, sp.keywords) {
+            return Cut(class: TokKeyword, end: i)
+        }
+        if word_in(raw, at, i, sp.types) {
+            return Cut(class: TokType, end: i)
+        }
+        if sp.calls {
+            // A name that is called, or a Rust macro: `name!(`.
+            let bang = sp.lifetimes && i < n && raw[i] == b'!'
+            let open = if bang { i + 1 } else { i }
+            if open < n && raw[open] == b'(' {
+                return Cut(class: TokFunction, end: i)
+            }
+        }
+        if sp.capital_types && c >= b'A' && c <= b'Z' {
+            return Cut(class: TokType, end: i)
+        }
+        return Cut(class: TokPlain, end: i)
+    }
+    Cut(class: TokPunct, end: at + 1)
+}
+
+fn push_number(mut s: String, n: u64, digits: u64) {
+    let mut have: u64 = 1
+    let mut m = n
+    while m >= 10 {
+        m /= 10
+        have += 1
+    }
+    for _ in have .. digits { string.push(mut s, " ") }
+    string.push_u64(mut s, n)
+}
+
+// `src` cut into coloured runs as source in `lang` ("rust", "ts", "python", "json", "bash",
+// "hirsel" and their usual other names; anything else is left one colour). A final line
+// break is dropped: it would draw an empty last line.
+pub fn highlight(lang: String, src: String) -> Code {
+    let sp = spec_of(lang)
+    let raw = string.as_bytes(src)
+    let mut n = list.len(raw)
+    if n > 0 && raw[n - 1] == 0x0A { n -= 1 }
+    if n > 0 && raw[n - 1] == 0x0D { n -= 1 }
+    let coloured = list.len(sp.keywords) > 0 || sp.slash_comments || sp.hash_comments
+    let mut tokens: List[Token] = list.new()
+    let mut at: u64 = 0
+    // The token being gathered: its class and where it started.
+    let mut open_class = TokPlain
+    let mut open_at: u64 = 0
+    while at < n {
+        let mut end = at
+        let mut class = open_class
+        if is_space(raw[at]) {
+            while end < n && is_space(raw[end]) { end += 1 }
+        } else if coloured {
+            let cut = next_cut(raw, at, sp)
+            end = if cut.end > n { n } else { cut.end }
+            class = cut.class
+        } else {
+            end = n
+            class = TokPlain
+        }
+        if class != open_class && at > open_at {
+            list.push(mut tokens, Token(class: open_class, text: string.from(string.slice(src, open_at, at))))
+            open_at = at
+        }
+        open_class = class
+        at = end
+    }
+    if n > open_at {
+        list.push(mut tokens, Token(class: open_class, text: string.from(string.slice(src, open_at, n))))
+    }
+
+    let mut lines: u64 = 1
+    let mut widest: u64 = 0
+    let mut run: u64 = 0
+    for i in 0 .. n {
+        let c = raw[i]
+        if c == 0x0A {
+            lines += 1
+            if run > widest { widest = run }
+            run = 0
+        } else if c < 0x80 || c >= 0xC0 {
+            // Counts scalars: a continuation byte adds nothing.
+            run += 1
+        }
+    }
+    if run > widest { widest = run }
+    let mut digits: u64 = 1
+    let mut m = lines
+    while m >= 10 {
+        m /= 10
+        digits += 1
+    }
+    let mut numbers = string.new()
+    for l in 1 .. lines + 1 {
+        if l > 1 { string.push(mut numbers, "\n") }
+        push_number(mut numbers, l, digits)
+    }
+    Code(lang: string.from(lang), tokens: take tokens, lines: lines, widest: widest, numbers: take numbers)
+}
+
+// The text of the block, as it was given less a final line break: what a copy button copies.
+pub fn text_of(c: Code) -> String {
+    let mut out = string.new()
+    for t in c.tokens { string.push(mut out, t.text) }
+    out
+}
+
+// ============================================================================
+// Views
+// ============================================================================
+
+// Colours, font and sizes of a code block.
+pub type Look {
+    font: u32,
+    size: f32,
+    line_h: f32,
+    plain: ui_core.geom.Color,
+    keyword: ui_core.geom.Color,
+    ty: ui_core.geom.Color,
+    function: ui_core.geom.Color,
+    string: ui_core.geom.Color,
+    number: ui_core.geom.Color,
+    comment: ui_core.geom.Color,
+    punct: ui_core.geom.Color,
+    // Line numbers and the language label.
+    faint: ui_core.geom.Color,
+    card: ui_core.geom.Color,
+    header: ui_core.geom.Color,
+    border: ui_core.geom.Color,
+    // Font of the language label.
+    label_font: u32,
+}
+
+// The look on a dark surface, in the theme's fonts: 12.5 px text on 20 px lines.
+pub fn look_dark(th: theme.Theme) -> Look noalloc {
+    Look(
+        font: th.font_mono,
+        size: 12.5,
+        line_h: 20.0,
+        plain: th.text,
+        keyword: ui_core.geom.hex(0xC79BE8),
+        ty: ui_core.geom.hex(0x7CC7D6),
+        function: ui_core.geom.hex(0x8DB6F2),
+        string: ui_core.geom.hex(0xA5C98B),
+        number: ui_core.geom.hex(0xE0A882),
+        comment: ui_core.geom.hex(0x7D7D7D),
+        punct: th.text_muted,
+        faint: th.text_muted,
+        card: ui_core.geom.rgba(1.0, 1.0, 1.0, 0.035),
+        header: ui_core.geom.rgba(1.0, 1.0, 1.0, 0.02),
+        border: th.border,
+        label_font: th.font_ui,
+    )
+}
+
+fn colour_of(look: Look, class: TokenClass) -> ui_core.geom.Color noalloc {
+    match class {
+        TokPlain => look.plain,
+        TokKeyword => look.keyword,
+        TokType => look.ty,
+        TokFunction => look.function,
+        TokString => look.string,
+        TokNumber => look.number,
+        TokComment => look.comment,
+        TokPunct => look.punct,
+    }
+}
+
+// Height of the lines alone, `line_h` apart.
+pub fn text_height(c: Code, line_h: f32) -> f32 noalloc {
+    let n: f32 = float.from_int(c.lines)
+    n * line_h
+}
+
+const BODY_PAD_X: f32 = 12.0
+const BODY_PAD_Y: f32 = 10.0
+const HEADER_H: f32 = 28.0
+const NUMBER_GAP: f32 = 14.0
+
+// Height of `code_block`: the lines, their padding, the border, and the header when the
+// block names a language.
+pub fn block_height(c: Code, line_h: f32) -> f32 noalloc {
+    let head = if string.byte_len(c.lang) > 0 { HEADER_H + 1.0 } else { 0.0f32 }
+    text_height(c, line_h) + 2.0 * BODY_PAD_Y + head + 2.0
+}
+
+// The coloured lines, unwrapped, with their numbers before them when `numbered`.
+pub fn code_text[Msg](look: Look, c: Code, numbered: bool) -> ui_core.vnode.View[Msg] {
+    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(c.tokens))
+    for t in c.tokens {
+        list.push(mut spans, ui_core.vnode.span(string.from(t.text), look.font, look.size, colour_of(look, t.class), false))
+    }
+    let h = text_height(c, look.line_h)
+    let text: ui_core.vnode.View[Msg] = ui_core.vnode.rich_text(take spans, [LineHeight(look.line_h), NoWrap, H(h), Shrink(0.0)])
+    if !numbered {
+        return take text
+    }
+    let numbers: ui_core.vnode.View[Msg] = ui_core.vnode.text_v(
+        string.from(c.numbers),
+        [FontId(look.font), FontSize(look.size), TextColor(look.faint), LineHeight(look.line_h), H(h), Shrink(0.0), SemHidden],
+    )
+    ui_core.vnode.row([Gap(NUMBER_GAP), AlignItems(AlignStart)], [take numbers, take text])
+}
+
+// The key of the part of `code_block` that scrolls sideways.
+pub fn scroll_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("code_scroll", key)
+}
+
+// The key of the copy button of `code_block`.
+pub fn copy_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("code_copy", key)
+}
+
+// A code block on its card: a strip naming the language (when it has one), with a Copy
+// button when `on_copy` is given, over the lines. It takes the width it is given; longer
+// lines scroll sideways. `key` must be unique among the blocks on screen.
+pub fn code_block[Msg](look: Look, key: u64, c: Code, numbered: bool, take on_copy: Option[Msg]) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let named = string.byte_len(c.lang) > 0
+    if named {
+        let mut head: List[ui_core.vnode.View[Msg]] = [
+            ui_core.vnode.text_v(string.from(c.lang), [FontId(look.label_font), FontSize(12.0), TextColor(look.faint), SemHidden]),
+            ui_core.vnode.box_v([WGrow(1.0)], []),
+        ]
+        if let Some(msg) = take on_copy {
+            list.push(mut head, ui_core.vnode.named(
+                ui_core.vnode.clickable(
+                    copy_key(key),
+                    [PadXY(x: 6.0, y: 2.0), Radius(5.0)],
+                    [Bg(ui_core.geom.rgba(1.0, 1.0, 1.0, 0.07))],
+                    take msg,
+                    [ui_core.vnode.text_v("Copy", [FontId(look.label_font), FontSize(11.5), TextColor(look.faint)])],
+                ),
+                "Copy code",
+            ))
+        }
+        list.push(mut kids, ui_core.vnode.row([H(HEADER_H), PadXY(x: BODY_PAD_X, y: 0.0), AlignItems(AlignCenter), Bg(look.header)], take head))
+        list.push(mut kids, ui_core.vnode.box_v([H(1.0), Bg(look.border)], []))
+    }
+    let h = text_height(c, look.line_h) + 2.0 * BODY_PAD_Y
+    list.push(mut kids, ui_core.vnode.scroll_free(
+        scroll_key(key),
+        [H(h), ScrollXY, PadXY(x: BODY_PAD_X, y: BODY_PAD_Y)],
+        code_text(look, c, numbered),
+    ))
+    let mut label = string.new()
+    if named {
+        string.push(mut label, c.lang)
+        string.push(mut label, " code")
+    } else {
+        string.push(mut label, "Code")
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.keyed_box(
+            key,
+            [Col, Pad(1.0), AlignItems(AlignStretch), Radius(10.0), Border(width: 1.0, color: look.border), Bg(look.card), Clip, SemRole(RoleGroup)],
+            take kids,
+        ),
+        take label,
+    )
+}
