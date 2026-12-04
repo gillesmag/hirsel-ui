@@ -1,0 +1,239 @@
+// System notifications, as an app describes them and as a host reports a click on one.
+// Ported from Rune's rune-notify (MIT): the same model, with the hosts behind signals.
+//
+// An app posts through `root.notify_post`, takes one back with `root.notify_remove` and asks
+// about permission with `root.notify_permission`; the signals those send (`SigNotifyPost`,
+// `SigNotifyRemove`, `SigNotifyPermission`) are the host's to act on. A click comes back as
+// `SigNotifyClick`, the permission as `SigNotifyPermissionIs`.
+//
+// The hosts with native code share one wire form for a notification and for a click
+// (`encode`, `decode_click`): little-endian u32 lengths and counts, UTF-8 text.
+
+pub type Pair {
+    key: String,
+    value: String,
+}
+
+// A button on a notification, or with `reply` a text box and its send button. `placeholder`
+// is the text box's hint. A host that cannot show one leaves it out.
+pub type Action {
+    id: String,
+    label: String,
+    reply: bool,
+    placeholder: String,
+}
+
+// `id` names the notification to the system: posting the same id again replaces it, and
+// `root.notify_remove` takes it away. `info` comes back with a click. Silent unless `sound`.
+pub type Notification {
+    id: String,
+    title: String,
+    body: String,
+    info: List[Pair],
+    actions: List[Action],
+    sound: bool,
+}
+
+// A click on a notification: its id and info, the id of the button pressed (empty for the
+// notification itself), what was typed into a reply box, and the token the system gave for
+// bringing a window forward (Wayland; empty elsewhere).
+pub type Click {
+    id: String,
+    action: String,
+    input: String,
+    token: String,
+    info: List[Pair],
+}
+
+pub type Permission =
+    // The app may post.
+    Allowed
+    // macOS: delivered quietly to the notification centre until the user decides.
+    | Provisional
+    // The user has not been asked.
+    | NotDetermined
+    | Denied
+    // No notification service here.
+    | Unavailable
+
+pub fn new(id: String, title: String) -> Notification {
+    Notification(
+        id: string.from(id),
+        title: string.from(title),
+        body: string.new(),
+        info: list.new(),
+        actions: list.new(),
+        sound: false,
+    )
+}
+
+pub fn with_body(take n: Notification, body: String) -> Notification {
+    let mut out = take n
+    out.body = string.from(body)
+    out
+}
+
+pub fn with_info(take n: Notification, key: String, value: String) -> Notification {
+    let mut out = take n
+    list.push(mut out.info, Pair(key: string.from(key), value: string.from(value)))
+    out
+}
+
+pub fn with_action(take n: Notification, id: String, label: String) -> Notification {
+    let mut out = take n
+    list.push(mut out.actions, Action(id: string.from(id), label: string.from(label), reply: false, placeholder: string.new()))
+    out
+}
+
+pub fn with_reply(take n: Notification, id: String, placeholder: String, label: String) -> Notification {
+    let mut out = take n
+    list.push(mut out.actions, Action(id: string.from(id), label: string.from(label), reply: true, placeholder: string.from(placeholder)))
+    out
+}
+
+pub fn with_sound(take n: Notification, on: bool) -> Notification {
+    let mut out = take n
+    out.sound = on
+    out
+}
+
+// The value a click's info holds under `key`.
+pub fn click_get(c: Click, key: String) -> Option[String] {
+    for p in c.info {
+        if p.key == key { return Some(string.from(p.value)) }
+    }
+    None
+}
+
+// The host codes of `Permission`, the order above.
+pub fn permission_of(code: u32) -> Permission noalloc {
+    if code == 0 { Allowed } else if code == 1 { Provisional } else if code == 2 { NotDetermined } else if code == 3 { Denied } else { Unavailable }
+}
+
+pub fn permission_code(p: Permission) -> u32 noalloc {
+    match p {
+        Allowed => 0,
+        Provisional => 1,
+        NotDetermined => 2,
+        Denied => 3,
+        Unavailable => 4,
+    }
+}
+
+fn put_u32(mut out: Bytes, v: u32) {
+    list.push(mut out, int.narrow(v & 0xff))
+    list.push(mut out, int.narrow((v >> 8u32) & 0xff))
+    list.push(mut out, int.narrow((v >> 16u32) & 0xff))
+    list.push(mut out, int.narrow((v >> 24u32) & 0xff))
+}
+
+fn put_text(mut out: Bytes, s: String) {
+    let b = string.as_bytes(s)
+    put_u32(mut out, int.narrow(list.len(b)))
+    for c in b { list.push(mut out, c) }
+}
+
+fn put_pairs(mut out: Bytes, pairs: List[Pair]) {
+    put_u32(mut out, int.narrow(list.len(pairs)))
+    for p in pairs {
+        put_text(mut out, p.key)
+        put_text(mut out, p.value)
+    }
+}
+
+// A notification for a native host: the sound flag as a u32, then id, title and body, the
+// info pairs, and the actions as (reply flag, id, label, placeholder).
+pub fn encode(n: Notification) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_u32(mut out, if n.sound { 1u32 } else { 0u32 })
+    put_text(mut out, n.id)
+    put_text(mut out, n.title)
+    put_text(mut out, n.body)
+    put_pairs(mut out, n.info)
+    put_u32(mut out, int.narrow(list.len(n.actions)))
+    for a in n.actions {
+        put_u32(mut out, if a.reply { 1u32 } else { 0u32 })
+        put_text(mut out, a.id)
+        put_text(mut out, a.label)
+        put_text(mut out, a.placeholder)
+    }
+    out
+}
+
+// The ids to take back: a count, then each.
+pub fn encode_ids(ids: List[String]) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_u32(mut out, int.narrow(list.len(ids)))
+    for id in ids { put_text(mut out, id) }
+    out
+}
+
+type Reader {
+    at: u64,
+    end: u64,
+    ok: bool,
+}
+
+fn get_u32(buf: Bytes, mut r: Reader) -> u32 noalloc {
+    if !r.ok || r.at + 4 > r.end {
+        r.ok = false
+        return 0
+    }
+    let b0: u32 = int.widen(buf[r.at])
+    let b1: u32 = int.widen(buf[r.at + 1])
+    let b2: u32 = int.widen(buf[r.at + 2])
+    let b3: u32 = int.widen(buf[r.at + 3])
+    r.at += 4
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn get_text(buf: Bytes, mut r: Reader) -> String {
+    let n: u64 = int.widen(get_u32(buf, mut r))
+    if !r.ok || r.at + n > r.end {
+        r.ok = false
+        return string.new()
+    }
+    let mut sub: Bytes = list.with_capacity(n)
+    for i in 0 .. n { list.push(mut sub, buf[r.at + i]) }
+    r.at += n
+    match string.from_utf8(take sub) {
+        Ok(take s) => take s,
+        Error(_) => {
+            r.ok = false
+            string.new()
+        },
+    }
+}
+
+// A click as a native host hands it over in the first `len` bytes of `buf`: id, action,
+// input and token, then the info pairs. None when the bytes are not that.
+pub fn decode_click(buf: Bytes, len: u64) -> Option[Click] {
+    let end = if len < list.len(buf) { len } else { list.len(buf) }
+    let mut r = Reader(at: 0, end: end, ok: true)
+    let id = get_text(buf, mut r)
+    let action = get_text(buf, mut r)
+    let input = get_text(buf, mut r)
+    let token = get_text(buf, mut r)
+    let count: u64 = int.widen(get_u32(buf, mut r))
+    let mut info: List[Pair] = list.new()
+    let mut i: u64 = 0
+    while r.ok && i < count {
+        let key = get_text(buf, mut r)
+        let value = get_text(buf, mut r)
+        list.push(mut info, Pair(key: take key, value: take value))
+        i += 1
+    }
+    if !r.ok || r.at != end { return None }
+    Some(Click(id: take id, action: take action, input: take input, token: take token, info: take info))
+}
+
+// The click a host that keeps no info of its own reports: the wire form of `decode_click`.
+pub fn encode_click(c: Click) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_text(mut out, c.id)
+    put_text(mut out, c.action)
+    put_text(mut out, c.input)
+    put_text(mut out, c.token)
+    put_pairs(mut out, c.info)
+    out
+}
