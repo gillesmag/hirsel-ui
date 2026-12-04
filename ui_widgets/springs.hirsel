@@ -1,0 +1,107 @@
+// A handful of springs under keys: how far each row of a list is drawn from where it rests
+// while another is dragged past it. A row with no spring is drawn at the place asked for; one
+// that has been aimed somewhere travels there, and is forgotten once it is back at rest.
+//
+// The owner aims the rows it shows after each change (`aim`), steps the set each frame while
+// `moving` (`step`), and reads `value` in its view.
+
+// Stiffness and damping of a step aside: there in about a quarter of a second, no bounce.
+pub const STIFFNESS: f32 = 420.0
+pub const DAMPING: f32 = 40.0
+
+type Slot {
+    key: u64,
+    sp: ui_core.machine.SpringState,
+}
+
+pub type Springs {
+    slots: List[Slot],
+}
+
+pub fn springs_new() -> Springs {
+    Springs(slots: list.new())
+}
+
+fn find(s: Springs, key: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(s.slots) {
+        if s.slots[i].key == key { return Some(i) }
+    }
+    None
+}
+
+// Sends the spring under `key` to `goal`. One not yet kept starts from rest (0), so aiming it
+// at rest keeps nothing.
+pub fn aim(mut s: Springs, key: u64, goal: f32) {
+    match find(s, key) {
+        Some(i) => {
+            let mut sp = s.slots[i].sp
+            ui_core.machine.spring_retarget(mut sp, goal)
+            s.slots[i].sp = sp
+        },
+        None => {
+            if float.gt(float.abs(goal), 0.0f32) {
+                let mut sp = ui_core.machine.spring_new(0.0, STIFFNESS, DAMPING)
+                ui_core.machine.spring_retarget(mut sp, goal)
+                list.push(mut s.slots, Slot(key: key, sp: sp))
+            }
+        },
+    }
+}
+
+// Puts the spring under `key` at `at`, headed for rest: a dragged row let go where it was.
+pub fn release(mut s: Springs, key: u64, at: f32) {
+    let mut sp = ui_core.machine.spring_new(at, STIFFNESS, DAMPING)
+    ui_core.machine.spring_retarget(mut sp, 0.0)
+    match find(s, key) {
+        Some(i) => { s.slots[i].sp = sp },
+        None => { list.push(mut s.slots, Slot(key: key, sp: sp)) },
+    }
+}
+
+// Forgets the spring under `key`: the row is drawn where it is asked to be.
+pub fn drop_key(mut s: Springs, key: u64) {
+    match find(s, key) {
+        Some(i) => { let _ = list.remove(mut s.slots, i) },
+        None => {},
+    }
+}
+
+// Where the row under `key` is drawn: its spring's place, or `asked` when it has none.
+pub fn value(s: Springs, key: u64, asked: f32) -> f32 noalloc {
+    match find(s, key) {
+        Some(i) => s.slots[i].sp.value,
+        None => asked,
+    }
+}
+
+// A spring is still on its way: keep frames coming.
+pub fn moving(s: Springs) -> bool noalloc {
+    for slot in s.slots {
+        if !ui_core.machine.spring_settled(slot.sp) { return true }
+    }
+    false
+}
+
+// Forgets every spring: the rows are where they rest.
+pub fn clear(mut s: Springs) {
+    s.slots = list.new()
+}
+
+// Advances every spring by `dt` seconds and forgets those back at rest. True when any moved.
+pub fn step(mut s: Springs, dt: f32) -> bool {
+    let mut moved = false
+    let mut i: u64 = 0
+    while i < list.len(s.slots) {
+        let mut sp = s.slots[i].sp
+        if ui_core.machine.spring_step(mut sp, dt) { moved = true }
+        s.slots[i].sp = sp
+        let home = ui_core.machine.spring_settled(sp) && float.lt(float.abs(sp.target), 0.001f32)
+        if home {
+            let _ = list.remove(mut s.slots, i)
+            moved = true
+        } else {
+            i += 1
+        }
+    }
+    moved
+}

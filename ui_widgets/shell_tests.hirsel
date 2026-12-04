@@ -1,0 +1,1888 @@
+// Tests for the app shell: panes, the sidebar, the tab strip, the bars and the page.
+
+fn near(a: f32, b: f32) -> bool noalloc { float.lt(float.abs(a - b), 0.01f32) }
+
+// ============================================================================
+// Pane
+// ============================================================================
+
+@test
+fn pane_widths_round_stay_in_range_and_close_past_half_the_minimum() -> Result[(), ()] {
+    let mut p = shell_pane.pane_new(247.6)
+    assert(near(p.width, 248.0) && shell_pane.is_open(p) && near(shell_pane.shown_width(p), 248.0))
+    shell_pane.set_width(mut p, 9000.0)
+    assert(near(p.width, shell_pane.PANE_MAX))
+    shell_pane.set_width(mut p, 3.0)
+    assert(near(p.width, shell_pane.PANE_MIN))
+    // Not a number: ignored.
+    shell_pane.set_width(mut p, 0.0f32 / 0.0)
+    assert(near(p.width, shell_pane.PANE_MIN))
+
+    shell_pane.set_width(mut p, 300.0)
+    shell_pane.drag_to(mut p, 81.0)
+    assert(shell_pane.is_open(p) && near(p.width, 160.0))
+    // Below half the minimum it closes and keeps its width; dragged back it opens again.
+    shell_pane.drag_to(mut p, 79.0)
+    assert(!shell_pane.is_open(p) && near(p.width, 160.0) && near(shell_pane.shown_width(p), 0.0))
+    shell_pane.drag_to(mut p, 220.0)
+    assert(shell_pane.is_open(p) && near(p.width, 220.0))
+    Ok(())
+}
+
+@test
+fn pane_default_width_follows_the_range_and_a_reset_goes_back_to_it() -> Result[(), ()] {
+    let mut p = shell_pane.pane_new(248.0)
+    assert(near(shell_pane.default_width(p), 248.0))
+    shell_pane.set_range(mut p, 300.0, 600.0)
+    assert(near(p.width, 300.0) && near(shell_pane.default_width(p), 300.0))
+    shell_pane.set_range(mut p, 100.0, 200.0)
+    assert(near(p.width, 200.0) && near(shell_pane.default_width(p), 200.0))
+    shell_pane.set_range(mut p, 160.0, 480.0)
+    shell_pane.set_width(mut p, 400.0)
+    shell_pane.reset_width(mut p)
+    assert(near(p.width, 248.0))
+    Ok(())
+}
+
+@test
+fn pane_peek_is_held_by_zones_ends_when_the_last_is_left_and_docks_when_opened() -> Result[(), ()] {
+    let mut p = shell_pane.pane_collapsed(248.0)
+    assert(!shell_pane.is_open(p) && shell_pane.peek_phase(p) == PeekNone)
+    shell_pane.peek_from(mut p, shell_pane.PEEK_TOGGLE)
+    assert(shell_pane.is_peeking(p) && shell_pane.peek_phase(p) == PeekShown && near(shell_pane.shown_width(p), 0.0))
+    // The pointer goes from the toggle into the pane: leaving the toggle then ends nothing.
+    assert(!shell_pane.peek_hover(mut p, shell_pane.PEEK_PANE, true))
+    assert(!shell_pane.peek_hover(mut p, shell_pane.PEEK_TOGGLE, false) && shell_pane.is_peeking(p))
+    assert(shell_pane.peek_hover(mut p, shell_pane.PEEK_PANE, false))
+    assert(!shell_pane.is_peeking(p) && shell_pane.peek_phase(p) == PeekLeft)
+    // A zone left with no peek showing does nothing.
+    assert(!shell_pane.peek_hover(mut p, shell_pane.PEEK_PANE, false))
+
+    // Opened while it peeks, it docks where it floats; opened from rest it does not.
+    shell_pane.peek_from(mut p, shell_pane.PEEK_HOLD)
+    shell_pane.set_open(mut p, true)
+    assert(shell_pane.is_open(p) && shell_pane.peek_phase(p) == PeekDocked)
+    shell_pane.toggle(mut p)
+    shell_pane.toggle(mut p)
+    assert(shell_pane.is_open(p) && shell_pane.peek_phase(p) == PeekNone)
+    // An open pane does not peek.
+    shell_pane.peek_from(mut p, shell_pane.PEEK_HOLD)
+    assert(!shell_pane.is_peeking(p))
+    // Losing the window ends a peek and lets go of the grip.
+    shell_pane.set_open(mut p, false)
+    shell_pane.peek_from(mut p, 0)
+    assert(shell_pane.blur_clear(mut p) && !shell_pane.is_peeking(p) && !shell_pane.blur_clear(mut p))
+    Ok(())
+}
+
+@test
+fn pane_grip_drags_cancels_resets_on_a_double_press_and_takes_keys() -> Result[(), ()] {
+    let mut p = shell_pane.pane_new(248.0)
+    assert(shell_pane.grip_dragged(mut p, 0.0, 1.0) && shell_pane.is_resizing(p))
+    assert(shell_pane.grip_dragged(mut p, 30.0, 1.1) && near(p.width, 278.0))
+    assert(shell_pane.grip_dragged(mut p, 22.0, 1.2) && near(p.width, 300.0))
+    // Far to the left it closes; Escape puts back the width and the dock it started with.
+    assert(shell_pane.grip_dragged(mut p, -260.0, 1.3) && !shell_pane.is_open(p))
+    shell_pane.grip_released(mut p, true)
+    assert(shell_pane.is_open(p) && near(p.width, 248.0) && !shell_pane.is_resizing(p))
+
+    // A drag that is let go keeps its width.
+    let _ = shell_pane.grip_dragged(mut p, 0.0, 5.0)
+    let _ = shell_pane.grip_dragged(mut p, 52.0, 5.1)
+    shell_pane.grip_released(mut p, false)
+    assert(near(p.width, 300.0))
+    // Two presses close together reset it; the press that ended a drag does not count.
+    let _ = shell_pane.grip_dragged(mut p, 0.0, 5.2)
+    shell_pane.grip_released(mut p, false)
+    assert(near(p.width, 300.0))
+    let _ = shell_pane.grip_dragged(mut p, 0.0, 5.4)
+    shell_pane.grip_released(mut p, false)
+    assert(near(p.width, 248.0))
+
+    // Arrows step 8, with Shift 32; Home resets, End takes the maximum.
+    assert(shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_RIGHT, 0, ui_core.root.KEY_RIGHT) && near(p.width, 256.0))
+    assert(shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT, ui_core.root.KEY_RIGHT) && near(p.width, 224.0))
+    // For a pane on the right, Left widens.
+    assert(shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_LEFT, 0, ui_core.root.KEY_LEFT) && near(p.width, 232.0))
+    assert(shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_END, 0, ui_core.root.KEY_RIGHT) && near(p.width, 480.0))
+    assert(shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_HOME, 0, ui_core.root.KEY_RIGHT) && near(p.width, 248.0))
+    assert(!shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_RIGHT, ui_core.root.MOD_CTRL, ui_core.root.KEY_RIGHT))
+    assert(!shell_pane.grip_key_pressed(mut p, ui_core.root.KEY_UP, 0, ui_core.root.KEY_RIGHT))
+    Ok(())
+}
+
+@test
+fn pane_docking_takes_longer_for_a_wider_pane_and_the_slot_eases_to_its_width() -> Result[(), ()] {
+    assert(float.lt(shell_pane.dock_secs(160.0), shell_pane.dock_secs(248.0)))
+    assert(float.lt(shell_pane.dock_secs(248.0), shell_pane.dock_secs(480.0)))
+    assert(float.le(shell_pane.dock_secs(4000.0), 0.401f64) && float.ge(shell_pane.dock_secs(1.0), 0.149f64))
+
+    let mut p = shell_pane.pane_new(248.0)
+    // The first width is taken at once.
+    let _ = shell_pane.pane_step(mut p, 0.0)
+    assert(near(shell_pane.slot_width(p, 0.0), 248.0) && !shell_pane.pane_moving(p, 0.0))
+    shell_pane.toggle(mut p)
+    assert(shell_pane.pane_step(mut p, 1.0) && shell_pane.pane_moving(p, 1.05))
+    let mid = shell_pane.slot_width(p, 1.1)
+    assert(float.gt(mid, 0.0f32) && float.lt(mid, 248.0f32))
+    assert(near(shell_pane.slot_width(p, 2.0), 0.0) && !shell_pane.pane_moving(p, 2.0))
+    // While the grip is held the slot keeps to the width, with no easing.
+    shell_pane.toggle(mut p)
+    let _ = shell_pane.pane_step(mut p, 3.0)
+    let _ = shell_pane.grip_dragged(mut p, 0.0, 4.0)
+    let _ = shell_pane.grip_dragged(mut p, 40.0, 4.0)
+    let _ = shell_pane.pane_step(mut p, 4.0)
+    assert(near(shell_pane.slot_width(p, 4.0), 288.0))
+
+    // The sidebar's key.
+    assert(shell_pane.is_sidebar_toggle(66, ui_core.root.MOD_SHIFT | ui_core.root.MOD_CTRL, false))
+    assert(!shell_pane.is_sidebar_toggle(66, ui_core.root.MOD_CTRL, false))
+    assert(shell_pane.is_sidebar_toggle(66, ui_core.root.MOD_SHIFT | ui_core.root.MOD_META, true))
+    assert(shell_pane.is_sidebar_toggle(83, ui_core.root.MOD_CTRL | ui_core.root.MOD_META, true))
+    Ok(())
+}
+
+// ============================================================================
+// Harness
+// ============================================================================
+
+type TMsg: key =
+    TSide(shell_sidebar.SideMsg)
+    | TStrip(tab_strip.StripMsg)
+    | TShell(shell_page.ShellMsg)
+    | TWindow(shell_titlebar.WindowButton)
+    | TPing(u64)
+
+fn wrap_side(take m: shell_sidebar.SideMsg) -> TMsg { TSide(m) }
+fn wrap_strip(take m: tab_strip.StripMsg) -> TMsg { TStrip(m) }
+fn wrap_shell(take m: shell_page.ShellMsg) -> TMsg { TShell(m) }
+fn wrap_window(b: shell_titlebar.WindowButton) -> TMsg { TWindow(b) }
+
+fn rect_of(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+// The nodes the tree holds now.
+fn live_nodes(rr: ui_core.root.RenderRoot[TMsg]) -> u64 {
+    let mut n: u64 = 0
+    for l in rr.tree.links {
+        if l.alive { n += 1 }
+    }
+    n
+}
+
+fn shown(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn move_to(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn release_at(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn key_tap(mut rr: ui_core.root.RenderRoot[TMsg], codepoint: u32, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+}
+
+fn type_text(mut rr: ui_core.root.RenderRoot[TMsg], s: String) {
+    for b in string.as_bytes(s) {
+        let c: u32 = int.widen(b)
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: c, key_code: 0u32, mods: 0u32))
+    }
+}
+
+fn listed(rr: ui_core.root.RenderRoot[TMsg], role: ui_core.a11y.A11yRole, name: String) -> Option[ui_core.style.SemStyle] {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return Some(n.sem) }
+    }
+    None
+}
+
+fn is_listed(rr: ui_core.root.RenderRoot[TMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match listed(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn audit_clean(mut rr: ui_core.root.RenderRoot[TMsg]) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+// ============================================================================
+// Sidebar
+// ============================================================================
+
+const SIDE_W: f32 = 260.0
+const SIDE_H: f32 = 320.0
+
+// What the sidebar reported, most recent of each kind.
+type SideLog {
+    selected: u64,
+    activated: u64,
+    renamed_id: u64,
+    renamed: String,
+    moved: Option[sortable.SortMove],
+    moved_id: u64,
+    toggled: u64,
+}
+
+fn side_log() -> SideLog {
+    SideLog(selected: 0u64, activated: 0u64, renamed_id: 0u64, renamed: string.new(), moved: None, moved_id: 0u64, toggled: 0u64)
+}
+
+fn side_note(mut log: SideLog, take r: shell_sidebar.SideResult) {
+    let shell_sidebar.SideResult(handled: _, event: take ev) = take r
+    match take ev {
+        SideNothing => {},
+        SideSelected(id) => { log.selected = id },
+        SideActivated(id) => { log.activated = id },
+        SideRenamed(id, name: take name) => {
+            log.renamed_id = id
+            log.renamed = take name
+        },
+        SideMoved(id, mv) => {
+            log.moved_id = id
+            log.moved = Some(mv)
+        },
+        SideToggled(section, collapsed: _) => { log.toggled = section },
+    }
+}
+
+fn side_key() -> u64 noalloc { ui_core.vnode.key_str("test_sidebar") }
+
+fn named_rows(first_id: u64, names: List[String]) -> List[shell_sidebar.SideRow] {
+    let mut rows: List[shell_sidebar.SideRow] = list.new()
+    for i in 0u64 .. list.len(names) {
+        list.push(mut rows, shell_sidebar.side_row(first_id + i, string.from(names[i]), ui_text.outline.ICON_FOLDER))
+    }
+    rows
+}
+
+// Two sections: "Pinned" with rows 1 to 3, "Projects" with rows 11 to 14.
+fn side_fixture() -> shell_sidebar.Sidebar {
+    shell_sidebar.sidebar_new(side_key(), [
+        shell_sidebar.side_section(100, "Pinned", named_rows(1, ["Inbox", "Drafts", "Sent"])),
+        shell_sidebar.side_section(200, "Projects", named_rows(11, ["Alpha", "Beta", "Gamma", "Delta"])),
+    ])
+}
+
+fn side_mount(mut rr: ui_core.root.RenderRoot[TMsg], mut sb: shell_sidebar.Sidebar, mut log: SideLog) {
+    let th = theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        let v = shell_sidebar.sidebar_view(th, sb, "Projects", ui_core.vnode.empty(), ui_core.vnode.empty(), wrap_side)
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(SIDE_W), H(SIDE_H)], [take v]))
+        ui_core.root.redraw(mut rr)
+        side_note(mut log, shell_sidebar.sync(mut sb, mut rr))
+    }
+}
+
+fn side_route(mut rr: ui_core.root.RenderRoot[TMsg], mut sb: shell_sidebar.Sidebar, mut log: SideLog, now: f64) {
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => match m {
+                TSide(sm) => { side_note(mut log, shell_sidebar.update(mut sb, sm, now)) },
+                _ => {},
+            },
+            SigEscape => { side_note(mut log, shell_sidebar.key_pressed(mut sb, 0, ui_core.root.KEY_ESCAPE, 0, now)) },
+            SigKey(codepoint, key_code, mods) => {
+                if key_code != ui_core.root.KEY_ESCAPE { side_note(mut log, shell_sidebar.key_pressed(mut sb, codepoint, key_code, mods, now)) }
+            },
+            SigPointerDrag(drag) => { side_note(mut log, shell_sidebar.dragged(mut sb, drag, now)) },
+            SigPointerDragEnd(key: k, cancelled) => { side_note(mut log, shell_sidebar.drag_ended(mut sb, k, cancelled)) },
+            SigTextChanged(key: k, value: take v) => { let _ = shell_sidebar.text_changed(mut sb, k, v) },
+            _ => {},
+        }
+    }
+    side_mount(mut rr, mut sb, mut log)
+}
+
+fn side_settle(mut rr: ui_core.root.RenderRoot[TMsg], mut sb: shell_sidebar.Sidebar, mut log: SideLog) {
+    let mut guard: u64 = 0
+    while shell_sidebar.wants_frames(sb) && guard < 600 {
+        let _ = shell_sidebar.tick(mut sb, 0.016)
+        guard += 1
+    }
+    side_mount(mut rr, mut sb, mut log)
+}
+
+fn row_mid(rr: ui_core.root.RenderRoot[TMsg], id: u64) -> ui_core.geom.Point {
+    let r = rect_of(rr, shell_sidebar.row_key(side_key(), id))
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    ui_core.geom.pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn click_row(mut rr: ui_core.root.RenderRoot[TMsg], mut sb: shell_sidebar.Sidebar, mut log: SideLog, id: u64, now: f64) {
+    let p = row_mid(rr, id)
+    press_at(mut rr, p.x, p.y)
+    release_at(mut rr, p.x, p.y)
+    side_route(mut rr, mut sb, mut log, now)
+}
+
+fn ids_of(sb: shell_sidebar.Sidebar, si: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for r in sb.sections[si].rows { list.push(mut out, r.id) }
+    out
+}
+
+@test
+fn sidebar_press_selects_and_the_arrows_move_the_selection_through_sections() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    // Rows are 28 high, 2 apart, under a 28 high header.
+    let first = rect_of(rr, shell_sidebar.row_key(side_key(), 1))
+    let second = rect_of(rr, shell_sidebar.row_key(side_key(), 2))
+    assert(near(first.h, shell_sidebar.ROW_HEIGHT) && near(second.y - first.y, 30.0))
+    assert(near(rect_of(rr, shell_sidebar.header_key(side_key(), 100)).h, shell_sidebar.HEADER_HEIGHT))
+
+    click_row(mut rr, mut sb, mut log, 2, 1.0)
+    assert(shell_sidebar.selected(sb) == Some(2u64) && log.selected == 2 && sb.focused)
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 2))
+
+    // Down walks to the end of the section and on into the next; Up comes back.
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    side_route(mut rr, mut sb, mut log, 1.1)
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    side_route(mut rr, mut sb, mut log, 1.2)
+    assert(shell_sidebar.selected(sb) == Some(11u64) && log.selected == 11)
+    // The keyboard follows the selection.
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 11))
+    key_tap(mut rr, 0, ui_core.root.KEY_UP, 0)
+    side_route(mut rr, mut sb, mut log, 1.3)
+    assert(shell_sidebar.selected(sb) == Some(3u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    side_route(mut rr, mut sb, mut log, 1.4)
+    assert(shell_sidebar.selected(sb) == Some(14u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    side_route(mut rr, mut sb, mut log, 1.5)
+    assert(shell_sidebar.selected(sb) == Some(14u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_HOME, 0)
+    side_route(mut rr, mut sb, mut log, 1.6)
+    assert(shell_sidebar.selected(sb) == Some(1u64))
+
+    // Typing jumps to the row that starts with it; Enter activates.
+    type_text(mut rr, "g")
+    side_route(mut rr, mut sb, mut log, 3.0)
+    assert(shell_sidebar.selected(sb) == Some(13u64))
+    type_text(mut rr, "de")
+    side_route(mut rr, mut sb, mut log, 5.0)
+    assert(shell_sidebar.selected(sb) == Some(14u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    side_route(mut rr, mut sb, mut log, 7.0)
+    assert(log.activated == 14)
+    Ok(())
+}
+
+@test
+fn sidebar_headers_fold_their_sections_and_the_arrows_skip_folded_rows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    let before = rect_of(rr, shell_sidebar.header_key(side_key(), 200))
+    let h = rect_of(rr, shell_sidebar.header_key(side_key(), 100))
+    press_at(mut rr, h.x + 40.0, h.y + 14.0)
+    release_at(mut rr, h.x + 40.0, h.y + 14.0)
+    side_route(mut rr, mut sb, mut log, 1.0)
+    assert(sb.sections[0].collapsed && log.toggled == 100)
+    assert(!shown(rr, shell_sidebar.row_key(side_key(), 1)))
+    // The next section moves up by the three rows and their gaps.
+    let after = rect_of(rr, shell_sidebar.header_key(side_key(), 200))
+    assert(near(before.y - after.y, 3.0 * 30.0))
+
+    click_row(mut rr, mut sb, mut log, 11, 2.0)
+    key_tap(mut rr, 0, ui_core.root.KEY_UP, 0)
+    side_route(mut rr, mut sb, mut log, 2.1)
+    assert(shell_sidebar.selected(sb) == Some(11u64))
+    assert(shell_sidebar.set_collapsed(mut sb, 100, false) && !shell_sidebar.set_collapsed(mut sb, 100, false))
+    side_mount(mut rr, mut sb, mut log)
+    key_tap(mut rr, 0, ui_core.root.KEY_UP, 0)
+    side_route(mut rr, mut sb, mut log, 2.2)
+    assert(shell_sidebar.selected(sb) == Some(3u64))
+    // A section that is not collapsible ignores the press.
+    sb.sections[1].collapsible = false
+    side_mount(mut rr, mut sb, mut log)
+    let fixed = rect_of(rr, shell_sidebar.header_key(side_key(), 200))
+    press_at(mut rr, fixed.x + 40.0, fixed.y + 14.0)
+    release_at(mut rr, fixed.x + 40.0, fixed.y + 14.0)
+    side_route(mut rr, mut sb, mut log, 3.0)
+    assert(!sb.sections[1].collapsed)
+    Ok(())
+}
+
+@test
+fn sidebar_double_press_renames_enter_keeps_escape_drops_and_a_press_elsewhere_keeps() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    click_row(mut rr, mut sb, mut log, 2, 1.0)
+    assert(!shell_sidebar.is_renaming(sb))
+    click_row(mut rr, mut sb, mut log, 2, 1.2)
+    assert(shell_sidebar.renaming(sb) == Some(2u64))
+    // The field has the keyboard and holds the label.
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.rename_key(side_key()))
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    type_text(mut rr, " 2")
+    side_route(mut rr, mut sb, mut log, 1.5)
+    key_tap(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    side_route(mut rr, mut sb, mut log, 1.6)
+    assert(!shell_sidebar.is_renaming(sb) && log.renamed_id == 2 && log.renamed == "Drafts 2")
+    assert(sb.sections[0].rows[1].label == "Drafts 2")
+    // The keyboard is back on the row.
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 2))
+
+    // Escape drops what was typed.
+    assert(shell_sidebar.rename_start(mut sb, 3))
+    side_mount(mut rr, mut sb, mut log)
+    type_text(mut rr, "x")
+    side_route(mut rr, mut sb, mut log, 3.0)
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    side_route(mut rr, mut sb, mut log, 3.1)
+    assert(!shell_sidebar.is_renaming(sb) && sb.sections[0].rows[2].label == "Sent" && log.renamed_id == 2)
+
+    // A press on another row keeps the name and selects that row.
+    assert(shell_sidebar.rename_start(mut sb, 11))
+    side_mount(mut rr, mut sb, mut log)
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    type_text(mut rr, "!")
+    side_route(mut rr, mut sb, mut log, 5.0)
+    click_row(mut rr, mut sb, mut log, 12, 6.0)
+    assert(!shell_sidebar.is_renaming(sb) && log.renamed_id == 11 && log.renamed == "Alpha!")
+    assert(shell_sidebar.selected(sb) == Some(12u64))
+
+    // Where rows are not renamable a double press activates.
+    sb.renamable = false
+    click_row(mut rr, mut sb, mut log, 13, 8.0)
+    click_row(mut rr, mut sb, mut log, 13, 8.2)
+    assert(log.activated == 13 && !shell_sidebar.is_renaming(sb))
+    Ok(())
+}
+
+@test
+fn sidebar_drag_moves_a_row_within_its_section_and_into_another_and_escape_puts_it_back() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+
+    // Row 1 dragged down past row 2: row 2 steps up, and the drop swaps them.
+    let p = row_mid(rr, 1)
+    press_at(mut rr, p.x, p.y)
+    side_route(mut rr, mut sb, mut log, 1.0)
+    assert(!shell_sidebar.is_moving(sb))
+    move_to(mut rr, p.x, p.y + 20.0)
+    side_route(mut rr, mut sb, mut log, 1.05)
+    move_to(mut rr, p.x, p.y + 36.0)
+    side_route(mut rr, mut sb, mut log, 1.1)
+    assert(shell_sidebar.is_moving(sb))
+    // The dragged row follows the pointer at once; its neighbour is on its way up.
+    assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 1)).y - (p.y - 14.0), 36.0))
+    side_settle(mut rr, mut sb, mut log)
+    let rest2 = ui_core.root.rest_rect_of_key(rr, shell_sidebar.row_key(side_key(), 2))
+    assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 2)).y - option.unwrap(rest2).y, -30.0))
+    release_at(mut rr, p.x, p.y + 36.0)
+    side_route(mut rr, mut sb, mut log, 1.2)
+    assert(ids_of(sb, 0) == [2u64, 1u64, 3u64] && log.moved_id == 1)
+    assert(log.moved == Some(sortable.SortMove(from_group: 0u64, from_index: 0u64, to_group: 0u64, to_index: 1u64)))
+    assert(!shell_sidebar.is_moving(sb) && !shell_sidebar.wants_frames(sb))
+
+    // Row 3 dragged into the second section, between Alpha and Beta.
+    let q = row_mid(rr, 3)
+    let beta = row_mid(rr, 12)
+    press_at(mut rr, q.x, q.y)
+    side_route(mut rr, mut sb, mut log, 2.0)
+    move_to(mut rr, q.x, q.y + 10.0)
+    side_route(mut rr, mut sb, mut log, 2.05)
+    move_to(mut rr, q.x, beta.y - 4.0)
+    side_route(mut rr, mut sb, mut log, 2.1)
+    release_at(mut rr, q.x, beta.y - 4.0)
+    side_route(mut rr, mut sb, mut log, 2.2)
+    assert(ids_of(sb, 0) == [2u64, 1u64] && ids_of(sb, 1) == [11u64, 3u64, 12u64, 13u64, 14u64])
+    assert(log.moved == Some(sortable.SortMove(from_group: 0u64, from_index: 2u64, to_group: 1u64, to_index: 1u64)))
+
+    // Escape during a drag moves nothing, and the row springs home.
+    let s = row_mid(rr, 14)
+    press_at(mut rr, s.x, s.y)
+    side_route(mut rr, mut sb, mut log, 3.0)
+    move_to(mut rr, s.x, s.y - 50.0)
+    side_route(mut rr, mut sb, mut log, 3.1)
+    assert(shell_sidebar.is_moving(sb))
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    side_route(mut rr, mut sb, mut log, 3.2)
+    assert(!shell_sidebar.is_moving(sb) && ids_of(sb, 1) == [11u64, 3u64, 12u64, 13u64, 14u64])
+    assert(shell_sidebar.wants_frames(sb))
+    side_settle(mut rr, mut sb, mut log)
+    assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 14)).y, s.y - 14.0))
+    release_at(mut rr, s.x, s.y - 50.0)
+    side_route(mut rr, mut sb, mut log, 3.3)
+
+    // With reordering off a drag does nothing.
+    sb.reorderable = false
+    side_mount(mut rr, mut sb, mut log)
+    let t = row_mid(rr, 11)
+    press_at(mut rr, t.x, t.y)
+    move_to(mut rr, t.x, t.y + 60.0)
+    release_at(mut rr, t.x, t.y + 60.0)
+    side_route(mut rr, mut sb, mut log, 4.0)
+    assert(ids_of(sb, 1) == [11u64, 3u64, 12u64, 13u64, 14u64])
+    Ok(())
+}
+
+@test
+fn sidebar_keyboard_carries_a_row_with_space_and_moves_it_with_alt_arrows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    click_row(mut rr, mut sb, mut log, 3, 1.0)
+    // Space lifts, Down carries it into the next section, Space drops.
+    key_tap(mut rr, 32, ui_core.root.KEY_SPACE, 0)
+    side_route(mut rr, mut sb, mut log, 3.0)
+    assert(shell_sidebar.is_moving(sb))
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    side_route(mut rr, mut sb, mut log, 3.1)
+    key_tap(mut rr, 32, ui_core.root.KEY_SPACE, 0)
+    side_route(mut rr, mut sb, mut log, 3.2)
+    assert(!shell_sidebar.is_moving(sb) && ids_of(sb, 0) == [1u64, 2u64] && ids_of(sb, 1) == [3u64, 11u64, 12u64, 13u64, 14u64])
+    assert(shell_sidebar.selected(sb) == Some(3u64))
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 3))
+
+    // Lifted and put back with Escape: nothing moves.
+    key_tap(mut rr, 32, ui_core.root.KEY_SPACE, 0)
+    side_route(mut rr, mut sb, mut log, 5.0)
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    side_route(mut rr, mut sb, mut log, 5.1)
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    side_route(mut rr, mut sb, mut log, 5.2)
+    assert(!shell_sidebar.is_moving(sb) && ids_of(sb, 1) == [3u64, 11u64, 12u64, 13u64, 14u64])
+
+    // Alt+Down moves the row one place without lifting it.
+    key_tap(mut rr, 0, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT)
+    side_route(mut rr, mut sb, mut log, 6.0)
+    assert(ids_of(sb, 1) == [11u64, 3u64, 12u64, 13u64, 14u64] && log.moved_id == 3)
+    Ok(())
+}
+
+@test
+fn sidebar_builds_only_the_rows_near_what_shows_and_keeps_the_selected_one() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut names: List[String] = list.new()
+    for i in 0u64 .. 2000 {
+        let mut n = "Row "
+        string.push_u64(mut n, i)
+        list.push(mut names, take n)
+    }
+    let mut sb = shell_sidebar.sidebar_new(side_key(), [shell_sidebar.side_section(100, "Many", named_rows(1, names))])
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    assert(shown(rr, shell_sidebar.row_key(side_key(), 1)) && shown(rr, shell_sidebar.row_key(side_key(), 10)))
+    assert(!shown(rr, shell_sidebar.row_key(side_key(), 40)) && !shown(rr, shell_sidebar.row_key(side_key(), 2000)))
+    // The whole list still takes its full height.
+    let total = rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, shell_sidebar.list_key(side_key())))].content_h
+    assert(float.gt(total, 2000.0 * 30.0) && float.lt(total, 2000.0 * 30.0 + 80.0))
+    let built = live_nodes(rr)
+
+    click_row(mut rr, mut sb, mut log, 3, 1.0)
+    // End selects the last row, scrolls to it and gives it the keyboard.
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    side_route(mut rr, mut sb, mut log, 1.1)
+    assert(shell_sidebar.selected(sb) == Some(2000u64))
+    let last = rect_of(rr, shell_sidebar.row_key(side_key(), 2000))
+    assert(float.gt(last.y, 0.0f32) && float.le(last.y + last.h, SIDE_H))
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 2000))
+    assert(!shown(rr, shell_sidebar.row_key(side_key(), 3)))
+    // No more nodes than before, give or take the rows at the edges.
+    assert(live_nodes(rr) < built + 40)
+
+    // Scrolled back to the top, the selected row stays built though it is far away.
+    ui_core.root.set_scroll(mut rr, ui_core.root.node_of_key(rr, shell_sidebar.list_key(side_key())), 0.0f32, 0.0f32)
+    side_mount(mut rr, mut sb, mut log)
+    assert(shown(rr, shell_sidebar.row_key(side_key(), 1)) && shown(rr, shell_sidebar.row_key(side_key(), 2000)))
+    // It also still has the keyboard, though its node is now at another place in the list.
+    assert(ui_core.root.focused_key(rr) == shell_sidebar.row_focus_key(side_key(), 2000))
+    assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 2)).y - rect_of(rr, shell_sidebar.row_key(side_key(), 1)).y, 30.0))
+    Ok(())
+}
+
+@test
+fn sidebar_rows_read_as_a_named_list_of_items_with_their_place_and_state() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SIDE_W, SIDE_H, 1.0f32)
+    let mut sb = side_fixture()
+    sb.sections[1].two_line = true
+    sb.sections[1].rows[0].subtitle = "main"
+    sb.sections[1].rows[0].detail = "2m"
+    sb.sections[1].rows[0].badge = "3"
+    sb.sections[1].rows[0].status = StatusUnread
+    sb.sections[1].rows[1].depth = 1
+    let mut log = side_log()
+    side_mount(mut rr, mut sb, mut log)
+    click_row(mut rr, mut sb, mut log, 2, 1.0)
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleList, "Projects") && is_listed(rr, RoleGroup, "Pinned"))
+    let header = option.unwrap(listed(rr, RoleButton, "Pinned"))
+    assert(header.expanded == SemOn)
+    let drafts = option.unwrap(listed(rr, RoleListItem, "Drafts"))
+    assert(drafts.selected == SemOn && drafts.pos == 2 && drafts.count == 3)
+    assert(option.unwrap(listed(rr, RoleListItem, "Inbox")).selected == SemOff)
+    // The second line joins the name; the trailing text, badge and status are its value.
+    let mut value = string.new()
+    for n in rr.a11y.nodes {
+        if n.role == RoleListItem && n.label == "Alpha, main" { value = string.from(n.value) }
+    }
+    assert(value == "2m, 3, Unread")
+    assert(option.unwrap(listed(rr, RoleListItem, "Beta")).level == 2)
+    // Two-line rows are 40 high; a row one level in starts 16 further right.
+    assert(near(rect_of(rr, shell_sidebar.row_key(side_key(), 11)).h, shell_sidebar.TWO_LINE_ROW_HEIGHT))
+
+    // Folded, the header says so; while a name is edited the field is a named text input.
+    let _ = shell_sidebar.set_collapsed(mut sb, 100, true)
+    assert(shell_sidebar.rename_start(mut sb, 12))
+    side_mount(mut rr, mut sb, mut log)
+    assert(audit_clean(mut rr))
+    assert(option.unwrap(listed(rr, RoleButton, "Pinned")).expanded == SemOff)
+    assert(is_listed(rr, RoleTextInput, "Rename Beta"))
+    Ok(())
+}
+
+// ============================================================================
+// Tab strip
+// ============================================================================
+
+const STRIP_W: f32 = 700.0
+
+// What the strip reported, most recent of each kind.
+type StripLog {
+    selected: u64,
+    close_asked: u64,
+    new_asked: u64,
+    moved_id: u64,
+    moved_from: u64,
+    moved_to: u64,
+    tear_moves: u64,
+    torn_id: u64,
+    torn_index: u64,
+    torn_x: f32,
+    torn_y: f32,
+    group_moved: u64,
+    group_from: u64,
+    group_to: u64,
+    group_count: u64,
+    group_tear_moves: u64,
+    group_torn: u64,
+    toggled: u64,
+}
+
+fn strip_log() -> StripLog {
+    StripLog(
+        selected: 0u64, close_asked: 0u64, new_asked: 0u64, moved_id: 0u64, moved_from: 0u64, moved_to: 0u64, tear_moves: 0u64,
+        torn_id: 0u64, torn_index: 0u64, torn_x: 0.0f32, torn_y: 0.0f32, group_moved: 0u64, group_from: 0u64, group_to: 0u64,
+        group_count: 0u64, group_tear_moves: 0u64, group_torn: 0u64, toggled: 0u64,
+    )
+}
+
+// Takes in what a step reported, closing a tab when asked as an app would.
+fn strip_note(mut st: tab_strip.TabStrip, mut log: StripLog, r: tab_strip.StripResult) {
+    match r.event {
+        StripNothing => {},
+        StripSelected(id) => { log.selected = id },
+        StripCloseAsked(id) => {
+            log.close_asked = id
+            let _ = tab_strip.close(mut st, id)
+        },
+        StripNewAsked => { log.new_asked += 1 },
+        StripMoved(id, from, to) => {
+            log.moved_id = id
+            log.moved_from = from
+            log.moved_to = to
+        },
+        StripTearMove(..) => { log.tear_moves += 1 },
+        StripTornOut(id, index, x, y) => {
+            log.torn_id = id
+            log.torn_index = index
+            log.torn_x = x
+            log.torn_y = y
+        },
+        StripGroupMoved(group, from, to, count) => {
+            log.group_moved = group
+            log.group_from = from
+            log.group_to = to
+            log.group_count = count
+        },
+        StripGroupTearMove(..) => { log.group_tear_moves += 1 },
+        StripGroupTornOut(group, ..) => { log.group_torn = group },
+        StripGroupToggled(group, ..) => { log.toggled = group },
+    }
+}
+
+fn strip_id() -> u64 noalloc { ui_core.vnode.key_str("test_strip") }
+
+// Tabs with ids 1 to `n`, named "Tab 1" and so on.
+fn strip_fixture(n: u64) -> tab_strip.TabStrip {
+    let mut tabs: List[tab_strip.Tab] = list.new()
+    for i in 1u64 .. n + 1 {
+        let mut title = "Tab "
+        string.push_u64(mut title, i)
+        list.push(mut tabs, tab_strip.tab_new(i, take title, ui_text.outline.ICON_CODE))
+    }
+    tab_strip.strip_new(strip_id(), take tabs)
+}
+
+fn strip_mount(mut rr: ui_core.root.RenderRoot[TMsg], mut st: tab_strip.TabStrip) {
+    let th = theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        let v = tab_strip.strip_view(th, st, "Open files", wrap_strip)
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(STRIP_W), H(120.0)], [ui_core.vnode.row([W(STRIP_W), H(tab_strip.TAB_HEIGHT)], [take v])]))
+        ui_core.root.redraw(mut rr)
+        let _ = tab_strip.sync(mut st, mut rr)
+    }
+}
+
+fn strip_route(mut rr: ui_core.root.RenderRoot[TMsg], mut st: tab_strip.TabStrip, mut log: StripLog) {
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => match m {
+                TStrip(sm) => {
+                let r = tab_strip.update(mut st, sm)
+                strip_note(mut st, mut log, r)
+            },
+                _ => {},
+            },
+            SigKey(codepoint: _, key_code, mods) => {
+                let r = tab_strip.key_pressed(mut st, key_code, mods)
+                strip_note(mut st, mut log, r)
+            },
+            SigPointerDrag(drag) => {
+                let r = tab_strip.dragged(mut st, drag)
+                strip_note(mut st, mut log, r)
+            },
+            SigPointerDragEnd(key: k, cancelled) => {
+                let r = tab_strip.drag_ended(mut st, k, cancelled)
+                strip_note(mut st, mut log, r)
+            },
+            SigMiddleClick(key: k, x: _, y: _) => {
+                let r = tab_strip.middle_clicked(mut st, k)
+                strip_note(mut st, mut log, r)
+            },
+            _ => {},
+        }
+    }
+    strip_mount(mut rr, mut st)
+}
+
+fn strip_settle(mut rr: ui_core.root.RenderRoot[TMsg], mut st: tab_strip.TabStrip) {
+    let mut guard: u64 = 0
+    while tab_strip.wants_frames(st) && guard < 600 {
+        let _ = tab_strip.tick(mut st, 0.016)
+        guard += 1
+    }
+    strip_mount(mut rr, mut st)
+}
+
+fn tab_rect(rr: ui_core.root.RenderRoot[TMsg], id: u64) -> ui_core.geom.Rect {
+    rect_of(rr, tab_strip.tab_key(strip_id(), id))
+}
+
+fn tab_mid(rr: ui_core.root.RenderRoot[TMsg], id: u64) -> ui_core.geom.Point {
+    let r = tab_rect(rr, id)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    // Left of the middle, clear of the close button.
+    ui_core.geom.pt(r.x + r.w * 0.4, r.y + r.h / 2.0)
+}
+
+fn tab_ids(st: tab_strip.TabStrip) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for t in st.tabs { list.push(mut out, t.id) }
+    out
+}
+
+// Presses tab `id` and drags it by (`dx`, `dy`) in two moves, leaving the button down.
+fn drag_tab(mut rr: ui_core.root.RenderRoot[TMsg], mut st: tab_strip.TabStrip, mut log: StripLog, id: u64, dx: f32, dy: f32) -> ui_core.geom.Point {
+    let p = tab_mid(rr, id)
+    press_at(mut rr, p.x, p.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, p.x + dx * 0.5, p.y + dy * 0.5)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, p.x + dx, p.y + dy)
+    strip_route(mut rr, mut st, mut log)
+    ui_core.geom.pt(p.x + dx, p.y + dy)
+}
+
+@test
+fn tab_width_shares_the_strip_between_its_limits_and_density_follows_the_width() -> Result[(), ()] {
+    assert(near(tab_strip.tab_width(666.0, 3, 0, 6.0), 218.0))
+    assert(near(tab_strip.tab_width(2000.0, 2, 0, 6.0), tab_strip.TAB_MAX_WIDTH))
+    assert(near(tab_strip.tab_width(300.0, 40, 0, 6.0), tab_strip.TAB_MIN_WIDTH))
+    // Pinned tabs take their fixed width first.
+    assert(near(tab_strip.tab_width(400.0, 2, 2, 6.0), (400.0 - 72.0 - 18.0) / 2.0))
+    assert(near(tab_strip.tab_width(400.0, 0, 3, 6.0), tab_strip.TAB_MAX_WIDTH))
+    assert(near(tab_strip.tab_width(-50.0, 3, 0, 6.0), tab_strip.TAB_MIN_WIDTH))
+    assert(tab_strip.density_for(224.0) == DensityFull && tab_strip.density_for(64.5) == DensityFull)
+    assert(tab_strip.density_for(64.0) == DensityCompact && tab_strip.density_for(44.5) == DensityCompact)
+    assert(tab_strip.density_for(44.0) == DensityIconOnly && tab_strip.density_for(28.0) == DensityIconOnly)
+    Ok(())
+}
+
+@test
+fn strip_press_selects_tabs_share_the_width_and_pinned_tabs_come_first() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(4)
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    // 700 less the new-tab button and its gap, less three gaps, over four tabs.
+    assert(near(tab_rect(rr, 1).w, 162.0) && near(tab_rect(rr, 2).x - tab_rect(rr, 1).x, 168.0))
+    assert(near(tab_rect(rr, 1).h, tab_strip.TAB_HEIGHT))
+    let plus = rect_of(rr, tab_strip.new_key(strip_id()))
+    assert(near(plus.x + plus.w, STRIP_W) && near(plus.w, tab_strip.TRAILING_WIDTH))
+    assert(st.active == Some(1u64))
+
+    let p = tab_mid(rr, 3)
+    press_at(mut rr, p.x, p.y)
+    // The press selects, before the button comes up.
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(3u64) && log.selected == 3 && tab_strip.phase(st) == PhasePressed)
+    release_at(mut rr, p.x, p.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseIdle && tab_ids(st) == [1u64, 2u64, 3u64, 4u64])
+    assert(ui_core.root.focused_key(rr) == tab_strip.tab_focus_key(strip_id(), 3))
+
+    // Pinned, tab 3 goes first, 36 wide, with no close button; the rest share what is left.
+    assert(shown(rr, tab_strip.close_key(strip_id(), 3)))
+    assert(tab_strip.set_pinned(mut st, 3, true) && !tab_strip.set_pinned(mut st, 3, true))
+    strip_mount(mut rr, mut st)
+    assert(tab_ids(st) == [3u64, 1u64, 2u64, 4u64] && st.pinned == 1)
+    assert(near(tab_rect(rr, 3).x, 0.0) && near(tab_rect(rr, 3).w, tab_strip.PINNED_WIDTH))
+    assert(!shown(rr, tab_strip.close_key(strip_id(), 3)))
+    assert(near(tab_rect(rr, 1).x, 42.0) && near(tab_rect(rr, 1).w, 204.0))
+    // Unpinned, it is the first of the others.
+    assert(tab_strip.set_pinned(mut st, 3, false))
+    assert(tab_ids(st) == [3u64, 1u64, 2u64, 4u64] && st.pinned == 0)
+
+    // The new-tab button asks; the app adds a tab, which becomes the active one.
+    press_at(mut rr, plus.x + 14.0, plus.y + 14.0)
+    release_at(mut rr, plus.x + 14.0, plus.y + 14.0)
+    strip_route(mut rr, mut st, mut log)
+    assert(log.new_asked == 1)
+    tab_strip.add(mut st, tab_strip.tab_new(9, "Tab 9", 0))
+    strip_mount(mut rr, mut st)
+    assert(st.active == Some(9u64) && near(tab_rect(rr, 9).w, 128.0))
+    Ok(())
+}
+
+@test
+fn strip_drag_reorders_past_neighbours_on_springs_and_escape_puts_the_tab_back() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(4)
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    let home = tab_rect(rr, 1)
+    // Under the slop nothing lifts.
+    let p = tab_mid(rr, 1)
+    press_at(mut rr, p.x, p.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, p.x + 3.0, p.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhasePressed && tab_strip.dragging(st) == None)
+    // Dragged a tab and a bit to the right: it follows, and tab 2 steps left by one tab.
+    move_to(mut rr, p.x + 200.0, p.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseReordering && tab_strip.dragging(st) == Some(0u64))
+    assert(near(tab_rect(rr, 1).x - home.x, 200.0))
+    strip_settle(mut rr, mut st)
+    assert(near(tab_rect(rr, 2).x, 0.0) && near(tab_rect(rr, 3).x, 336.0))
+    release_at(mut rr, p.x + 200.0, p.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [2u64, 1u64, 3u64, 4u64] && log.moved_id == 1 && log.moved_from == 0 && log.moved_to == 1)
+    assert(st.active == Some(1u64) && near(tab_rect(rr, 1).x, 168.0) && near(tab_rect(rr, 2).x, 0.0))
+
+    // The travel is held inside the strip: far past the end is the last place.
+    let end = drag_tab(mut rr, mut st, mut log, 2, 900.0, 0.0)
+    assert(near(tab_rect(rr, 2).x, 3.0 * 168.0))
+    release_at(mut rr, end.x, end.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 3u64, 4u64, 2u64])
+
+    // Escape during a drag moves nothing, and the tab springs home.
+    let _ = drag_tab(mut rr, mut st, mut log, 4, -300.0, 0.0)
+    assert(tab_strip.phase(st) == PhaseReordering)
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseIdle && tab_ids(st) == [1u64, 3u64, 4u64, 2u64] && tab_strip.wants_frames(st))
+    strip_settle(mut rr, mut st)
+    assert(near(tab_rect(rr, 4).x, 336.0) && near(tab_rect(rr, 3).x, 168.0))
+    Ok(())
+}
+
+@test
+fn strip_close_button_closes_without_selecting_and_the_tabs_keep_their_width_until_the_pointer_leaves() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(4)
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    let c = rect_of(rr, tab_strip.close_key(strip_id(), 3))
+    assert(float.gt(c.w, 10.0f32))
+    press_at(mut rr, c.x + c.w / 2.0, c.y + c.h / 2.0)
+    release_at(mut rr, c.x + c.w / 2.0, c.y + c.h / 2.0)
+    strip_route(mut rr, mut st, mut log)
+    // Closed, and the press did not select it first: tab 1 is still the active one.
+    assert(tab_ids(st) == [1u64, 2u64, 4u64] && log.close_asked == 3 && log.selected == 0 && st.active == Some(1u64))
+    // The pointer is still in the strip: the tabs keep their width and tab 4 slides under it.
+    assert(tab_strip.is_locked(st) && near(tab_rect(rr, 4).w, 162.0) && near(tab_rect(rr, 4).x, 336.0))
+    let next = rect_of(rr, tab_strip.close_key(strip_id(), 4))
+    assert(near(next.x, c.x))
+    // It leaves: they take their new width.
+    move_to(mut rr, 300.0, 100.0)
+    strip_route(mut rr, mut st, mut log)
+    assert(!tab_strip.is_locked(st) && near(tab_rect(rr, 4).w, 218.0))
+
+    // Closing the active tab makes the next one active; closing the last, the one before.
+    let _ = tab_strip.select(mut st, 2)
+    assert(tab_strip.close(mut st, 2) && st.active == Some(4u64))
+    assert(tab_strip.close(mut st, 4) && st.active == Some(1u64))
+    assert(!tab_strip.close(mut st, 77))
+    assert(tab_strip.close(mut st, 1) && st.active == None && list.len(st.tabs) == 0)
+    strip_mount(mut rr, mut st)
+    assert(shown(rr, tab_strip.new_key(strip_id())))
+    Ok(())
+}
+
+@test
+fn strip_middle_click_and_delete_close_and_the_arrows_move_through_the_tabs() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(5)
+    st.tabs[3].closable = false
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    let p = tab_mid(rr, 2)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: p.x, y: p.y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: p.x, y: p.y, button: ui_core.root.BUTTON_MIDDLE, mods: 0u32, clicks: 1u32))
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 3u64, 4u64, 5u64] && log.close_asked == 2 && st.active == Some(1u64))
+    // A tab that is not closable ignores it, and has no close button.
+    let q = tab_mid(rr, 4)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: q.x, y: q.y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: q.x, y: q.y, button: ui_core.root.BUTTON_MIDDLE, mods: 0u32, clicks: 1u32))
+    strip_route(mut rr, mut st, mut log)
+    assert(list.len(st.tabs) == 4 && !shown(rr, tab_strip.close_key(strip_id(), 4)))
+    // A right click lands on a tab the app can look up.
+    assert(tab_strip.tab_at_key(st, tab_strip.tab_key(strip_id(), 5)) == Some(5u64))
+    assert(tab_strip.tab_at_key(st, tab_strip.close_key(strip_id(), 5)) == Some(5u64))
+    assert(tab_strip.tab_at_key(st, tab_strip.new_key(strip_id())) == None)
+
+    // Keys: the strip must have the keyboard.
+    key_tap(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(1u64))
+    let a = tab_mid(rr, 1)
+    press_at(mut rr, a.x, a.y)
+    release_at(mut rr, a.x, a.y)
+    strip_route(mut rr, mut st, mut log)
+    key_tap(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(3u64) && ui_core.root.focused_key(rr) == tab_strip.tab_focus_key(strip_id(), 3))
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(5u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(5u64))
+    key_tap(mut rr, 0, ui_core.root.KEY_LEFT, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(4u64))
+    // Delete on a tab that cannot close does nothing; on one that can it closes it, and the
+    // keyboard goes to the tab that becomes active.
+    key_tap(mut rr, 0, ui_core.root.KEY_DELETE, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(list.len(st.tabs) == 4)
+    key_tap(mut rr, 0, ui_core.root.KEY_HOME, 0)
+    strip_route(mut rr, mut st, mut log)
+    key_tap(mut rr, 0, ui_core.root.KEY_DELETE, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [3u64, 4u64, 5u64] && st.active == Some(3u64))
+    assert(ui_core.root.focused_key(rr) == tab_strip.tab_focus_key(strip_id(), 3))
+    // A close from the keyboard does not hold the widths.
+    assert(!tab_strip.is_locked(st))
+    Ok(())
+}
+
+@test
+fn strip_tab_tears_out_across_the_strip_rejoins_near_it_and_reports_where_it_was_let_go() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(4)
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    // With tear-out off, a drag down the window is still a reorder.
+    let off = drag_tab(mut rr, mut st, mut log, 2, 10.0, 60.0)
+    assert(tab_strip.phase(st) == PhaseReordering)
+    release_at(mut rr, off.x, off.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 3u64, 4u64])
+
+    st.tear_out = true
+    strip_settle(mut rr, mut st)
+    let home = tab_rect(rr, 2)
+    let at = drag_tab(mut rr, mut st, mut log, 2, 30.0, 50.0)
+    assert(tab_strip.phase(st) == PhaseTornOut && tab_strip.dragging(st) == Some(1u64) && log.tear_moves > 0)
+    // It follows the pointer both ways, and the tabs after it close the gap.
+    let torn = tab_rect(rr, 2)
+    assert(near(torn.x - home.x, 30.0) && near(torn.y - home.y, 50.0))
+    strip_settle(mut rr, mut st)
+    assert(near(tab_rect(rr, 3).x, 168.0) && near(tab_rect(rr, 1).x, 0.0))
+    // Back within reach of the strip it joins the reorder again.
+    move_to(mut rr, at.x, at.y - 30.0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseReordering)
+    move_to(mut rr, at.x, at.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseTornOut)
+    release_at(mut rr, at.x, at.y)
+    strip_route(mut rr, mut st, mut log)
+    // Let go: reported with where, and still in the strip for the app to move or keep.
+    assert(log.torn_id == 2 && log.torn_index == 1 && near(log.torn_x, at.x) && near(log.torn_y, at.y))
+    assert(tab_strip.phase(st) == PhaseIdle && tab_ids(st) == [1u64, 2u64, 3u64, 4u64])
+
+    // Escape while torn out reports nothing.
+    log.torn_id = 0
+    let _ = drag_tab(mut rr, mut st, mut log, 3, 0.0, 70.0)
+    assert(tab_strip.phase(st) == PhaseTornOut)
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseIdle && log.torn_id == 0)
+
+    // The strip's only tab tears out only where the app lets it.
+    let mut lone = strip_fixture(1)
+    lone.tear_out = true
+    strip_mount(mut rr, mut lone)
+    let l = drag_tab(mut rr, mut lone, mut log, 1, 0.0, 70.0)
+    assert(tab_strip.phase(lone) != PhaseTornOut)
+    release_at(mut rr, l.x, l.y)
+    strip_route(mut rr, mut lone, mut log)
+    lone.tear_lone = true
+    let _ = drag_tab(mut rr, mut lone, mut log, 1, 0.0, 70.0)
+    assert(tab_strip.phase(lone) == PhaseTornOut)
+    Ok(())
+}
+
+// Seven tabs: 1 pinned, 2 loose, 3 and 4 in group 50, 5 loose, 6 and 7 in group 60.
+fn grouped_fixture() -> tab_strip.TabStrip {
+    let mut st = strip_fixture(7)
+    st.tabs[0].pinned = true
+    st.groups = [
+        tab_strip.group_new(60, "Docs", 5, 7, ui_core.geom.hex(0x30a46c)),
+        tab_strip.group_new(50, "Core", 2, 4, ui_core.geom.hex(0x3b82f6)),
+    ]
+    tab_strip.tabs_changed(mut st)
+    st
+}
+
+fn chip_mid(rr: ui_core.root.RenderRoot[TMsg], group: u64) -> ui_core.geom.Point {
+    let r = rect_of(rr, tab_strip.chip_key(strip_id(), group))
+    assert(float.gt(r.w, 1.0f32))
+    ui_core.geom.pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+@test
+fn strip_grouped_and_pinned_tabs_reorder_only_inside_their_own_lane() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = grouped_fixture()
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    // The groups came sorted by where they start, and each chip stands before its first tab.
+    assert(st.groups[0].id == 50 && st.groups[1].id == 60 && st.pinned == 1)
+    let chip = rect_of(rr, tab_strip.chip_key(strip_id(), 50))
+    assert(near(tab_rect(rr, 3).x - (chip.x + chip.w), tab_strip.TAB_GAP))
+    assert(float.gt(chip.x, tab_rect(rr, 2).x) && float.lt(tab_rect(rr, 4).x, tab_rect(rr, 5).x))
+
+    // A grouped tab dragged far to the right stops at the end of its group.
+    let end = drag_tab(mut rr, mut st, mut log, 3, 600.0, 0.0)
+    release_at(mut rr, end.x, end.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 4u64, 3u64, 5u64, 6u64, 7u64])
+    assert(st.groups[0].start == 2 && st.groups[0].end == 4)
+    // A loose tab between two groups has nowhere to go.
+    let stay = drag_tab(mut rr, mut st, mut log, 5, -400.0, 0.0)
+    release_at(mut rr, stay.x, stay.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 4u64, 3u64, 5u64, 6u64, 7u64])
+    // The pinned tab stays alone in front.
+    let pin = drag_tab(mut rr, mut st, mut log, 1, 400.0, 0.0)
+    release_at(mut rr, pin.x, pin.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 4u64, 3u64, 5u64, 6u64, 7u64])
+    Ok(())
+}
+
+@test
+fn strip_group_chip_drags_the_whole_group_past_tabs_and_groups_and_a_press_folds_it() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = grouped_fixture()
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    let wide = tab_strip.tab_w(st) + tab_strip.TAB_GAP
+
+    // The Core group dragged right past tab 5: half of that tab's width is enough.
+    let c = chip_mid(rr, 50)
+    press_at(mut rr, c.x, c.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhasePressed)
+    move_to(mut rr, c.x + wide * 0.6, c.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseReordering && tab_strip.dragging(st) == None)
+    // Chip and tabs travel together; tab 5 steps back by the whole group.
+    let lifted3 = tab_rect(rr, 3)
+    strip_settle(mut rr, mut st)
+    let span = st.groups[0].chip_w + tab_strip.TAB_GAP + 2.0 * wide
+    let rest5 = option.unwrap(ui_core.root.rest_rect_of_key(rr, tab_strip.tab_key(strip_id(), 5)))
+    assert(near(tab_rect(rr, 5).x - rest5.x, 0.0 - span))
+    let rest3 = option.unwrap(ui_core.root.rest_rect_of_key(rr, tab_strip.tab_key(strip_id(), 3)))
+    assert(near(lifted3.x - rest3.x, wide * 0.6))
+    release_at(mut rr, c.x + wide * 0.6, c.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 5u64, 3u64, 4u64, 6u64, 7u64])
+    assert(log.group_moved == 50 && log.group_from == 2 && log.group_to == 3 && log.group_count == 2)
+    assert(st.groups[0].id == 50 && st.groups[0].start == 3 && st.groups[0].end == 5 && st.groups[1].start == 5)
+
+    // Dragged right past the whole Docs group: neither group is split and they swap order.
+    let d = chip_mid(rr, 50)
+    press_at(mut rr, d.x, d.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, d.x + 40.0, d.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, d.x + 900.0, d.y)
+    strip_route(mut rr, mut st, mut log)
+    release_at(mut rr, d.x + 900.0, d.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 2u64, 5u64, 6u64, 7u64, 3u64, 4u64])
+    assert(st.groups[0].id == 60 && st.groups[0].start == 3 && st.groups[1].id == 50 && st.groups[1].start == 5 && st.groups[1].end == 7)
+
+    // A press on a chip that does not travel folds the group: its tabs go, the rest widen.
+    let before = tab_strip.tab_w(st)
+    let f = chip_mid(rr, 60)
+    press_at(mut rr, f.x, f.y)
+    release_at(mut rr, f.x, f.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.groups[0].collapsed && log.toggled == 60)
+    assert(!shown(rr, tab_strip.tab_key(strip_id(), 6)) && float.gt(tab_strip.tab_w(st), before))
+    // Folded, it still drags as one unit, with its hidden tabs.
+    let g = chip_mid(rr, 60)
+    press_at(mut rr, g.x, g.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, g.x - 30.0, g.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, g.x - 900.0, g.y)
+    strip_route(mut rr, mut st, mut log)
+    release_at(mut rr, g.x - 900.0, g.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 6u64, 7u64, 2u64, 5u64, 3u64, 4u64] && st.groups[0].id == 60 && st.groups[0].start == 1)
+    // Escape puts a dragged group back.
+    let e = chip_mid(rr, 50)
+    press_at(mut rr, e.x, e.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, e.x - 500.0, e.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseReordering)
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_ids(st) == [1u64, 6u64, 7u64, 2u64, 5u64, 3u64, 4u64] && tab_strip.phase(st) == PhaseIdle)
+
+    // With tear-out on, a group pulled off the strip is reported when let go.
+    st.tear_out = true
+    let t = chip_mid(rr, 50)
+    press_at(mut rr, t.x, t.y)
+    strip_route(mut rr, mut st, mut log)
+    move_to(mut rr, t.x, t.y + 60.0)
+    strip_route(mut rr, mut st, mut log)
+    assert(tab_strip.phase(st) == PhaseTornOut && log.group_tear_moves > 0)
+    release_at(mut rr, t.x, t.y + 60.0)
+    strip_route(mut rr, mut st, mut log)
+    assert(log.group_torn == 50 && tab_strip.phase(st) == PhaseIdle)
+    Ok(())
+}
+
+@test
+fn strip_with_many_tabs_scrolls_builds_those_near_and_keeps_the_active_tab_in_view() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = strip_fixture(300)
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    // At the minimum width the tabs show only their icon, and the strip scrolls.
+    assert(near(tab_rect(rr, 1).w, tab_strip.TAB_MIN_WIDTH) && float.gt(st.max_scroll, 5000.0f32))
+    assert(!shown(rr, tab_strip.close_key(strip_id(), 5)))
+    assert(shown(rr, tab_strip.tab_key(strip_id(), 20)) && !shown(rr, tab_strip.tab_key(strip_id(), 60)))
+    let few = live_nodes(rr)
+
+    assert(tab_strip.select(mut st, 300))
+    strip_mount(mut rr, mut st)
+    let last = tab_rect(rr, 300)
+    let port = rect_of(rr, tab_strip.scroll_key(strip_id()))
+    assert(float.ge(last.x, port.x) && float.le(last.x + last.w, port.x + port.w + 0.5))
+    assert(!shown(rr, tab_strip.tab_key(strip_id(), 20)) && live_nodes(rr) < few + 40)
+    // The new-tab button stays put outside what scrolls.
+    assert(near(rect_of(rr, tab_strip.new_key(strip_id())).x, STRIP_W - tab_strip.TRAILING_WIDTH))
+
+    // Scrolled away, the active tab stays built; Home brings the first into view.
+    ui_core.root.set_scroll(mut rr, ui_core.root.node_of_key(rr, tab_strip.scroll_key(strip_id())), 2000.0f32, 0.0f32)
+    strip_mount(mut rr, mut st)
+    assert(shown(rr, tab_strip.tab_key(strip_id(), 300)) && shown(rr, tab_strip.tab_key(strip_id(), 70)))
+    let _ = tab_strip.select(mut st, 70)
+    strip_mount(mut rr, mut st)
+    let p = tab_mid(rr, 70)
+    press_at(mut rr, p.x, p.y)
+    release_at(mut rr, p.x, p.y)
+    strip_route(mut rr, mut st, mut log)
+    key_tap(mut rr, 0, ui_core.root.KEY_HOME, 0)
+    strip_route(mut rr, mut st, mut log)
+    assert(st.active == Some(1u64) && near(st.scroll, 0.0) && near(tab_rect(rr, 1).x, 0.0))
+
+    // A drag held at the strip's right end scrolls it and carries the tab along.
+    let held = drag_tab(mut rr, mut st, mut log, 3, 640.0, 0.0)
+    assert(tab_strip.phase(st) == PhaseReordering && tab_strip.wants_frames(st))
+    let before = st.scroll
+    for _ in 0u64 .. 30 {
+        let _ = tab_strip.tick(mut st, 0.016)
+        strip_mount(mut rr, mut st)
+    }
+    assert(float.gt(st.scroll, before + 50.0))
+    release_at(mut rr, held.x, held.y)
+    strip_route(mut rr, mut st, mut log)
+    // It landed further along than the strip first showed.
+    assert(option.unwrap(tab_strip.index_of(st, 3)) > 22 && log.moved_id == 3)
+    Ok(())
+}
+
+@test
+fn strip_reads_as_a_named_tab_list_with_selected_tabs_named_close_buttons_and_group_chips() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(STRIP_W, 120.0f32, 1.0f32)
+    let mut st = grouped_fixture()
+    st.tabs[4].status = TabFailed
+    let mut log = strip_log()
+    strip_mount(mut rr, mut st)
+    let p = tab_mid(rr, 2)
+    press_at(mut rr, p.x, p.y)
+    release_at(mut rr, p.x, p.y)
+    strip_route(mut rr, mut st, mut log)
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleTabList, "Open files"))
+    let two = option.unwrap(listed(rr, RoleTab, "Tab 2"))
+    assert(two.selected == SemOn && two.pos == 2 && two.count == 7)
+    assert(option.unwrap(listed(rr, RoleTab, "Tab 3")).selected == SemOff)
+    assert(is_listed(rr, RoleButton, "Close Tab 2") && is_listed(rr, RoleButton, "New tab"))
+    // The pinned tab has no close button.
+    assert(!is_listed(rr, RoleButton, "Close Tab 1"))
+    assert(option.unwrap(listed(rr, RoleButton, "Core group")).expanded == SemOn)
+    let mut failed = string.new()
+    for n in rr.a11y.nodes {
+        if n.role == RoleTab && n.label == "Tab 5" { failed = string.from(n.value) }
+    }
+    assert(failed == "Failed")
+    assert(tab_strip.set_group_collapsed(mut st, 50, true))
+    strip_mount(mut rr, mut st)
+    assert(audit_clean(mut rr) && option.unwrap(listed(rr, RoleButton, "Core group")).expanded == SemOff)
+    assert(!is_listed(rr, RoleTab, "Tab 3"))
+    Ok(())
+}
+
+// ============================================================================
+// Toolbar and title bar
+// ============================================================================
+
+fn ping_button(id: u64, take name: String) -> ui_core.vnode.View[TMsg] {
+    ui_core.vnode.named(
+        ui_core.vnode.clickable(ui_core.vnode.key_indexed("test_ping", id), [W(60.0), H(24.0), Shrink(0.0)], list.new(), TPing(id), list.new()),
+        take name,
+    )
+}
+
+fn ping_key(id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("test_ping", id) }
+
+// What the bars and the shell reported.
+type BarLog {
+    pings: List[u64],
+    windows: List[shell_titlebar.WindowButton],
+    drags: u64,
+    double_drags: u64,
+    event: shell_page.ShellEvent,
+}
+
+fn bar_log() -> BarLog {
+    BarLog(pings: list.new(), windows: list.new(), drags: 0, double_drags: 0, event: ShellNothing)
+}
+
+fn bar_drain(mut rr: ui_core.root.RenderRoot[TMsg], mut log: BarLog) {
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => match m {
+                TPing(id) => { list.push(mut log.pings, id) },
+                TWindow(b) => { list.push(mut log.windows, b) },
+                _ => {},
+            },
+            SigWindowDrag(double_click) => {
+                if double_click { log.double_drags += 1 } else { log.drags += 1 }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn click_at(mut rr: ui_core.root.RenderRoot[TMsg], x: f32, y: f32) {
+    press_at(mut rr, x, y)
+    release_at(mut rr, x, y)
+}
+
+fn click_node(mut rr: ui_core.root.RenderRoot[TMsg], key: u64) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    click_at(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+@test
+fn toolbar_centres_its_title_on_the_band_moves_the_window_and_leaves_its_controls_their_presses() -> Result[(), ()] {
+    let th = theme.theme_dark()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(640.0f32, 200.0f32, 1.0f32)
+    let bar_key = ui_core.vnode.key_str("test_toolbar")
+    let title_key = ui_core.vnode.key_str("test_title")
+    for _ in 0u64 .. 2 {
+        let title: ui_core.vnode.View[TMsg] = ui_core.vnode.keyed_box(title_key, list.new(), [shell_toolbar.toolbar_title(th, "Report")])
+        let v = shell_toolbar.toolbar_view(
+            th, bar_key, "Main toolbar", 640.0f32,
+            [ping_button(1, "Back"), ping_button(2, "Forward"), ping_button(3, "Reload")],
+            take title,
+            [ping_button(4, "Share")],
+            0.0f32, 0.0f32,
+        )
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(200.0)], [take v]))
+        ui_core.root.redraw(mut rr)
+    }
+    let bar = rect_of(rr, bar_key)
+    assert(near(bar.h, shell_toolbar.TOOLBAR_HEIGHT) && near(bar.w, 640.0))
+    // Three controls at the start and one at the end: the title is still in the middle.
+    let title = rect_of(rr, title_key)
+    assert(float.lt(float.abs(title.x + title.w / 2.0 - 320.0), 1.01f32))
+    assert(near(rect_of(rr, ping_key(1)).x, shell_toolbar.TOOLBAR_PAD))
+    assert(near(rect_of(rr, ping_key(2)).x, shell_toolbar.TOOLBAR_PAD + 60.0 + shell_toolbar.TOOLBAR_GAP))
+    let share = rect_of(rr, ping_key(4))
+    assert(near(share.x + share.w, 640.0 - shell_toolbar.TOOLBAR_PAD))
+
+    let mut log = bar_log()
+    // An empty part of the band moves the window; a control keeps its press.
+    click_at(mut rr, 440.0, 24.0)
+    bar_drain(mut rr, mut log)
+    assert(log.drags == 1 && list.len(log.pings) == 0)
+    click_node(mut rr, ping_key(2))
+    bar_drain(mut rr, mut log)
+    assert(log.drags == 1 && list.len(log.pings) == 1 && log.pings[0] == 2)
+
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleToolbar, "Main toolbar") && is_listed(rr, RoleHeading, "Report") && is_listed(rr, RoleButton, "Share"))
+    Ok(())
+}
+
+@test
+fn toolbar_keeps_clear_of_the_system_window_buttons_at_either_end() -> Result[(), ()] {
+    let th = theme.theme_dark()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(640.0f32, 200.0f32, 1.0f32)
+    let v = shell_toolbar.toolbar_view(
+        th, ui_core.vnode.key_str("test_toolbar"), "Main toolbar", 640.0f32,
+        [ping_button(1, "Back")], ui_core.vnode.empty(), [ping_button(4, "Share")],
+        78.0f32, 140.0f32,
+    )
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(640.0), H(200.0)], [take v]))
+    ui_core.root.redraw(mut rr)
+    assert(near(rect_of(rr, ping_key(1)).x, 78.0))
+    let share = rect_of(rr, ping_key(4))
+    assert(near(share.x + share.w, 500.0))
+    Ok(())
+}
+
+fn titlebar_mount(mut rr: ui_core.root.RenderRoot[TMsg], chrome: ui_core.window.WindowChrome) {
+    let th = theme.theme_dark()
+    for _ in 0u64 .. 2 {
+        let tabs: ui_core.vnode.View[TMsg] = ui_core.vnode.keyed_box(ui_core.vnode.key_str("test_tabs"), [WGrow(1.0), H(28.0)], list.new())
+        let v = shell_titlebar.titlebar_view(
+            th, ui_core.vnode.key_str("test_titlebar"), chrome,
+            [ping_button(1, "Menu")], take tabs, [ping_button(2, "Search")], wrap_window,
+        )
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0), H(200.0)], [ui_core.vnode.row([W(800.0)], [take v])]))
+        ui_core.root.redraw(mut rr)
+    }
+}
+
+@test
+fn titlebar_draws_the_window_buttons_only_where_the_system_draws_none() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(800.0f32, 200.0f32, 1.0f32)
+    let mut log = bar_log()
+    // A system title bar above the content: the bar has no buttons of its own.
+    titlebar_mount(mut rr, ui_core.window.chrome_default())
+    assert(!shown(rr, shell_titlebar.button_key(WinClose)) && !shown(rr, shell_titlebar.button_key(WinMinimize)))
+    let bar = rect_of(rr, ui_core.vnode.key_str("test_titlebar"))
+    assert(near(bar.h, shell_titlebar.TITLEBAR_HEIGHT) && near(bar.w, 800.0))
+    assert(near(rect_of(rr, ping_key(1)).x, shell_titlebar.LEADING_PAD))
+    let search = rect_of(rr, ping_key(2))
+    assert(near(search.x + search.w, 800.0 - shell_titlebar.TRAILING_PAD))
+    // The slot between the ends takes the room that is left.
+    let tabs = rect_of(rr, ui_core.vnode.key_str("test_tabs"))
+    assert(near(tabs.x, shell_titlebar.LEADING_PAD + 60.0 + shell_titlebar.TITLEBAR_GAP))
+    assert(near(tabs.x + tabs.w, search.x - shell_titlebar.TITLEBAR_GAP))
+
+    // No decorations at all: minimise, maximise and close end the bar.
+    let mut bare = ui_core.window.chrome_default()
+    bare.system_titlebar = false
+    titlebar_mount(mut rr, bare)
+    let close = rect_of(rr, shell_titlebar.button_key(WinClose))
+    assert(near(close.x + close.w, 800.0 - shell_titlebar.TRAILING_PAD))
+    assert(float.lt(rect_of(rr, shell_titlebar.button_key(WinMinimize)).x, rect_of(rr, shell_titlebar.button_key(WinToggleMaximize)).x))
+    assert(float.lt(rect_of(rr, ping_key(2)).x, rect_of(rr, shell_titlebar.button_key(WinMinimize)).x))
+    click_node(mut rr, shell_titlebar.button_key(WinMinimize))
+    click_node(mut rr, shell_titlebar.button_key(WinToggleMaximize))
+    click_node(mut rr, shell_titlebar.button_key(WinClose))
+    bar_drain(mut rr, mut log)
+    assert(list.len(log.windows) == 3 && log.windows[0] == WinMinimize && log.windows[1] == WinToggleMaximize && log.windows[2] == WinClose)
+    assert(log.drags == 0)
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleButton, "Minimize") && is_listed(rr, RoleButton, "Maximize") && is_listed(rr, RoleButton, "Close"))
+    assert(is_listed(rr, RoleToolbar, "Window"))
+    // A maximised window offers to go back.
+    bare.maximized = true
+    titlebar_mount(mut rr, bare)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(is_listed(rr, RoleButton, "Restore") && !is_listed(rr, RoleButton, "Maximize"))
+
+    // The host carries out minimise and maximise; closing is the app's.
+    assert(shell_titlebar.button_command(WinMinimize) == Some(ui_core.window.CMD_MINIMIZE))
+    assert(shell_titlebar.button_command(WinToggleMaximize) == Some(ui_core.window.CMD_TOGGLE_MAXIMIZE))
+    assert(shell_titlebar.button_command(WinClose) == None)
+    Ok(())
+}
+
+@test
+fn titlebar_clears_the_traffic_lights_takes_their_height_and_moves_the_window() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(800.0f32, 200.0f32, 1.0f32)
+    let mut log = bar_log()
+    let lights = ui_core.window.chrome_from_event(0, 78.0, 0.0, 52.0)
+    // The system draws its buttons over the content: the bar draws none.
+    let mut mac = lights
+    mac.system_titlebar = true
+    titlebar_mount(mut rr, mac)
+    let bar = rect_of(rr, ui_core.vnode.key_str("test_titlebar"))
+    assert(near(bar.h, 52.0))
+    assert(near(rect_of(rr, ping_key(1)).x, 78.0))
+    assert(!shown(rr, shell_titlebar.button_key(WinClose)))
+    let insets = shell_titlebar.insets_of(mac)
+    assert(near(insets.leading, 78.0) && near(insets.trailing, 0.0) && near(insets.height, 52.0))
+    assert(near(shell_titlebar.insets_of(ui_core.window.chrome_default()).height, shell_titlebar.TITLEBAR_HEIGHT))
+
+    // A press on the empty slot moves the window; a second one close behind is a double click.
+    let tabs = rect_of(rr, ui_core.vnode.key_str("test_tabs"))
+    let x = tabs.x + tabs.w / 2.0
+    click_at(mut rr, x, 26.0)
+    bar_drain(mut rr, mut log)
+    assert(log.drags == 1 && log.double_drags == 0)
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: 26.0f32, button: 0u32, mods: 0u32, clicks: 2u32))
+    release_at(mut rr, x, 26.0)
+    bar_drain(mut rr, mut log)
+    assert(log.double_drags == 1)
+    click_node(mut rr, ping_key(2))
+    bar_drain(mut rr, mut log)
+    assert(log.drags == 1 && list.len(log.pings) == 1)
+    Ok(())
+}
+
+// ============================================================================
+// Shell and page
+// ============================================================================
+
+const SHELL_W: f32 = 900.0
+const SHELL_H: f32 = 600.0
+
+fn shell_id() -> u64 noalloc { ui_core.vnode.key_str("test_shell") }
+
+fn shell_view_of(sh: shell_page.Shell, chrome: ui_core.window.WindowChrome) -> ui_core.vnode.View[TMsg] {
+    let th = theme.theme_dark()
+    let size = shell_page.content_size(sh, SHELL_W, SHELL_H)
+    let main: ui_core.vnode.View[TMsg] = ui_core.vnode.keyed_box(ui_core.vnode.key_str("test_main"), [W(size.w), H(size.h)], [ping_button(7, "Run")])
+    shell_page.shell_view(
+        th, sh, SHELL_W, SHELL_H, chrome,
+        ui_core.vnode.col([Pad(8.0)], [ping_button(5, "Inbox")]),
+        [ping_button(1, "Back")],
+        shell_toolbar.toolbar_title(th, "Notes"),
+        [ping_button(4, "Share")],
+        take main,
+        ui_core.vnode.col([Pad(8.0)], [ping_button(6, "Details")]),
+        wrap_shell,
+    )
+}
+
+fn shell_mount(mut rr: ui_core.root.RenderRoot[TMsg], mut sh: shell_page.Shell, chrome: ui_core.window.WindowChrome, now: f64) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, shell_view_of(sh, chrome))
+        ui_core.root.redraw(mut rr)
+        let _ = shell_page.sync(mut sh, mut rr, now)
+    }
+}
+
+fn shell_route(mut rr: ui_core.root.RenderRoot[TMsg], mut sh: shell_page.Shell, mut log: BarLog, chrome: ui_core.window.WindowChrome, now: f64) {
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => match m {
+                TShell(sm) => { log.event = shell_page.update(mut sh, sm, now).event },
+                TPing(id) => { list.push(mut log.pings, id) },
+                _ => {},
+            },
+            SigEscape => {
+                let r = shell_page.key_pressed(mut sh, ui_core.root.focused_key(rr), ui_core.root.KEY_ESCAPE, 0, false, now)
+                if r.handled { log.event = r.event }
+            },
+            SigKey(codepoint: _, key_code, mods) => {
+                if key_code != ui_core.root.KEY_ESCAPE {
+                    let r = shell_page.key_pressed(mut sh, ui_core.root.focused_key(rr), key_code, mods, false, now)
+                    if r.handled { log.event = r.event }
+                }
+            },
+            SigPointerDrag(drag) => { let _ = shell_page.dragged(mut sh, drag, now) },
+            SigPointerDragEnd(key: k, cancelled) => { let _ = shell_page.drag_ended(mut sh, k, cancelled) },
+            SigWindowDrag(..) => { log.drags += 1 },
+            _ => {},
+        }
+    }
+    shell_mount(mut rr, mut sh, chrome, now)
+}
+
+fn node_mid(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> ui_core.geom.Point {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    ui_core.geom.pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+@test
+fn shell_lays_out_the_sidebar_the_toolbar_and_the_main_card_and_the_toggle_closes_and_opens() -> Result[(), ()] {
+    let chrome = ui_core.window.chrome_default()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    let mut log = bar_log()
+    shell_mount(mut rr, mut sh, chrome, 0.0)
+
+    // The sidebar with its grip takes 248; the card fills the rest, inset where no pane is.
+    let side = rect_of(rr, shell_page.sidebar_key(shell_id()))
+    assert(near(side.x, 0.0) && near(side.w, 248.0 - shell_page.GRIP) && near(side.h, SHELL_H))
+    let grip = rect_of(rr, shell_page.sidebar_grip_key(shell_id()))
+    assert(near(grip.x, 242.0) && near(grip.w, shell_page.GRIP) && near(grip.h, SHELL_H))
+    let card = rect_of(rr, shell_page.main_key(shell_id()))
+    assert(near(card.x, 248.0) && near(card.y, shell_toolbar.TOOLBAR_HEIGHT))
+    assert(near(card.x + card.w, SHELL_W - shell_page.FRAME_INSET) && near(card.y + card.h, SHELL_H - shell_page.FRAME_INSET))
+    // The content is given the card's room inside its border.
+    let size = shell_page.content_size(sh, SHELL_W, SHELL_H)
+    assert(near(size.w, card.w - 2.0) && near(size.h, card.h - 2.0))
+    let inner = rect_of(rr, ui_core.vnode.key_str("test_main"))
+    assert(near(inner.x, card.x + 1.0) && near(inner.w, size.w) && near(inner.h, size.h))
+    // The toolbar runs over the main pane; the toggle sits in the sidebar's own band.
+    let bar = rect_of(rr, shell_page.toolbar_key(shell_id()))
+    assert(near(bar.x, 248.0) && near(bar.w, SHELL_W - 248.0) && near(bar.h, shell_toolbar.TOOLBAR_HEIGHT))
+    assert(near(rect_of(rr, ping_key(1)).x, 248.0 + shell_toolbar.TOOLBAR_PAD))
+    let toggle = rect_of(rr, shell_page.toggle_key(shell_id()))
+    assert(near(toggle.x, shell_page.EDGE) && near(toggle.y, (shell_toolbar.TOOLBAR_HEIGHT - shell_page.TOGGLE_SIZE) / 2.0))
+    assert(shown(rr, ping_key(5)))
+
+    // The toggle closes the sidebar: its slot eases away and the card takes the room.
+    click_node(mut rr, shell_page.toggle_key(shell_id()))
+    shell_route(mut rr, mut sh, mut log, chrome, 1.0)
+    assert(log.event == ShellSidebarToggled(open: false) && !shell_pane.is_open(sh.sidebar))
+    assert(shell_page.wants_frames(sh, 1.05))
+    shell_mount(mut rr, mut sh, chrome, 1.1)
+    let mid = rect_of(rr, shell_page.main_key(shell_id()))
+    assert(float.gt(mid.x, shell_page.FRAME_INSET) && float.lt(mid.x, 248.0f32))
+    shell_mount(mut rr, mut sh, chrome, 2.0)
+    assert(!shell_page.wants_frames(sh, 2.0))
+    let wide = rect_of(rr, shell_page.main_key(shell_id()))
+    assert(near(wide.x, shell_page.FRAME_INSET) && near(wide.x + wide.w, SHELL_W - shell_page.FRAME_INSET))
+    assert(!shown(rr, ping_key(5)) && !shown(rr, shell_page.sidebar_grip_key(shell_id())))
+    // The toggle is where it was, now at the start of the toolbar, and still has focus.
+    let moved = rect_of(rr, shell_page.toggle_key(shell_id()))
+    assert(near(moved.x, toggle.x) && near(moved.y, toggle.y))
+    assert(near(rect_of(rr, ping_key(1)).x, shell_page.EDGE + shell_page.TOGGLE_SIZE + shell_toolbar.TOOLBAR_GAP))
+    assert(ui_core.root.focused_key(rr) == shell_page.toggle_key(shell_id()))
+
+    // Ctrl+Shift+B opens it again, and Enter on the focused toggle closes it.
+    key_tap(mut rr, 0, 66, ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT)
+    shell_route(mut rr, mut sh, mut log, chrome, 3.0)
+    assert(log.event == ShellSidebarToggled(open: true))
+    shell_mount(mut rr, mut sh, chrome, 4.0)
+    assert(near(rect_of(rr, shell_page.main_key(shell_id())).x, 248.0) && shown(rr, ping_key(5)))
+    assert(ui_core.root.focused_key(rr) == shell_page.toggle_key(shell_id()))
+    key_tap(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 5.0)
+    assert(log.event == ShellSidebarToggled(open: false))
+
+    // An empty part of the toolbar moves the window.
+    shell_mount(mut rr, mut sh, chrome, 6.0)
+    click_at(mut rr, 700.0, 24.0)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.0)
+    assert(log.drags == 1)
+    Ok(())
+}
+
+@test
+fn shell_grips_resize_close_below_half_the_minimum_reset_on_a_double_press_and_take_keys() -> Result[(), ()] {
+    let chrome = ui_core.window.chrome_default()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    shell_page.add_inspector(mut sh, 280.0, true)
+    let mut log = bar_log()
+    shell_mount(mut rr, mut sh, chrome, 0.0)
+
+    // The inspector sits at the far edge, its grip on its inner side.
+    let insp = rect_of(rr, shell_page.inspector_key(shell_id()))
+    assert(near(insp.x + insp.w, SHELL_W) && near(insp.w, 280.0 - shell_page.GRIP))
+    let igrip = rect_of(rr, shell_page.inspector_grip_key(shell_id()))
+    assert(near(igrip.x, SHELL_W - 280.0) && near(igrip.w, shell_page.GRIP))
+    let card = rect_of(rr, shell_page.main_key(shell_id()))
+    assert(near(card.x, 248.0) && near(card.x + card.w, SHELL_W - 280.0))
+    assert(shown(rr, ping_key(6)))
+
+    // Dragging the sidebar's grip moves its edge with the pointer, with no easing.
+    let g = node_mid(rr, shell_page.sidebar_grip_key(shell_id()))
+    press_at(mut rr, g.x, g.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.0)
+    assert(shell_pane.is_resizing(sh.sidebar))
+    move_to(mut rr, g.x + 52.0, g.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.1)
+    assert(near(sh.sidebar.width, 300.0) && near(rect_of(rr, shell_page.main_key(shell_id())).x, 300.0))
+    // Below half the minimum the pane closes, and the drag goes on: back out it opens again.
+    move_to(mut rr, 40.0, g.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.2)
+    assert(!shell_pane.is_open(sh.sidebar) && near(rect_of(rr, shell_page.main_key(shell_id())).x, shell_page.FRAME_INSET))
+    move_to(mut rr, 200.0, g.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.3)
+    assert(shell_pane.is_open(sh.sidebar) && near(sh.sidebar.width, 203.0))
+    // Escape puts back the width the drag began with.
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.4)
+    assert(!shell_pane.is_resizing(sh.sidebar) && near(sh.sidebar.width, 248.0))
+    release_at(mut rr, 200.0, g.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 1.5)
+
+    // The inspector's grip widens its pane toward the left, and a let-go drag keeps the width.
+    let ig = node_mid(rr, shell_page.inspector_grip_key(shell_id()))
+    press_at(mut rr, ig.x, ig.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 3.0)
+    move_to(mut rr, ig.x - 40.0, ig.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 3.1)
+    release_at(mut rr, ig.x - 40.0, ig.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 3.2)
+    assert(near(sh.inspector.width, 320.0) && !shell_pane.is_resizing(sh.inspector))
+    assert(near(rect_of(rr, shell_page.inspector_grip_key(shell_id())).x, SHELL_W - 320.0))
+    // Two presses close together go back to the first width.
+    let ig2 = node_mid(rr, shell_page.inspector_grip_key(shell_id()))
+    click_at(mut rr, ig2.x, ig2.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 5.0)
+    assert(near(sh.inspector.width, 320.0))
+    click_at(mut rr, ig2.x, ig2.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 5.2)
+    assert(near(sh.inspector.width, 280.0))
+
+    // The grips are tab stops: arrows move the edge the way they point, Home resets, End
+    // takes the most.
+    assert(ui_core.root.focus_key(mut rr, shell_page.sidebar_grip_focus_key(shell_id())))
+    key_tap(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.0)
+    assert(near(sh.sidebar.width, 256.0))
+    key_tap(mut rr, 0, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.1)
+    assert(near(sh.sidebar.width, 224.0))
+    key_tap(mut rr, 0, ui_core.root.KEY_END, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.2)
+    assert(near(sh.sidebar.width, shell_pane.PANE_MAX))
+    key_tap(mut rr, 0, ui_core.root.KEY_HOME, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.3)
+    assert(near(sh.sidebar.width, 248.0))
+    assert(ui_core.root.focus_key(mut rr, shell_page.inspector_grip_focus_key(shell_id())))
+    key_tap(mut rr, 0, ui_core.root.KEY_LEFT, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 6.4)
+    assert(near(sh.inspector.width, 288.0))
+
+    // They read as separators with the pane's width for a value.
+    assert(audit_clean(mut rr))
+    match listed(rr, RoleSeparator, "Resize sidebar") {
+        Some(sem) => { assert(near(sem.val_now, 248.0) && near(sem.val_min, shell_pane.PANE_MIN) && near(sem.val_max, shell_pane.PANE_MAX)) },
+        None => { assert(false) },
+    }
+    assert(is_listed(rr, RoleSeparator, "Resize inspector"))
+    assert(is_listed(rr, RoleGroup, "Sidebar") && is_listed(rr, RoleGroup, "Main") && is_listed(rr, RoleGroup, "Inspector"))
+    assert(is_listed(rr, RoleButton, "Hide sidebar") && is_listed(rr, RoleToolbar, "Toolbar"))
+    Ok(())
+}
+
+@test
+fn shell_closed_sidebar_peeks_from_the_edge_and_the_toggle_takes_presses_and_leaves_after_a_moment() -> Result[(), ()] {
+    let chrome = ui_core.window.chrome_default()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    sh.peek = true
+    shell_pane.set_open(mut sh.sidebar, false)
+    let mut log = bar_log()
+    move_to(mut rr, 500.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 0.0)
+    assert(!shown(rr, ping_key(5)))
+    // A closed pane is out of a screen reader's way.
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(!is_listed(rr, RoleGroup, "Sidebar") && is_listed(rr, RoleButton, "Show sidebar"))
+
+    // The pointer rests at the window's edge under the toolbar: after a moment the sidebar
+    // slides in over the content, which stays where it is.
+    move_to(mut rr, 4.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 10.0)
+    assert(!shell_pane.is_peeking(sh.sidebar) && shell_page.wants_frames(sh, 10.0))
+    shell_mount(mut rr, mut sh, chrome, 10.02)
+    assert(!shell_pane.is_peeking(sh.sidebar))
+    shell_mount(mut rr, mut sh, chrome, 10.06)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    shell_mount(mut rr, mut sh, chrome, 11.0)
+    let item = rect_of(rr, ping_key(5))
+    assert(near(item.x, 8.0) && float.gt(item.w, 1.0f32))
+    assert(near(rect_of(rr, shell_page.main_key(shell_id())).x, shell_page.FRAME_INSET))
+    // What floats takes presses, not the content under it.
+    click_node(mut rr, ping_key(5))
+    shell_route(mut rr, mut sh, mut log, chrome, 11.1)
+    assert(list.len(log.pings) == 1 && log.pings[0] == 5)
+
+    // Just past the pane is still inside; away for longer than the grace, it leaves.
+    move_to(mut rr, 250.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 12.0)
+    shell_mount(mut rr, mut sh, chrome, 13.0)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    move_to(mut rr, 500.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 14.0)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    // Back in before the grace runs out: it stays.
+    move_to(mut rr, 100.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 14.1)
+    move_to(mut rr, 500.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 14.2)
+    shell_mount(mut rr, mut sh, chrome, 14.3)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    shell_mount(mut rr, mut sh, chrome, 14.4)
+    assert(!shell_pane.is_peeking(sh.sidebar) && shell_pane.peek_phase(sh.sidebar) == PeekLeft)
+    shell_mount(mut rr, mut sh, chrome, 15.0)
+    assert(!shown(rr, ping_key(5)) && !shell_page.wants_frames(sh, 15.0))
+
+    // Resting on the toggle peeks too, and pressing it then docks the pane where it floats.
+    let t = node_mid(rr, shell_page.toggle_key(shell_id()))
+    move_to(mut rr, t.x, t.y)
+    shell_mount(mut rr, mut sh, chrome, 20.0)
+    shell_mount(mut rr, mut sh, chrome, 20.05)
+    assert(!shell_pane.is_peeking(sh.sidebar))
+    shell_mount(mut rr, mut sh, chrome, 20.11)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    shell_mount(mut rr, mut sh, chrome, 21.0)
+    let floating = node_mid(rr, shell_page.toggle_key(shell_id()))
+    assert(near(floating.x, t.x) && near(floating.y, t.y))
+    click_at(mut rr, t.x, t.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 21.1)
+    assert(log.event == ShellSidebarToggled(open: true) && shell_pane.peek_phase(sh.sidebar) == PeekDocked)
+    assert(near(rect_of(rr, shell_page.main_key(shell_id())).x, 248.0) && shown(rr, ping_key(5)))
+
+    // Escape sends a peek away at once.
+    click_at(mut rr, t.x, t.y)
+    shell_route(mut rr, mut sh, mut log, chrome, 30.0)
+    shell_mount(mut rr, mut sh, chrome, 31.0)
+    move_to(mut rr, 4.0, 300.0)
+    shell_mount(mut rr, mut sh, chrome, 32.0)
+    shell_mount(mut rr, mut sh, chrome, 32.1)
+    assert(shell_pane.is_peeking(sh.sidebar))
+    key_tap(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    shell_route(mut rr, mut sh, mut log, chrome, 32.2)
+    assert(!shell_pane.is_peeking(sh.sidebar))
+    Ok(())
+}
+
+@test
+fn shell_clears_the_traffic_lights_draws_window_buttons_where_none_are_and_marks_unread() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    let mut log = bar_log()
+    // Traffic lights at the leading edge: the toggle sits 8 past them, open or closed.
+    let mut mac = ui_core.window.chrome_from_event(0, 78.0, 0.0, 0.0)
+    mac.system_titlebar = true
+    shell_mount(mut rr, mut sh, mac, 0.0)
+    assert(near(rect_of(rr, shell_page.toggle_key(shell_id())).x, 78.0 + shell_page.PAST_LIGHTS))
+    assert(near(rect_of(rr, ping_key(1)).x, 248.0 + shell_toolbar.TOOLBAR_PAD))
+    assert(!shown(rr, shell_titlebar.button_key(WinClose)))
+    shell_pane.set_open(mut sh.sidebar, false)
+    shell_mount(mut rr, mut sh, mac, 1.0)
+    shell_mount(mut rr, mut sh, mac, 2.0)
+    assert(near(rect_of(rr, shell_page.toggle_key(shell_id())).x, 78.0 + shell_page.PAST_LIGHTS))
+    assert(near(rect_of(rr, ping_key(1)).x, 78.0 + shell_page.PAST_LIGHTS + shell_page.TOGGLE_SIZE + shell_toolbar.TOOLBAR_GAP))
+
+    // The closed sidebar holds something new: the toggle says so.
+    sh.unread = true
+    shell_mount(mut rr, mut sh, mac, 3.0)
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleButton, "Show sidebar, new activity"))
+
+    // No decorations: the toolbar ends in the window's buttons, and the shell passes them on.
+    let mut bare = ui_core.window.chrome_default()
+    bare.system_titlebar = false
+    shell_mount(mut rr, mut sh, bare, 4.0)
+    let close = rect_of(rr, shell_titlebar.button_key(WinClose))
+    assert(near(close.x + close.w, SHELL_W - shell_toolbar.TOOLBAR_PAD))
+    assert(float.lt(rect_of(rr, ping_key(4)).x, rect_of(rr, shell_titlebar.button_key(WinMinimize)).x))
+    click_node(mut rr, shell_titlebar.button_key(WinToggleMaximize))
+    shell_route(mut rr, mut sh, mut log, bare, 5.0)
+    assert(log.event == ShellWindowAsked(button: WinToggleMaximize))
+    click_node(mut rr, shell_titlebar.button_key(WinClose))
+    shell_route(mut rr, mut sh, mut log, bare, 5.1)
+    assert(log.event == ShellWindowAsked(button: WinClose) && log.drags == 0)
+    Ok(())
+}
+
+@test
+fn page_puts_its_toolbar_and_card_where_a_shell_with_no_panes_open_does() -> Result[(), ()] {
+    let th = theme.theme_dark()
+    let chrome = ui_core.window.chrome_default()
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    shell_pane.set_open(mut sh.sidebar, false)
+    shell_mount(mut rr, mut sh, chrome, 0.0)
+    let card = rect_of(rr, shell_page.main_key(shell_id()))
+    let size = shell_page.content_size(sh, SHELL_W, SHELL_H)
+
+    let page_size = shell_page.page_content_size(SHELL_W, SHELL_H, false)
+    assert(near(page_size.w, size.w) && near(page_size.h, size.h))
+    for _ in 0u64 .. 2 {
+        let v = shell_page.page_view(
+            th, shell_id(), SHELL_W, SHELL_H, chrome, false,
+            [ping_button(1, "Back")],
+            shell_toolbar.toolbar_title(th, "Settings"),
+            [ping_button(4, "Done")],
+            ui_core.vnode.box_v([W(page_size.w), H(page_size.h)], [ping_button(7, "Reset")]),
+            wrap_shell,
+        )
+        ui_core.root.set_view(mut rr, take v)
+        ui_core.root.redraw(mut rr)
+    }
+    let page_card = rect_of(rr, shell_page.main_key(shell_id()))
+    assert(near(page_card.x, card.x) && near(page_card.y, card.y) && near(page_card.w, card.w) && near(page_card.h, card.h))
+    // No sidebar, so no toggle: the first control starts at the window's edge.
+    assert(!shown(rr, shell_page.toggle_key(shell_id())))
+    assert(near(rect_of(rr, ping_key(1)).x, shell_page.EDGE))
+    assert(audit_clean(mut rr))
+    assert(is_listed(rr, RoleHeading, "Settings") && is_listed(rr, RoleGroup, "Main") && !is_listed(rr, RoleGroup, "Sidebar"))
+
+    // A flat page has no frame around its content: it runs to the window's edges.
+    let flat = shell_page.page_content_size(SHELL_W, SHELL_H, true)
+    assert(near(flat.w, SHELL_W) && near(flat.h, SHELL_H - shell_toolbar.TOOLBAR_HEIGHT - 1.0))
+    Ok(())
+}

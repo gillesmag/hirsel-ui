@@ -44,6 +44,9 @@ pub type RenderRootSignal[Msg] =
     // something inside it with no key of its own. It comes after whatever that press itself
     // sent (its click, the first step of its drag).
     | SigDoubleClick(key: u64)
+    // A press of the middle button on the node with `key`, or on something inside it with no
+    // key of its own (0 when nothing keyed is under the pointer): a tab strip closes that tab.
+    | SigMiddleClick(key: u64, x: f32, y: f32)
 
 // One step of a drag on the `Draggable` node with `key`. `x`, `y` are window coordinates;
 // `dx`, `dy` the travel since the last step (zero at the press); `rel_x`, `rel_y` 0..1 across
@@ -172,6 +175,9 @@ pub type RenderRoot[Msg] {
     hover_styled_node: u32,
     captured_node: u32,
     drag_node: u32,
+    // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
+    // somewhere else among its siblings, and the drag goes with it.
+    drag_key: u64,
     last_drag_pos: geom.Point,
     drag_mods: u32,
     press_mods: u32,
@@ -228,6 +234,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         hover_styled_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
+        drag_key: 0u64,
         last_drag_pos: geom.pt(0.0, 0.0),
         drag_mods: 0u32,
         press_mods: 0u32,
@@ -356,6 +363,16 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
 
 pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.View[Msg]) {
     arena.reconcile_root(mut rr.tree, take v)
+    // Nodes are matched to the new view by their place among their siblings, so a keyed node
+    // being dragged may now be another node: the drag follows its key.
+    if rr.drag_node != arena.NONE_NODE && rr.drag_key != 0 {
+        let didx: u64 = int.widen(rr.drag_node)
+        let same = didx < list.len(rr.tree.links) && rr.tree.links[didx].alive && rr.tree.links[didx].key == rr.drag_key
+        if !same {
+            let moved = node_of_key(rr, rr.drag_key)
+            if moved != arena.NONE_NODE { rr.drag_node = moved }
+        }
+    }
     run_rewrite_passes(mut rr)
 }
 
@@ -1657,8 +1674,8 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     return
                 }
             }
-            if button == BUTTON_SECONDARY {
-                // Secondary/right click: emit SigRightClick with nearest keyed ancestor.
+            if button == BUTTON_SECONDARY || button == BUTTON_MIDDLE {
+                // A secondary or middle press goes to the nearest keyed ancestor.
                 let mut target_key: u64 = 0
                 let mut cur = rr.hovered_node
                 while cur != arena.NONE_NODE {
@@ -1669,7 +1686,11 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     }
                     cur = rr.tree.links[idx].parent
                 }
-                list.push(mut rr.signals, SigRightClick(key: target_key, x: x, y: y))
+                if button == BUTTON_SECONDARY {
+                    list.push(mut rr.signals, SigRightClick(key: target_key, x: x, y: y))
+                } else {
+                    list.push(mut rr.signals, SigMiddleClick(key: target_key, x: x, y: y))
+                }
                 run_rewrite_passes(mut rr)
                 return
             }
@@ -1714,6 +1735,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 }
             }
             if rr.drag_node != arena.NONE_NODE {
+                rr.drag_key = rr.tree.links[int.widen(rr.drag_node)].key
                 rr.last_drag_pos = geom.pt(x, y)
                 rr.drag_mods = mods
                 emit_drag_signal(mut rr, rr.drag_node, x, y, 0.0f32, 0.0f32)

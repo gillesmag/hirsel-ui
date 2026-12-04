@@ -1,0 +1,977 @@
+// The Shell demo: a small app window built from ui_widgets' shell. A sidebar with two
+// sections whose rows rename and reorder, a toolbar that is also the title bar, a strip of
+// tabs that reorder, close and tear out, a split content area, and an inspector.
+//
+// The rows and the tabs are one set of notes: selecting a row opens its tab, and renaming a
+// row renames the tab. The status line at the bottom says what the widgets last reported.
+//
+// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
+// keys to `on_key`, drags to `on_drag` and `on_drag_end`, text to `on_text`, a right click to
+// `on_right_click` and a middle click to `on_middle_click`. `sync` runs after each layout and
+// `tick` each frame.
+
+pub type DemoMsg: key =
+    ShSide(ui_widgets.shell_sidebar.SideMsg)
+    | ShStrip(ui_widgets.tab_strip.StripMsg)
+    | ShShell(ui_widgets.shell_page.ShellMsg)
+    // The toolbar's buttons: a new note, and the inspector shown or hidden.
+    | ShNew
+    | ShInspector
+
+pub type Demo {
+    shell: ui_widgets.shell_page.Shell,
+    side: ui_widgets.shell_sidebar.Sidebar,
+    strip: ui_widgets.tab_strip.TabStrip,
+    // The editor and the outline inside the main pane.
+    split: ui_widgets.split.Split,
+    split_focused: bool,
+    // The id the next new note gets, and how many have been made.
+    next_id: u64,
+    made: u64,
+    // The demo's window is drawn maximised: its button offers to restore.
+    maximized: bool,
+    // What the widgets last reported.
+    status: String,
+    // The room the demo was last laid out in.
+    w: f32,
+    h: f32,
+}
+
+const SECTION_PINNED: u64 = 100
+const SECTION_PROJECTS: u64 = 200
+const TABS_BAND: f32 = 40.0
+const STATUS_BAND: f32 = 26.0
+
+pub fn shell_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo") }
+pub fn side_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_side") }
+pub fn strip_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_strip") }
+pub fn split_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_split") }
+pub fn new_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_new") }
+pub fn inspector_button_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_inspector") }
+pub fn status_key() -> u64 noalloc { ui_core.vnode.key_str("shell_demo_status") }
+
+fn note(id: u64, take label: String, icon: u32, take detail: String) -> ui_widgets.shell_sidebar.SideRow {
+    let mut r = ui_widgets.shell_sidebar.side_row(id, take label, icon)
+    r.detail = take detail
+    r
+}
+
+pub fn demo_new() -> Demo {
+    let mut inbox = note(1, "Inbox", ui_text.outline.ICON_COMPOSE, "")
+    inbox.badge = "3"
+    let mut today = note(2, "Today", ui_text.outline.ICON_SEARCH, "")
+    today.status = StatusUnread
+    let mut mobile = note(12, "Mobile app", ui_text.outline.ICON_CODE, "2d")
+    mobile.status = StatusBusy
+    let side = ui_widgets.shell_sidebar.sidebar_new(side_key(), [
+        ui_widgets.shell_sidebar.side_section(SECTION_PINNED, "Pinned", [take inbox, take today, note(3, "Starred", ui_text.outline.ICON_SETTINGS, "")]),
+        ui_widgets.shell_sidebar.side_section(SECTION_PROJECTS, "Projects", [
+            note(11, "Website", ui_text.outline.ICON_CODE, "1h"),
+            take mobile,
+            note(13, "Design system", ui_text.outline.ICON_FOLDER, "5d"),
+            note(14, "Roadmap", ui_text.outline.ICON_FOLDER, "3w"),
+        ]),
+    ])
+    let mut strip = ui_widgets.tab_strip.strip_new(strip_key(), [
+        ui_widgets.tab_strip.tab_new(1, "Inbox", ui_text.outline.ICON_COMPOSE),
+        ui_widgets.tab_strip.tab_new(11, "Website", ui_text.outline.ICON_CODE),
+        ui_widgets.tab_strip.tab_new(12, "Mobile app", ui_text.outline.ICON_CODE),
+    ])
+    strip.tear_out = true
+    let mut shell = ui_widgets.shell_page.shell_new(shell_key(), 220.0)
+    ui_widgets.shell_page.add_inspector(mut shell, 200.0, false)
+    shell.peek = true
+    let mut d = Demo(
+        shell: shell,
+        side: take side,
+        strip: take strip,
+        split: ui_widgets.split.split_new(0.62, 140.0, 110.0, true),
+        split_focused: false,
+        next_id: 1000u64,
+        made: 0u64,
+        maximized: false,
+        status: "Select, rename or drag a row; drag, close or add a tab.",
+        w: 0.0f32,
+        h: 0.0f32,
+    )
+    let _ = ui_widgets.shell_sidebar.select(mut d.side, 1)
+    d
+}
+
+// ============================================================================
+// The notes
+// ============================================================================
+
+fn label_of(d: Demo, id: u64) -> String {
+    match ui_widgets.shell_sidebar.find(d.side, id) {
+        Some(at) => string.from(d.side.sections[at.group].rows[at.index].label),
+        None => string.new(),
+    }
+}
+
+fn icon_of(d: Demo, id: u64) -> u32 {
+    match ui_widgets.shell_sidebar.find(d.side, id) {
+        Some(at) => d.side.sections[at.group].rows[at.index].icon,
+        None => 0,
+    }
+}
+
+fn say(mut d: Demo, take what: String, id: u64, take rest: String) {
+    let mut s = take what
+    string.push(mut s, label_of(d, id))
+    string.push(mut s, rest)
+    d.status = take s
+}
+
+// Shows the note with `id` in a tab, opening one when it has none.
+fn open_tab(mut d: Demo, id: u64) {
+    if ui_widgets.tab_strip.index_of(d.strip, id) == None {
+        let t = ui_widgets.tab_strip.tab_new(id, label_of(d, id), icon_of(d, id))
+        ui_widgets.tab_strip.add(mut d.strip, take t)
+    } else {
+        let _ = ui_widgets.tab_strip.select(mut d.strip, id)
+    }
+}
+
+// A new note at the end of Projects, selected and open in a tab.
+fn new_note(mut d: Demo) {
+    let id = d.next_id
+    d.next_id += 1
+    d.made += 1
+    let mut label = "Untitled "
+    string.push_u64(mut label, d.made)
+    for si in 0u64 .. list.len(d.side.sections) {
+        if d.side.sections[si].id == SECTION_PROJECTS {
+            d.side.sections[si].collapsed = false
+            list.push(mut d.side.sections[si].rows, note(id, string.from(label), ui_text.outline.ICON_COMPOSE, "now"))
+        }
+    }
+    let _ = ui_widgets.shell_sidebar.select(mut d.side, id)
+    open_tab(mut d, id)
+    say(mut d, "Added ", id, ".")
+}
+
+fn side_done(mut d: Demo, take r: ui_widgets.shell_sidebar.SideResult) -> bool {
+    let ui_widgets.shell_sidebar.SideResult(handled, event: take e) = take r
+    match take e {
+        SideNothing => {},
+        SideSelected(id) => {
+            open_tab(mut d, id)
+            say(mut d, "Selected ", id, ".")
+        },
+        SideActivated(id) => {
+            open_tab(mut d, id)
+            say(mut d, "Opened ", id, ".")
+        },
+        SideRenamed(id, name: take name) => {
+            match ui_widgets.tab_strip.index_of(d.strip, id) {
+                Some(i) => {
+                    d.strip.tabs[i].title = string.from(name)
+                    ui_widgets.tab_strip.tabs_changed(mut d.strip)
+                },
+                None => {},
+            }
+            let mut s = "Renamed to "
+            string.push(mut s, name)
+            string.push(mut s, ".")
+            d.status = take s
+        },
+        SideMoved(id, mv) => {
+            let mut rest = " to "
+            string.push(mut rest, d.side.sections[mv.to_group].title)
+            string.push(mut rest, ", place ")
+            string.push_u64(mut rest, mv.to_index + 1)
+            string.push(mut rest, ".")
+            say(mut d, "Moved ", id, take rest)
+        },
+        SideToggled(section, collapsed) => {
+            d.status = if collapsed { "Folded a section." } else { "Unfolded a section." }
+            let _ = section
+        },
+    }
+    handled
+}
+
+fn whole(v: f32) -> u64 {
+    let res: Result[u64, FloatError] = float.to_int(float.round(std.float.max_f32(v, 0.0f32)))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+}
+
+fn strip_done(mut d: Demo, r: ui_widgets.tab_strip.StripResult) -> bool {
+    match r.event {
+        StripNothing => {},
+        StripSelected(id) => {
+            let _ = ui_widgets.shell_sidebar.select(mut d.side, id)
+            say(mut d, "Showing ", id, ".")
+        },
+        StripCloseAsked(id) => {
+            say(mut d, "Closed the tab of ", id, ".")
+            let _ = ui_widgets.tab_strip.close(mut d.strip, id)
+            match d.strip.active {
+                Some(a) => { let _ = ui_widgets.shell_sidebar.select(mut d.side, a) },
+                None => {},
+            }
+        },
+        StripNewAsked => { new_note(mut d) },
+        StripMoved(id, from, to) => {
+            let mut rest = " from tab "
+            string.push_u64(mut rest, from + 1)
+            string.push(mut rest, " to tab ")
+            string.push_u64(mut rest, to + 1)
+            string.push(mut rest, ".")
+            say(mut d, "Moved ", id, take rest)
+        },
+        StripTearMove(id, ..) => { say(mut d, "Pulled ", id, " off the strip: let go to drop it.") },
+        StripTornOut(id, index: _, x, y) => {
+            // One window: the tab stays. A host with more would open a window for it here.
+            let mut rest = " was let go at "
+            string.push_u64(mut rest, whole(x))
+            string.push(mut rest, ", ")
+            string.push_u64(mut rest, whole(y))
+            string.push(mut rest, ": a new window would open there.")
+            say(mut d, "", id, take rest)
+        },
+        StripGroupMoved(..) => {},
+        StripGroupTearMove(..) => {},
+        StripGroupTornOut(..) => {},
+        StripGroupToggled(..) => {},
+    }
+    r.handled
+}
+
+fn shell_done(mut d: Demo, r: ui_widgets.shell_page.ShellResult) -> bool {
+    match r.event {
+        ShellNothing => {},
+        ShellSidebarToggled(open) => { d.status = if open { "Sidebar shown." } else { "Sidebar hidden: rest the pointer at the left edge to peek." } },
+        ShellWindowAsked(button) => match button {
+            WinMinimize => { d.status = "Minimise asked: the app would send its host CMD_MINIMIZE." },
+            WinToggleMaximize => {
+                d.maximized = !d.maximized
+                d.status = if d.maximized { "Maximise asked: the button now offers to restore." } else { "Restore asked." }
+            },
+            WinClose => { d.status = "Close asked: the app would end its loop." },
+        },
+    }
+    r.handled
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn wrap_side(take m: ui_widgets.shell_sidebar.SideMsg) -> DemoMsg { ShSide(m) }
+fn wrap_strip(take m: ui_widgets.tab_strip.StripMsg) -> DemoMsg { ShStrip(m) }
+fn wrap_shell(take m: ui_widgets.shell_page.ShellMsg) -> DemoMsg { ShShell(m) }
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color)])
+}
+
+// A heading of `level` on one line.
+fn heading(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color, level: u32) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color), NoWrap, SemRole(RoleHeading), SemLevel(level)])
+}
+
+fn chrome(d: Demo) -> ui_core.window.WindowChrome noalloc {
+    // The demo's window has no decorations of its own, so the shell draws the buttons.
+    let mut c = ui_core.window.chrome_default()
+    c.system_titlebar = false
+    c.maximized = d.maximized
+    c
+}
+
+fn active_label(d: Demo) -> String {
+    match d.strip.active {
+        Some(id) => label_of(d, id),
+        None => "No note open",
+    }
+}
+
+// A few grey bars standing for lines of text.
+fn lines(th: ui_widgets.theme.Theme, count: u64, width: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    for i in 0 .. count {
+        let share: f32 = if i % 4 == 3 { 0.45 } else if i % 3 == 1 { 0.8 } else { 0.95 }
+        list.push(mut kids, ui_core.vnode.box_v([W(std.float.max_f32(width * share, 8.0f32)), H(7.0), Radius(3.5), Bg(th.surface_alt), SemHidden], list.new()))
+    }
+    ui_core.vnode.col([Gap(9.0)], take kids)
+}
+
+fn main_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let split_h = std.float.max_f32(h - TABS_BAND - STATUS_BAND - 2.0, 0.0f32)
+    let shared = std.float.max_f32(w - ui_widgets.split.HANDLE, 0.0f32)
+    let first_w = ui_widgets.split.first_size(d.split, shared)
+    let tabs = ui_core.vnode.row(
+        [W(w), H(TABS_BAND), Shrink(0.0), PadXY(x: 8.0, y: 6.0), AlignItems(AlignCenter)],
+        [ui_widgets.tab_strip.strip_view(th, d.strip, "Open notes", wrap_strip)],
+    )
+    let editor = ui_core.vnode.col(
+        [Pad(14.0), Gap(12.0)],
+        [
+            heading(th, active_label(d), 15.0, th.text, 2),
+            lines(th, 9, std.float.max_f32(first_w - 28.0, 0.0f32)),
+        ],
+    )
+    let outline = ui_core.vnode.col(
+        [Pad(14.0), Gap(12.0)],
+        [
+            heading(th, "Outline", 11.5, th.text_muted, 3),
+            lines(th, 5, std.float.max_f32(shared - first_w - 28.0, 0.0f32)),
+        ],
+    )
+    let panes = ui_widgets.split.split_view(th, split_key(), "Editor and outline widths", d.split, true, w, d.split_focused, take editor, take outline)
+    let said: ui_core.vnode.View[DemoMsg] = ui_core.vnode.text_v(string.from(d.status), [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted), NoWrap])
+    let status = ui_core.vnode.keyed_box(
+        status_key(),
+        [Row, W(w), H(STATUS_BAND), Shrink(0.0), PadXY(x: 12.0, y: 0.0), AlignItems(AlignCenter), Clip, SemRole(RoleStatus)],
+        [take said],
+    )
+    ui_core.vnode.col(
+        [W(w), H(h)],
+        [
+            take tabs,
+            ui_core.vnode.box_v([W(w), H(1.0), Shrink(0.0), Bg(th.border), SemHidden], list.new()),
+            ui_core.vnode.col([W(w), H(split_h), Shrink(0.0), Clip], [take panes]),
+            ui_core.vnode.box_v([W(w), H(1.0), Shrink(0.0), Bg(th.border), SemHidden], list.new()),
+            take status,
+        ],
+    )
+}
+
+fn fact(th: ui_widgets.theme.Theme, take name: String, take value: String) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.col([Gap(2.0)], [text(th, take name, 10.5, th.text_muted), text(th, take value, 12.0, th.text)])
+}
+
+fn inspector_view(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.View[DemoMsg] {
+    let mut place = string.new()
+    let mut section = "None"
+    match d.strip.active {
+        Some(id) => match ui_widgets.shell_sidebar.find(d.side, id) {
+            Some(at) => {
+                section = string.from(d.side.sections[at.group].title)
+                string.push_u64(mut place, at.index + 1)
+                string.push(mut place, " of ")
+                string.push_u64(mut place, list.len(d.side.sections[at.group].rows))
+            },
+            None => {},
+        },
+        None => {},
+    }
+    let mut tabs = string.new()
+    string.push_u64(mut tabs, list.len(d.strip.tabs))
+    ui_core.vnode.col(
+        [Pad(12.0), Gap(12.0)],
+        [
+            heading(th, "Details", 12.5, th.text, 2),
+            fact(th, "Note", active_label(d)),
+            fact(th, "Section", take section),
+            fact(th, "Place", take place),
+            fact(th, "Open tabs", take tabs),
+        ],
+    )
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let size = ui_widgets.shell_page.content_size(d.shell, w, h)
+    let hint: ui_core.vnode.View[DemoMsg] = ui_core.vnode.col(
+        [PadXY(x: 12.0, y: 8.0)],
+        [text(th, "Double press renames. Drag reorders.", 10.5, th.text_muted)],
+    )
+    let sidebar = ui_widgets.shell_sidebar.sidebar_view(th, d.side, "Notes", ui_core.vnode.empty(), take hint, wrap_side)
+    let inspector_open = ui_widgets.shell_pane.is_open(d.shell.inspector)
+    ui_widgets.shell_page.shell_view(
+        th, d.shell, w, h, chrome(d),
+        take sidebar,
+        list.new(),
+        ui_widgets.shell_toolbar.toolbar_title(th, active_label(d)),
+        [
+            ui_widgets.controls.icon_button(th, new_key(), "New note", ui_text.outline.ICON_COMPOSE, 14.0f32, th.text, ShNew),
+            ui_widgets.controls.icon_button(
+                th, inspector_button_key(), if inspector_open { "Hide inspector" } else { "Show inspector" },
+                ui_text.outline.ICON_PANEL_RIGHT, 14.0f32, if inspector_open { th.accent } else { th.text }, ShInspector,
+            ),
+        ],
+        main_view(th, d, size.w, size.h),
+        inspector_view(th, d),
+        wrap_shell,
+    )
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        ShSide(m) => {
+            let r = ui_widgets.shell_sidebar.update(mut d.side, m, now)
+            let _ = side_done(mut d, take r)
+        },
+        ShStrip(m) => {
+            let r = ui_widgets.tab_strip.update(mut d.strip, m)
+            let _ = strip_done(mut d, r)
+        },
+        ShShell(m) => {
+            let r = ui_widgets.shell_page.update(mut d.shell, m, now)
+            let _ = shell_done(mut d, r)
+        },
+        ShNew => { new_note(mut d) },
+        ShInspector => {
+            ui_widgets.shell_pane.toggle(mut d.shell.inspector)
+            d.status = if ui_widgets.shell_pane.is_open(d.shell.inspector) { "Inspector shown." } else { "Inspector hidden." }
+        },
+    }
+}
+
+// What the editor and the outline share, as the panes stand.
+fn split_shared(d: Demo) -> f32 {
+    let size = ui_widgets.shell_page.content_size(d.shell, d.w, d.h)
+    std.float.max_f32(size.w - ui_widgets.split.HANDLE, 0.0f32)
+}
+
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if d.side.focused || ui_widgets.shell_sidebar.is_renaming(d.side) {
+        let r = ui_widgets.shell_sidebar.key_pressed(mut d.side, codepoint, key_code, mods, now)
+        if side_done(mut d, take r) { return true }
+    }
+    if d.strip.focused {
+        let r = ui_widgets.tab_strip.key_pressed(mut d.strip, key_code, mods)
+        if strip_done(mut d, r) { return true }
+    }
+    if focus_key == ui_widgets.split.focus_key(split_key()) && key_code != ui_core.root.KEY_ESCAPE {
+        let shared = split_shared(d)
+        if ui_widgets.split.key_pressed(mut d.split, shared, true, key_code, mods) { return true }
+    }
+    let r = ui_widgets.shell_page.key_pressed(mut d.shell, focus_key, key_code, mods, false, now)
+    shell_done(mut d, r)
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let side = ui_widgets.shell_sidebar.dragged(mut d.side, drag, now)
+    if side_done(mut d, take side) { return true }
+    let strip = ui_widgets.tab_strip.dragged(mut d.strip, drag)
+    if strip_done(mut d, strip) { return true }
+    if ui_widgets.shell_page.dragged(mut d.shell, drag, now) { return true }
+    if drag.key == split_key() {
+        let shared = split_shared(d)
+        let _ = ui_widgets.split.dragged(mut d.split, shared, drag.dx)
+        return true
+    }
+    false
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    let side = ui_widgets.shell_sidebar.drag_ended(mut d.side, key, cancelled)
+    if side_done(mut d, take side) { return true }
+    let strip = ui_widgets.tab_strip.drag_ended(mut d.strip, key, cancelled)
+    if strip_done(mut d, strip) { return true }
+    if ui_widgets.shell_page.drag_ended(mut d.shell, key, cancelled) { return true }
+    if key == split_key() {
+        let _ = ui_widgets.split.drag_ended(mut d.split, cancelled)
+        return true
+    }
+    false
+}
+
+pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
+    false
+}
+
+pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
+    false
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    ui_widgets.shell_sidebar.text_changed(mut d.side, key, value)
+}
+
+// A right click on a tab pins it, or unpins a pinned one: what a tab's menu would offer.
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    match ui_widgets.tab_strip.tab_at_key(d.strip, key) {
+        Some(id) => {
+            let pinned = match ui_widgets.tab_strip.index_of(d.strip, id) {
+                Some(i) => d.strip.tabs[i].pinned,
+                None => false,
+            }
+            let _ = ui_widgets.tab_strip.set_pinned(mut d.strip, id, !pinned)
+            say(mut d, if pinned { "Unpinned " } else { "Pinned " }, id, ".")
+            true
+        },
+        None => false,
+    }
+}
+
+// A middle click (`ui_core.root.SigMiddleClick`): on a tab it closes it.
+pub fn on_middle_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    let r = ui_widgets.tab_strip.middle_clicked(mut d.strip, key)
+    strip_done(mut d, r)
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    if let Some(r) = ui_core.root.rect_of_key(rr, shell_key()) {
+        if float.to_bits32(r.w) != float.to_bits32(d.w) || float.to_bits32(r.h) != float.to_bits32(d.h) {
+            d.w = r.w
+            d.h = r.h
+        }
+    }
+    // A name being edited is kept when the field loses the keyboard.
+    let side = ui_widgets.shell_sidebar.sync(mut d.side, mut rr)
+    if side_done(mut d, take side) { changed = true }
+    if ui_widgets.tab_strip.sync(mut d.strip, mut rr) { changed = true }
+    if ui_widgets.shell_page.sync(mut d.shell, mut rr, now) { changed = true }
+    let focused = ui_core.root.focused_key(rr) == ui_widgets.split.focus_key(split_key())
+    if focused != d.split_focused {
+        d.split_focused = focused
+        changed = true
+    }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let side = ui_widgets.shell_sidebar.tick(mut d.side, dt_s)
+    let strip = ui_widgets.tab_strip.tick(mut d.strip, dt_s)
+    let shell = ui_widgets.shell_page.tick(mut d.shell, now)
+    side || strip || shell
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    ui_widgets.shell_sidebar.wants_frames(d.side) || ui_widgets.tab_strip.wants_frames(d.strip) || ui_widgets.shell_page.wants_frames(d.shell, now)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0
+const TEST_H: f32 = 620.0
+
+fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(TEST_W), H(TEST_H)], [demo_view(th, d, TEST_W, TEST_H)]))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, now)
+    }
+}
+
+// Hands the root's signals to the demo as the app does, then lays the view out again.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    let focus = ui_core.root.focused_key(rr)
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(m) => { update(mut d, m, now) },
+            SigEscape => { let _ = on_key(mut d, focus, 0, ui_core.root.KEY_ESCAPE, 0, now) },
+            SigKey(codepoint, key_code, mods) => {
+                if key_code != ui_core.root.KEY_ESCAPE { let _ = on_key(mut d, focus, codepoint, key_code, mods, now) }
+            },
+            SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, now) },
+            SigPointerDragEnd(key, cancelled) => { let _ = on_drag_end(mut d, key, cancelled) },
+            SigTextChanged(key, value: take v) => { let _ = on_text(mut d, key, v) },
+            SigRightClick(key, x, y) => { let _ = on_right_click(mut d, key, x, y) },
+            SigMiddleClick(key, x, y) => { let _ = on_middle_click(mut d, key, x, y) },
+            SigWheel(turn) => {
+                if wheel_wanted(d, turn) { let _ = on_wheel(mut d, turn, now) } else { ui_core.root.pass_wheel(mut rr, turn) }
+            },
+            _ => {},
+        }
+    }
+    mount(mut rr, mut d, now)
+}
+
+// Runs the springs out, then lays the view out a second later.
+fn settle(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    let mut guard: u64 = 0
+    while (ui_widgets.shell_sidebar.wants_frames(d.side) || ui_widgets.tab_strip.wants_frames(d.strip)) && guard < 600 {
+        let _ = tick(mut d, now, 0.016)
+        guard += 1
+    }
+    mount(mut rr, mut d, now + 1.0)
+    assert(!wants_frames(d, now + 1.0))
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn mid(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Point {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    ui_core.geom.pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn move_to(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, now: f64) {
+    let p = mid(rr, key)
+    press(mut rr, p.x, p.y)
+    release(mut rr, p.x, p.y)
+    route(mut rr, mut d, now)
+}
+
+fn key_tap(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, codepoint: u32, key_code: u32, mods: u32, now: f64) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+    route(mut rr, mut d, now)
+}
+
+fn row_key_of(id: u64) -> u64 { ui_widgets.shell_sidebar.row_key(side_key(), id) }
+fn tab_key_of(id: u64) -> u64 { ui_widgets.tab_strip.tab_key(strip_key(), id) }
+
+fn tab_ids(d: Demo) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for t in d.strip.tabs { list.push(mut out, t.id) }
+    out
+}
+
+fn row_ids(d: Demo, si: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for r in d.side.sections[si].rows { list.push(mut out, r.id) }
+    out
+}
+
+fn tab_title(d: Demo, id: u64) -> String {
+    match ui_widgets.tab_strip.index_of(d.strip, id) {
+        Some(i) => string.from(d.strip.tabs[i].title),
+        None => string.new(),
+    }
+}
+
+fn listed(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> Option[ui_core.style.SemStyle] {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return Some(n.sem) }
+    }
+    None
+}
+
+fn is_listed(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match listed(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+@test
+fn shell_demo_lays_out_a_window_of_sidebar_toolbar_tabs_split_and_status() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 0.0)
+    let side = rect_of(rr, ui_widgets.shell_page.sidebar_key(shell_key()))
+    let card = rect_of(rr, ui_widgets.shell_page.main_key(shell_key()))
+    assert(float.lt(float.abs(side.w - 214.0), 0.01f32) && float.lt(float.abs(card.x - 220.0), 0.01f32))
+    assert(float.lt(float.abs(card.x + card.w - (TEST_W - ui_widgets.shell_page.FRAME_INSET)), 0.01f32))
+    // Rows stay inside the sidebar, badge and all; tabs and the status line inside the card.
+    for id in [1u64, 2u64, 3u64, 11u64, 12u64, 13u64, 14u64] {
+        let r = rect_of(rr, row_key_of(id))
+        assert(float.ge(r.x, side.x) && float.le(r.x + r.w, side.x + side.w + 0.01))
+    }
+    for id in [1u64, 11u64, 12u64] {
+        let t = rect_of(rr, tab_key_of(id))
+        assert(float.gt(t.w, 60.0f32) && float.ge(t.x, card.x) && float.le(t.x + t.w, card.x + card.w))
+    }
+    let status = rect_of(rr, status_key())
+    assert(float.le(status.y + status.h, card.y + card.h + 0.01) && float.gt(status.h, 10.0f32))
+    let divider = rect_of(rr, split_key())
+    assert(float.gt(divider.x, card.x + 140.0) && float.lt(divider.x, card.x + card.w - 110.0) && float.gt(divider.h, 200.0f32))
+    // The window has no decorations here, so the toolbar ends in its buttons.
+    let close = rect_of(rr, ui_widgets.shell_titlebar.button_key(WinClose))
+    assert(float.gt(close.w, 1.0f32) && float.lt(rect_of(rr, inspector_button_key()).x, close.x))
+    click_key(mut rr, mut d, ui_widgets.shell_titlebar.button_key(WinToggleMaximize), 1.0)
+    assert(d.maximized && string.starts_with(d.status, "Maximise asked"))
+    click_key(mut rr, mut d, ui_widgets.shell_titlebar.button_key(WinClose), 1.1)
+    assert(string.starts_with(d.status, "Close asked"))
+    Ok(())
+}
+
+@test
+fn shell_demo_rows_open_tabs_rename_them_and_reorder_within_and_across_sections() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 0.0)
+    assert(ui_widgets.shell_sidebar.selected(d.side) == Some(1u64) && d.strip.active == Some(1u64))
+
+    // A press on a row with no tab opens one; on a row that has one, shows it.
+    click_key(mut rr, mut d, row_key_of(13), 1.0)
+    assert(tab_ids(d) == [1u64, 11u64, 12u64, 13u64] && d.strip.active == Some(13u64))
+    assert(tab_title(d, 13) == "Design system" && d.status == "Selected Design system.")
+    click_key(mut rr, mut d, row_key_of(11), 2.0)
+    assert(list.len(d.strip.tabs) == 4 && d.strip.active == Some(11u64))
+
+    // A second press close behind edits the name; Enter keeps it, in the tab too.
+    click_key(mut rr, mut d, row_key_of(11), 2.2)
+    assert(ui_widgets.shell_sidebar.renaming(d.side) == Some(11u64))
+    key_tap(mut rr, mut d, 0, 65, ui_core.root.MOD_CTRL, 2.3)
+    for b in string.as_bytes("Site") {
+        let c: u32 = int.widen(b)
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: c, key_code: 0u32, mods: 0u32))
+    }
+    route(mut rr, mut d, 2.4)
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0, 2.5)
+    assert(!ui_widgets.shell_sidebar.is_renaming(d.side))
+    assert(label_of(d, 11) == "Site" && tab_title(d, 11) == "Site" && d.status == "Renamed to Site.")
+    // Escape drops an edit.
+    click_key(mut rr, mut d, row_key_of(12), 5.0)
+    click_key(mut rr, mut d, row_key_of(12), 5.2)
+    assert(ui_widgets.shell_sidebar.renaming(d.side) == Some(12u64))
+    for b in string.as_bytes("zz") {
+        let c: u32 = int.widen(b)
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: c, key_code: 0u32, mods: 0u32))
+    }
+    route(mut rr, mut d, 5.3)
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_ESCAPE, 0, 5.4)
+    assert(!ui_widgets.shell_sidebar.is_renaming(d.side) && label_of(d, 12) == "Mobile app")
+    settle(mut rr, mut d, 6.0)
+
+    // Dragging a row down two places moves it within Projects.
+    let from = mid(rr, row_key_of(11))
+    let pitch = ui_widgets.shell_sidebar.ROW_HEIGHT + ui_widgets.shell_sidebar.ROW_GAP
+    press(mut rr, from.x, from.y)
+    route(mut rr, mut d, 8.0)
+    move_to(mut rr, from.x, from.y + pitch * 2.0 + 4.0)
+    route(mut rr, mut d, 8.1)
+    assert(ui_widgets.shell_sidebar.is_moving(d.side) && wants_frames(d, 8.1))
+    release(mut rr, from.x, from.y + pitch * 2.0 + 4.0)
+    route(mut rr, mut d, 8.2)
+    assert(row_ids(d, 1) == [12u64, 13u64, 11u64, 14u64] && d.status == "Moved Site to Projects, place 3.")
+    settle(mut rr, mut d, 9.0)
+
+    // Dragging it up into Pinned moves it across sections.
+    let again = mid(rr, row_key_of(11))
+    let target = mid(rr, row_key_of(2))
+    press(mut rr, again.x, again.y)
+    route(mut rr, mut d, 11.0)
+    move_to(mut rr, again.x, (again.y + target.y) / 2.0)
+    route(mut rr, mut d, 11.1)
+    move_to(mut rr, again.x, target.y - 2.0)
+    route(mut rr, mut d, 11.2)
+    release(mut rr, again.x, target.y - 2.0)
+    route(mut rr, mut d, 11.3)
+    assert(list.len(row_ids(d, 0)) == 4 && list.len(row_ids(d, 1)) == 3)
+    assert(string.starts_with(d.status, "Moved Site to Pinned"))
+    settle(mut rr, mut d, 12.0)
+
+    // The list has the keyboard on its selected row: Down selects the next and shows its tab.
+    assert(ui_widgets.shell_sidebar.selected(d.side) == Some(11u64))
+    let before = ui_widgets.shell_sidebar.find(d.side, 11)
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_DOWN, 0, 13.0)
+    assert(ui_widgets.shell_sidebar.selected(d.side) != Some(11u64) && before != None)
+    assert(d.strip.active == ui_widgets.shell_sidebar.selected(d.side))
+    Ok(())
+}
+
+@test
+fn shell_demo_tabs_add_close_reorder_pin_and_report_a_tear_out() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 0.0)
+    // The new-tab button and the toolbar's button both make a note with a row and a tab.
+    click_key(mut rr, mut d, ui_widgets.tab_strip.new_key(strip_key()), 1.0)
+    click_key(mut rr, mut d, new_key(), 1.5)
+    assert(tab_ids(d) == [1u64, 11u64, 12u64, 1000u64, 1001u64] && d.strip.active == Some(1001u64))
+    assert(row_ids(d, 1) == [11u64, 12u64, 13u64, 14u64, 1000u64, 1001u64])
+    assert(label_of(d, 1001) == "Untitled 2" && ui_widgets.shell_sidebar.selected(d.side) == Some(1001u64))
+    settle(mut rr, mut d, 2.0)
+
+    // A tab's close button closes it without selecting it; the active tab's makes its
+    // neighbour active and selects that row.
+    click_key(mut rr, mut d, ui_widgets.tab_strip.close_key(strip_key(), 11), 4.0)
+    assert(tab_ids(d) == [1u64, 12u64, 1000u64, 1001u64] && d.strip.active == Some(1001u64))
+    assert(d.status == "Closed the tab of Website.")
+    click_key(mut rr, mut d, ui_widgets.tab_strip.close_key(strip_key(), 1001), 4.5)
+    assert(tab_ids(d) == [1u64, 12u64, 1000u64] && d.strip.active == Some(1000u64))
+    assert(ui_widgets.shell_sidebar.selected(d.side) == Some(1000u64))
+    // The pointer leaves the strip: the tabs take their shares again.
+    move_to(mut rr, 600.0, 400.0)
+    route(mut rr, mut d, 5.0)
+    settle(mut rr, mut d, 5.0)
+
+    // A middle click closes a tab too.
+    let m = mid(rr, tab_key_of(12))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: m.x, y: m.y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: m.x, y: m.y, button: ui_core.root.BUTTON_MIDDLE, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: m.x, y: m.y, button: ui_core.root.BUTTON_MIDDLE, mods: 0u32))
+    route(mut rr, mut d, 7.0)
+    assert(tab_ids(d) == [1u64, 1000u64])
+    move_to(mut rr, 600.0, 400.0)
+    route(mut rr, mut d, 7.5)
+    click_key(mut rr, mut d, row_key_of(13), 8.0)
+    click_key(mut rr, mut d, row_key_of(14), 9.0)
+    settle(mut rr, mut d, 9.5)
+    assert(tab_ids(d) == [1u64, 1000u64, 13u64, 14u64])
+
+    // Dragging the first tab past the second swaps them, and selects it on the way.
+    let a = rect_of(rr, tab_key_of(1))
+    let ay = a.y + a.h / 2.0
+    press(mut rr, a.x + a.w / 2.0, ay)
+    route(mut rr, mut d, 12.0)
+    assert(d.strip.active == Some(1u64) && ui_widgets.shell_sidebar.selected(d.side) == Some(1u64))
+    move_to(mut rr, a.x + a.w / 2.0 + a.w * 0.5, ay)
+    route(mut rr, mut d, 12.1)
+    move_to(mut rr, a.x + a.w / 2.0 + a.w + 10.0, ay)
+    route(mut rr, mut d, 12.2)
+    assert(ui_widgets.tab_strip.phase(d.strip) == PhaseReordering)
+    release(mut rr, a.x + a.w / 2.0 + a.w + 10.0, ay)
+    route(mut rr, mut d, 12.3)
+    assert(tab_ids(d) == [1000u64, 1u64, 13u64, 14u64] && d.status == "Moved Inbox from tab 1 to tab 2.")
+    settle(mut rr, mut d, 13.0)
+
+    // Pulled well below the strip a tab tears out; let go, the demo says where a window
+    // would open, and with one window the tab stays.
+    let b = mid(rr, tab_key_of(13))
+    press(mut rr, b.x, b.y)
+    route(mut rr, mut d, 15.0)
+    move_to(mut rr, b.x + 4.0, b.y + 30.0)
+    route(mut rr, mut d, 15.1)
+    move_to(mut rr, b.x + 20.0, b.y + 120.0)
+    route(mut rr, mut d, 15.2)
+    assert(ui_widgets.tab_strip.phase(d.strip) == PhaseTornOut && string.starts_with(d.status, "Pulled Design system off the strip"))
+    release(mut rr, b.x + 20.0, b.y + 120.0)
+    route(mut rr, mut d, 15.3)
+    let mut want = "Design system was let go at "
+    string.push_u64(mut want, whole(b.x + 20.0))
+    string.push(mut want, ", ")
+    string.push_u64(mut want, whole(b.y + 120.0))
+    assert(string.starts_with(d.status, want) && tab_ids(d) == [1000u64, 1u64, 13u64, 14u64])
+    settle(mut rr, mut d, 16.0)
+
+    // A right click pins a tab: it goes to the front and loses its close button.
+    let c = mid(rr, tab_key_of(14))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: c.x, y: c.y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: c.x, y: c.y, button: ui_core.root.BUTTON_SECONDARY, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: c.x, y: c.y, button: ui_core.root.BUTTON_SECONDARY, mods: 0u32))
+    route(mut rr, mut d, 18.0)
+    settle(mut rr, mut d, 18.0)
+    assert(tab_ids(d) == [14u64, 1000u64, 1u64, 13u64] && d.strip.tabs[0].pinned && d.status == "Pinned Roadmap.")
+    assert(float.lt(float.abs(rect_of(rr, tab_key_of(14)).w - ui_widgets.tab_strip.PINNED_WIDTH), 0.01f32))
+    assert(ui_core.root.node_of_key(rr, ui_widgets.tab_strip.close_key(strip_key(), 14)) == ui_core.arena.NONE_NODE)
+
+    // With a tab focused, the arrows move through the tabs and Delete closes one.
+    click_key(mut rr, mut d, tab_key_of(1), 20.0)
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_RIGHT, 0, 20.1)
+    assert(d.strip.active == Some(13u64) && ui_widgets.shell_sidebar.selected(d.side) == Some(13u64))
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_DELETE, 0, 20.2)
+    assert(tab_ids(d) == [14u64, 1000u64, 1u64] && d.strip.active == Some(1u64))
+    Ok(())
+}
+
+@test
+fn shell_demo_panes_close_resize_peek_and_the_split_divider_drags() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 0.0)
+    let card0 = rect_of(rr, ui_widgets.shell_page.main_key(shell_key()))
+
+    // The inspector's button opens it at the far side, and the card gives it the room.
+    click_key(mut rr, mut d, inspector_button_key(), 1.0)
+    assert(ui_widgets.shell_pane.is_open(d.shell.inspector) && wants_frames(d, 1.05))
+    settle(mut rr, mut d, 2.0)
+    let insp = rect_of(rr, ui_widgets.shell_page.inspector_key(shell_key()))
+    let card1 = rect_of(rr, ui_widgets.shell_page.main_key(shell_key()))
+    assert(float.lt(float.abs(insp.x + insp.w - TEST_W), 0.01f32) && float.lt(float.abs(card1.x + card1.w - (TEST_W - 200.0)), 0.01f32))
+    assert(float.lt(card1.w, card0.w))
+
+    // The split's divider drags inside the card, and Escape puts it back.
+    let dv = mid(rr, split_key())
+    let ratio = d.split.ratio
+    press(mut rr, dv.x, dv.y)
+    route(mut rr, mut d, 4.0)
+    move_to(mut rr, dv.x - 60.0, dv.y)
+    route(mut rr, mut d, 4.1)
+    assert(float.lt(d.split.ratio, ratio - 0.05) && float.lt(rect_of(rr, split_key()).x, dv.x - 50.0))
+    release(mut rr, dv.x - 60.0, dv.y)
+    route(mut rr, mut d, 4.2)
+    let kept = d.split.ratio
+    let dv2 = mid(rr, split_key())
+    press(mut rr, dv2.x, dv2.y)
+    route(mut rr, mut d, 5.0)
+    move_to(mut rr, dv2.x + 40.0, dv2.y)
+    route(mut rr, mut d, 5.1)
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_ESCAPE, 0, 5.2)
+    release(mut rr, dv2.x + 40.0, dv2.y)
+    route(mut rr, mut d, 5.3)
+    assert(float.lt(float.abs(d.split.ratio - kept), 0.001f32))
+
+    // The sidebar's grip widens it; the toggle hides it; resting at the edge peeks.
+    let g = mid(rr, ui_widgets.shell_page.sidebar_grip_key(shell_key()))
+    press(mut rr, g.x, g.y)
+    route(mut rr, mut d, 7.0)
+    move_to(mut rr, g.x + 40.0, g.y)
+    route(mut rr, mut d, 7.1)
+    release(mut rr, g.x + 40.0, g.y)
+    route(mut rr, mut d, 7.2)
+    assert(float.lt(float.abs(d.shell.sidebar.width - 260.0), 0.01f32))
+    assert(float.lt(float.abs(rect_of(rr, ui_widgets.shell_page.main_key(shell_key())).x - 260.0), 0.01f32))
+    click_key(mut rr, mut d, ui_widgets.shell_page.toggle_key(shell_key()), 9.0)
+    assert(!ui_widgets.shell_pane.is_open(d.shell.sidebar) && string.starts_with(d.status, "Sidebar hidden"))
+    move_to(mut rr, 600.0, 300.0)
+    settle(mut rr, mut d, 10.0)
+    assert(ui_core.root.node_of_key(rr, row_key_of(1)) == ui_core.arena.NONE_NODE)
+    assert(float.lt(float.abs(rect_of(rr, ui_widgets.shell_page.main_key(shell_key())).x - ui_widgets.shell_page.FRAME_INSET), 0.01f32))
+    move_to(mut rr, 3.0, 300.0)
+    mount(mut rr, mut d, 12.0)
+    assert(wants_frames(d, 12.0))
+    mount(mut rr, mut d, 12.1)
+    assert(ui_widgets.shell_pane.is_peeking(d.shell.sidebar))
+    mount(mut rr, mut d, 13.0)
+    // The peeking sidebar works: a press on a row selects it.
+    click_key(mut rr, mut d, row_key_of(3), 13.1)
+    assert(ui_widgets.shell_sidebar.selected(d.side) == Some(3u64) && d.strip.active == Some(3u64))
+    move_to(mut rr, 700.0, 300.0)
+    mount(mut rr, mut d, 14.0)
+    mount(mut rr, mut d, 14.2)
+    assert(!ui_widgets.shell_pane.is_peeking(d.shell.sidebar))
+    // Ctrl+Shift+B brings it back for good.
+    key_tap(mut rr, mut d, 0, 66, ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT, 16.0)
+    assert(ui_widgets.shell_pane.is_open(d.shell.sidebar) && d.status == "Sidebar shown.")
+    Ok(())
+}
+
+@test
+fn shell_demo_passes_the_accessibility_audit_and_names_its_parts() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, 0.0)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(is_listed(rr, RoleList, "Notes") && is_listed(rr, RoleTabList, "Open notes") && is_listed(rr, RoleToolbar, "Toolbar"))
+    assert(is_listed(rr, RoleGroup, "Sidebar") && is_listed(rr, RoleGroup, "Main") && !is_listed(rr, RoleGroup, "Inspector"))
+    assert(is_listed(rr, RoleButton, "Hide sidebar") && is_listed(rr, RoleButton, "New note") && is_listed(rr, RoleButton, "Show inspector"))
+    assert(is_listed(rr, RoleButton, "Minimize") && is_listed(rr, RoleButton, "Maximize") && is_listed(rr, RoleButton, "Close"))
+    assert(is_listed(rr, RoleSeparator, "Resize sidebar") && is_listed(rr, RoleSeparator, "Editor and outline widths"))
+    assert(option.unwrap(listed(rr, RoleTab, "Inbox")).selected == SemOn)
+    assert(is_listed(rr, RoleStatus, "Select, rename or drag a row; drag, close or add a tab."))
+
+    // Open inspector, a renamed row under edit, a closed sidebar: still clean.
+    click_key(mut rr, mut d, inspector_button_key(), 1.0)
+    settle(mut rr, mut d, 2.0)
+    click_key(mut rr, mut d, row_key_of(12), 3.0)
+    click_key(mut rr, mut d, row_key_of(12), 3.2)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(is_listed(rr, RoleGroup, "Inspector") && is_listed(rr, RoleButton, "Hide inspector") && is_listed(rr, RoleSeparator, "Resize inspector"))
+    assert(is_listed(rr, RoleTextInput, "Rename Mobile app"))
+    key_tap(mut rr, mut d, 0, ui_core.root.KEY_ESCAPE, 0, 3.3)
+    click_key(mut rr, mut d, ui_widgets.shell_page.toggle_key(shell_key()), 4.0)
+    move_to(mut rr, 600.0, 300.0)
+    settle(mut rr, mut d, 5.0)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(is_listed(rr, RoleButton, "Show sidebar") && !is_listed(rr, RoleGroup, "Sidebar") && !is_listed(rr, RoleList, "Notes"))
+    Ok(())
+}

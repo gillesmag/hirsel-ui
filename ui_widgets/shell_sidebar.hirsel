@@ -1,0 +1,1155 @@
+// An app's sidebar: sections with headers that fold, and rows with an icon, a label, an
+// optional second line, trailing text, a badge and a status mark.
+//
+// The app keeps a `Sidebar` (it owns the sections and rows) and hands it what happens:
+// - `update` for the messages its nodes send (`SideMsg`, mapped into the app's own by `wrap`),
+// - `key_pressed` for `SigKey` and Escape while `focused` or while a name is being edited,
+// - `dragged` and `drag_ended` for `SigPointerDrag` and `SigPointerDragEnd`: a press on a
+//   row is the first step of its drag, so these carry the pointer's selection too,
+// - `text_changed` for `SigTextChanged`,
+// - `sync` after each layout, `tick` each frame while `wants_frames`.
+// Each returns what it did as a `SideEvent` for the app to act on: a row selected, activated,
+// renamed, moved, a section folded.
+//
+// Pointer: a press selects a row; a second press within `DOUBLE_PRESS` starts renaming it
+// (or activates it when rows are not `renamable`). Dragging a row moves it within its section
+// or into another; the rows it passes step aside on springs, the list scrolls near its edges,
+// and Escape puts it back.
+//
+// Keyboard: the list is one tab stop, on the selected row. Up, Down, Home and End move the
+// selection; typing jumps to the next row starting with what was typed; Enter activates.
+// Space lifts the row, the arrows carry it, Space or Enter drops it and Escape puts it back;
+// Alt+Up and Alt+Down move it one place at once. While renaming, Enter keeps the name and
+// Escape drops it.
+//
+// Only the rows near what the list shows are built, so a view costs the rows on screen and
+// the number of sections, not the number of rows. Rows of one section share a height: the
+// tall one when the section is `two_line`.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/shell/sidebar.rs. Moving a row between sections comes from
+// ui_widgets.sortable (rune-kit's sortable), which Rune's sidebar does not use.
+
+pub const ROW_HEIGHT: f32 = 28.0
+pub const TWO_LINE_ROW_HEIGHT: f32 = 40.0
+// How far each level of `depth` moves a row in.
+pub const INDENT: f32 = 16.0
+pub const HEADER_HEIGHT: f32 = 28.0
+// Space at each side of the rows, between rows, and between sections.
+pub const INSET: f32 = 8.0
+pub const ROW_GAP: f32 = 2.0
+pub const SECTION_GAP: f32 = 6.0
+// Seconds within which a second press on a row is a double press.
+pub const DOUBLE_PRESS: f64 = 0.4
+
+const TOP_PAD: f32 = 4.0
+const BOTTOM_PAD: f32 = 16.0
+// Rows built past each end of what shows.
+const OVERSCAN: f32 = 84.0
+// What the list is taken to show before its first layout.
+const UNMEASURED_HEIGHT: f32 = 1200.0
+
+pub type RowStatus: key =
+    StatusNone
+    // Working: a ring.
+    | StatusBusy
+    // Wants the user: a warning dot.
+    | StatusAttention
+    // Something new: an accent dot.
+    | StatusUnread
+
+pub type SideRow {
+    // The app's own number for the row; unique in the sidebar and not 0.
+    id: u64,
+    label: String,
+    // A `ui_text.outline` icon; 0 for none.
+    icon: u32,
+    // A second line under the label, in a `two_line` section.
+    subtitle: String,
+    // Faint text at the row's end: a time, a count of changes.
+    detail: String,
+    // A pill at the row's end.
+    badge: String,
+    status: RowStatus,
+    // Levels the row is moved in.
+    depth: u32,
+}
+
+pub fn side_row(id: u64, take label: String, icon: u32) -> SideRow {
+    SideRow(id: id, label: take label, icon: icon, subtitle: string.new(), detail: string.new(), badge: string.new(), status: StatusNone, depth: 0u32)
+}
+
+pub type SideSection {
+    // The app's own number for the section.
+    id: u64,
+    // Empty for a section with no header.
+    title: String,
+    // Pressing the header folds the section.
+    collapsible: bool,
+    collapsed: bool,
+    two_line: bool,
+    rows: List[SideRow],
+}
+
+pub fn side_section(id: u64, take title: String, take rows: List[SideRow]) -> SideSection {
+    SideSection(id: id, title: take title, collapsible: true, collapsed: false, two_line: false, rows: take rows)
+}
+
+// What the sidebar's nodes send.
+pub type SideMsg: key =
+    // A press on the header of the section with this id.
+    SideToggle(u64)
+    // Enter in the name being edited.
+    | SideRenameCommit
+
+// What a step did, for the app to act on.
+pub type SideEvent =
+    SideNothing
+    | SideSelected(u64)
+    // Enter on a row, or a double press where rows are not renamable.
+    | SideActivated(u64)
+    | SideRenamed(id: u64, name: String)
+    // The row was moved: out of section `from_group` at `from_index`, into `to_group` at
+    // `to_index` (already done in `sections`).
+    | SideMoved(id: u64, mv: sortable.SortMove)
+    | SideToggled(section: u64, collapsed: bool)
+
+pub type SideResult {
+    // The step was the sidebar's and the view must be rebuilt.
+    handled: bool,
+    event: SideEvent,
+}
+
+fn none() -> SideResult { SideResult(handled: false, event: SideNothing) }
+fn did(take event: SideEvent) -> SideResult { SideResult(handled: true, event: take event) }
+
+fn event_of(take r: SideResult) -> SideEvent {
+    let SideResult(handled: _, event: take e) = take r
+    take e
+}
+
+type Rename {
+    id: u64,
+    text: String,
+    // The field has had the keyboard: losing it now keeps the name.
+    focused: bool,
+}
+
+// A stretch of the list's content, from its top.
+type Stretch {
+    y: f32,
+    h: f32,
+}
+
+pub type Sidebar {
+    key: u64,
+    sections: List[SideSection],
+    // The selected row's id.
+    selected: Option[u64],
+    // Rows can be dragged and carried to a new place.
+    reorderable: bool,
+    // A double press on a row edits its name.
+    renamable: bool,
+    // The list or something in it has the keyboard, as of the last `sync`.
+    focused: bool,
+    rename: Option[Rename],
+    sort: sortable.Sortable,
+    shifts: springs.Springs,
+    typed: list_nav.TypeAhead,
+    // Where the list is and how far it is scrolled, as of the last `sync`.
+    scroll: f32,
+    max_scroll: f32,
+    view_y: f32,
+    view_h: f32,
+    // Things `sync` is to do: give the selected row the keyboard, bring a stretch into view,
+    // scroll to an offset.
+    focus_want: bool,
+    reveal_want: Option[Stretch],
+    scroll_want: Option[f32],
+    // The row last pressed and when, for the double press.
+    press_id: u64,
+    press_at: f64,
+    // The row a drag is on: its node's key and its place.
+    drag_key: u64,
+    drag_slot: Option[sortable.SortSlot],
+    drag_at: f64,
+}
+
+pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
+    Sidebar(
+        key: key,
+        sections: take sections,
+        selected: None,
+        reorderable: true,
+        renamable: true,
+        focused: false,
+        rename: None,
+        sort: sortable.sortable_new(ROW_GAP),
+        shifts: springs.springs_new(),
+        typed: list_nav.type_ahead_new(),
+        scroll: 0.0f32,
+        max_scroll: 0.0f32,
+        view_y: 0.0f32,
+        view_h: 0.0f32,
+        focus_want: false,
+        reveal_want: None,
+        scroll_want: None,
+        press_id: 0u64,
+        press_at: -1.0f64,
+        drag_key: 0u64,
+        drag_slot: None,
+        drag_at: 0.0f64,
+    )
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+// The scroll node the rows are in.
+pub fn list_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_list", key) }
+pub fn row_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_row", key ^ ui_core.vnode.key_indexed("side_id", id)) }
+// The node that holds the keyboard for the row with `id`: what `ui_core.root.focused_key`
+// reports while the row is focused.
+pub fn row_focus_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_focus", key ^ ui_core.vnode.key_indexed("side_id", id)) }
+pub fn header_key(key: u64, section: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_header", key ^ ui_core.vnode.key_indexed("side_id", section)) }
+// The text field of the name being edited.
+pub fn rename_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_rename", key) }
+
+// ============================================================================
+// Where things are
+// ============================================================================
+
+fn head_h(sec: SideSection) -> f32 noalloc {
+    if string.byte_len(sec.title) == 0 { 0.0 } else { HEADER_HEIGHT }
+}
+
+fn row_h(sec: SideSection) -> f32 noalloc {
+    if sec.two_line { TWO_LINE_ROW_HEIGHT } else { ROW_HEIGHT }
+}
+
+fn shown_rows(sec: SideSection) -> u64 noalloc {
+    if sec.collapsed { 0 } else { list.len(sec.rows) }
+}
+
+fn rows_h(sec: SideSection) -> f32 noalloc {
+    let n = shown_rows(sec)
+    if n == 0 { return 0.0 }
+    let nf: f32 = float.from_int(n)
+    nf * row_h(sec) + (nf - 1.0) * ROW_GAP
+}
+
+// The gap between a header and the rows under it.
+fn body_gap(sec: SideSection) -> f32 noalloc {
+    if float.gt(head_h(sec), 0.0f32) && shown_rows(sec) > 0 { ROW_GAP } else { 0.0 }
+}
+
+fn section_h(sec: SideSection) -> f32 noalloc {
+    head_h(sec) + body_gap(sec) + rows_h(sec)
+}
+
+// Where section `si` starts in the list's content.
+fn section_top(sb: Sidebar, si: u64) -> f32 noalloc {
+    let mut y = TOP_PAD
+    for j in 0 .. si {
+        y += section_h(sb.sections[j]) + SECTION_GAP
+    }
+    y
+}
+
+fn whole(v: f32) -> u64 noalloc {
+    let r: Result[u64, FloatError] = float.to_int(std.float.max_f32(v, 0.0f32))
+    match r {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+}
+
+// The rows of a section starting at content `top` that are near what the list shows:
+// `first` up to but not including `last`.
+fn near_rows(sb: Sidebar, sec: SideSection, top: f32) -> (u64, u64) noalloc {
+    let n = shown_rows(sec)
+    if n == 0 { return (0u64, 0u64) }
+    let shows = if float.gt(sb.view_h, 0.0f32) { sb.view_h } else { UNMEASURED_HEIGHT }
+    let lo = sb.scroll - OVERSCAN
+    let hi = sb.scroll + shows + OVERSCAN
+    let rows_top = top + head_h(sec) + body_gap(sec)
+    let pitch = row_h(sec) + ROW_GAP
+    let first = whole(float.floor((lo - rows_top) / pitch))
+    let last = whole(float.ceil((hi - rows_top) / pitch))
+    (if first < n { first } else { n }, if last < n { last } else { n })
+}
+
+// The place of the row with `id`: its section and its index there.
+pub fn find(sb: Sidebar, id: u64) -> Option[sortable.SortSlot] noalloc {
+    for si in 0u64 .. list.len(sb.sections) {
+        for i in 0u64 .. list.len(sb.sections[si].rows) {
+            if sb.sections[si].rows[i].id == id { return Some(sortable.SortSlot(group: si, index: i)) }
+        }
+    }
+    None
+}
+
+// The id of the row whose node has `key`; 0 when it is none of the sidebar's.
+fn id_of_key(sb: Sidebar, key: u64) -> u64 noalloc {
+    for si in 0u64 .. list.len(sb.sections) {
+        for i in 0u64 .. list.len(sb.sections[si].rows) {
+            if row_key(sb.key, sb.sections[si].rows[i].id) == key { return sb.sections[si].rows[i].id }
+        }
+    }
+    0
+}
+
+fn id_at(sb: Sidebar, at: sortable.SortSlot) -> u64 noalloc {
+    if at.group < list.len(sb.sections) && at.index < list.len(sb.sections[at.group].rows) { sb.sections[at.group].rows[at.index].id } else { 0 }
+}
+
+fn selected_slot(sb: Sidebar) -> Option[sortable.SortSlot] noalloc {
+    match sb.selected {
+        Some(id) => find(sb, id),
+        None => None,
+    }
+}
+
+// The stretch of content row `at` rests in.
+fn row_stretch(sb: Sidebar, at: sortable.SortSlot) -> Stretch noalloc {
+    let top = section_top(sb, at.group)
+    let i: f32 = float.from_int(at.index)
+    let h = row_h(sb.sections[at.group])
+    Stretch(y: top + head_h(sb.sections[at.group]) + body_gap(sb.sections[at.group]) + i * (h + ROW_GAP), h: h)
+}
+
+// Tells the sortable where every header and row rests, in window coordinates, from the
+// sections themselves: nothing is read from the layout, so rows that are not built count.
+fn refresh_layout(mut sb: Sidebar) {
+    let mut groups: List[sortable.SortGroup] = list.new()
+    let mut y = sb.view_y - sb.scroll + TOP_PAD
+    for si in 0u64 .. list.len(sb.sections) {
+        let head = head_h(sb.sections[si])
+        let gap = body_gap(sb.sections[si])
+        let rh = row_h(sb.sections[si])
+        let collapsed = sb.sections[si].collapsed
+        let count = list.len(sb.sections[si].rows)
+        let mut items: List[sortable.Span] = list.with_capacity(count)
+        for i in 0 .. count {
+            let f: f32 = float.from_int(i)
+            list.push(mut items, if collapsed { sortable.span(0.0, 0.0) } else { sortable.span(y + head + gap + f * (rh + ROW_GAP), rh) })
+        }
+        list.push(mut groups, sortable.SortGroup(
+            collapsed: collapsed,
+            header: sortable.span(y, head),
+            body: sortable.span(y + head + gap, rows_h(sb.sections[si])),
+            items: take items,
+        ))
+        y += section_h(sb.sections[si]) + SECTION_GAP
+    }
+    sb.sort.layout = sortable.SortLayout(groups: take groups, viewport: sortable.span(sb.view_y, sb.view_h), scroll: sb.scroll, max_scroll: sb.max_scroll)
+}
+
+// Aims the springs of the headers and of the rows near what shows at where the move in
+// flight puts them. The moving row itself follows the pointer with no spring.
+fn retarget(mut sb: Sidebar) {
+    let mut top = TOP_PAD
+    for si in 0u64 .. list.len(sb.sections) {
+        springs.aim(mut sb.shifts, header_key(sb.key, sb.sections[si].id), sortable.group_shift(sb.sort, si))
+        let (first, last) = near_rows(sb, sb.sections[si], top)
+        for i in first .. last {
+            let k = row_key(sb.key, sb.sections[si].rows[i].id)
+            if sortable.is_moving(sb.sort, si, i) {
+                springs.drop_key(mut sb.shifts, k)
+            } else {
+                springs.aim(mut sb.shifts, k, sortable.item_shift(sb.sort, si, i))
+            }
+        }
+        top += section_h(sb.sections[si]) + SECTION_GAP
+    }
+}
+
+// ============================================================================
+// Selection, folding and renaming
+// ============================================================================
+
+pub fn selected(sb: Sidebar) -> Option[u64] noalloc {
+    sb.selected
+}
+
+// Selects the row with `id` and brings it into view. True when the selection changed.
+pub fn select(mut sb: Sidebar, id: u64) -> bool {
+    let at = match find(sb, id) {
+        Some(a) => a,
+        None => return false,
+    }
+    let changed = sb.selected != Some(id)
+    sb.selected = Some(id)
+    if !sb.sections[at.group].collapsed {
+        sb.reveal_want = Some(row_stretch(sb, at))
+    }
+    changed
+}
+
+pub fn is_renaming(sb: Sidebar) -> bool noalloc {
+    match sb.rename {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The id of the row whose name is being edited.
+pub fn renaming(sb: Sidebar) -> Option[u64] noalloc {
+    match sb.rename {
+        Some(r) => Some(r.id),
+        None => None,
+    }
+}
+
+// Starts editing the name of the row with `id`: the field takes the keyboard at the next
+// `sync`. True when the row exists.
+pub fn rename_start(mut sb: Sidebar, id: u64) -> bool {
+    let at = match find(sb, id) {
+        Some(a) => a,
+        None => return false,
+    }
+    let _ = select(mut sb, id)
+    sb.sort.phase = SortIdle
+    springs.clear(mut sb.shifts)
+    sb.rename = Some(Rename(id: id, text: string.from(sb.sections[at.group].rows[at.index].label), focused: false))
+    true
+}
+
+// Drops the name being edited; the keyboard goes back to the row.
+pub fn rename_cancel(mut sb: Sidebar) -> bool {
+    if !is_renaming(sb) { return false }
+    sb.rename = None
+    sb.focus_want = true
+    true
+}
+
+// Keeps the name being edited. An empty name, or the same one, changes nothing.
+pub fn rename_commit(mut sb: Sidebar) -> SideResult {
+    let was = replace(mut sb.rename, None)
+    let Rename(id, text: take name, ..) = match take was {
+        Some(take r) => take r,
+        None => return none(),
+    }
+    sb.focus_want = true
+    let at = match find(sb, id) {
+        Some(a) => a,
+        None => return did(SideNothing),
+    }
+    if string.byte_len(name) == 0 || name == sb.sections[at.group].rows[at.index].label {
+        return did(SideNothing)
+    }
+    sb.sections[at.group].rows[at.index].label = string.from(name)
+    did(SideRenamed(id: id, name: take name))
+}
+
+// Folds or unfolds the section with `id`.
+pub fn set_collapsed(mut sb: Sidebar, id: u64, collapsed: bool) -> bool {
+    for si in 0u64 .. list.len(sb.sections) {
+        if sb.sections[si].id == id {
+            if sb.sections[si].collapsed == collapsed { return false }
+            sb.sections[si].collapsed = collapsed
+            return true
+        }
+    }
+    false
+}
+
+fn toggle_section(mut sb: Sidebar, id: u64) -> SideResult {
+    for si in 0u64 .. list.len(sb.sections) {
+        if sb.sections[si].id == id {
+            if !sb.sections[si].collapsible { return none() }
+            let next = !sb.sections[si].collapsed
+            sb.sections[si].collapsed = next
+            return did(SideToggled(section: id, collapsed: next))
+        }
+    }
+    none()
+}
+
+fn pressed(mut sb: Sidebar, id: u64, now: f64) -> SideResult {
+    if find(sb, id) == None { return none() }
+    let again = sb.press_id == id && float.ge(sb.press_at, 0.0f64) && float.lt(now - sb.press_at, DOUBLE_PRESS)
+    sb.press_id = id
+    sb.press_at = if again { -1.0 } else { now }
+    // A press on another row while a name is edited keeps that name.
+    let kept = match renaming(sb) {
+        Some(editing) => if editing == id { return none() } else { rename_commit(mut sb) },
+        None => none(),
+    }
+    let changed = select(mut sb, id)
+    if again {
+        if sb.renamable {
+            let _ = rename_start(mut sb, id)
+            return did(SideNothing)
+        }
+        return did(SideActivated(id))
+    }
+    match kept.event {
+        SideRenamed(..) => kept,
+        _ => did(if changed { SideSelected(id) } else { SideNothing }),
+    }
+}
+
+// A message from one of the sidebar's nodes, at `now`.
+pub fn update(mut sb: Sidebar, msg: SideMsg, now: f64) -> SideResult {
+    match msg {
+        SideToggle(id) => toggle_section(mut sb, id),
+        SideRenameCommit => rename_commit(mut sb),
+    }
+}
+
+// The text of the field with `input_key` changed. True when it is the name being edited.
+pub fn text_changed(mut sb: Sidebar, input_key: u64, value: String) -> bool {
+    if input_key != rename_key(sb.key) { return false }
+    let was = replace(mut sb.rename, None)
+    match take was {
+        Some(r) => {
+            sb.rename = Some(Rename(id: r.id, text: string.from(value), focused: r.focused))
+            true
+        },
+        None => false,
+    }
+}
+
+// ============================================================================
+// Moving rows
+// ============================================================================
+
+fn move_row(mut sb: Sidebar, mv: sortable.SortMove) -> SideResult {
+    if mv.from_group >= list.len(sb.sections) || mv.to_group >= list.len(sb.sections) { return did(SideNothing) }
+    if mv.from_index >= list.len(sb.sections[mv.from_group].rows) { return did(SideNothing) }
+    let row = list.remove(mut sb.sections[mv.from_group].rows, mv.from_index)
+    let id = row.id
+    let len = list.len(sb.sections[mv.to_group].rows)
+    let to = if mv.to_index < len { mv.to_index } else { len }
+    list.insert(mut sb.sections[mv.to_group].rows, to, take row)
+    // Everything rests where the move left it.
+    springs.clear(mut sb.shifts)
+    if !sb.sections[mv.to_group].collapsed {
+        sb.reveal_want = Some(row_stretch(sb, sortable.SortSlot(group: mv.to_group, index: to)))
+    }
+    did(SideMoved(id: id, mv: sortable.SortMove(from_group: mv.from_group, from_index: mv.from_index, to_group: mv.to_group, to_index: to)))
+}
+
+// Carries out what a step of the sortable asks for.
+fn carry_out(mut sb: Sidebar, take fx: sortable.SortEffects) -> SideResult {
+    let sortable.SortEffects(handled, changed, commit, scroll_to, reveal, announce: _) = take fx
+    match scroll_to {
+        Some(y) => { sb.scroll_want = Some(y) },
+        None => {},
+    }
+    let out = match commit {
+        Some(mv) => move_row(mut sb, mv),
+        None => {
+            match reveal {
+                Some(slot) => {
+                    if slot.group < list.len(sb.sections) && !sb.sections[slot.group].collapsed {
+                        let mut at = slot
+                        let len = list.len(sb.sections[slot.group].rows)
+                        if at.index >= len && len > 0 { at = sortable.SortSlot(group: slot.group, index: len - 1) }
+                        if len > 0 { sb.reveal_want = Some(row_stretch(sb, at)) }
+                    }
+                },
+                None => {},
+            }
+            retarget(mut sb)
+            SideResult(handled: handled || changed, event: SideNothing)
+        },
+    }
+    out
+}
+
+// True while a row is dragged or carried.
+pub fn is_moving(sb: Sidebar) -> bool noalloc {
+    sortable.is_active(sb.sort)
+}
+
+// One step of a pointer drag (`SigPointerDrag`), at `now`: the press on a row, which selects
+// it, or a move of the pointer with it held. `handled` false means the drag is not on one of
+// the sidebar's rows.
+pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> SideResult {
+    let held = sb.drag_key != 0 && drag.key == sb.drag_key
+    if !held {
+        let id = id_of_key(sb, drag.key)
+        if id == 0 { return none() }
+        let out = pressed(mut sb, id, now)
+        sb.focus_want = !is_renaming(sb)
+        if !sb.reorderable || is_renaming(sb) { return SideResult(handled: true, event: event_of(take out)) }
+        let slot = match find(sb, id) {
+            Some(s) => s,
+            None => return none(),
+        }
+        sb.drag_key = drag.key
+        sb.drag_slot = Some(slot)
+        sb.drag_at = now
+        refresh_layout(mut sb)
+        let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, 0.0, 0.0, drag.y, 0.0)
+        let _ = carry_out(mut sb, take fx)
+        return SideResult(handled: true, event: event_of(take out))
+    }
+    let slot = match sb.drag_slot {
+        Some(s) => s,
+        None => return none(),
+    }
+    let dt = std.float.clamp_f32(float.narrow(now - sb.drag_at), 0.0f32, 0.05f32)
+    sb.drag_at = now
+    refresh_layout(mut sb)
+    let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, drag.dx, drag.dy, drag.y, dt)
+    let out = carry_out(mut sb, take fx)
+    SideResult(handled: out.handled, event: SideNothing)
+}
+
+// The drag on the node with `drag_key` ended (`SigPointerDragEnd`).
+pub fn drag_ended(mut sb: Sidebar, drag_key: u64, cancelled: bool) -> SideResult {
+    if drag_key == 0 || drag_key != sb.drag_key { return none() }
+    sb.drag_key = 0
+    let slot = match replace(mut sb.drag_slot, None) {
+        Some(s) => s,
+        None => return none(),
+    }
+    let was_dragging = match sb.sort.phase {
+        SortDragging(..) => true,
+        _ => false,
+    }
+    let rest = sortable.item_shift(sb.sort, slot.group, slot.index)
+    let fx = sortable.released(mut sb.sort, cancelled)
+    let out = carry_out(mut sb, take fx)
+    match out.event {
+        SideMoved(..) => {
+            // The row's node went to another place in the tree: the keyboard goes with it.
+            sb.focus_want = true
+            out
+        },
+        _ => {
+            if was_dragging {
+                // Not moved: it springs back from where it was let go.
+                let id = id_at(sb, slot)
+                if id != 0 { springs.release(mut sb.shifts, row_key(sb.key, id), rest) }
+                // A drag is not the first half of a double press.
+                sb.press_at = -1.0
+            }
+            SideResult(handled: was_dragging, event: SideNothing)
+        },
+    }
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+// The row `step` away from `at` among the rows that show.
+fn stepped(sb: Sidebar, at: Option[sortable.SortSlot], key_code: u32) -> Option[sortable.SortSlot] noalloc {
+    let n = list.len(sb.sections)
+    let forward = key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_HOME
+    let from_end = key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
+    let start = match at {
+        Some(a) => if from_end { None } else { Some(a) },
+        None => None,
+    }
+    match start {
+        Some(a) => {
+            if forward {
+                if a.index + 1 < shown_rows(sb.sections[a.group]) { return Some(sortable.SortSlot(group: a.group, index: a.index + 1)) }
+                let mut g = a.group + 1
+                while g < n {
+                    if shown_rows(sb.sections[g]) > 0 { return Some(sortable.SortSlot(group: g, index: 0u64)) }
+                    g += 1
+                }
+                Some(a)
+            } else {
+                if a.index > 0 && !sb.sections[a.group].collapsed { return Some(sortable.SortSlot(group: a.group, index: a.index - 1)) }
+                let mut g = a.group
+                while g > 0 {
+                    g -= 1
+                    let rows = shown_rows(sb.sections[g])
+                    if rows > 0 { return Some(sortable.SortSlot(group: g, index: rows - 1)) }
+                }
+                Some(a)
+            }
+        },
+        None => {
+            // No row yet, or Home and End: the first row that shows, or the last.
+            if forward {
+                for g in 0 .. n {
+                    if shown_rows(sb.sections[g]) > 0 { return Some(sortable.SortSlot(group: g, index: 0u64)) }
+                }
+            } else {
+                let mut g = n
+                while g > 0 {
+                    g -= 1
+                    let rows = shown_rows(sb.sections[g])
+                    if rows > 0 { return Some(sortable.SortSlot(group: g, index: rows - 1)) }
+                }
+            }
+            None
+        },
+    }
+}
+
+fn select_slot(mut sb: Sidebar, at: sortable.SortSlot) -> SideResult {
+    let id = id_at(sb, at)
+    if id == 0 { return none() }
+    let changed = select(mut sb, id)
+    sb.focus_want = true
+    did(if changed { SideSelected(id) } else { SideNothing })
+}
+
+// Typing jumps to the next row that shows whose label starts with what was typed.
+fn type_to(mut sb: Sidebar, codepoint: u32, now: f64) -> SideResult {
+    list_nav.type_ahead_step(mut sb.typed, codepoint, now)
+    let mut labels: List[String] = list.new()
+    let mut slots: List[sortable.SortSlot] = list.new()
+    let mut at: Option[u64] = None
+    for si in 0u64 .. list.len(sb.sections) {
+        for i in 0u64 .. shown_rows(sb.sections[si]) {
+            if Some(sb.sections[si].rows[i].id) == sb.selected { at = Some(list.len(labels)) }
+            list.push(mut labels, string.from(sb.sections[si].rows[i].label))
+            list.push(mut slots, sortable.SortSlot(group: si, index: i))
+        }
+    }
+    match list_nav.type_select(sb.typed.prefix, at, labels, list.new()) {
+        Some(i) => {
+            let _ = select_slot(mut sb, slots[i])
+            did(match sb.selected {
+                Some(id) => SideSelected(id),
+                None => SideNothing,
+            })
+        },
+        None => did(SideNothing),
+    }
+}
+
+// A key press at `now` (`SigKey`, and Escape as `KEY_ESCAPE`). Hand it over while the sidebar
+// is `focused` or a name is being edited; `handled` false means the key is someone else's.
+pub fn key_pressed(mut sb: Sidebar, codepoint: u32, key_code: u32, mods: u32, now: f64) -> SideResult {
+    if is_renaming(sb) {
+        if key_code == ui_core.root.KEY_ESCAPE {
+            let _ = rename_cancel(mut sb)
+            return did(SideNothing)
+        }
+        return none()
+    }
+    if !sb.focused { return none() }
+    let chord = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0
+    if chord { return none() }
+    let alt = (mods & ui_core.root.MOD_ALT) != 0
+    let steps = key_code == ui_core.root.KEY_UP || key_code == ui_core.root.KEY_DOWN || key_code == ui_core.root.KEY_HOME || key_code == ui_core.root.KEY_END
+    let typing = sb.typed.typing && float.le(now - sb.typed.at, list_nav.TYPE_PAUSE)
+    let carried = sortable.lifted_by_keyboard(sb.sort)
+    let lifts = key_code == ui_core.root.KEY_SPACE && !typing && !alt
+    if sb.reorderable && (carried || lifts || (alt && steps)) {
+        refresh_layout(mut sb)
+        let cursor = selected_slot(sb)
+        let fx = sortable.key_pressed(mut sb.sort, cursor, key_code, mods)
+        if fx.handled {
+            let out = carry_out(mut sb, take fx)
+            sb.focus_want = true
+            return SideResult(handled: true, event: event_of(take out))
+        }
+        if carried { return none() }
+    }
+    if alt { return none() }
+    if steps {
+        return match stepped(sb, selected_slot(sb), key_code) {
+            Some(next) => {
+                let out = select_slot(mut sb, next)
+                SideResult(handled: true, event: event_of(take out))
+            },
+            None => did(SideNothing),
+        }
+    }
+    if key_code == ui_core.root.KEY_ENTER {
+        return match sb.selected {
+            Some(id) => did(SideActivated(id)),
+            None => none(),
+        }
+    }
+    if codepoint >= 32 && codepoint != 127 && (codepoint != 32 || typing) {
+        return type_to(mut sb, codepoint, now)
+    }
+    none()
+}
+
+// ============================================================================
+// Sync and frames
+// ============================================================================
+
+// Reads the list back from the last layout and does what was put off until there was one:
+// scrolling, bringing a row into view, moving the keyboard. `handled` true means the view
+// must be rebuilt; the event is a name kept because its field lost the keyboard.
+pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideResult {
+    let node = ui_core.root.node_of_key(rr, list_key(sb.key))
+    if node == ui_core.arena.NONE_NODE { return none() }
+    let idx: u64 = int.widen(node)
+    let mut changed = false
+    let rect = rr.tree.window_rects[idx]
+    if float.gt(float.abs(rect.h - sb.view_h), 0.5f32) || float.gt(float.abs(rect.y - sb.view_y), 0.5f32) {
+        sb.view_h = rect.h
+        sb.view_y = rect.y
+        changed = true
+    }
+    if let Some(y) = replace(mut sb.scroll_want, None) {
+        ui_core.root.set_scroll(mut rr, node, 0.0f32, y)
+    }
+    if let Some(st) = replace(mut sb.reveal_want, None) {
+        let at = rr.tree.scrolls[idx].offset_y
+        let shows = rr.tree.local_rects[idx].h
+        if float.lt(st.y - TOP_PAD, at) {
+            ui_core.root.set_scroll(mut rr, node, 0.0f32, st.y - TOP_PAD)
+        } else if float.gt(st.y + st.h + TOP_PAD, at + shows) {
+            ui_core.root.set_scroll(mut rr, node, 0.0f32, st.y + st.h + TOP_PAD - shows)
+        }
+    }
+    let sc = rr.tree.scrolls[idx]
+    let max_scroll = std.float.max_f32(0.0f32, sc.content_h - rr.tree.local_rects[idx].h)
+    if float.gt(float.abs(sc.offset_y - sb.scroll), 0.01f32) || float.gt(float.abs(max_scroll - sb.max_scroll), 0.5f32) {
+        sb.scroll = sc.offset_y
+        sb.max_scroll = max_scroll
+        changed = true
+        // The rows near what shows changed under a move in flight.
+        if sortable.is_active(sb.sort) {
+            refresh_layout(mut sb)
+            retarget(mut sb)
+        }
+    }
+    let mut event: SideEvent = SideNothing
+    let field = rename_key(sb.key)
+    let was = replace(mut sb.rename, None)
+    match take was {
+        Some(r) => {
+            let has = ui_core.root.focused_key(rr) == field
+            if !r.focused {
+                let got = has || ui_core.root.focus_key(mut rr, field)
+                sb.rename = Some(Rename(id: r.id, text: string.from(r.text), focused: got))
+                if got { changed = true }
+            } else if !has {
+                // The field lost the keyboard: the name is kept, and the keyboard stays where
+                // it went.
+                sb.rename = Some(Rename(id: r.id, text: string.from(r.text), focused: true))
+                let kept = rename_commit(mut sb)
+                sb.focus_want = false
+                event = event_of(take kept)
+                changed = true
+            } else {
+                sb.rename = Some(Rename(id: r.id, text: string.from(r.text), focused: true))
+            }
+        },
+        None => {},
+    }
+    if replace(mut sb.focus_want, false) {
+        match sb.selected {
+            Some(id) => { if ui_core.root.focus_key(mut rr, row_focus_key(sb.key, id)) { changed = true } },
+            None => {},
+        }
+    }
+    let focused = ui_core.root.focus_within(rr, list_key(sb.key))
+    // The keyboard belongs on the selected row. A rebuilt list can leave it on the node of
+    // another row (nodes are matched by their place, and scrolling changes which rows are
+    // built), and a press on a header puts it there.
+    if focused && !is_renaming(sb) {
+        match sb.selected {
+            Some(id) => {
+                let want = row_focus_key(sb.key, id)
+                if ui_core.root.focused_key(rr) != want && ui_core.root.focus_key(mut rr, want) { changed = true }
+            },
+            None => {},
+        }
+    }
+    if focused != sb.focused {
+        sb.focused = focused
+        changed = true
+        if !focused && sortable.lifted_by_keyboard(sb.sort) {
+            // The list lost the keyboard with a row up: it goes back.
+            sb.sort.phase = SortIdle
+            retarget(mut sb)
+        }
+    }
+    SideResult(handled: changed, event: take event)
+}
+
+// A frame passed, `dt` seconds after the last: the springs move, and a drag held near an
+// edge of the list goes on scrolling it. True when the view must be rebuilt.
+pub fn tick(mut sb: Sidebar, dt: f32) -> bool {
+    let mut changed = springs.step(mut sb.shifts, dt)
+    if sortable.wants_ticks(sb.sort) {
+        refresh_layout(mut sb)
+        let fx = sortable.tick(mut sb.sort, dt)
+        let out = carry_out(mut sb, take fx)
+        if out.handled { changed = true }
+    }
+    changed
+}
+
+pub fn wants_frames(sb: Sidebar) -> bool noalloc {
+    springs.moving(sb.shifts) || sortable.wants_ticks(sb.sort)
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn label_text[Msg](th: theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color), NoWrap])
+}
+
+fn status_word(status: RowStatus) -> String {
+    match status {
+        StatusNone => "",
+        StatusBusy => "Working",
+        StatusAttention => "Needs attention",
+        StatusUnread => "Unread",
+    }
+}
+
+// The 20 by 20 slot at a row's end: a ring while it works, a dot for the rest.
+fn status_slot[Msg](th: theme.Theme, status: RowStatus) -> ui_core.vnode.View[Msg] {
+    let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let mark: ui_core.vnode.View[Msg] = match status {
+        StatusNone => ui_core.vnode.empty(),
+        StatusBusy => ui_core.vnode.box_v([W(12.0), H(12.0), Radius(6.0), Border(width: 2.0, color: th.text_muted)], take no_kids),
+        StatusAttention => ui_core.vnode.box_v([W(7.0), H(7.0), Radius(3.5), Bg(th.warning)], take no_kids),
+        StatusUnread => ui_core.vnode.box_v([W(7.0), H(7.0), Radius(3.5), Bg(th.accent)], take no_kids),
+    }
+    ui_core.vnode.row([W(20.0), H(20.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Shrink(0.0), SemHidden], [take mark])
+}
+
+// What a screen reader reads after the row's name: its trailing text, badge and status.
+fn row_value(row: SideRow) -> String {
+    let mut out = string.new()
+    for part in [string.from(row.detail), string.from(row.badge), status_word(row.status)] {
+        if string.byte_len(part) == 0 { continue }
+        if string.byte_len(out) > 0 { string.push(mut out, ", ") }
+        string.push(mut out, part)
+    }
+    out
+}
+
+fn row_view[Msg](
+    th: theme.Theme,
+    sb: Sidebar,
+    si: u64,
+    i: u64,
+    row: SideRow,
+    wrap: fn(take SideMsg) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let key = row_key(sb.key, row.id)
+    let on = sb.selected == Some(row.id)
+    let two_line = sb.sections[si].two_line
+    let height = if two_line { TWO_LINE_ROW_HEIGHT } else { ROW_HEIGHT }
+    let up = sortable.is_moving(sb.sort, si, i)
+    let editing = renaming(sb) == Some(row.id)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if row.icon != 0 {
+        list.push(mut kids, ui_core.vnode.row(
+            [W(16.0), H(16.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Shrink(0.0), SemHidden],
+            [ui_core.vnode.icon(row.icon, 14.0f32, if on { th.text } else { th.text_muted })],
+        ))
+    }
+    if editing {
+        let text = match sb.rename {
+            Some(r) => string.from(r.text),
+            None => string.new(),
+        }
+        let mut field_name = "Rename "
+        string.push(mut field_name, row.label)
+        list.push(mut kids, ui_core.vnode.named(ui_core.vnode.text_input(
+            rename_key(sb.key),
+            take text,
+            "",
+            [WGrow(1.0), H(22.0), PadXY(x: 5.0, y: 2.0), FontSize(13.0), FontId(th.font_ui), TextColor(th.text), Bg(th.bg), Border(width: 1.0, color: th.border_focus), Radius(4.0)],
+            [],
+            Some(wrap(SideRenameCommit)),
+        ), take field_name))
+    } else {
+        let mut lines: List[ui_core.vnode.View[Msg]] = [label_text(th, string.from(row.label), 13.0f32, th.text)]
+        if two_line && string.byte_len(row.subtitle) > 0 {
+            list.push(mut lines, label_text(th, string.from(row.subtitle), 11.5f32, th.text_muted))
+        }
+        list.push(mut kids, ui_core.vnode.col([WGrow(1.0), MinW(0.0), Clip, Gap(1.0), JustifyContent(JustifyCenter), SemHidden], take lines))
+        if string.byte_len(row.detail) > 0 {
+            list.push(mut kids, ui_core.vnode.row([Shrink(0.0), SemHidden], [label_text(th, string.from(row.detail), 11.5f32, th.text_muted)]))
+        }
+        if string.byte_len(row.badge) > 0 {
+            list.push(mut kids, ui_core.vnode.row(
+                [H(16.0), PadXY(x: 5.0, y: 0.0), Radius(8.0), Bg(th.border), AlignItems(AlignCenter), Shrink(0.0), SemHidden],
+                [label_text(th, string.from(row.badge), 10.5f32, th.text)],
+            ))
+        }
+    }
+    if row.status != StatusNone {
+        list.push(mut kids, status_slot(th, row.status))
+    }
+    let depth: f32 = float.from_int(row.depth)
+    let fill = if up { th.surface_raised } else if on { th.surface_alt } else { ui_core.geom.transparent() }
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, AlignItems(AlignCenter), Gap(8.0), H(height), Shrink(0.0), Radius(6.0), Bg(fill),
+        PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 6.0f32, bottom: 0.0f32, left: INSET + depth * INDENT)),
+        SemRole(RoleListItem), SemSelected(on),
+        SemPos(pos: int.truncate(i + 1), count: int.truncate(list.len(sb.sections[si].rows))),
+    ]
+    if row.depth > 0 { list.push(mut ops, SemLevel(row.depth + 1)) }
+    // A press is the first step of a drag, also where rows cannot be moved.
+    if !editing { list.push(mut ops, Draggable) }
+    let asked = sortable.item_shift(sb.sort, si, i)
+    let dy = if up { asked } else { springs.value(sb.shifts, key, asked) }
+    if float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: 0.0, y: dy)) }
+    if up {
+        list.push(mut ops, Raise)
+        list.push(mut ops, Shadow(blur: 14.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.35)))
+        list.push(mut ops, Border(width: 1.0, color: th.border_focus))
+    }
+    let mut name = string.from(row.label)
+    if two_line && string.byte_len(row.subtitle) > 0 {
+        string.push(mut name, ", ")
+        string.push(mut name, row.subtitle)
+    }
+    let base = ui_core.style.resolve_ops(ops)
+    let hover: List[ui_core.style.StyleOp] = if on || up || editing { [] } else { [Bg(th.surface_alt)] }
+    let body: ui_core.vnode.View[Msg] = BoxNode(
+        key: key,
+        style: base,
+        hover_style: Some(ui_core.style.resolve_ops_base(base, hover)),
+        on_click: None,
+        label: take name,
+        value: row_value(row),
+        children: take kids,
+    )
+    // The field takes the presses and the keys: the row around it is only a row.
+    if editing { return take body }
+    // The selected row is the list's one tab stop; with none selected every row is one.
+    let stop: i32 = if on || sb.selected == None { 0 } else { -1 }
+    ui_core.vnode.focusable(row_focus_key(sb.key, row.id), stop, 0u64, take body)
+}
+
+fn header_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, wrap: fn(take SideMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    let key = header_key(sb.key, sb.sections[si].id)
+    let collapsed = sb.sections[si].collapsed
+    let collapsible = sb.sections[si].collapsible
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if collapsible {
+        list.push(mut kids, ui_core.vnode.row(
+            [W(12.0), H(12.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter), Shrink(0.0), SemHidden],
+            [ui_core.vnode.icon(if collapsed { ui_text.outline.ICON_CHEVRON_RIGHT } else { ui_text.outline.ICON_CHEVRON_DOWN }, 9.0f32, th.text_muted)],
+        ))
+    }
+    list.push(mut kids, ui_core.vnode.col([WGrow(1.0), MinW(0.0), Clip, SemHidden], [label_text(th, string.from(sb.sections[si].title), 11.5f32, th.text_muted)]))
+    if collapsed {
+        let mut count = string.new()
+        string.push_u64(mut count, list.len(sb.sections[si].rows))
+        list.push(mut kids, ui_core.vnode.row([Shrink(0.0), SemHidden], [label_text(th, take count, 11.0f32, th.text_muted)]))
+    }
+    let landing = sortable.is_drop_header(sb.sort, si)
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, AlignItems(AlignCenter), Gap(4.0), H(HEADER_HEIGHT), Shrink(0.0), Radius(6.0),
+        PadEdges(ui_core.geom.Edges(top: 4.0f32, right: INSET, bottom: 0.0f32, left: INSET)),
+        Bg(if landing { th.surface_raised } else { ui_core.geom.transparent() }),
+    ]
+    let dy = springs.value(sb.shifts, key, sortable.group_shift(sb.sort, si))
+    if float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: 0.0, y: dy)) }
+    let title = string.from(sb.sections[si].title)
+    if !collapsible {
+        list.push(mut ops, SemRole(RoleHeading))
+        return ui_core.vnode.named(ui_core.vnode.keyed_box(key, ops, take kids), take title)
+    }
+    list.push(mut ops, SemExpanded(!collapsed))
+    list.push(mut ops, NoTabStop)
+    list.push(mut ops, Cursor(CursorPointer))
+    ui_core.vnode.named(ui_core.vnode.clickable(key, ops, [Bg(th.surface_alt)], wrap(SideToggle(sb.sections[si].id)), take kids), take title)
+}
+
+// Room for `count` rows that are not built, as one child of a section's column.
+fn unbuilt[Msg](count: u64, pitch: f32) -> ui_core.vnode.View[Msg] {
+    let n: f32 = float.from_int(count)
+    let no_kids: List[ui_core.vnode.View[Msg]] = list.new()
+    ui_core.vnode.box_v([H(n * pitch - ROW_GAP), Shrink(0.0), SemHidden], take no_kids)
+}
+
+fn section_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, top: f32, wrap: fn(take SideMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if float.gt(head_h(sb.sections[si]), 0.0f32) {
+        list.push(mut kids, header_view(th, sb, si, wrap))
+    }
+    let n = shown_rows(sb.sections[si])
+    if n > 0 {
+        let pitch = row_h(sb.sections[si]) + ROW_GAP
+        let (first, last) = near_rows(sb, sb.sections[si], top)
+        // Built wherever they are: the selected row (it holds the keyboard) and a row on the move.
+        let mut extra: List[u64] = list.new()
+        for at in [selected_slot(sb), match sortable.moving(sb.sort) {
+            Some(m) => Some(m),
+            None => None,
+        }] {
+            match at {
+                Some(a) => {
+                    let outside = a.index < first || a.index >= last
+                    if a.group == si && a.index < n && outside && !list.contains(extra, a.index) { list.push(mut extra, a.index) }
+                },
+                None => {},
+            }
+        }
+        if list.len(extra) == 2 && extra[0] > extra[1] {
+            let low = extra[1]
+            extra[1] = extra[0]
+            extra[0] = low
+        }
+        let mut next: u64 = 0
+        let mut e: u64 = 0
+        // Extras before the rows near what shows, those rows, then extras after them.
+        while e < list.len(extra) && extra[e] < first {
+            if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, pitch)) }
+            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], wrap))
+            next = extra[e] + 1
+            e += 1
+        }
+        if first < last {
+            if first > next { list.push(mut kids, unbuilt(first - next, pitch)) }
+            for i in first .. last {
+                list.push(mut kids, row_view(th, sb, si, i, sb.sections[si].rows[i], wrap))
+            }
+            next = last
+        }
+        while e < list.len(extra) {
+            if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, pitch)) }
+            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], wrap))
+            next = extra[e] + 1
+            e += 1
+        }
+        if n > next { list.push(mut kids, unbuilt(n - next, pitch)) }
+    }
+    let title = string.from(sb.sections[si].title)
+    let ops: List[ui_core.style.StyleOp] = [Col, AlignItems(AlignStretch), Gap(ROW_GAP), Shrink(0.0), SemRole(RoleGroup)]
+    if string.byte_len(title) == 0 {
+        return ui_core.vnode.box_v(ops, take kids)
+    }
+    ui_core.vnode.named(ui_core.vnode.box_v(ops, take kids), take title)
+}
+
+// The sidebar: `header` above the list and `footer` under it (`ui_core.vnode.empty()` for
+// none), neither scrolling with it. `name` is what a screen reader calls the list
+// ("Projects"). It fills the pane it is put in.
+pub fn sidebar_view[Msg](
+    th: theme.Theme,
+    sb: Sidebar,
+    take name: String,
+    take header: ui_core.vnode.View[Msg],
+    take footer: ui_core.vnode.View[Msg],
+    wrap: fn(take SideMsg) -> Msg,
+) -> ui_core.vnode.View[Msg] {
+    let mut parts: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut top = TOP_PAD
+    for si in 0u64 .. list.len(sb.sections) {
+        list.push(mut parts, section_view(th, sb, si, top, wrap))
+        top += section_h(sb.sections[si]) + SECTION_GAP
+    }
+    let content = ui_core.vnode.col(
+        [AlignItems(AlignStretch), Gap(SECTION_GAP), PadEdges(ui_core.geom.Edges(top: TOP_PAD, right: INSET, bottom: BOTTOM_PAD, left: INSET))],
+        take parts,
+    )
+    let list_node = ui_core.vnode.named(
+        ui_core.vnode.scroll_free(list_key(sb.key), [WPct(1.0), HGrow(1.0), MinH(0.0), SemRole(RoleList)], take content),
+        take name,
+    )
+    // As wide as the pane, however wide a row's text or the footer would like to be.
+    ui_core.vnode.col([WPct(1.0), HGrow(1.0), MinH(0.0), Clip, AlignItems(AlignStretch)], [take header, take list_node, take footer])
+}
