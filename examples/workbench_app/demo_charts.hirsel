@@ -1,0 +1,658 @@
+// The Charts demo: a line chart of three series with a readout under the pointer, bars side
+// by side or stacked, bars lying down, a series that grows as the clock runs, and the small
+// controls that go with them: a two-handle range slider, a shortcut recorder and the progress
+// indicators.
+//
+// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
+// keys to `on_key`, a `Draggable` node's drag to `on_drag` and `on_drag_end`. `sync` runs
+// after each layout and `tick` each frame.
+
+pub type DemoMsg: key =
+    // Bars side by side (false) or stacked (true).
+    BarsStacked(bool)
+    | RecorderPressed
+
+pub type Demo {
+    // The band under the pointer in each chart.
+    line_hover: Option[u64],
+    bars_hover: Option[u64],
+    rows_hover: Option[u64],
+    stacked: bool,
+    // The live series: its samples, the clock it was last fed at, and the generator's state.
+    live: List[f64],
+    live_at: f64,
+    live_seed: u32,
+    range: ui_widgets.range_slider.RangeSlider,
+    range_focus: Option[ui_widgets.range_slider.Handle],
+    recorder: ui_widgets.shortcut_recorder.Recorder,
+    // The clock of the last frame, for the indicators.
+    now: f64,
+}
+
+const GAP: f32 = 12.0
+const CARD_PAD: f32 = 12.0
+const HEAD_H: f32 = 24.0
+// Samples the live chart keeps, and the seconds between two.
+const LIVE_POINTS: u64 = 60
+const LIVE_EVERY_S: f64 = 0.1
+const SLIDER_W: f32 = 220.0
+
+pub fn demo_new() -> Demo {
+    let none: Option[u64] = None
+    let none2: Option[u64] = None
+    let none3: Option[u64] = None
+    let no_handle: Option[ui_widgets.range_slider.Handle] = None
+    let mut d = Demo(
+        line_hover: none,
+        bars_hover: none2,
+        rows_hover: none3,
+        stacked: false,
+        live: list.new(),
+        live_at: 0.0f64,
+        live_seed: 7u32,
+        range: ui_widgets.range_slider.range_new(0.0, 100.0, 20.0, 80.0, 1.0, 5.0),
+        range_focus: no_handle,
+        recorder: ui_widgets.shortcut_recorder.recorder_new(
+            Some(ui_widgets.shortcut_recorder.Chord(key_code: 75u32, mods: ui_core.root.MOD_CTRL)),
+            false,
+        ),
+        now: 0.0f64,
+    )
+    for _ in 0 .. LIVE_POINTS { feed(mut d) }
+    d
+}
+
+// The next sample of the live series: a slow wave with some noise on it.
+fn feed(mut d: Demo) {
+    d.live_seed = int.wrapping_add(int.wrapping_mul(d.live_seed, 1664525u32), 1013904223u32)
+    let noise: f32 = float.from_int((d.live_seed >> 16) % 1000)
+    let n: f32 = float.from_int(d.live_seed % 628)
+    let (wave, _) = std.float.sin_cos_f32(n / 100.0)
+    let have = list.len(d.live)
+    let prev = if have > 0 { d.live[have - 1] } else { 8.0f64 }
+    let target = 8.0f64 + 4.0f64 * float.widen(wave) + float.widen(noise) / 250.0
+    let next = prev + (target - prev) * 0.35
+    list.push(mut d.live, next)
+    if list.len(d.live) > LIVE_POINTS {
+        let mut kept: List[f64] = list.new()
+        for i in 1u64 .. list.len(d.live) { list.push(mut kept, d.live[i]) }
+        d.live = take kept
+    }
+}
+
+// ============================================================================
+// Data
+// ============================================================================
+
+fn gap() -> f64 noalloc { 0.0f64 / 0.0 }
+
+fn days() -> List[String] { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] }
+
+fn load_data() -> List[ui_widgets.chart.Series] {
+    [
+        ui_widgets.chart.series("CPU", [22.0, 30.0, 41.0, 37.0, 52.0, 18.0, 12.0]),
+        ui_widgets.chart.series("Memory", [48.0, 42.0, 45.0, 51.0, 58.0, 55.0, 47.0]),
+        // Thursday was not measured: the line breaks there.
+        ui_widgets.chart.series("Disk", [10.0, 12.0, 15.0, gap(), 21.0, 22.0, 24.0]),
+    ]
+}
+
+fn quarters() -> List[String] { ["Q1", "Q2", "Q3", "Q4"] }
+
+fn sales_data() -> List[ui_widgets.chart.Series] {
+    [
+        ui_widgets.chart.series("Desktop", [12.0, 18.0, 15.0, 22.0]),
+        ui_widgets.chart.series("Web", [8.0, 11.0, 17.0, 19.0]),
+        ui_widgets.chart.series("Refunds", [-3.0, -2.0, -5.0, -4.0]),
+    ]
+}
+
+fn change_names() -> List[String] { ["Layout", "Paint", "Text", "Compose", "Input"] }
+fn change_values() -> List[f64] { [-12.0, 8.0, 21.0, -4.0, 3.0] }
+
+fn percent(v: f64) -> String {
+    let mut s = ui_widgets.chart.plain(v)
+    string.push(mut s, "%")
+    s
+}
+
+fn millis(v: f64) -> String {
+    let mut s = ui_widgets.chart.plain(v)
+    string.push(mut s, " ms")
+    s
+}
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+pub fn line_key() -> u64 noalloc { ui_core.vnode.key_str("charts_line") }
+pub fn bars_key() -> u64 noalloc { ui_core.vnode.key_str("charts_bars") }
+pub fn rows_key() -> u64 noalloc { ui_core.vnode.key_str("charts_rows") }
+pub fn live_key() -> u64 noalloc { ui_core.vnode.key_str("charts_live") }
+pub fn range_key() -> u64 noalloc { ui_core.vnode.key_str("charts_range") }
+pub fn recorder_key() -> u64 noalloc { ui_core.vnode.key_str("charts_recorder") }
+pub fn mode_key(stacked: bool) -> u64 noalloc { ui_core.vnode.key_indexed("charts_mode", if stacked { 1 } else { 0 }) }
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn text(th: ui_widgets.theme.Theme, take s: String, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(color)])
+}
+
+// One of a set of choices; `on` says whether it is the one in force.
+fn pill(th: ui_widgets.theme.Theme, key: u64, take s: String, on: bool, msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.button(
+        key,
+        take s,
+        [
+            PadXY(x: 9.0, y: 4.0), Radius(th.radius_sm), FontSize(11.5), FontId(th.font_ui),
+            TextColor(if on { th.text_inverse } else { th.text }),
+            Bg(if on { th.accent } else { th.surface_alt }),
+            Border(width: 1.0, color: if on { th.accent } else { th.border }),
+            Cursor(CursorPointer), SemPressed(on),
+        ],
+        [Bg(if on { th.accent_hover } else { th.surface_raised })],
+        msg,
+    )
+}
+
+fn card(
+    th: ui_widgets.theme.Theme,
+    w: f32,
+    h: f32,
+    take title: String,
+    take tools: List[ui_core.vnode.View[DemoMsg]],
+    take body: List[ui_core.vnode.View[DemoMsg]],
+) -> ui_core.vnode.View[DemoMsg] {
+    let head: List[ui_core.vnode.View[DemoMsg]] = [
+        ui_core.vnode.text_v(take title, [FontSize(13.0), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)]),
+        ui_core.vnode.row([AlignItems(AlignCenter), Gap(4.0)], take tools),
+    ]
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.row([W(w - 2.0 * CARD_PAD), H(HEAD_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take head)]
+    for take v in take body { list.push(mut kids, take v) }
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(CARD_PAD), Gap(8.0), Clip, Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+// The plot height that fits a framed chart with a readout row and x labels in a card `h` tall.
+fn plot_h(h: f32, x_labels: bool) -> f32 noalloc {
+    let fixed = 2.0 * CARD_PAD + HEAD_H + 8.0 + 16.0 + 6.0 + (if x_labels { 18.0f32 } else { 0.0f32 }) + 6.0
+    std.float.max_f32(h - fixed, 40.0f32)
+}
+
+fn line_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut o = ui_widgets.chart.opts(w - 2.0 * CARD_PAD)
+    o.height = plot_h(h, true)
+    o.range = Some(ui_widgets.chart.ValueRange(lo: 0.0f64, hi: 60.0f64))
+    card(th, w, h, "Load by day", list.new(), [
+        ui_widgets.chart.line_chart(th, line_key(), "Load by day", days(), load_data(), o, d.line_hover, percent),
+    ])
+}
+
+fn live_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let mut o = ui_widgets.chart.opts(w - 2.0 * CARD_PAD)
+    o.height = plot_h(h, false) + 22.0
+    o.range = Some(ui_widgets.chart.ValueRange(lo: 0.0f64, hi: 20.0f64))
+    o.readout = false
+    o.line_width = 1.5
+    let no_labels: List[String] = list.new()
+    let none: Option[u64] = None
+    let mut latest: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    if list.len(d.live) > 0 {
+        list.push(mut latest, text(th, millis(d.live[list.len(d.live) - 1]), 11.5, th.text_muted))
+    }
+    let mut values: List[f64] = list.new()
+    for v in d.live { list.push(mut values, v) }
+    card(th, w, h, "Frame time, live", take latest, [
+        ui_widgets.chart.line_chart(th, live_key(), "Frame time", no_labels, [ui_widgets.chart.series("", take values)], o, none, millis),
+    ])
+}
+
+fn bars_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let inner = w - 2.0 * CARD_PAD
+    let rows_w = std.float.clamp_f32(inner * 0.38, 150.0f32, 260.0f32)
+    let mut o = ui_widgets.chart.opts(std.float.max_f32(inner - rows_w - GAP, 120.0f32))
+    o.height = plot_h(h, true)
+    let mut ro = ui_widgets.chart.opts(rows_w)
+    ro.readout = false
+    let none: Option[ui_core.geom.Color] = None
+    card(
+        th, w, h, "Sales by quarter",
+        [
+            pill(th, mode_key(false), "Grouped", !d.stacked, BarsStacked(false)),
+            pill(th, mode_key(true), "Stacked", d.stacked, BarsStacked(true)),
+        ],
+        [ui_core.vnode.row([Gap(GAP)], [
+            ui_widgets.chart.bar_chart(th, bars_key(), "Sales by quarter", quarters(), sales_data(), o, if d.stacked { BarsStacked } else { BarsGrouped }, d.bars_hover, ui_widgets.chart.plain),
+            ui_core.vnode.col([W(rows_w), Gap(6.0)], [
+                text(th, "Change since last week", 11.5, th.text_muted),
+                ui_widgets.chart.bar_chart_horizontal(th, rows_key(), "Change since last week", change_names(), change_values(), ro, none, d.rows_hover, percent),
+            ]),
+        ])],
+    )
+}
+
+fn range_text(d: Demo) -> String {
+    let mut s = ui_widgets.chart.plain(d.range.low)
+    string.push(mut s, " to ")
+    string.push(mut s, ui_widgets.chart.plain(d.range.high))
+    s
+}
+
+fn controls_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let spin = ui_widgets.indicators.loop_phase(d.now, ui_widgets.indicators.SPINNER_LOOP_S)
+    let turn = ui_widgets.indicators.loop_phase(d.now, ui_widgets.indicators.LOADER_LOOP_S)
+    // The circle fills over eight seconds and starts again.
+    let done = ui_widgets.indicators.loop_phase(d.now, 8.0)
+    let rail: ui_core.vnode.View[DemoMsg] = ui_widgets.range_slider.range_slider_view(th, range_key(), d.range, "Price range", SLIDER_W, d.range_focus, false)
+    let slider: ui_core.vnode.View[DemoMsg] = ui_core.vnode.col([Gap(4.0)], [take rail, text(th, range_text(d), 11.5, th.text)])
+    let field: ui_core.vnode.View[DemoMsg] = ui_widgets.shortcut_recorder.recorder_view(th, recorder_key(), d.recorder, "Open palette shortcut", SLIDER_W, false, RecorderPressed)
+    let recorder: ui_core.vnode.View[DemoMsg] = ui_core.vnode.col([Gap(4.0)], [
+        text(th, "Open palette", 12.0, th.text_muted),
+        take field,
+        text(th, "Ctrl+S is taken: try it.", 11.0, th.text_muted),
+    ])
+    let spinner: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.spinner(th, 18.0, spin, "Loading")
+    let loader: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.loader(th, ui_core.vnode.key_str("charts_loader"), 18.0, turn, "Working")
+    let circle: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.progress_circle(th, ui_core.vnode.key_str("charts_circle"), 18.0, done, "Upload")
+    let signs: ui_core.vnode.View[DemoMsg] = ui_core.vnode.col([Gap(10.0)], [
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take spinner, text(th, "Spinner", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take loader, text(th, "Loader", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take circle, text(th, "Progress circle", 11.5, th.text_muted)]),
+    ])
+    card(th, w, h, "Range, shortcut and progress", list.new(), [
+        ui_core.vnode.row([Gap(28.0), Wrap], [take slider, take recorder, take signs]),
+    ])
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    let left_w = std.float.max_f32((w - GAP) * 0.46, 200.0f32)
+    let right_w = std.float.max_f32(w - left_w - GAP, 200.0f32)
+    let top_h = std.float.max_f32((h - GAP) * 0.56, 150.0f32)
+    let bottom_h = std.float.max_f32(h - top_h - GAP, 120.0f32)
+    ui_core.vnode.row(
+        [W(w), H(h), Gap(GAP)],
+        [
+            ui_core.vnode.col([W(left_w), H(h), Gap(GAP)], [line_card(th, d, left_w, top_h), live_card(th, d, left_w, bottom_h)]),
+            ui_core.vnode.col([W(right_w), H(h), Gap(GAP)], [bars_card(th, d, right_w, top_h), controls_card(th, d, right_w, bottom_h)]),
+        ],
+    )
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    match msg {
+        BarsStacked(on) => { d.stacked = on },
+        RecorderPressed => { ui_widgets.shortcut_recorder.pressed(mut d.recorder) },
+    }
+}
+
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    if ui_widgets.range_slider.on_key(mut d.range, range_key(), focus_key, key_code, mods) { return true }
+    if focus_key != recorder_key() { return false }
+    match ui_widgets.shortcut_recorder.key_pressed(mut d.recorder, key_code, mods) {
+        HeardNothing => false,
+        HeardTaken => true,
+        HeardProposal(next) => {
+            // Ctrl+S belongs to saving.
+            let taken: Option[ui_widgets.shortcut_recorder.Chord] = Some(ui_widgets.shortcut_recorder.Chord(key_code: 83u32, mods: ui_core.root.MOD_CTRL))
+            let verdict: Option[ui_widgets.shortcut_recorder.Refusal] = if next == taken { Some(RefusedInUse) } else { None }
+            ui_widgets.shortcut_recorder.resolve(mut d.recorder, next, verdict)
+            true
+        },
+    }
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    ui_widgets.range_slider.on_drag(mut d.range, range_key(), drag, SLIDER_W)
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    ui_widgets.range_slider.on_drag_end(mut d.range, range_key(), key, cancelled)
+}
+
+pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
+    false
+}
+
+pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
+    false
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    false
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    false
+}
+
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = false
+    let line = ui_widgets.chart.hover_at(rr, line_key(), ui_widgets.chart.band_count(days(), load_data()))
+    if line != d.line_hover { d.line_hover = line; changed = true }
+    let bars = ui_widgets.chart.hover_at(rr, bars_key(), ui_widgets.chart.band_count(quarters(), sales_data()))
+    if bars != d.bars_hover { d.bars_hover = bars; changed = true }
+    let rows = ui_widgets.chart.hover_at(rr, rows_key(), list.len(change_names()))
+    if rows != d.rows_hover { d.rows_hover = rows; changed = true }
+    let focus = ui_widgets.range_slider.sync(mut d.range, mut rr, range_key())
+    if focus != d.range_focus { d.range_focus = focus; changed = true }
+    if ui_widgets.shortcut_recorder.sync(mut d.recorder, rr, recorder_key()) { changed = true }
+    changed
+}
+
+// The indicators turn with the clock and the live series takes a sample every tenth of a
+// second, so every frame draws something new.
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    d.now = now
+    if float.lt(now, d.live_at) { d.live_at = now }
+    let mut guard: u32 = 0
+    while float.ge(now - d.live_at, LIVE_EVERY_S) && guard < 8 {
+        feed(mut d)
+        d.live_at += LIVE_EVERY_S
+        guard += 1
+    }
+    if float.ge(now - d.live_at, LIVE_EVERY_S) { d.live_at = now }
+    true
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    true
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0
+const TEST_H: f32 = 600.0
+
+fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32) {
+    let th = ui_widgets.theme.theme_dark()
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(w), H(h)], [demo_view(th, d, w, h)]))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+// Hands the root's signals to the demo as the app does, then lays the view out again.
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    let focus = ui_core.root.focused_key(rr)
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigAction(m) => { update(mut d, m, now) },
+            // Escape arrives on its own and again as a key, which is skipped.
+            SigEscape => { let _ = on_key(mut d, focus, 0, ui_core.root.KEY_ESCAPE, 0, now) },
+            SigKey(codepoint, key_code, mods) => {
+                if key_code != ui_core.root.KEY_ESCAPE { let _ = on_key(mut d, focus, codepoint, key_code, mods, now) }
+            },
+            SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, now) },
+            SigPointerDragEnd(key, cancelled) => { let _ = on_drag_end(mut d, key, cancelled) },
+            _ => {},
+        }
+    }
+    let _ = sync(mut d, mut rr, now)
+    mount(mut rr, mut d, TEST_W, TEST_H)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn hover(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: r.x + r.w / 2.0, y: r.y + r.h / 2.0))
+    route(mut rr, mut d, 0.0)
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+}
+
+fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
+    press(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    release(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    route(mut rr, mut d, 0.0)
+}
+
+fn type_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: mods))
+    route(mut rr, mut d, 0.0)
+}
+
+fn listed(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> Option[ui_core.style.SemStyle] {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return Some(n.sem) }
+    }
+    None
+}
+
+fn is_listed(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match listed(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn value_of(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> String {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return string.from(n.value) }
+    }
+    "?"
+}
+
+fn close(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.001f64)
+}
+
+@test
+fn charts_demo_passes_the_accessibility_audit_and_says_what_each_chart_shows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    assert(is_listed(rr, RoleHeading, "Load by day") && is_listed(rr, RoleHeading, "Sales by quarter") && is_listed(rr, RoleHeading, "Frame time, live"))
+    // Each chart is a picture with a summary and a list of its values.
+    assert(value_of(rr, RoleImage, "Load by day") == "3 series, 7 points, axis from 0% to 60%")
+    assert(is_listed(rr, RoleList, "Load by day values") && is_listed(rr, RoleListItem, "Thu: CPU 37%, Memory 51%, Disk –"))
+    assert(is_listed(rr, RoleImage, "Sales by quarter") && is_listed(rr, RoleListItem, "Q3: Desktop 15, Web 17, Refunds -5"))
+    assert(is_listed(rr, RoleList, "Change since last week values") && is_listed(rr, RoleListItem, "Text: 21%"))
+    assert(value_of(rr, RoleImage, "Frame time") == "1 series, 60 points, axis from 0 ms to 20 ms")
+
+    // The controls: two sliders in a named group, the recorder with its keys, three progress bars.
+    assert(is_listed(rr, RoleGroup, "Price range") && is_listed(rr, RoleSlider, "Minimum") && is_listed(rr, RoleSlider, "Maximum"))
+    assert(value_of(rr, RoleButton, "Open palette shortcut") == "Ctrl+K")
+    assert(is_listed(rr, RoleProgressBar, "Loading") && is_listed(rr, RoleProgressBar, "Working") && is_listed(rr, RoleProgressBar, "Upload"))
+
+    // Exactly one of the two layout pills is pressed, before and after choosing the other.
+    assert(option.unwrap(listed(rr, RoleButton, "Grouped")).pressed == SemOn && option.unwrap(listed(rr, RoleButton, "Stacked")).pressed == SemOff)
+    click_key(mut rr, mut d, mode_key(true))
+    assert(d.stacked)
+    assert(option.unwrap(listed(rr, RoleButton, "Grouped")).pressed == SemOff && option.unwrap(listed(rr, RoleButton, "Stacked")).pressed == SemOn)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    click_key(mut rr, mut d, mode_key(false))
+    assert(!d.stacked)
+    Ok(())
+}
+
+@test
+fn charts_demo_hover_follows_the_pointer_over_each_chart() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let none: Option[u64] = None
+    assert(d.line_hover == none && d.bars_hover == none && d.rows_hover == none)
+    assert(float.lt(rect_of(rr, ui_widgets.chart.guide_key(line_key())).w, 0.5f32))
+
+    hover(mut rr, mut d, ui_widgets.chart.band_key(line_key(), 3))
+    assert(d.line_hover == Some(3u64) && d.bars_hover == none)
+    // The guide stands in the hovered band.
+    let band = rect_of(rr, ui_widgets.chart.band_key(line_key(), 3))
+    let guide = rect_of(rr, ui_widgets.chart.guide_key(line_key()))
+    assert(float.gt(guide.h, 40.0f32) && float.gt(guide.x, band.x) && float.lt(guide.x, band.x + band.w))
+
+    hover(mut rr, mut d, ui_widgets.chart.band_key(bars_key(), 1))
+    assert(d.line_hover == none && d.bars_hover == Some(1u64))
+    hover(mut rr, mut d, ui_widgets.chart.band_key(rows_key(), 4))
+    assert(d.bars_hover == none && d.rows_hover == Some(4u64))
+
+    ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+    route(mut rr, mut d, 0.0)
+    assert(d.line_hover == none && d.bars_hover == none && d.rows_hover == none)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+@test
+fn charts_demo_live_series_takes_a_sample_every_tenth_of_a_second() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    assert(list.len(d.live) == LIVE_POINTS && wants_frames(d, 0.0))
+    let first = d.live[0]
+    let second = d.live[1]
+    let last = d.live[LIVE_POINTS - 1]
+
+    // Under a tenth of a second: no new sample, but the frame is still drawn for the indicators.
+    assert(tick(mut d, 0.05, 0.05) && close(d.live[0], first) && close(d.now, 0.05))
+    // Past it: one sample in at the end, the oldest out.
+    assert(tick(mut d, 0.12, 0.07))
+    assert(list.len(d.live) == LIVE_POINTS && close(d.live[0], second) && close(d.live[LIVE_POINTS - 2], last))
+    // A long pause catches up a few samples and then starts from now.
+    assert(tick(mut d, 30.0, 29.0) && list.len(d.live) == LIVE_POINTS)
+    let after = d.live[LIVE_POINTS - 1]
+    assert(tick(mut d, 30.05, 0.05) && close(d.live[LIVE_POINTS - 1], after))
+    for v in d.live { assert(float.ge(v, 0.0f64) && float.le(v, 20.0f64)) }
+
+    // The chart keeps one band per sample and its newest value in the card's corner.
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let end = rect_of(rr, ui_widgets.chart.band_key(live_key(), LIVE_POINTS - 1))
+    assert(float.gt(end.w, 1.0f32) && float.gt(end.h, 40.0f32))
+    assert(float.lt(rect_of(rr, ui_widgets.chart.band_key(live_key(), LIVE_POINTS)).w, 0.5f32))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+@test
+fn charts_demo_range_slider_is_dragged_and_stepped_and_escape_puts_it_back() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let rail = rect_of(rr, ui_widgets.range_slider.rail_key(range_key()))
+    assert(float.gt(rail.w, 200.0f32))
+    let y = rail.y + rail.h / 2.0
+    let low_x = rail.x + ui_widgets.range_slider.knob_center(d.range, HandleLow, SLIDER_W)
+
+    // Take the low knob and pull it right: it stops five short of the high one.
+    press(mut rr, low_x, y)
+    route(mut rr, mut d, 0.0)
+    let on_low: Option[ui_widgets.range_slider.Handle] = Some(HandleLow)
+    assert(close(d.range.low, 20.0) && d.range_focus == on_low)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: low_x + 20.2, y: y))
+    route(mut rr, mut d, 0.0)
+    assert(close(d.range.low, 30.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: rail.x + rail.w, y: y))
+    route(mut rr, mut d, 0.0)
+    assert(close(d.range.low, 75.0) && close(d.range.high, 80.0))
+    // Escape while the button is down puts it back.
+    type_key(mut rr, mut d, ui_core.root.KEY_ESCAPE, 0)
+    assert(close(d.range.low, 20.0))
+    release(mut rr, rail.x + rail.w, y)
+    route(mut rr, mut d, 0.0)
+    assert(close(d.range.low, 20.0))
+
+    // The focused handle steps with the arrows, and Tab goes to the other.
+    type_key(mut rr, mut d, ui_core.root.KEY_RIGHT, 0)
+    assert(close(d.range.low, 21.0))
+    type_key(mut rr, mut d, ui_core.root.KEY_PAGE_UP, 0)
+    assert(close(d.range.low, 31.0))
+    type_key(mut rr, mut d, ui_core.root.KEY_TAB, 0)
+    let on_high: Option[ui_widgets.range_slider.Handle] = Some(HandleHigh)
+    assert(d.range_focus == on_high)
+    type_key(mut rr, mut d, ui_core.root.KEY_END, 0)
+    assert(close(d.range.high, 100.0) && close(d.range.low, 31.0))
+    let now = option.unwrap(listed(rr, RoleSlider, "Maximum"))
+    assert(float.gt(now.val_now, 99.5f32))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+@test
+fn charts_demo_recorder_refuses_a_taken_chord_and_takes_a_free_one() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    click_key(mut rr, mut d, recorder_key())
+    assert(d.recorder.recording && value_of(rr, RoleButton, "Open palette shortcut") == "Press shortcut")
+    assert(option.unwrap(listed(rr, RoleButton, "Open palette shortcut")).pressed == SemOn)
+
+    // A bare key is refused, Ctrl+S is taken, and both say so while the recording goes on.
+    type_key(mut rr, mut d, 74, 0)
+    assert(d.recorder.recording && is_listed(rr, RoleAlert, "Add Ctrl, Alt or Super."))
+    type_key(mut rr, mut d, 83, ui_core.root.MOD_CTRL)
+    assert(d.recorder.recording && is_listed(rr, RoleAlert, "Ctrl+S is already in use."))
+    assert(value_of(rr, RoleButton, "Open palette shortcut") == "Ctrl+S")
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    // A free chord is taken and ends the recording.
+    type_key(mut rr, mut d, 74, ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT)
+    assert(!d.recorder.recording && value_of(rr, RoleButton, "Open palette shortcut") == "Ctrl+Shift+J")
+    assert(!is_listed(rr, RoleAlert, "Ctrl+S is already in use."))
+
+    // Escape cancels, Backspace clears, and a press elsewhere cancels too.
+    click_key(mut rr, mut d, recorder_key())
+    type_key(mut rr, mut d, ui_core.root.KEY_ESCAPE, 0)
+    assert(!d.recorder.recording && value_of(rr, RoleButton, "Open palette shortcut") == "Ctrl+Shift+J")
+    click_key(mut rr, mut d, recorder_key())
+    type_key(mut rr, mut d, ui_core.root.KEY_BACKSPACE, 0)
+    assert(!d.recorder.recording && value_of(rr, RoleButton, "Open palette shortcut") == "Record shortcut")
+    click_key(mut rr, mut d, recorder_key())
+    assert(d.recorder.recording)
+    click_key(mut rr, mut d, mode_key(true))
+    assert(!d.recorder.recording && d.stacked)
+    Ok(())
+}
+
+@test
+fn charts_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(480.0f32, 320.0f32, 1.0f32)
+    let mut d = demo_new()
+    d.stacked = true
+    d.line_hover = Some(6u64)
+    mount(mut rr, mut d, 480.0, 320.0)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    // Every band of every chart still has room.
+    for i in 0u64 .. 7 {
+        let b = rect_of(rr, ui_widgets.chart.band_key(line_key(), i))
+        assert(float.gt(b.w, 1.0f32) && float.ge(b.h, 40.0f32))
+    }
+    for i in 0u64 .. 4 {
+        assert(float.gt(rect_of(rr, ui_widgets.chart.band_key(bars_key(), i)).w, 1.0f32))
+    }
+    // Nothing here takes text, a right click or the wheel.
+    let turn = ui_core.root.WheelTurn(key: line_key(), x: 10.0f32, y: 10.0f32, rel_x: 0.5f32, rel_y: 0.5f32, dx: 0.0f32, dy: 30.0f32, mods: 0u32)
+    assert(!on_text(mut d, 0, "") && !on_right_click(mut d, 0, 0.0, 0.0))
+    assert(!wheel_wanted(d, turn) && !on_wheel(mut d, turn, 0.0))
+    Ok(())
+}

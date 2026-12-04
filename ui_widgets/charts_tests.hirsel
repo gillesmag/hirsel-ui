@@ -1,0 +1,800 @@
+// Tests for the charts, the range slider, the shortcut recorder and the progress indicators.
+// The chart, range slider and recorder tests follow Rune's (crates/rune-kit/src/chart/tests.rs,
+// controls/range_slider_tests.rs).
+
+type TMsg: key =
+    Press
+    | Other
+
+fn near(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.000001f64)
+}
+
+fn near32(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+// Within a pixel: layout puts edges on whole pixels.
+fn near_px(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 1.01f32)
+}
+
+// A value read off a pointer position, which is single precision.
+fn about(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.001f64)
+}
+
+fn nan() -> f64 noalloc { 0.0f64 / 0.0 }
+
+fn same(a: List[f64], b: List[f64]) -> bool {
+    if list.len(a) != list.len(b) { return false }
+    for i in 0u64 .. list.len(a) {
+        if !near(a[i], b[i]) { return false }
+    }
+    true
+}
+
+const W_PAGE: f32 = 500.0
+const H_PAGE: f32 = 400.0
+
+fn show(mut rr: ui_core.root.RenderRoot[TMsg], take v: ui_core.vnode.View[TMsg]) {
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(W_PAGE), H(H_PAGE), Pad(10.0), AlignItems(AlignStart)], [take v]))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn listed(rr: ui_core.root.RenderRoot[TMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return true }
+    }
+    false
+}
+
+fn value_of(rr: ui_core.root.RenderRoot[TMsg], role: ui_core.a11y.A11yRole, name: String) -> String {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return string.from(n.value) }
+    }
+    "?"
+}
+
+fn segments(rr: ui_core.root.RenderRoot[TMsg]) -> u64 {
+    let mut found: u64 = 0
+    for i in 0u64 .. int.widen(ui_core.scene.scene_instance_count(rr.scene)) {
+        if rr.scene.words[i * ui_core.scene.INSTANCE_WORDS + 17] == ui_core.scene.KIND_SEGMENT { found += 1 }
+    }
+    found
+}
+
+// ============================================================================
+// Charts
+// ============================================================================
+
+@test
+fn chart_scale_takes_in_zero_and_steps_by_nice_numbers() -> Result[(), ()] {
+    assert(near(chart.nice(10.5), 20.0) && near(chart.nice(4.75), 5.0) && near(chart.nice(0.25), 0.5))
+    assert(near(chart.nice(1.0), 1.0) && near(chart.nice(2.0), 2.0) && near(chart.nice(5.0), 5.0) && near(chart.nice(5.1), 10.0))
+    assert(near(chart.nice(0.0), 1.0) && near(chart.nice(-3.0), 1.0) && near(chart.nice(nan()), 1.0))
+
+    let fit: Option[chart.ValueRange] = None
+    let s = chart.scale_new([3.0, 17.0, 42.0], fit)
+    assert(near(s.lo, 0.0) && near(s.hi, 60.0))
+    assert(same(s.ticks, [0.0, 20.0, 40.0, 60.0]))
+
+    let m = chart.scale_new([-7.0, 12.0], fit)
+    assert(near(m.lo, -10.0) && near(m.hi, 15.0))
+    assert(same(m.ticks, [-10.0, -5.0, 0.0, 5.0, 10.0, 15.0]))
+    assert(near32(chart.frac(m, 0.0), 0.4))
+
+    // Nothing to fit, or nothing finite: 0 to 1.
+    let none: List[f64] = list.new()
+    let e = chart.scale_new(none, fit)
+    assert(near(e.lo, 0.0) && near(e.hi, 1.0))
+    let bad = chart.scale_new([nan(), 1.0f64 / 0.0], fit)
+    assert(near(bad.lo, 0.0) && near(bad.hi, 1.0))
+    // Flat data still has a span.
+    let flat = chart.scale_new([0.0, 0.0], fit)
+    assert(float.gt(flat.hi, flat.lo))
+
+    // A given range is used as it is, whichever way round, and values past it stop at its ends.
+    let r = chart.scale_new([50.0], Some(chart.ValueRange(lo: 10.0f64, hi: 0.0f64)))
+    assert(near(r.lo, 0.0) && near(r.hi, 10.0))
+    assert(same(r.ticks, [0.0, 5.0, 10.0]))
+    assert(near32(chart.frac(r, 20.0), 1.0) && near32(chart.frac(r, -5.0), 0.0) && near32(chart.frac(r, nan()), 0.0))
+    // A range with equal or broken ends is not one.
+    let same_ends = chart.scale_new([3.0, 17.0, 42.0], Some(chart.ValueRange(lo: 5.0f64, hi: 5.0f64)))
+    assert(near(same_ends.hi, 60.0))
+    Ok(())
+}
+
+@test
+fn chart_numbers_are_written_plainly() -> Result[(), ()] {
+    assert(chart.plain(3.0) == "3" && chart.plain(2.5) == "2.5" && chart.plain(1.234) == "1.23" && chart.plain(1.2) == "1.2")
+    assert(chart.plain(-7.1) == "-7.1" && chart.plain(-0.001) == "0" && chart.plain(0.0) == "0" && chart.plain(1200.0) == "1200")
+    assert(chart.plain(0.05) == "0.05" && chart.plain(0.999) == "1")
+    assert(chart.plain(nan()) == "–" && chart.plain(1.0f64 / 0.0) == "–")
+    Ok(())
+}
+
+@test
+fn chart_runs_split_at_gaps_and_labels_thin_out() -> Result[(), ()] {
+    let r = chart.runs([1.0, nan(), 2.0, 3.0, nan(), nan(), 4.0])
+    assert(list.len(r) == 3)
+    assert(r[0] == chart.Run(start: 0u64, len: 1u64) && r[1] == chart.Run(start: 2u64, len: 2u64) && r[2] == chart.Run(start: 6u64, len: 1u64))
+    let none: List[f64] = list.new()
+    assert(list.len(chart.runs(none)) == 0 && list.len(chart.runs([nan()])) == 0)
+
+    assert(chart.label_stride(5, 12) == 1 && chart.label_stride(12, 12) == 1 && chart.label_stride(13, 12) == 2)
+    assert(chart.label_stride(30, 12) == 3 && chart.label_stride(0, 12) == 1)
+    Ok(())
+}
+
+fn days() -> List[String] { ["Mon", "Tue", "Wed", "Thu"] }
+
+fn load() -> List[chart.Series] {
+    [chart.series("CPU", [22.0, 30.0, 41.0, 37.0]), chart.series("Disk", [10.0, nan(), 15.0, 12.0])]
+}
+
+fn percent(v: f64) -> String {
+    let mut s = chart.plain(v)
+    string.push(mut s, "%")
+    s
+}
+
+fn chart_key() -> u64 noalloc { ui_core.vnode.key_str("t_chart") }
+
+fn line(hovered: Option[u64], label: String) -> ui_core.vnode.View[TMsg] {
+    chart.line_chart(ui_widgets_theme(), chart_key(), label, days(), load(), chart.opts(400.0), hovered, percent)
+}
+
+fn ui_widgets_theme() -> theme.Theme { theme.theme_dark() }
+
+@test
+fn chart_bands_split_the_plot_and_hover_follows_the_pointer() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let none: Option[u64] = None
+    show(mut rr, line(none, "Load"))
+    assert(chart.band_count(days(), load()) == 4)
+
+    // Four bands of one width, side by side, as tall as the plot.
+    let first = rect_of(rr, chart.band_key(chart_key(), 0))
+    assert(float.gt(first.w, 50.0f32) && near32(first.h, 160.0))
+    for i in 1u64 .. 4 {
+        let b = rect_of(rr, chart.band_key(chart_key(), i))
+        let fi: f32 = float.from_int(i)
+        assert(near_px(b.w, first.w) && near_px(b.x, first.x + fi * first.w) && near32(b.y, first.y))
+    }
+    let last = rect_of(rr, chart.band_key(chart_key(), 3))
+    assert(near_px(last.x + last.w, 10.0f32 + 400.0))
+
+    // The lines lie over the bands and do not take the pointer from them.
+    assert(chart.hover_at(rr, chart_key(), 4) == none)
+    let third = rect_of(rr, chart.band_key(chart_key(), 2))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: third.x + third.w / 2.0, y: third.y + 40.0))
+    assert(chart.hover_at(rr, chart_key(), 4) == Some(2u64))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: first.x + 2.0, y: first.y + 150.0))
+    assert(chart.hover_at(rr, chart_key(), 4) == Some(0u64))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: first.x + 2.0, y: first.y + first.h + 60.0))
+    assert(chart.hover_at(rr, chart_key(), 4) == none)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: third.x + 5.0, y: third.y + 5.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+    assert(chart.hover_at(rr, chart_key(), 4) == none)
+    Ok(())
+}
+
+@test
+fn line_chart_draws_a_piece_between_neighbours_and_breaks_at_a_gap() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let none: Option[u64] = None
+    show(mut rr, line(none, "Load"))
+    // CPU: three pieces. Disk: Mon stands alone (a dot, not a piece), then Wed to Thu.
+    assert(segments(rr) == 4)
+    assert(float.lt(rect_of(rr, chart.guide_key(chart_key())).w, 0.5f32))
+
+    // A hovered band gets a guide through its middle.
+    show(mut rr, line(Some(1u64), "Load"))
+    let band = rect_of(rr, chart.band_key(chart_key(), 1))
+    let guide = rect_of(rr, chart.guide_key(chart_key()))
+    assert(near_px(guide.x + guide.w / 2.0, band.x + band.w / 2.0) && near32(guide.h, band.h))
+    assert(segments(rr) == 4)
+
+    // One point, and none: nothing to join, and nothing breaks.
+    let no_labels: List[String] = list.new()
+    let one: ui_core.vnode.View[TMsg] = chart.line_chart(ui_widgets_theme(), chart_key(), "One", no_labels, [chart.series("", [5.0])], chart.opts(300.0), none, chart.plain)
+    show(mut rr, take one)
+    assert(segments(rr) == 0 && listed(rr, RoleListItem, "1: 5"))
+    let no_series: List[chart.Series] = list.new()
+    let empty: ui_core.vnode.View[TMsg] = chart.line_chart(ui_widgets_theme(), chart_key(), "Empty", no_labels, no_series, chart.opts(300.0), none, chart.plain)
+    show(mut rr, take empty)
+    assert(segments(rr) == 0 && chart.band_count(no_labels, no_series) == 0)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+@test
+fn chart_is_a_named_picture_with_its_values_as_a_list() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let none: Option[u64] = None
+    show(mut rr, line(none, "Load"))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(listed(rr, RoleGroup, "Load") && listed(rr, RoleList, "Load values"))
+    assert(value_of(rr, RoleImage, "Load") == "2 series, 4 points, axis from 0% to 60%")
+    // Each band says its label and values; a gap reads as a dash.
+    assert(listed(rr, RoleListItem, "Mon: CPU 22%, Disk 10%"))
+    assert(listed(rr, RoleListItem, "Tue: CPU 30%, Disk –"))
+    let mut items: u32 = 0
+    for n in rr.a11y.nodes {
+        if n.role == RoleListItem {
+            items += 1
+            assert(n.sem.count == 4 && n.sem.pos == items)
+        }
+    }
+    assert(items == 4)
+
+    // A blank label leaves the group out; the picture and the list keep a name.
+    show(mut rr, line(none, ""))
+    assert(!listed(rr, RoleGroup, "") && listed(rr, RoleImage, "Chart") && listed(rr, RoleList, "Chart values"))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    Ok(())
+}
+
+fn sales() -> List[chart.Series] {
+    [chart.series("Desktop", [12.0, 18.0]), chart.series("Web", [8.0, 11.0]), chart.series("Refunds", [-3.0, nan()])]
+}
+
+fn bars(mode: chart.BarMode, hovered: Option[u64]) -> ui_core.vnode.View[TMsg] {
+    chart.bar_chart(ui_widgets_theme(), chart_key(), "Sales", ["Q1", "Q2"], sales(), chart.opts(400.0), mode, hovered, chart.plain)
+}
+
+// The boxes drawn in `color` at full or faded strength: (count, top of the highest, bottom of the lowest).
+fn boxes_of(rr: ui_core.root.RenderRoot[TMsg], color: ui_core.geom.Color) -> (u64, f32, f32) {
+    let mut count: u64 = 0
+    let mut top = 100000.0f32
+    let mut bottom = -100000.0f32
+    for i in 0u64 .. list.len(rr.tree.visuals) {
+        let bg = rr.tree.visuals[i].bg
+        let alive = rr.tree.links[i].alive
+        if alive && float.gt(bg.a, 0.1f32) && near32(bg.r, color.r) && near32(bg.g, color.g) && near32(bg.b, color.b) {
+            let r = rr.tree.window_rects[i]
+            if float.gt(r.w, 8.5f32) {
+                count += 1
+                if float.lt(r.y, top) { top = r.y }
+                if float.gt(r.y + r.h, bottom) { bottom = r.y + r.h }
+            }
+        }
+    }
+    (count, top, bottom)
+}
+
+@test
+fn bar_chart_stands_bars_side_by_side_or_stacks_them_from_zero() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let th = ui_widgets_theme()
+    let none: Option[u64] = None
+    show(mut rr, bars(BarsGrouped, none))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(listed(rr, RoleListItem, "Q1: Desktop 12, Web 8, Refunds -3") && listed(rr, RoleListItem, "Q2: Desktop 18, Web 11, Refunds –"))
+    // Grouped: the axis runs -10 to 20, so zero is a third of the way up the 160 pixel plot.
+    let band = rect_of(rr, chart.band_key(chart_key(), 0))
+    let zero_y = band.y + 160.0f32 * 2.0 / 3.0
+    let (desk_n, desk_top, desk_bottom) = boxes_of(rr, chart.series_color(th, 0))
+    assert(desk_n == 2 && near_px(desk_bottom, zero_y) && near_px(desk_top, zero_y - 160.0f32 * 18.0 / 30.0))
+    // A negative value hangs under zero, and a missing one draws nothing.
+    let (ref_n, ref_top, ref_bottom) = boxes_of(rr, chart.series_color(th, 2))
+    assert(ref_n == 1 && near_px(ref_top, zero_y) && near_px(ref_bottom, zero_y + 160.0f32 * 3.0 / 30.0))
+
+    // Stacked: the axis has to take in the sums (29 and -3: -10 to 30), and Web sits on Desktop.
+    show(mut rr, bars(BarsStacked, none))
+    let zero2 = band.y + 160.0f32 * 0.75
+    let (_, _, desk_bottom2) = boxes_of(rr, chart.series_color(th, 0))
+    let (web_n, web_top, web_bottom) = boxes_of(rr, chart.series_color(th, 1))
+    assert(near_px(desk_bottom2, zero2) && web_n == 2)
+    assert(near_px(web_top, zero2 - 160.0f32 * 29.0 / 40.0) && near_px(web_bottom, zero2 - 160.0f32 * 12.0 / 40.0))
+
+    // A hovered band keeps its colour; the others fade.
+    show(mut rr, bars(BarsGrouped, Some(1u64)))
+    let mut faded: u64 = 0
+    let mut full: u64 = 0
+    let c = chart.series_color(th, 0)
+    for i in 0u64 .. list.len(rr.tree.visuals) {
+        let bg = rr.tree.visuals[i].bg
+        // Colours are premultiplied: compare them at full strength.
+        if rr.tree.links[i].alive && float.gt(bg.a, 0.1f32) && float.gt(rr.tree.window_rects[i].w, 8.5f32)
+            && near32(bg.r / bg.a, c.r) && near32(bg.g / bg.a, c.g) && near32(bg.b / bg.a, c.b) {
+            if float.lt(bg.a, 0.5f32) { faded += 1 } else { full += 1 }
+        }
+    }
+    assert(faded == 1 && full == 1)
+    Ok(())
+}
+
+@test
+fn horizontal_bars_share_a_zero_and_read_as_rows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let none: Option[u64] = None
+    let no_color: Option[ui_core.geom.Color] = None
+    let v: ui_core.vnode.View[TMsg] = chart.bar_chart_horizontal(ui_widgets_theme(), chart_key(), "Change", ["Layout", "Paint", "Text"], [-10.0, 5.0, nan()], chart.opts(300.0), no_color, none, percent)
+    show(mut rr, take v)
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(listed(rr, RoleGroup, "Change") && listed(rr, RoleList, "Change values"))
+    assert(listed(rr, RoleListItem, "Layout: -10%") && listed(rr, RoleListItem, "Paint: 5%") && listed(rr, RoleListItem, "Text: –"))
+    // One row each, `ROW_H` tall, and each is a hover target.
+    let r0 = rect_of(rr, chart.band_key(chart_key(), 0))
+    let r2 = rect_of(rr, chart.band_key(chart_key(), 2))
+    assert(near32(r0.h, chart.ROW_H) && near_px(r2.y, r0.y + 2.0 * chart.ROW_H) && near32(r0.w, 300.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: r2.x + 150.0, y: r2.y + 10.0))
+    assert(chart.hover_at(rr, chart_key(), 3) == Some(2u64))
+    // The negative bar ends where the positive one starts.
+    let c = theme.theme_dark().accent
+    let mut ends: List[f32] = list.new()
+    for i in 0u64 .. list.len(rr.tree.visuals) {
+        let bg = rr.tree.visuals[i].bg
+        if rr.tree.links[i].alive && near32(bg.r, c.r) && near32(bg.g, c.g) && near32(bg.b, c.b) && float.gt(bg.a, 0.1f32) {
+            let r = rr.tree.window_rects[i]
+            list.push(mut ends, r.x)
+            list.push(mut ends, r.x + r.w)
+        }
+    }
+    assert(list.len(ends) == 4 && near_px(ends[1], ends[2]) && near_px(ends[1] - ends[0], 2.0f32 * (ends[3] - ends[2])))
+    Ok(())
+}
+
+// ============================================================================
+// Range slider
+// ============================================================================
+
+const RAIL_W: f32 = 218.0
+
+fn slider(low: f64, high: f64, step: f64, gap: f64) -> range_slider.RangeSlider {
+    range_slider.range_new(0.0, 100.0, low, high, step, gap)
+}
+
+fn slider_key() -> u64 noalloc { ui_core.vnode.key_str("t_range") }
+
+@test
+fn range_slider_brings_odd_values_into_a_sound_range() -> Result[(), ()] {
+    let s = slider(20.0, 80.0, 0.0, 0.0)
+    // Travel is the rail less one knob: 200 pixels for 100 units.
+    assert(near32(range_slider.knob_center(s, HandleLow, RAIL_W), 9.0f32 + 40.0))
+    assert(near32(range_slider.knob_center(s, HandleHigh, RAIL_W), 9.0f32 + 160.0))
+    assert(near(range_slider.key_step(s), 5.0))
+
+    let crossed = slider(70.0, 30.0, 0.0, 0.0)
+    assert(near(crossed.low, 70.0) && near(crossed.high, 70.0))
+    let outside = slider(-5.0, 500.0, 0.0, 0.0)
+    assert(near(outside.low, 0.0) && near(outside.high, 100.0))
+    let blank = slider(nan(), nan(), 0.0, 0.0)
+    assert(near(blank.low, 0.0) && near(blank.high, 100.0))
+    let tight = slider(50.0, 52.0, 0.0, 10.0)
+    assert(near(tight.low, 50.0) && near(tight.high, 60.0))
+    let top = slider(98.0, 99.0, 0.0, 10.0)
+    assert(near(top.low, 90.0) && near(top.high, 100.0))
+    // A gap wider than the range is the range.
+    let wide = slider(40.0, 60.0, 0.0, 500.0)
+    assert(near(wide.gap, 100.0) && near(wide.low, 0.0) && near(wide.high, 100.0))
+
+    // Ends that are not numbers give 0 to 1; a reversed range is empty and nothing moves in it.
+    let unit = range_slider.range_new(nan(), 5.0, 0.25, 0.75, 0.0, 0.0)
+    assert(near(unit.min, 0.0) && near(unit.max, 1.0) && near(unit.low, 0.25))
+    let mut empty = range_slider.range_new(10.0, 0.0, 3.0, 7.0, 0.0, 0.0)
+    assert(near(empty.min, 10.0) && near(empty.max, 10.0) && near(empty.low, 10.0) && near(empty.high, 10.0))
+    assert(!range_slider.step_by(mut empty, HandleHigh, 1) && near(range_slider.key_step(empty), 0.0))
+    assert(near32(range_slider.knob_center(empty, HandleHigh, RAIL_W), 9.0))
+    Ok(())
+}
+
+@test
+fn range_slider_keys_step_the_focused_handle_within_its_bounds() -> Result[(), ()] {
+    let mut s = slider(200.0 / 10.0, 80.0, 10.0, 0.0)
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_RIGHT, 0) && near(s.low, 30.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_UP, 0) && near(s.low, 40.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_LEFT, 0) && near(s.low, 30.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_DOWN, 0) && near(s.low, 20.0))
+    // Ten steps at once stop at the other handle.
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_PAGE_UP, 0) && near(s.low, 80.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_PAGE_DOWN, 0) && near(s.low, 0.0))
+    assert(range_slider.key_pressed(mut s, HandleHigh, ui_core.root.KEY_HOME, 0) && near(s.high, 0.0))
+    assert(range_slider.key_pressed(mut s, HandleHigh, ui_core.root.KEY_END, 0) && near(s.high, 100.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_END, 0) && near(s.low, 100.0))
+    assert(range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_HOME, 0) && near(s.low, 0.0))
+    // Other keys, and keys with Ctrl, are not the slider's.
+    assert(!range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_A, 0))
+    assert(!range_slider.key_pressed(mut s, HandleLow, ui_core.root.KEY_RIGHT, ui_core.root.MOD_CTRL) && near(s.low, 0.0))
+
+    // Without a step a key moves a twentieth of the range and a page ten of them.
+    let mut c = slider(20.0, 80.0, 0.0, 0.0)
+    assert(range_slider.step_by(mut c, HandleHigh, -1) && near(c.high, 75.0))
+    assert(range_slider.key_pressed(mut c, HandleLow, ui_core.root.KEY_PAGE_UP, 0) && near(c.low, 70.0))
+
+    // A gap: the stepped handle stops on the last step that keeps it (step 10, gap 5).
+    let mut g = slider(0.0, 50.0, 10.0, 5.0)
+    assert(range_slider.to_limit(mut g, HandleLow, true) && near(g.low, 40.0))
+    assert(!range_slider.step_by(mut g, HandleLow, 1) && near(g.low, 40.0))
+    let (lo, hi) = range_slider.bounds(g, HandleHigh)
+    assert(near(lo, 45.0) && near(hi, 100.0))
+    assert(!range_slider.to_limit(mut g, HandleHigh, false) && near(g.high, 50.0))
+    // A fine step: End on the low handle lands on the step under the gap.
+    let mut f = slider(2.0, 98.0, 0.1, 0.5)
+    assert(range_slider.to_limit(mut f, HandleLow, true) && near(f.low, 97.5))
+    assert(near(range_slider.snap_in(f, 33.333, 0.0, 100.0), 33.3) && near(range_slider.snap_in(f, 150.0, 0.0, 97.5), 97.5))
+    assert(near(range_slider.snap_in(f, nan(), 10.0, 20.0), 10.0))
+    Ok(())
+}
+
+@test
+fn range_slider_pointer_takes_the_handle_on_its_side_of_the_midpoint() -> Result[(), ()] {
+    let mut s = slider(20.0, 80.0, 0.0, 0.0)
+    // Knob centres at 49 and 169: the midpoint is 109.
+    assert(range_slider.handle_at(s, 108.0, RAIL_W) == HandleLow && range_slider.handle_at(s, 110.0, RAIL_W) == HandleHigh)
+
+    // A press off the knobs brings the nearer handle to the pointer.
+    assert(range_slider.dragged(mut s, 89.0, RAIL_W) && about(s.low, 40.0) && about(s.high, 80.0))
+    assert(range_slider.dragged(mut s, 29.0, RAIL_W) && about(s.low, 10.0))
+    assert(!range_slider.drag_ended(mut s, false) && about(s.low, 10.0))
+
+    // A press on a knob takes hold of it where it was pressed and does not move it; the
+    // drag then keeps that offset.
+    assert(!range_slider.dragged(mut s, 169.0f32 + 6.0, RAIL_W) && about(s.high, 80.0))
+    assert(range_slider.dragged(mut s, 149.0f32 + 6.0, RAIL_W) && about(s.high, 70.0))
+    // The high handle cannot pass the low one, and Escape puts both back.
+    assert(range_slider.dragged(mut s, 0.0, RAIL_W) && about(s.high, 10.0) && about(s.low, 10.0))
+    assert(range_slider.drag_ended(mut s, true) && about(s.high, 80.0) && about(s.low, 10.0))
+    assert(!range_slider.drag_ended(mut s, true))
+
+    // Just outside the knob's edge still grabs (the slop); further off jumps.
+    let mut e = slider(20.0, 80.0, 0.0, 0.0)
+    assert(!range_slider.dragged(mut e, 49.0f32 - 10.5, RAIL_W) && about(e.low, 20.0))
+    let _ = range_slider.drag_ended(mut e, false)
+    assert(range_slider.dragged(mut e, 49.0f32 - 12.0, RAIL_W) && about(e.low, 14.0))
+    Ok(())
+}
+
+@test
+fn range_slider_handles_that_meet_split_at_their_middle_and_keep_a_gap() -> Result[(), ()] {
+    // Both at 50: knob centre 109. Left of it is the low handle, right the high one.
+    let mut s = slider(50.0, 50.0, 0.0, 0.0)
+    assert(range_slider.handle_at(s, 105.0, RAIL_W) == HandleLow && range_slider.handle_at(s, 113.0, RAIL_W) == HandleHigh)
+    assert(!range_slider.dragged(mut s, 113.0, RAIL_W))
+    assert(range_slider.dragged(mut s, 133.0, RAIL_W) && about(s.high, 60.0) && about(s.low, 50.0))
+    let _ = range_slider.drag_ended(mut s, false)
+
+    // Stuck together at an end, the one that can still move is taken wherever the press is.
+    let at_min = slider(0.0, 0.0, 0.0, 0.0)
+    assert(range_slider.handle_at(at_min, 2.0, RAIL_W) == HandleHigh)
+    let at_max = slider(100.0, 100.0, 0.0, 0.0)
+    assert(range_slider.handle_at(at_max, 216.0, RAIL_W) == HandleLow)
+
+    // A gap of 10: a drag stops that far from the other handle, on a step.
+    let mut g = slider(20.0, 80.0, 5.0, 10.0)
+    assert(range_slider.dragged(mut g, 100.0, RAIL_W))
+    assert(range_slider.dragged(mut g, 210.0, RAIL_W) && about(g.low, 70.0) && about(g.high, 80.0))
+    assert(range_slider.drag_ended(mut g, true) && about(g.low, 20.0))
+    Ok(())
+}
+
+fn slider_view(s: range_slider.RangeSlider, focus: Option[range_slider.Handle], disabled: bool) -> ui_core.vnode.View[TMsg] {
+    range_slider.range_slider_view(ui_widgets_theme(), slider_key(), s, "Price", RAIL_W, focus, disabled)
+}
+
+// Routes the root's drags and keys to the slider as an app does, then lays it out again.
+fn route_slider(mut rr: ui_core.root.RenderRoot[TMsg], mut s: range_slider.RangeSlider) -> Option[range_slider.Handle] {
+    let focus_key = ui_core.root.focused_key(rr)
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        match sig {
+            SigPointerDrag(drag) => { let _ = range_slider.on_drag(mut s, slider_key(), drag, RAIL_W) },
+            SigPointerDragEnd(key: key, cancelled: cancelled) => { let _ = range_slider.on_drag_end(mut s, slider_key(), key, cancelled) },
+            SigKey(codepoint: _, key_code: key_code, mods: mods) => { let _ = range_slider.on_key(mut s, slider_key(), focus_key, key_code, mods) },
+            _ => {},
+        }
+    }
+    let focus = range_slider.sync(mut s, mut rr, slider_key())
+    show(mut rr, slider_view(s, focus, false))
+    focus
+}
+
+@test
+fn range_slider_is_dragged_and_keyed_through_the_root() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let mut s = slider(20.0, 80.0, 0.0, 0.0)
+    let none: Option[range_slider.Handle] = None
+    show(mut rr, slider_view(s, none, false))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(listed(rr, RoleGroup, "Price") && listed(rr, RoleSlider, "Minimum") && listed(rr, RoleSlider, "Maximum"))
+    for n in rr.a11y.nodes {
+        if n.role == RoleSlider {
+            assert(near32(n.sem.val_min, 0.0) && near32(n.sem.val_max, 100.0))
+            assert(near32(n.sem.val_now, if n.label == "Minimum" { 20.0 } else { 80.0 }))
+            assert(!n.disabled && float.gt(n.bounds.w, 10.0f32))
+        }
+    }
+
+    let rail = rect_of(rr, range_slider.rail_key(slider_key()))
+    assert(near32(rail.w, RAIL_W) && near32(rail.h, range_slider.HIT_H))
+    let y = rail.y + rail.h / 2.0
+    // Press the high knob, a little right of its centre, and drag it 40 pixels left.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: rail.x + 172.0, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: rail.x + 172.0, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    let on_high: Option[range_slider.Handle] = Some(HandleHigh)
+    let on_low: Option[range_slider.Handle] = Some(HandleLow)
+    let focus = route_slider(mut rr, mut s)
+    assert(about(s.high, 80.0) && focus == on_high)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: rail.x + 132.0, y: y))
+    let _ = route_slider(mut rr, mut s)
+    assert(about(s.high, 60.0) && about(s.low, 20.0))
+    // Escape during the drag puts it back.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32))
+    let _ = route_slider(mut rr, mut s)
+    assert(about(s.high, 80.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: rail.x + 132.0, y: y, button: 0u32, mods: 0u32))
+    let _ = route_slider(mut rr, mut s)
+
+    // A press on the track left of the midpoint moves the low handle there and focuses it.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: rail.x + 89.0, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: rail.x + 89.0, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    let _ = route_slider(mut rr, mut s)
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: rail.x + 89.0, y: y, button: 0u32, mods: 0u32))
+    let low_focus = route_slider(mut rr, mut s)
+    assert(about(s.low, 40.0) && low_focus == on_low)
+
+    // The focused handle takes the arrows; Tab goes on to the other one.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_RIGHT, mods: 0u32))
+    let _ = route_slider(mut rr, mut s)
+    assert(about(s.low, 45.0))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_TAB, mods: 0u32))
+    let tabbed = route_slider(mut rr, mut s)
+    assert(tabbed == on_high)
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_HOME, mods: 0u32))
+    let _ = route_slider(mut rr, mut s)
+    assert(about(s.high, 45.0))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    // Disabled: said so, and a press does nothing.
+    show(mut rr, slider_view(s, none, true))
+    for n in rr.a11y.nodes {
+        if n.role == RoleSlider { assert(n.disabled) }
+    }
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: rail.x + 200.0, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: rail.x + 200.0, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    let mut drags: u64 = 0
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        match sig {
+            SigPointerDrag(_) => { drags += 1 },
+            _ => {},
+        }
+    }
+    assert(drags == 0)
+    Ok(())
+}
+
+// ============================================================================
+// Shortcut recorder
+// ============================================================================
+
+fn chord(key_code: u32, mods: u32) -> shortcut_recorder.Chord {
+    shortcut_recorder.Chord(key_code: key_code, mods: mods)
+}
+
+const CTRL: u32 = 2
+const SHIFT: u32 = 1
+
+@test
+fn recorder_takes_a_chord_with_a_modifier_and_refuses_one_without() -> Result[(), ()] {
+    let mut r = shortcut_recorder.recorder_new(Some(chord(75, CTRL)), false)
+    assert(shortcut_recorder.chord_text(chord(75, CTRL | SHIFT)) == "Ctrl+Shift+K")
+    assert(shortcut_recorder.chord_text(chord(ui_core.root.KEY_LEFT, 4 | 8)) == "Alt+Super+Left")
+    assert(list.len(shortcut_recorder.keycaps(r)) == 2)
+    // Not recording: keys are someone else's.
+    assert(shortcut_recorder.key_pressed(mut r, 74, CTRL) == HeardNothing)
+
+    shortcut_recorder.pressed(mut r)
+    assert(r.recording && list.len(shortcut_recorder.keycaps(r)) == 0)
+    // Held modifiers show while recording.
+    assert(shortcut_recorder.hold(mut r, CTRL | SHIFT))
+    assert(list.len(shortcut_recorder.keycaps(r)) == 2 && !shortcut_recorder.hold(mut r, CTRL | SHIFT))
+    // A key the host has no name for (a modifier on its own) is taken and changes nothing.
+    assert(shortcut_recorder.key_pressed(mut r, 0x1025, CTRL) == HeardTaken && r.recording)
+    assert(shortcut_recorder.error_text(r) == None)
+
+    // A bare key, or one with Shift alone, is refused and shown; the recording goes on.
+    assert(shortcut_recorder.key_pressed(mut r, 74, 0) == HeardTaken)
+    assert(r.recording && r.refused == Some(chord(74, 0)))
+    assert(shortcut_recorder.error_text(r) == Some("Add Ctrl, Alt or Super."))
+    assert(shortcut_recorder.key_pressed(mut r, 74, SHIFT) == HeardTaken && r.refused == Some(chord(74, SHIFT)))
+    // Pressing another modifier starts a new chord: the refusal goes.
+    assert(shortcut_recorder.hold(mut r, SHIFT | CTRL) && shortcut_recorder.error_text(r) == None)
+
+    // A chord with a modifier is proposed; the app takes it.
+    let next: Option[shortcut_recorder.Chord] = Some(chord(74, CTRL | SHIFT))
+    assert(shortcut_recorder.key_pressed(mut r, 74, CTRL | SHIFT) == HeardProposal(next))
+    shortcut_recorder.resolve(mut r, next, None)
+    assert(!r.recording && r.shortcut == next && shortcut_recorder.error_text(r) == None)
+
+    // A press while recording does not start over.
+    shortcut_recorder.pressed(mut r)
+    assert(shortcut_recorder.key_pressed(mut r, 74, 0) == HeardTaken)
+    shortcut_recorder.pressed(mut r)
+    assert(r.refused == Some(chord(74, 0)))
+    shortcut_recorder.cancel(mut r)
+
+    // A recorder that allows bare keys proposes them.
+    let none: Option[shortcut_recorder.Chord] = None
+    let mut bare = shortcut_recorder.recorder_new(none, true)
+    shortcut_recorder.pressed(mut bare)
+    assert(shortcut_recorder.key_pressed(mut bare, 74, 0) == HeardProposal(Some(chord(74, 0))))
+    Ok(())
+}
+
+@test
+fn recorder_cancels_clears_and_shows_what_the_app_refused() -> Result[(), ()] {
+    let had: Option[shortcut_recorder.Chord] = Some(chord(75, CTRL))
+    let none: Option[shortcut_recorder.Chord] = None
+    let mut r = shortcut_recorder.recorder_new(had, false)
+
+    // Escape cancels and keeps the shortcut.
+    shortcut_recorder.pressed(mut r)
+    assert(shortcut_recorder.key_pressed(mut r, ui_core.root.KEY_ESCAPE, 0) == HeardTaken)
+    assert(!r.recording && r.shortcut == had)
+
+    // The chord it already has ends the recording with nothing to answer.
+    shortcut_recorder.pressed(mut r)
+    assert(shortcut_recorder.key_pressed(mut r, 75, CTRL) == HeardTaken && !r.recording && r.shortcut == had)
+    // Unless it was marked as not in force: then it is proposed again.
+    shortcut_recorder.mark_unregistered(mut r)
+    shortcut_recorder.pressed(mut r)
+    assert(shortcut_recorder.key_pressed(mut r, 75, CTRL) == HeardProposal(had))
+    shortcut_recorder.resolve(mut r, had, None)
+    assert(!r.unregistered && !r.recording)
+
+    // The app refuses a chord: it is shown with the reason and the old shortcut stays.
+    shortcut_recorder.pressed(mut r)
+    let taken: Option[shortcut_recorder.Chord] = Some(chord(83, CTRL))
+    assert(shortcut_recorder.key_pressed(mut r, 83, CTRL) == HeardProposal(taken))
+    shortcut_recorder.resolve(mut r, taken, Some(RefusedInUse))
+    assert(r.recording && r.shortcut == had && shortcut_recorder.error_text(r) == Some("Ctrl+S is already in use."))
+    assert(list.len(shortcut_recorder.keycaps(r)) == 2)
+    shortcut_recorder.resolve(mut r, taken, Some(RefusedOther))
+    assert(shortcut_recorder.error_text(r) == Some("Ctrl+S couldn't be registered."))
+    shortcut_recorder.resolve(mut r, taken, Some(RefusedKey))
+    assert(shortcut_recorder.error_text(r) == Some("That key can't be part of a shortcut."))
+
+    // Backspace asks to clear, with or without modifiers held; a refused clearing says so.
+    assert(shortcut_recorder.key_pressed(mut r, ui_core.root.KEY_BACKSPACE, 0) == HeardProposal(none))
+    shortcut_recorder.resolve(mut r, none, Some(RefusedOther))
+    assert(r.recording && shortcut_recorder.error_text(r) == Some("The shortcut couldn't be cleared."))
+    shortcut_recorder.resolve(mut r, none, None)
+    assert(!r.recording && r.shortcut == none && list.len(shortcut_recorder.keycaps(r)) == 0)
+    Ok(())
+}
+
+fn recorder_key() -> u64 noalloc { ui_core.vnode.key_str("t_recorder") }
+
+fn recorder_view(r: shortcut_recorder.Recorder, disabled: bool) -> ui_core.vnode.View[TMsg] {
+    let field: ui_core.vnode.View[TMsg] = shortcut_recorder.recorder_view(ui_widgets_theme(), recorder_key(), r, "Save shortcut", 240.0, disabled, Press)
+    // Something else to move the keyboard to.
+    ui_core.vnode.col([Gap(8.0)], [take field, ui_core.vnode.button(ui_core.vnode.key_str("t_other"), "Other", [W(80.0), H(24.0)], [], Other)])
+}
+
+@test
+fn recorder_field_is_pressed_keyed_and_cancelled_through_the_root() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let mut r = shortcut_recorder.recorder_new(Some(chord(75, CTRL)), false)
+    show(mut rr, recorder_view(r, false))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(value_of(rr, RoleButton, "Save shortcut") == "Ctrl+K")
+
+    let field = rect_of(rr, recorder_key())
+    assert(near32(field.w, 240.0) && near32(field.h, 32.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: field.x + 100.0, y: field.y + 16.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: field.x + 100.0, y: field.y + 16.0, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: field.x + 100.0, y: field.y + 16.0, button: 0u32, mods: 0u32))
+    let mut presses: u64 = 0
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        match sig {
+            SigAction(_) => { presses += 1 },
+            _ => {},
+        }
+    }
+    assert(presses == 1 && ui_core.root.focused_key(rr) == recorder_key())
+    shortcut_recorder.pressed(mut r)
+    show(mut rr, recorder_view(r, false))
+    assert(!shortcut_recorder.sync(mut r, rr, recorder_key()) && r.recording)
+    assert(value_of(rr, RoleButton, "Save shortcut") == "Press shortcut")
+
+    // The key arrives as an unconsumed key signal; the modifiers it carried show at the next sync.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: 83u32, mods: CTRL))
+    let mut heard: shortcut_recorder.Heard = HeardNothing
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        match sig {
+            SigKey(codepoint: _, key_code: key_code, mods: mods) => { heard = shortcut_recorder.key_pressed(mut r, key_code, mods) },
+            _ => {},
+        }
+    }
+    let want: Option[shortcut_recorder.Chord] = Some(chord(83, CTRL))
+    let proposed: shortcut_recorder.Heard = HeardProposal(want)
+    assert(heard == proposed)
+    shortcut_recorder.resolve(mut r, want, Some(RefusedInUse))
+    show(mut rr, recorder_view(r, false))
+    assert(value_of(rr, RoleButton, "Save shortcut") == "Ctrl+S" && listed(rr, RoleAlert, "Ctrl+S is already in use."))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+
+    // Moving the keyboard elsewhere cancels the recording.
+    assert(ui_core.root.focus_key(mut rr, ui_core.vnode.key_str("t_other")))
+    assert(shortcut_recorder.sync(mut r, rr, recorder_key()) && !r.recording)
+    show(mut rr, recorder_view(r, false))
+    assert(value_of(rr, RoleButton, "Save shortcut") == "Ctrl+K" && !listed(rr, RoleAlert, "Ctrl+S is already in use."))
+
+    // Disabled: said so.
+    show(mut rr, recorder_view(r, true))
+    for n in rr.a11y.nodes {
+        if n.label == "Save shortcut" { assert(n.disabled) }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Indicators
+// ============================================================================
+
+@test
+fn spinner_head_sweeps_clockwise_and_leaves_a_fading_trail() -> Result[(), ()] {
+    assert(near32(indicators.loop_phase(0.45, indicators.LOADER_LOOP_S), 0.5) && near32(indicators.loop_phase(2.7, indicators.SPINNER_LOOP_S), 0.5))
+    assert(near32(indicators.loop_phase(1.0, 0.0), 0.0))
+    // The centre is steady, at the level of a fresh trail.
+    assert(near32(indicators.spinner_level(0, 0, 0.0), 0.64) && near32(indicators.spinner_level(0, 0, 0.7), 0.64))
+    // At the start the head is at 12 o'clock on both rings.
+    assert(near32(indicators.spinner_level(0, -2, 0.0), 1.0) && near32(indicators.spinner_level(0, -1, 0.0), 1.0))
+    // The dot opposite is dark, and the one the head has just left glows less than the head.
+    assert(near32(indicators.spinner_level(0, 2, 0.0), 0.2))
+    let left = indicators.spinner_level(-1, -2, 0.0)
+    assert(float.gt(left, 0.3f32) && float.lt(left, 0.7f32))
+    assert(near32(indicators.spinner_level(1, -2, 0.0), 0.2))
+    // A quarter of the way round it is at 3 o'clock, half way at 6.
+    assert(near32(indicators.spinner_level(2, 0, 0.25), 1.0) && near32(indicators.spinner_level(0, 2, 0.5), 1.0))
+    // Standing still, something is lit and the dots are not all alike.
+    let mut brightest = 0.0f32
+    for gy in -2i32 .. 3 {
+        for gx in -2i32 .. 3 {
+            let l = indicators.spinner_level(gx, gy, indicators.SPINNER_STILL)
+            assert(float.ge(l, 0.19f32) && float.le(l, 1.01f32))
+            if float.gt(l, brightest) { brightest = l }
+        }
+    }
+    assert(float.gt(brightest, 0.9f32))
+    Ok(())
+}
+
+@test
+fn indicators_are_progress_bars_with_names_and_the_circle_says_its_value() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
+    let th = ui_widgets_theme()
+    let spin: ui_core.vnode.View[TMsg] = indicators.spinner(th, 18.0, 0.3, "Loading")
+    let ring: ui_core.vnode.View[TMsg] = indicators.loader(th, ui_core.vnode.key_str("t_loader"), 16.0, 0.3, "Working")
+    let circle: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 0.427, "Upload")
+    show(mut rr, ui_core.vnode.col([Gap(8.0)], [take spin, take ring, take circle]))
+    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(listed(rr, RoleProgressBar, "Loading") && listed(rr, RoleProgressBar, "Working"))
+    assert(value_of(rr, RoleProgressBar, "Upload") == "42%")
+    for n in rr.a11y.nodes {
+        if n.label == "Upload" { assert(near32(n.sem.val_now, 42.0) && near32(n.sem.val_max, 100.0)) }
+        if n.role == RoleProgressBar { assert(float.ge(n.bounds.w, 16.0f32) && float.ge(n.bounds.h, 16.0f32)) }
+    }
+    // The loader's third of a ring is 12 pieces; 42% of the circle is 21 pieces of 2%.
+    assert(segments(rr) == 12 + 21)
+
+    assert(indicators.circle_percent(0.0) == 0 && indicators.circle_percent(1.0) == 100 && indicators.circle_percent(0.505) == 50)
+    assert(indicators.circle_percent(-1.0) == 0 && indicators.circle_percent(7.0) == 100 && indicators.circle_percent(0.0f32 / 0.0) == 0)
+    // Nothing done draws the bare ring; all done closes it.
+    let none_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 0.0, "Upload")
+    show(mut rr, take none_done)
+    assert(segments(rr) == 0 && value_of(rr, RoleProgressBar, "Upload") == "0%")
+    let all_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 1.0, "Upload")
+    show(mut rr, take all_done)
+    assert(segments(rr) == 50)
+    Ok(())
+}
