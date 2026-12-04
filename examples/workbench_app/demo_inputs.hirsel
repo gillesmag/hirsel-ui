@@ -426,7 +426,10 @@ fn mono(th: ui_widgets.theme.Theme, take s: String) -> ui_core.vnode.View[DemoMs
 
 fn card(th: ui_widgets.theme.Theme, key_name: String, width: f32, title: String, hint: String, take body: List[ui_core.vnode.View[DemoMsg]]) -> ui_core.vnode.View[DemoMsg] {
     let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
-    list.push(mut kids, text(th, string.from(title), 13.5f32, true))
+    list.push(mut kids, ui_core.vnode.text_v(
+        string.from(title),
+        [FontSize(13.5), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)],
+    ))
     list.push(mut kids, text(th, string.from(hint), 11.5f32, false))
     for take v in take body {
         list.push(mut kids, take v)
@@ -558,12 +561,12 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
 
     let mut dates: List[ui_core.vnode.View[DemoMsg]] = list.new()
     list.push(mut dates, ui_widgets.date_picker.date_field_view(
-        th, day_key(), d.day, day_limits(), 132.0f32, d.focus_key == date_grid_key(DATE_DAY),
+        th, day_key(), string.from("Day"), d.day, day_limits(), 132.0f32, d.focus_key == date_grid_key(DATE_DAY),
         DateToggle(DATE_DAY), DateDismiss(DATE_DAY), DateSubmit(DATE_DAY), calendar_msgs(DATE_DAY),
     ))
     list.push(mut dates, mono(th, day_text(d.day)))
     list.push(mut dates, ui_widgets.date_picker.date_field_view(
-        th, span_key(), d.span, span_limits(), std.float.min_f32(inner - 34.0f32, 232.0f32), d.focus_key == date_grid_key(DATE_SPAN),
+        th, span_key(), string.from("Date range"), d.span, span_limits(), std.float.min_f32(inner - 34.0f32, 232.0f32), d.focus_key == date_grid_key(DATE_SPAN),
         DateToggle(DATE_SPAN), DateDismiss(DATE_SPAN), DateSubmit(DATE_SPAN), calendar_msgs(DATE_SPAN),
     ))
     list.push(mut dates, mono(th, span_text(d.span)))
@@ -571,12 +574,12 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
     let mut times: List[ui_core.vnode.View[DemoMsg]] = list.new()
     let mut alarm_row: List[ui_core.vnode.View[DemoMsg]] = list.new()
     list.push(mut alarm_row, text(th, string.from("Alarm"), 12.5f32, false))
-    list.push(mut alarm_row, ui_widgets.time_field.time_field_view(th, alarm_key(), d.alarm, alarm_spec()))
+    list.push(mut alarm_row, ui_widgets.time_field.time_field_view(th, alarm_key(), string.from("Alarm"), d.alarm, alarm_spec()))
     list.push(mut times, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take alarm_row))
     list.push(mut times, mono(th, time_text(d.alarm, alarm_spec())))
     let mut meeting_row: List[ui_core.vnode.View[DemoMsg]] = list.new()
     list.push(mut meeting_row, text(th, string.from("Meeting"), 12.5f32, false))
-    list.push(mut meeting_row, ui_widgets.time_field.time_field_view(th, meeting_key(), d.meeting, meeting_spec()))
+    list.push(mut meeting_row, ui_widgets.time_field.time_field_view(th, meeting_key(), string.from("Meeting"), d.meeting, meeting_spec()))
     list.push(mut times, ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take meeting_row))
     list.push(mut times, mono(th, time_text(d.meeting, meeting_spec())))
 
@@ -1025,5 +1028,51 @@ fn input_cards_fit_a_small_pane_and_scroll_the_rest() -> Result[(), ()] {
     ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 300.0f32, y: 200.0f32, dx: 0.0f32, dy: 120.0f32))
     let _ = sync(mut d, mut rr, 0.0f64)
     let _ = ui_core.root.drain_signals(mut rr)
+    Ok(())
+}
+
+fn audit_issues(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    list.len(ui_core.a11y.audit(rr.a11y))
+}
+
+fn listed(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name { return true }
+    }
+    false
+}
+
+@test
+fn input_cards_pass_the_accessibility_audit_closed_and_with_a_calendar_open() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(1000.0f32, 600.0f32, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    assert(audit_issues(mut rr) == 0u64)
+    // Every field is there under the name on its card.
+    assert(listed(rr, RoleSpinButton, "Interval") && listed(rr, RoleSpinButton, "Gain"))
+    assert(listed(rr, RoleTextInput, "Day") && listed(rr, RoleTextInput, "Date range"))
+    assert(listed(rr, RoleGroup, "Alarm") && listed(rr, RoleGroup, "Meeting"))
+    assert(listed(rr, RoleSlider, "Hue") && listed(rr, RoleTextInput, "Hex colour"))
+    assert(listed(rr, RoleHeading, "Colour picker"))
+
+    // With the day calendar open: a dialog, its grid, and one focused day.
+    click(mut rr, mut d, ui_widgets.date_picker.toggle_key(day_key()), 0.5f32, 0.5f32)
+    assert(d.day.open)
+    assert(audit_issues(mut rr) == 0u64)
+    assert(listed(rr, RoleDialog, "Choose date") && listed(rr, RoleTable, "December 2026"))
+    let mut focused_cells: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.focused && n.role == RoleCell { focused_cells += 1 }
+    }
+    assert(focused_cells == 1u64)
+
+    // And the range calendar, after closing the first.
+    key_down(mut rr, mut d, 0u32, ui_core.root.KEY_ESCAPE, 0u32)
+    assert(!d.day.open)
+    click(mut rr, mut d, ui_widgets.date_picker.toggle_key(span_key()), 0.5f32, 0.5f32)
+    assert(d.span.open)
+    assert(audit_issues(mut rr) == 0u64)
+    assert(listed(rr, RoleDialog, "Choose dates"))
     Ok(())
 }

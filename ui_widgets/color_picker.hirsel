@@ -484,7 +484,7 @@ fn ring[Msg](x: f32, y: f32, key: u64) -> ui_core.vnode.View[Msg] {
         ],
         take none,
     )
-    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopLeft, AnchorCenter, x, y), [], take dot)
+    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopLeft, AnchorCenter, x, y), [SemHidden], take dot)
 }
 
 fn bar[Msg](y: f32, key: u64) -> ui_core.vnode.View[Msg] {
@@ -496,7 +496,32 @@ fn bar[Msg](y: f32, key: u64) -> ui_core.vnode.View[Msg] {
         ],
         take none,
     )
-    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopCenter, AnchorCenter, 0.0f32, y), [], take line)
+    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopCenter, AnchorCenter, 0.0f32, y), [SemHidden], take line)
+}
+
+fn push_percent(mut s: String, x: f32) {
+    let res: Result[u32, FloatError] = float.to_int(float.round(unit(x) * 100.0f32))
+    let n: u32 = match res {
+        Ok(v) => v,
+        Error(_) => 0u32,
+    }
+    string.push_u64(mut s, int.widen(n))
+    string.push(mut s, "%")
+}
+
+// The square's position in words: it moves on two axes, so one number does not say it.
+fn square_text(c: Hsv) -> String {
+    let mut s = string.from("saturation ")
+    push_percent(mut s, c.s)
+    string.push(mut s, ", brightness ")
+    push_percent(mut s, c.v)
+    s
+}
+
+fn percent_text(x: f32) -> String {
+    let mut s = string.new()
+    push_percent(mut s, x)
+    s
 }
 
 fn focus_ring(th: theme.Theme, focused: bool) -> ui_core.geom.Color noalloc {
@@ -540,10 +565,17 @@ pub fn color_picker_view[Msg: plain](
     list.push(mut columns, ring(p.hsv.s * sq_w, (1.0f32 - p.hsv.v) * height, ui_core.vnode.key_indexed("color_thumb", key)))
     let square = ui_core.vnode.focusable(
         part_focus_key(key, PartSquare), 0, 0u64,
-        ui_core.vnode.keyed_box(
-            part_key(key, PartSquare),
-            [W(sq_w), H(height), Row, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_square))],
-            take columns,
+        ui_core.vnode.described(
+            ui_core.vnode.keyed_box(
+                part_key(key, PartSquare),
+                [
+                    W(sq_w), H(height), Row, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_square)),
+                    SemRole(RoleSlider),
+                ],
+                take columns,
+            ),
+            string.from("Saturation and brightness"),
+            square_text(p.hsv),
         ),
     )
 
@@ -566,10 +598,16 @@ pub fn color_picker_view[Msg: plain](
     list.push(mut bands, bar(p.hsv.h / 360.0f32 * height, ui_core.vnode.key_indexed("color_hue_thumb", key)))
     let hue = ui_core.vnode.focusable(
         part_focus_key(key, PartHue), 0, 0u64,
-        ui_core.vnode.keyed_box(
-            part_key(key, PartHue),
-            [W(STRIP_W), H(height), Col, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_hue))],
-            take bands,
+        ui_core.vnode.named(
+            ui_core.vnode.keyed_box(
+                part_key(key, PartHue),
+                [
+                    W(STRIP_W), H(height), Col, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_hue)),
+                    SemRole(RoleSlider), SemVertical, SemRange(now: p.hsv.h, min: 0.0, max: 360.0),
+                ],
+                take bands,
+            ),
+            string.from("Hue"),
         ),
     )
 
@@ -581,14 +619,19 @@ pub fn color_picker_view[Msg: plain](
         list.push(mut fill, bar((1.0f32 - p.alpha) * height, ui_core.vnode.key_indexed("color_alpha_thumb", key)))
         list.push(mut top, ui_core.vnode.focusable(
             part_focus_key(key, PartAlpha), 0, 0u64,
-            ui_core.vnode.keyed_box(
-                part_key(key, PartAlpha),
-                [
-                    W(STRIP_W), H(height), Draggable, Cursor(CursorPointer),
-                    BgGradient(top: to_color(p.hsv, 1.0f32), bottom: to_color(p.hsv, 0.0f32)),
-                    Border(width: 1.0, color: focus_ring(th, on_alpha)),
-                ],
-                take fill,
+            ui_core.vnode.described(
+                ui_core.vnode.keyed_box(
+                    part_key(key, PartAlpha),
+                    [
+                        W(STRIP_W), H(height), Draggable, Cursor(CursorPointer),
+                        BgGradient(top: to_color(p.hsv, 1.0f32), bottom: to_color(p.hsv, 0.0f32)),
+                        Border(width: 1.0, color: focus_ring(th, on_alpha)),
+                        SemRole(RoleSlider), SemVertical, SemRange(now: p.alpha, min: 0.0, max: 1.0),
+                    ],
+                    take fill,
+                ),
+                string.from("Opacity"),
+                percent_text(p.alpha),
             ),
         ))
     }
@@ -601,17 +644,20 @@ pub fn color_picker_view[Msg: plain](
         [W(28.0), H(28.0), Radius(th.radius_sm), Bg(to_color(p.hsv, p.alpha)), Border(width: 1.0, color: th.border)],
         take none,
     ))
-    list.push(mut code, ui_core.vnode.text_input(
-        hex_key(key),
-        string.from(p.hex_text),
-        string.from(if p.with_alpha { "#rrggbbaa" } else { "#rrggbb" }),
-        [
-            W(104.0), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
-            Border(width: 1.0, color: if p.hex_invalid { th.danger } else { th.border }),
-            FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
-        ],
-        [Border(width: 1.5, color: if p.hex_invalid { th.danger } else { th.border_focus })],
-        Some(on_hex_submit),
+    list.push(mut code, ui_core.vnode.named(
+        ui_core.vnode.text_input(
+            hex_key(key),
+            string.from(p.hex_text),
+            string.from(if p.with_alpha { "#rrggbbaa" } else { "#rrggbb" }),
+            [
+                W(104.0), H(28.0), PadXY(x: 8.0, y: 5.0), Radius(th.radius_sm), Bg(th.surface_alt),
+                Border(width: 1.0, color: if p.hex_invalid { th.danger } else { th.border }),
+                FontSize(13.0), FontId(th.font_mono), TextColor(th.text),
+            ],
+            [Border(width: 1.5, color: if p.hex_invalid { th.danger } else { th.border_focus })],
+            Some(on_hex_submit),
+        ),
+        string.from("Hex colour"),
     ))
 
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -625,18 +671,26 @@ pub fn color_picker_view[Msg: plain](
             let chosen = to_rgb8(swatches[i]) == now
             let empty: List[ui_core.vnode.View[Msg]] = list.new()
             let index: u32 = int.narrow(i)
-            list.push(mut chips, ui_core.vnode.clickable(
-                swatch_key(key, i),
-                [
-                    W(20.0), H(20.0), Radius(10.0), Bg(to_color(swatches[i], 1.0f32)), Cursor(CursorPointer),
-                    Border(width: 2.0, color: if chosen { th.border_focus } else { th.border }),
-                ],
-                [Border(width: 2.0, color: th.text)],
-                on_swatch(index),
-                take empty,
+            // A swatch is a toggle named by its code: down when it is the colour shown.
+            list.push(mut chips, ui_core.vnode.named(
+                ui_core.vnode.clickable(
+                    swatch_key(key, i),
+                    [
+                        W(20.0), H(20.0), Radius(10.0), Bg(to_color(swatches[i], 1.0f32)), Cursor(CursorPointer),
+                        Border(width: 2.0, color: if chosen { th.border_focus } else { th.border }),
+                        SemPressed(chosen),
+                    ],
+                    [Border(width: 2.0, color: th.text)],
+                    on_swatch(index),
+                    take empty,
+                ),
+                hex(swatches[i]),
             ))
         }
-        list.push(mut kids, ui_core.vnode.row([Gap(6.0), Wrap], take chips))
+        list.push(mut kids, ui_core.vnode.named(
+            ui_core.vnode.row([Gap(6.0), Wrap, SemRole(RoleGroup)], take chips),
+            string.from("Swatches"),
+        ))
     }
     ui_core.vnode.keyed_box(key, [Col, Gap(10.0)], take kids)
 }
