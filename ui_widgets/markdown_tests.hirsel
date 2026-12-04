@@ -1,0 +1,475 @@
+// Markdown as it is read: the dialects, links, lists and blocks of `markdown`, and a text
+// that is still arriving (`md_stream`). The cases follow Rune's tests (MIT),
+// crates/rune-kit/src/markdown: tests.rs, autolink_tests.rs, task_tests.rs,
+// interrupt_tests.rs, hard_breaks_tests.rs, html_as_text_tests.rs, links_tests.rs and
+// stream_tests.rs.
+
+// Every text of `d`, in order, a line break between them.
+fn shown(d: markdown.Doc) -> String {
+    let mut out = string.new()
+    let ls = markdown.leaves(d)
+    for i in 0 .. list.len(ls) {
+        if i > 0 { string.push(mut out, "\n") }
+        string.push(mut out, ls[i].text)
+    }
+    out
+}
+
+fn stream_of(src: String) -> markdown.Doc {
+    let mut s = md_stream.stream_new(markdown.dialect_default())
+    md_stream.push(mut s, src)
+    let md_stream.Stream(src: _, doc: take doc, dialect: _, settled_blocks: _, settled_links: _, settled_bytes: _, settled_lines: _, done: _, last_read: _, whole_reads: _) = take s
+    doc
+}
+
+fn streamed(src: String) -> String {
+    shown(stream_of(src))
+}
+
+// The runs of the first text of `d`.
+fn first_runs(d: markdown.Doc) -> List[markdown.Run] {
+    let mut ls = markdown.leaves(d)
+    let mut out: List[markdown.Run] = list.new()
+    if list.len(ls) == 0 { return out }
+    for r in ls[0].runs {
+        list.push(mut out, markdown.Run(text: string.from(r.text), bold: r.bold, em: r.em, strike: r.strike, code: r.code, link: r.link))
+    }
+    list.clear(mut ls)
+    out
+}
+
+// The text of the runs of the first text of `d` that are styled `how`: "b" bold, "e"
+// emphasis, "s" struck, "c" code, "l" link; joined with `|`.
+fn styled(d: markdown.Doc, how: String) -> String {
+    let mut out = string.new()
+    let mut last_link: u32 = 0
+    for r in first_runs(d) {
+        let on = (how == "b" && r.bold) || (how == "e" && r.em) || (how == "s" && r.strike) || (how == "c" && r.code) || (how == "l" && r.link != 0)
+        if on {
+            // The runs of one link, and neighbours in one style, read as one.
+            let joined = how == "l" && r.link == last_link
+            if string.byte_len(out) > 0 && !joined && how == "l" { string.push(mut out, "|") }
+            string.push(mut out, r.text)
+        } else if string.byte_len(out) > 0 && how != "l" && !ends_bar(out) {
+            string.push(mut out, "|")
+        }
+        last_link = r.link
+    }
+    if ends_bar(out) { string.truncate(mut out, string.byte_len(out) - 1) }
+    out
+}
+
+fn ends_bar(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    list.len(raw) > 0 && raw[list.len(raw) - 1] == b'|'
+}
+
+// The addresses of the links of `d`, joined with a space.
+fn urls(d: markdown.Doc) -> String {
+    let mut out = string.new()
+    for i in 0 .. list.len(d.links) {
+        if i > 0 { string.push(mut out, " ") }
+        string.push(mut out, d.links[i])
+    }
+    out
+}
+
+fn kinds(d: markdown.Doc) -> String {
+    let mut out = string.new()
+    for b in d.blocks {
+        string.push(mut out, match b {
+            MdPara(..) => "p",
+            MdHeading(..) => "h",
+            MdQuote(..) => "q",
+            MdList(..) => "l",
+            MdCode(..) => "c",
+            MdTable(..) => "t",
+            MdRule => "r",
+            MdCallout(..) => "o",
+            MdImage(..) => "i",
+            MdDiff(..) => "d",
+        })
+    }
+    out
+}
+
+fn without_space(s: String) -> String {
+    let mut out = string.new()
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        if !std.char.is_whitespace(c) { string.push_char(mut out, c) }
+        at = next
+    }
+    out
+}
+
+fn begins(whole: String, part: String) -> bool {
+    let a = string.as_bytes(whole)
+    let b = string.as_bytes(part)
+    if list.len(b) > list.len(a) { return false }
+    for i in 0 .. list.len(b) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ============================================================================
+// Reading
+// ============================================================================
+
+@test
+fn bare_addresses_are_links_with_their_trailing_punctuation_left_to_the_sentence() -> Result[(), ()] {
+    assert(urls(markdown.parse("See https://example.com/a_b_c, then (https://x.test/p(1)) and www.rune.dev.")) == "https://example.com/a_b_c https://x.test/p(1) http://www.rune.dev")
+    assert(styled(markdown.parse("Go to https://example.com/path?q=1! Now"), "l") == "https://example.com/path?q=1")
+    assert(urls(markdown.parse("\"https://quoted.example\" and 'https://single.example'")) == "https://quoted.example https://single.example")
+    assert(urls(markdown.parse("HTTPS://Upper.example/x and http://plain.example:8080/a")) == "HTTPS://Upper.example/x http://plain.example:8080/a")
+    // An entity after an address is not part of it.
+    assert(urls(markdown.parse("https://example.com/a&amp; next")) == "https://example.com/a")
+    // CJK punctuation ends an address.
+    assert(urls(markdown.parse("见https://cjk.example/路径。然后")) == "https://cjk.example/路径")
+    // Word prefixes, bad domains and addresses of links being written stay text.
+    for src in ["xhttps://no.example", "awww.no.example", "a_www.no.example", "see @www.no.example", "www.nodot", "https://", "https://-bad.example", "https://bad_host.example", "[text](https://open.example"] {
+        assert(list.len(markdown.parse(src).links) == 0)
+    }
+    // Explicit links, angle links and code are left as they are.
+    let mixed = markdown.parse("[docs](https://explicit.example) <https://angle.example> `https://code.example` https://bare.example")
+    assert(urls(mixed) == "https://explicit.example https://angle.example https://bare.example")
+    // In headings, lists, quotes and tables too.
+    assert(urls(markdown.parse("# https://heading.example\n\n- https://list.example/item\n\n> https://quote.example/a\n\n| a |\n|---|\n| https://table.example/cell |")) == "https://heading.example https://list.example/item https://quote.example/a https://table.example/cell")
+    // Not in the dialect that leaves them out.
+    let mut plain = markdown.dialect_default()
+    plain.autolink = false
+    assert(urls(markdown.parse_with("see https://bare.example and [x](https://explicit.example)", plain)) == "https://explicit.example")
+    // An address in angle brackets may be mail.
+    let mail = markdown.parse("Write <ada@example.org> or ada@example.org.")
+    assert(urls(mail) == "mailto:ada@example.org")
+    assert(shown(mail) == "Write ada@example.org or ada@example.org.")
+    Ok(())
+}
+
+@test
+fn reference_links_find_their_definitions_anywhere_in_the_text() -> Result[(), ()] {
+    let d = markdown.parse("See [the guide][Guide], [guide] and [again][].\n\n[again]: <https://again.test> 'Title'\n[GUIDE]:   https://guide.test/a \"The guide\"\n\nThe [missing][nope] and [bare] stay.")
+    assert(urls(d) == "https://guide.test/a https://guide.test/a https://again.test")
+    assert(kinds(d) == "pp")
+    assert(shown(d) == "See the guide, guide and again.\nThe [missing][nope] and [bare] stay.")
+    assert(list.len(d.def_names) == 2 && d.def_names[0] == "again" && d.def_urls[1] == "https://guide.test/a")
+    // A definition inside a code fence is code, and a quoted one counts.
+    let fenced = markdown.parse("```\n[a]: https://no.test\n```\n\n> [b]: https://yes.test\n\n[a] [b]")
+    assert(urls(fenced) == "https://yes.test")
+    // A link inside a link's text is text of the outer one.
+    assert(urls(markdown.parse("[outer [inner](https://in.test) end](https://out.test)")) == "https://out.test")
+    Ok(())
+}
+
+@test
+fn headings_code_images_and_patches_are_read_as_blocks() -> Result[(), ()] {
+    let d = markdown.parse("Title\n=====\n\nSub *title*\n---\n\nText\nmore\n\n    indented code\n\n      deeper\n\nafter\n\n![A chart](img/chart.png \"Sales\")\n\nInline ![pic](p.png) stays text.")
+    assert(kinds(d) == "hhpcpip")
+    match d.blocks[0] {
+        MdHeading(level, runs) => { assert(level == 1 && markdown.plain_text(runs) == "Title") },
+        _ => { assert(false) },
+    }
+    match d.blocks[1] {
+        MdHeading(level, runs) => { assert(level == 2 && markdown.plain_text(runs) == "Sub title") },
+        _ => { assert(false) },
+    }
+    match d.blocks[3] {
+        MdCode(code: c) => { assert(code.text_of(c) == "indented code\n\n  deeper") },
+        _ => { assert(false) },
+    }
+    match d.blocks[5] {
+        MdImage(alt, url, title) => { assert(alt == "A chart" && url == "img/chart.png" && title == "Sales") },
+        _ => { assert(false) },
+    }
+    assert(shown(d) == "Title\nSub title\nText more\nindented code\n\n  deeper\nafter\nInline pic stays text.")
+    // A rule under a blank line stays a rule; under text it makes a heading.
+    assert(kinds(markdown.parse("a\n\n---\n\nb\n---")) == "prh")
+    // A `diff` fence that is a patch is a diff; one that is not is code.
+    let patch = markdown.parse("```diff\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n```\n\n```diff\nnot a patch\n```")
+    assert(kinds(patch) == "dc")
+    match patch.blocks[0] {
+        MdDiff(patch: p, code: c) => {
+            assert(p.diff.additions == 1 && p.diff.deletions == 1)
+            assert(code.text_of(c) == "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+three")
+        },
+        _ => { assert(false) },
+    }
+    // Each block knows the line it starts on and has a stamp of its own.
+    assert(list.len(d.starts) == 7 && d.starts[0] == 0 && d.starts[1] == 3 && d.starts[2] == 6 && d.starts[3] == 9)
+    assert(list.len(d.stamps) == 7 && d.stamps[0] != d.stamps[1])
+    let again = markdown.parse("Title\n=====\n\nOther\n---")
+    assert(again.stamps[0] == d.stamps[0] && again.stamps[1] != d.stamps[1])
+    Ok(())
+}
+
+@test
+fn entities_escapes_and_html_follow_the_dialect() -> Result[(), ()] {
+    assert(shown(markdown.parse("&#65;&#x42;&#x1F600; &copy; &mdash; &hellip; &#0; &nope; &#xZZ;")) == "AB\u{1F600} \u{00A9} \u{2014} \u{2026} \u{FFFD} &nope; &#xZZ;")
+    assert(shown(markdown.parse("\\# not a heading, \\[not a link\\](x), 1\\. one")) == "# not a heading, [not a link](x), 1. one")
+    // Tags are left out, `<br>` breaks the line, a comment is nothing.
+    let src = "A <b>bold</b> word<br>next <span class=\"x y\">span</span> <!-- note --> end, 1 < 2 and a<b."
+    assert(shown(markdown.parse(src)) == "A bold word\nnext span  end, 1 < 2 and a<b.")
+    let mut literal = markdown.dialect_default()
+    literal.html_as_text = true
+    assert(shown(markdown.parse_with(src, literal)) == src)
+    // Marks inside a tag kept as text are not marks.
+    assert(styled(markdown.parse_with("<a title=\"*x*\">*y*</a>", literal), "e") == "y")
+    // Line breaks inside a paragraph are spaces, or breaks in the dialect that keeps them.
+    let mut breaks = markdown.dialect_default()
+    breaks.hard_breaks = true
+    assert(shown(markdown.parse("one\ntwo  \nthree")) == "one two\nthree")
+    assert(shown(markdown.parse_with("one\ntwo\n\nthree\n- a\n  b", breaks)) == "one\ntwo\nthree\na\nb")
+    Ok(())
+}
+
+@test
+fn task_items_have_three_states() -> Result[(), ()] {
+    let d = markdown.parse("- [ ] open\n- [~] begun\n- [x] done\n- [X] also\n- [y] no box\n- [ ]\n- [x]not a box")
+    match d.blocks[0] {
+        MdList(ordered: _, start: _, items) => {
+            assert(list.len(items) == 7)
+            assert(items[0].task == TaskOpen && items[1].task == TaskDoing && items[2].task == TaskDone && items[3].task == TaskDone)
+            assert(items[4].task == TaskNone && items[5].task == TaskOpen && items[6].task == TaskNone)
+        },
+        _ => { assert(false) },
+    }
+    assert(shown(d) == "open\nbegun\ndone\nalso\n[y] no box\n[x]not a box")
+    Ok(())
+}
+
+@test
+fn numbered_lines_inside_a_paragraph_are_a_list_unless_a_span_is_open() -> Result[(), ()] {
+    let juice = "**More useful**\n1. **Run it live.** Real numbers.\n2. **Hands-on.** Press `e`.\n\n**More juice**\n4. **Hash ripple.** A changed hash scrambles.\n5. **Panels that carry over.** They stay.\n6. **Motion with weight.** Panels spring in.\n\nMy pick: 1, 2 and 4."
+    let d = markdown.parse(juice)
+    assert(kinds(d) == "plplp")
+    match d.blocks[3] {
+        MdList(ordered, start, items) => {
+            assert(ordered && start == 4 && list.len(items) == 3)
+            match items[0].blocks[0] {
+                MdPara(runs) => { assert(markdown.plain_text(runs) == "Hash ripple. A changed hash scrambles." && runs[0].bold && runs[0].text == "Hash ripple.") },
+                _ => { assert(false) },
+            }
+        },
+        _ => { assert(false) },
+    }
+    for src in ["Escaped\n4\\. not a list", "**Bold across\n4. lines**", "Bare\n4.", "Decimal\n4.5 points", "A [link\n2. text](https://x.test)", "Star\n*"] {
+        assert(kinds(markdown.parse(src)) == "p")
+    }
+    // In a quote too.
+    match markdown.parse("> Next\n> 3. three\n> 4. four").blocks[0] {
+        MdQuote(blocks: inner) => { assert(list.len(inner) == 2) },
+        _ => { assert(false) },
+    }
+    // Streamed a byte at a time it ends as the finished text does.
+    let mut s = md_stream.stream_new(markdown.dialect_default())
+    let mut at: u64 = 0
+    while let Some((_, next)) = string.next_scalar(juice, at) {
+        md_stream.push(mut s, string.from(string.slice(juice, at, next)))
+        at = next
+    }
+    md_stream.finish(mut s)
+    assert(shown(s.doc) == shown(d) && kinds(s.doc) == kinds(d))
+    Ok(())
+}
+
+@test
+fn copying_knows_markers_breaks_and_cells() -> Result[(), ()] {
+    let d = markdown.parse("# Head\n\nPara\n\n- one\n- [x] two\n  1. deep\n\n| a | b |\n|---|---|\n| c | d |\n\n```rs\nx\n```\n\n<Callout title=\"Note\">\nBody\n</Callout>")
+    let ls = markdown.leaves(d)
+    assert(list.len(ls) == markdown.leaf_count(d) && list.len(ls) == 12)
+    assert(ls[0].kind == LeafHeading && ls[0].level == 1 && ls[0].before == 2 && ls[0].block == 0)
+    assert(ls[2].prefix == "- " && ls[2].before == 2 && ls[2].after == 1 && ls[2].block == 2)
+    assert(ls[3].prefix == "- [x] " && ls[3].before == 1)
+    assert(ls[4].prefix == "  1. " && ls[4].text == "deep")
+    assert(ls[5].kind == LeafCell && !ls[5].beside && ls[6].beside && !ls[7].beside && ls[8].beside && ls[8].text == "d" && ls[8].block == 3)
+    assert(ls[5].before == 2 && ls[6].head_cols == 2 && ls[7].before == 1 && ls[8].after == 2)
+    assert(ls[9].kind == LeafCode && ls[9].lang == "rs" && ls[9].text == "x")
+    assert(ls[10].kind == LeafTitle && ls[10].text == "Note" && ls[11].text == "Body")
+    Ok(())
+}
+
+// ============================================================================
+// A text still arriving
+// ============================================================================
+
+// Streamed a character at a time, each text is the start of the whole text: no mark
+// shows and then goes, and no word changes.
+@test
+fn an_open_span_never_shows_its_marks() -> Result[(), ()] {
+    for src in [
+        "…and **Settings › Appearance**…",
+        "Open **Settings › Appearance** to change it.",
+        "**Note:** run `cargo test` and *then* ~~not~~ this.",
+        "Mix **bold _and em_** end, an __under__ and `` a`b `` here.",
+        "# Heading with **bold**\n\nSee https://example.com/a_b_c and 2 * 3 = 6, snake_case_name.",
+        "- item **one**\n- item `two`\n\n> quoted *em*",
+        "| a | **b** |\n|---|---|\n| `c` | *d* |",
+        "See [the **docs**](https://example.com/a_b \"t\") and ![a chart](x.png), then *[more](y)*.",
+        "- [ ] todo\n- [x] done",
+    ] {
+        let whole = without_space(shown(markdown.parse(src)))
+        let mut s = md_stream.stream_new(markdown.dialect_default())
+        let mut at: u64 = 0
+        while let Some((_, next)) = string.next_scalar(src, at) {
+            md_stream.push(mut s, string.from(string.slice(src, at, next)))
+            at = next
+            let part = without_space(shown(s.doc))
+            assert(begins(whole, part))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn an_open_span_draws_as_it_will_end() -> Result[(), ()] {
+    assert(styled(stream_of("…and **Settings ›"), "b") == "Settings ›")
+    // A closing mark half typed.
+    assert(styled(stream_of("…and **Settings › Appearance*"), "b") == "Settings › Appearance")
+    assert(styled(stream_of("an _important"), "e") == "important")
+    assert(styled(stream_of("was ~~old"), "s") == "old")
+    assert(styled(stream_of("**bold _and em"), "e") == "and em")
+    assert(styled(stream_of("**bold _and em"), "b") == "bold and em")
+    assert(styled(stream_of("Run `cargo te"), "c") == "cargo te")
+    assert(streamed("Run `cargo te") == "Run cargo te")
+    // In a cell still arriving.
+    match stream_of("| a | b |\n|---|---|\n| c | **d").blocks[0] {
+        MdTable(aligns: _, widths: _, head: _, rows) => { assert(rows[0][1][0].bold && rows[0][1][0].text == "d") },
+        _ => { assert(false) },
+    }
+    Ok(())
+}
+
+@test
+fn a_link_still_arriving_draws_as_a_link() -> Result[(), ()] {
+    assert(streamed("see [the do") == "see the do" && styled(stream_of("see [the do"), "l") == "the do")
+    for src in ["see [the docs]", "see [the docs](", "see [the docs](https://ex", "see [the docs](https://example.com \"Ti"] {
+        assert(streamed(src) == "see the docs")
+        assert(styled(stream_of(src), "l") == "the docs")
+    }
+    // An open span inside its text.
+    assert(styled(stream_of("[**bold"), "b") == "bold")
+    // An image shows its alternative text.
+    assert(streamed("see ![a ch") == "see a ch")
+    // A `[` that is no link shows as written once that is known, and a word's own never hides.
+    assert(streamed("cite [1] here") == "cite [1] here")
+    assert(streamed("xs[0") == "xs[0")
+    Ok(())
+}
+
+@test
+fn marks_at_the_very_end_wait_for_the_next_character() -> Result[(), ()] {
+    assert(streamed("…and **") == "…and")
+    assert(streamed("…and *") == "…and")
+    assert(streamed("use `") == "use")
+    assert(streamed("**`") == "")
+    assert(streamed("a **b** _") == "a b")
+    // Those that cannot open stay: a word's own `_` or `*`, and `*` between spaces.
+    assert(streamed("snake_") == "snake_")
+    assert(streamed("2*") == "2*")
+    assert(streamed("2 * ") == "2 *")
+    assert(streamed("2 * 3") == "2 * 3")
+    // One `~` is no strike.
+    assert(streamed("takes ~5 min") == "takes ~5 min")
+    // A lone star becomes a bullet without showing.
+    assert(streamed("Steps:\n\n*") == "Steps:")
+    assert(kinds(stream_of("Steps:\n\n* one")) == "pl")
+    assert(styled(stream_of("* one"), "e") == "")
+    Ok(())
+}
+
+@test
+fn a_finished_paragraph_keeps_its_marks() -> Result[(), ()] {
+    for src in ["a **b\n\nc", "a **b\n\n", "| x | **y |\n|---|---|\n| z |", "```\na **b\n", "# a **b\n"] {
+        assert(streamed(src) == shown(markdown.parse(src)))
+        assert(kinds(stream_of(src)) == kinds(markdown.parse(src)))
+    }
+    Ok(())
+}
+
+@test
+fn a_header_line_waits_until_it_is_a_table() -> Result[(), ()] {
+    for src in ["| File", "| File |", "| File |\n", "| File |\n|", "Intro\n\n| File"] {
+        assert(streamed(src) == "" || streamed(src) == "Intro")
+    }
+    // Two cells draw as the header.
+    match stream_of("| File | Change").blocks[0] {
+        MdTable(aligns: _, widths: _, head, rows: _) => { assert(list.len(head) == 2) },
+        _ => { assert(false) },
+    }
+    // A table of one column once its delimiter row ends.
+    assert(kinds(stream_of("| File |\n|---|\n")) == "t")
+    // A mark left out does not undo the header, and its cell waits, empty.
+    match stream_of("| a | *").blocks[0] {
+        MdTable(aligns: _, widths: _, head, rows: _) => { assert(list.len(head) == 2 && markdown.plain_text(head[1]) == "") },
+        _ => { assert(false) },
+    }
+    // Shown as a paragraph once it is known not to be a table.
+    assert(kinds(stream_of("| File\nis a word")) == "p")
+    assert(kinds(stream_of("| File\n| Change")) == "p")
+    assert(kinds(stream_of("| File\n\n")) == "p")
+    assert(kinds(stream_of("| File |\n| Change |\n")) == "p")
+    // A row of a table, or a line of code, is not held.
+    match stream_of("| a | b |\n|---|---|\n| c").blocks[0] {
+        MdTable(aligns: _, widths: _, head: _, rows) => { assert(list.len(rows) == 1) },
+        _ => { assert(false) },
+    }
+    assert(streamed("```\n| File") == "| File")
+    // A table streamed a character at a time is never anything but a table.
+    let doc = "| File | Change |\n|---|---|\n| a.rs | x |"
+    let mut s = md_stream.stream_new(markdown.dialect_default())
+    for i in 0 .. string.byte_len(doc) {
+        md_stream.push(mut s, string.from(string.slice(doc, i, i + 1)))
+        assert(kinds(s.doc) == "" || kinds(s.doc) == "t")
+    }
+    Ok(())
+}
+
+@test
+fn only_the_tail_of_a_stream_is_read_and_settled_blocks_keep_their_stamps() -> Result[(), ()] {
+    let doc = "Intro with **bold\nacross lines** and `code`.\n\n| File | Change |\n|---|---|\n| a.rs | **x** |\n\n- an _item\n- more\n\n```rust\nfn f() {}\n```\n\nSee [the docs](https://docs.test) and [more](https://more.test).\n\nlast *words"
+    let mut s = md_stream.stream_new(markdown.dialect_default())
+    let mut most: u64 = 0
+    let mut at: u64 = 0
+    let mut first_stamp: u64 = 0
+    while let Some((_, next)) = string.next_scalar(doc, at) {
+        md_stream.push(mut s, string.from(string.slice(doc, at, next)))
+        at = next
+        if s.last_read > most { most = s.last_read }
+        // What is settled is what a whole read of the text so far has there.
+        let whole = markdown.parse(string.from(string.slice(doc, 0u64, at)))
+        assert(s.settled_blocks <= list.len(whole.blocks))
+        for b in 0 .. s.settled_blocks {
+            assert(s.doc.stamps[b] == whole.stamps[b] && s.doc.starts[b] == whole.starts[b])
+        }
+        if s.settled_blocks > 0 {
+            if first_stamp == 0 { first_stamp = s.doc.stamps[0] }
+            assert(s.doc.stamps[0] == first_stamp)
+        }
+    }
+    // No push read more than a block or two of the text.
+    assert(s.settled_blocks == 4 && s.whole_reads == 0)
+    assert(most * 2 < string.byte_len(doc))
+    // Links keep their numbers across the settled part.
+    assert(urls(s.doc) == "https://docs.test https://more.test")
+    assert(shown(s.doc) == "Intro with bold across lines and code.\nFile\nChange\na.rs\nx\nan _item\nmore\nfn f() {}\nSee the docs and more.\nlast words")
+    md_stream.finish(mut s)
+    assert(s.done && s.whole_reads == 1)
+    assert(shown(s.doc) == shown(markdown.parse(doc)) && shown(s.doc) == "Intro with bold across lines and code.\nFile\nChange\na.rs\nx\nan _item\nmore\nfn f() {}\nSee the docs and more.\nlast *words")
+
+    // A link definition that comes late reaches the blocks before it.
+    let mut late = md_stream.stream_new(markdown.dialect_default())
+    md_stream.push(mut late, "See [the guide].\n\nMore text.\n\n")
+    assert(late.settled_blocks == 1 && list.len(late.doc.links) == 0)
+    md_stream.push(mut late, "[the guide]: https://guide.test\n")
+    assert(late.whole_reads == 1 && urls(late.doc) == "https://guide.test")
+
+    // A source that hands over the whole text each time is pushed what it adds.
+    let mut snap = md_stream.stream_new(markdown.dialect_default())
+    md_stream.set_text(mut snap, "One.\n\nTw")
+    md_stream.set_text(mut snap, "One.\n\nTwo **bo")
+    assert(snap.last_read == 14 && shown(snap.doc) == "One.\nTwo bo")
+    md_stream.set_text(mut snap, "Other")
+    assert(shown(snap.doc) == "Other" && snap.settled_blocks == 0)
+    Ok(())
+}

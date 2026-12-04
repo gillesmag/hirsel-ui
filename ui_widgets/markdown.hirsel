@@ -68,8 +68,10 @@ pub type Doc {
     links: List[String],
     // The source line each block of `blocks` starts on.
     starts: List[u64],
-    // How many link definitions (`[label]: url`) the text has.
-    defs: u64,
+    // The link definitions (`[label]: url`) of the text: each label, lower case with single
+    // spaces, and where it goes.
+    def_names: List[String],
+    def_urls: List[String],
     // Per block, a number that changes when the block's source or the definitions it may
     // use do: what a view keeps its nodes by.
     stamps: List[u64],
@@ -1503,14 +1505,49 @@ pub fn parse(src: String) -> Doc {
 
 // `parse` in another dialect.
 pub fn parse_with(src: String, dialect: Dialect) -> Doc {
-    let lines = split_lines(src)
-    let mut cx = Cx(links: list.new(), def_names: list.new(), def_urls: list.new(), dialect: dialect, depth: 0u64, starts: list.new())
+    let mut doc = Doc(blocks: list.new(), links: list.new(), starts: list.new(), def_names: list.new(), def_urls: list.new(), stamps: list.new())
+    let _ = parse_more(mut doc, src, dialect, 0u64, 0u64, 0u64)
+    doc
+}
+
+// Reads `tail`, the end of a text whose start `doc` holds already: `doc` keeps its first
+// `keep_blocks` blocks and `keep_links` links and gains the blocks of `tail`, which starts
+// on the source line `line_base`. The link definitions `doc` knows are known to the tail.
+// True when the tail defines a link `doc` did not know: a block before the tail may use
+// it, so the caller reads the whole text again. This is what `md_stream` grows a document
+// by; `parse` is the same from nothing.
+pub fn parse_more(mut doc: Doc, tail: String, dialect: Dialect, keep_blocks: u64, keep_links: u64, line_base: u64) -> bool {
+    list.truncate(mut doc.blocks, keep_blocks)
+    list.truncate(mut doc.starts, keep_blocks)
+    list.truncate(mut doc.stamps, keep_blocks)
+    list.truncate(mut doc.links, keep_links)
+    let lines = split_lines(tail)
+    let known = list.len(doc.def_names)
+    let mut cx = Cx(
+        links: replace(mut doc.links, list.new()),
+        def_names: replace(mut doc.def_names, list.new()),
+        def_urls: replace(mut doc.def_urls, list.new()),
+        dialect: dialect,
+        depth: 0u64,
+        starts: list.new(),
+    )
     collect_defs(lines, mut cx)
-    let blocks = parse_lines(lines, mut cx)
-    let Cx(links: take links, def_names: take names, def_urls: _, dialect: _, depth: _, starts: take starts) = take cx
+    let mut blocks = parse_lines(lines, mut cx)
+    let Cx(links: take links, def_names: take names, def_urls: take urls, dialect: _, depth: _, starts: take starts) = take cx
     let defs = list.len(names)
     let stamps = block_stamps(lines, starts, defs)
-    Doc(blocks: take blocks, links: take links, starts: take starts, defs: defs, stamps: take stamps)
+    doc.links = take links
+    doc.def_names = take names
+    doc.def_urls = take urls
+    // The blocks are moved over in their order: off the end into a pile, and off the pile.
+    let mut pile: List[Block] = list.with_capacity(list.len(blocks))
+    while let Some(b) = list.pop(mut blocks) { list.push(mut pile, take b) }
+    while let Some(b) = list.pop(mut pile) { list.push(mut doc.blocks, take b) }
+    for i in 0 .. list.len(starts) {
+        list.push(mut doc.starts, starts[i] + line_base)
+        list.push(mut doc.stamps, stamps[i])
+    }
+    defs > known
 }
 
 // A stamp per block from the bytes of its lines (FNV-1a) and the number of definitions.
@@ -1600,6 +1637,8 @@ pub type Leaf {
     block: u64,
     // A code block's language.
     lang: String,
+    // On the last cell of a table's header: how many columns the table has. 0 for the rest.
+    head_cols: u64,
 }
 
 type Lead {
@@ -1631,7 +1670,7 @@ fn text_leaf(kind: LeafKind, level: u32, runs: List[Run], mut lead: Lead, block:
     let prefix = if marked { replace(mut lead.marker, string.new()) } else { string.new() }
     Leaf(
         kind: kind, level: level, text: plain_text(runs), runs: copy_runs(runs), prefix: take prefix,
-        before: if marked { lead.before } else { 2u8 }, after: if marked { 1u8 } else { 2u8 }, beside: false, block: block, lang: string.new(),
+        before: if marked { lead.before } else { 2u8 }, after: if marked { 1u8 } else { 2u8 }, beside: false, block: block, lang: string.new(), head_cols: 0u64,
     )
 }
 
@@ -1665,27 +1704,32 @@ fn leaves_into(blocks: List[Block], top: bool, block: u64, mut lead: Lead, mut o
             MdCode(code: c) => {
                 list.push(mut out, Leaf(
                     kind: LeafCode, level: 0u32, text: code.text_of(c), runs: list.new(), prefix: string.new(), before: 2u8, after: 2u8,
-                    beside: false, block: at, lang: string.from(c.lang),
+                    beside: false, block: at, lang: string.from(c.lang), head_cols: 0u64,
                 ))
             },
             MdDiff(patch: _, code: c) => {
                 list.push(mut out, Leaf(
                     kind: LeafCode, level: 0u32, text: code.text_of(c), runs: list.new(), prefix: string.new(), before: 2u8, after: 2u8,
-                    beside: false, block: at, lang: string.from(c.lang),
+                    beside: false, block: at, lang: string.from(c.lang), head_cols: 0u64,
                 ))
             },
             MdTable(aligns: _, widths: _, head, rows) => {
-                for c in 0 .. list.len(head) {
+                // A table stands apart like a paragraph; its rows are a line break apart.
+                let cols = list.len(head)
+                for c in 0 .. cols {
                     list.push(mut out, Leaf(
-                        kind: LeafCell, level: 0u32, text: plain_text(head[c]), runs: copy_runs(head[c]), prefix: string.new(), before: 1u8, after: 1u8,
-                        beside: c > 0, block: at, lang: string.new(),
+                        kind: LeafCell, level: 0u32, text: plain_text(head[c]), runs: copy_runs(head[c]), prefix: string.new(),
+                        before: if c == 0 { 2u8 } else { 1u8 }, after: if list.len(rows) == 0 && c + 1 == cols { 2u8 } else { 1u8 },
+                        beside: c > 0, block: at, lang: string.new(), head_cols: if c + 1 == cols { cols } else { 0u64 },
                     ))
                 }
-                for r in rows {
-                    for c in 0 .. list.len(r) {
+                for ri in 0 .. list.len(rows) {
+                    let width = list.len(rows[ri])
+                    for c in 0 .. width {
                         list.push(mut out, Leaf(
-                            kind: LeafCell, level: 0u32, text: plain_text(r[c]), runs: copy_runs(r[c]), prefix: string.new(), before: 1u8, after: 1u8,
-                            beside: c > 0, block: at, lang: string.new(),
+                            kind: LeafCell, level: 0u32, text: plain_text(rows[ri][c]), runs: copy_runs(rows[ri][c]), prefix: string.new(),
+                            before: 1u8, after: if ri + 1 == list.len(rows) && c + 1 == width { 2u8 } else { 1u8 },
+                            beside: c > 0, block: at, lang: string.new(), head_cols: 0u64,
                         ))
                     }
                 }
@@ -1696,7 +1740,7 @@ fn leaves_into(blocks: List[Block], top: bool, block: u64, mut lead: Lead, mut o
                 let name: List[Run] = [Run(text: string.from(title), bold: true, em: false, strike: false, code: false, link: 0u32)]
                 list.push(mut out, Leaf(
                     kind: LeafTitle, level: 0u32, text: string.from(title), runs: take name, prefix: string.new(), before: 2u8, after: 1u8,
-                    beside: false, block: at, lang: string.new(),
+                    beside: false, block: at, lang: string.new(), head_cols: 0u64,
                 ))
                 leaves_into(inner, false, at, mut lead, mut out)
             },

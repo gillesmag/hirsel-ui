@@ -1169,6 +1169,39 @@ fn text_total[Msg](rr: RenderRoot[Msg], idx: u64) -> u64 noalloc {
     string.byte_len(rr.tree.texts[idx])
 }
 
+// The key of the keyed text or rich text node inside the node with `within` that is nearest
+// the window point (`x`, `y`): one whose lines the point is level with, the nearest sideways
+// among those; else the nearest above or below. 0 when there is none. With `text_hit` this
+// finds the text a pointer is on, or was dragged past, among the texts of a document.
+pub fn text_key_at[Msg](rr: RenderRoot[Msg], within: u64, x: f32, y: f32) -> u64 {
+    let top = node_of_key(rr, within)
+    if top == arena.NONE_NODE { return 0 }
+    let mut best: u64 = 0
+    let mut best_dy: f32 = 1.0e30
+    let mut best_dx: f32 = 1.0e30
+    let mut stack: List[u32] = [top]
+    while let Some(id) = list.pop(mut stack) {
+        let idx: u64 = int.widen(id)
+        let kind = rr.tree.links[idx].kind
+        if (kind == KindText || kind == KindRichText) && rr.tree.links[idx].key != 0 {
+            let r = rr.tree.window_rects[idx]
+            let dy = if float.lt(y, r.y) { r.y - y } else if float.ge(y, r.y + r.h) { y - (r.y + r.h) + 0.001 } else { 0.0f32 }
+            let dx = if float.lt(x, r.x) { r.x - x } else if float.gt(x, r.x + r.w) { x - (r.x + r.w) } else { 0.0f32 }
+            if float.lt(dy, best_dy) || (float.eq(dy, best_dy) && float.lt(dx, best_dx)) {
+                best = rr.tree.links[idx].key
+                best_dy = dy
+                best_dx = dx
+            }
+        }
+        let mut kid = rr.tree.links[idx].first_child
+        while kid != arena.NONE_NODE {
+            list.push(mut stack, kid)
+            kid = rr.tree.links[int.widen(kid)].next_sibling
+        }
+    }
+    best
+}
+
 // The byte of the text of the text or rich text node with `key` nearest the window point
 // (`x`, `y`): a point above the node is in its first line, one below in its last. None for
 // a key that is not mounted, is no text, or has not been laid out yet. With `TextSel` this
