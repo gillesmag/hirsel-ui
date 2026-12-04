@@ -70,6 +70,9 @@ export async function mountHirselApp({
   wasmUrl,
   shaderBaseUrl,
   fonts = [],
+  // Called with the machine's exports right after it opens, before any font is handed over:
+  // the place for a page to pass on what its URL asks for. Returns a call outcome.
+  setup = null,
   onStatus = () => {},
 }) {
   onStatus('Initializing GPU renderer...');
@@ -107,6 +110,7 @@ export async function mountHirselApp({
 
   let dims = readSize();
   const machine = unwrapOutcome('open', binding.open.web.open(dims.cssW, dims.cssH, dims.dpr, LIMITS));
+  if (setup) unwrapOutcome('setup', setup(machine.step.web, LIMITS));
 
   for (let slot = 0; slot < fonts.length; slot++) {
     onStatus(`Loading font ${slot + 1}/${fonts.length}...`);

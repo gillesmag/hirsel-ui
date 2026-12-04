@@ -179,6 +179,11 @@ pub type State {
     // The open thread is to be scrolled to its end.
     tail: bool,
     now: f64,
+    // The window has no system title bar: the top strip is the app's, a press on it moves
+    // the window, and `lights` is the room the system's own buttons take at its left end
+    // (the macOS traffic lights).
+    own_titlebar: bool,
+    lights: f32,
 }
 
 // ---- seed data --------------------------------------------------------------
@@ -297,13 +302,28 @@ fn seed_turn(i: u64) -> Turn {
     markdown("Default is DeepSeek V4 Flash. Keep Opus for long diffs. Hide GPT-5.4 behind the picker.")
 }
 
-// Height a turn is taken to have until it has been laid out.
-fn estimate_row_height() -> f32 noalloc {
-    72.0
+// Height a turn is taken to have until it has been laid out, in the widest column: 8 above
+// and below, and what it shows. A body says how tall it is; a user turn is its bubble, a
+// line for every stretch of text that fits it.
+fn estimate_turn_height(t: Turn) -> f32 noalloc {
+    match t {
+        TurnUser(s) => {
+            let chars: f32 = float.from_int(string.byte_len(s))
+            let lines = float.ceil(chars * 7.0 / (540.0 - 24.0))
+            16.0 + 16.0 + 17.0 * std.float.max_f32(lines, 1.0f32)
+        },
+        TurnFold(_) => 16.0 + 24.0,
+        TurnBody(b) => 16.0 + content.body_height_estimate(b, CONTENT_MAX_W),
+    }
 }
 
-fn rows_for(count: u64) -> ui_widgets.vrows.Rows {
-    ui_widgets.vrows.rows_new(count, estimate_row_height(), 2)
+// A list for `rows`, each row at its estimate.
+fn rows_for(rows: List[Row]) -> ui_widgets.vrows.Rows {
+    let mut out = ui_widgets.vrows.rows_new(list.len(rows), 72.0, 2)
+    for i in 0 .. list.len(rows) {
+        ui_widgets.vrows.estimate_height(mut out, i, estimate_turn_height(rows[i].turn))
+    }
+    out
 }
 
 fn push_row(mut st: State, mut rows: List[Row], take turn: Turn) {
@@ -312,7 +332,7 @@ fn push_row(mut st: State, mut rows: List[Row], take turn: Turn) {
 }
 
 fn push_thread(mut st: State, title: String, group: String, project: String, time: String, take rows: List[Row]) {
-    let n = list.len(rows)
+    let rows_list = rows_for(rows)
     let uid = st.next_uid
     st.next_uid += 1
     list.push(mut st.threads, Thread(
@@ -322,7 +342,7 @@ fn push_thread(mut st: State, title: String, group: String, project: String, tim
         project: string.from(project),
         time: string.from(time),
         rows: take rows,
-        list: rows_for(n),
+        list: take rows_list,
         copied: false,
         feedback: FEEDBACK_NONE,
         note: string.new(),
@@ -360,6 +380,8 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
         focus_tries: 0u32,
         tail: false,
         now: 0.0f64,
+        own_titlebar: false,
+        lights: 0.0f32,
     )
     for _ in 0 .. PICKERS {
         list.push(mut st.sels, ui_widgets.select.select_new())
@@ -402,6 +424,16 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
 // stress run, which also opens with the Markdown stress turn.
 pub fn init(turns: u64, fonts: content.Fonts) -> State {
     init_with(turns, turns > SEED_TURNS, fonts)
+}
+
+// Records what the host reports about the window's chrome. True when the view has to be
+// rebuilt for it.
+pub fn set_chrome(mut st: State, c: ui_core.window.WindowChrome) -> bool noalloc {
+    let own = !c.system_titlebar
+    let same = st.own_titlebar == own && float.eq(st.lights, c.leading_inset)
+    st.own_titlebar = own
+    st.lights = c.leading_inset
+    !same
 }
 
 // ---- reading the state ------------------------------------------------------
@@ -693,6 +725,19 @@ fn spacer() -> ui_core.vnode.View[Msg] {
     ui_core.vnode.box_v([WGrow(1.0)], [])
 }
 
+// Room for the system's window buttons at the left end of the top strip, beyond the 8 the
+// strip is already padded by. Nothing where the system draws no buttons there.
+fn lights_spacer(st: State) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.box_v([W(std.float.max_f32(0.0f32, st.lights - 8.0)), Shrink(0.0)], [])
+}
+
+// The style of a top strip: with no system title bar, a press on it moves the window.
+fn strip_ops(st: State, take ops: List[ui_core.style.StyleOp]) -> List[ui_core.style.StyleOp] {
+    let mut out = take ops
+    if st.own_titlebar { list.push(mut out, WindowDrag) }
+    out
+}
+
 fn text(take s: String, size: f32, font: u32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.text_v(take s, [FontSize(size), FontId(font), TextColor(color)])
 }
@@ -815,7 +860,8 @@ fn listed(st: State, t: Thread) -> bool {
 }
 
 fn sidebar(st: State, h: f32) -> ui_core.vnode.View[Msg] {
-    let top = ui_core.vnode.row([AlignItems(AlignCenter), H(TITLEBAR_H), PadXY(x: 8.0, y: 0.0)], [
+    let top = ui_core.vnode.row(strip_ops(st, [AlignItems(AlignCenter), H(TITLEBAR_H), PadXY(x: 8.0, y: 0.0)]), [
+        lights_spacer(st),
         icon_button(collapse_key(), "Collapse sidebar", ui_text.outline.ICON_PANEL_LEFT, 16.0, false, Collapse),
         ui_core.vnode.row([AlignItems(AlignCenter), Gap(2.0), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 6.0))], [
             icon_button(back_key(), "Back", ui_text.outline.ICON_ARROW_LEFT, 14.0, !can_go_back(st), Back),
@@ -1057,6 +1103,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     if collapsed {
         list.push(mut kids, ui_core.vnode.row([AlignItems(AlignCenter), Gap(6.0), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 8.0))], [
+            lights_spacer(st),
             icon_button(expand_key(), "Expand sidebar", ui_text.outline.ICON_PANEL_LEFT, 14.0, false, Expand),
             ui_core.vnode.row([AlignItems(AlignCenter), Gap(2.0)], [
                 icon_button(ui_core.vnode.key_str("chat_header_back"), "Back", ui_text.outline.ICON_ARROW_LEFT, 14.0, !can_go_back(st), Back),
@@ -1077,7 +1124,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.View[Msg] {
     list.push(mut kids, spacer())
     list.push(mut kids, icon_button(inspector_key(), "Inspector", ui_text.outline.ICON_PANEL_RIGHT, 14.0, false, ToggleInspector))
     ui_core.vnode.row(
-        [W(pane_w), H(TITLEBAR_H), AlignItems(AlignCenter), Gap(8.0), Clip, PadEdges(ui_core.geom.Edges(top: 0.0, right: 14.0, bottom: 0.0, left: if collapsed { 0.0 } else { 14.0 }))],
+        strip_ops(st, [W(pane_w), H(TITLEBAR_H), AlignItems(AlignCenter), Gap(8.0), Clip, PadEdges(ui_core.geom.Edges(top: 0.0, right: 14.0, bottom: 0.0, left: if collapsed { 0.0 } else { 14.0 }))]),
         take kids,
     )
 }
@@ -1468,7 +1515,12 @@ fn push_reply(mut st: State, ti: u64, said: String) {
 // the next `sync` scroll to the last of them.
 fn rows_changed(mut st: State, ti: u64) {
     let n = list.len(st.threads[ti].rows)
+    let had = ui_widgets.vrows.row_count(st.threads[ti].list)
     ui_widgets.vrows.set_count(mut st.threads[ti].list, n)
+    for i in had .. n {
+        let h = estimate_turn_height(st.threads[ti].rows[i].turn)
+        ui_widgets.vrows.estimate_height(mut st.threads[ti].list, i, h)
+    }
     st.threads[ti].copied = false
     st.threads[ti].feedback = FEEDBACK_NONE
     st.threads[ti].note = string.new()
@@ -1562,7 +1614,7 @@ fn new_task(mut st: State) {
         project: take project,
         time: "now",
         rows: list.new(),
-        list: rows_for(0),
+        list: rows_for(list.new()),
         copied: false,
         feedback: FEEDBACK_NONE,
         note: string.new(),

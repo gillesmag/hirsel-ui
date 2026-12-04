@@ -17,6 +17,8 @@ pub const EDGE_HEIGHT: f32 = 160.0
 
 const HEADER_H: f32 = 50.0
 const ESTIMATE: f32 = 150.0
+// What a message row is taller than its text by: 12 above and below, the name line, the gap.
+const ROW_CHROME: f32 = 48.0
 const ROW_MAX_W: f32 = 760.0
 const ROW_PAD_X: f32 = 24.0
 const AVATAR: f32 = 34.0
@@ -239,7 +241,7 @@ pub fn link_text(target: u64) -> String {
     s
 }
 
-// The Markdown above the link of message `index`. Heights have to differ a lot: rows that
+// The Markdown of message `index` before its link. Heights have to differ a lot: rows that
 // are all alike hide both the estimate-then-measure path and the anchoring this example is
 // about. A table, a code block, a quote with a list, one line, a titled piece, two paragraphs.
 fn message_text(index: u64, count: u64) -> String {
@@ -340,10 +342,8 @@ pub type Message {
     mine: bool,
     time: String,
     id: String,
-    // The text above the link, prepared once when the page arrives.
+    // The Markdown, prepared once when the page arrives.
     body: content.Body,
-    // The message the link under the text opens.
-    target: u64,
 }
 
 fn message_at(index: u64, count: u64) -> Message {
@@ -352,8 +352,7 @@ fn message_at(index: u64, count: u64) -> Message {
         mine: index % 4 == 0,
         time: message_time(index),
         id: message_id(index),
-        body: content.body_markdown(message_text(index, count)),
-        target: link_target(index, count),
+        body: content.body_markdown(message_source(index, count)),
     )
 }
 
@@ -399,7 +398,11 @@ pub type State {
     requests: List[Request],
 }
 
-pub type Msg = Navigate(u64)
+pub type Msg =
+    // Open the page around this message.
+    Navigate(u64)
+    // The link in the message at this index was pressed.
+    | OpenLink(u64)
 
 pub fn list_key() -> u64 noalloc {
     ui_core.vnode.key_str("infinite_list")
@@ -462,6 +465,26 @@ fn show_page(mut st: State, page: Page) {
     ui_widgets.vrows.set_count(mut st.rows, n)
     if lead == 1 { let _ = ui_widgets.vrows.set_height(mut st.rows, 0, EDGE_HEIGHT) }
     if has_after(st) { let _ = ui_widgets.vrows.set_height(mut st.rows, n - 1, EDGE_HEIGHT) }
+    estimate_rows(mut st)
+}
+
+// Width of the column a message's text is laid out in, in a window `w` wide.
+fn text_width(w: f32) -> f32 noalloc {
+    let inner = std.float.min_f32(ROW_MAX_W, w - ROW_PAD_X * 2.0)
+    std.float.max_f32(40.0f32, inner - AVATAR - AVATAR_GAP)
+}
+
+// Gives every message row that has not been laid out yet a height guessed from its text,
+// so a page that lands moves what is on screen as little as a guess can manage.
+fn estimate_rows(mut st: State) {
+    let w = if float.gt(st.rows.width, 0.0f32) { st.rows.width } else { ROW_MAX_W + ROW_PAD_X * 2.0 }
+    let text_w = text_width(w)
+    let lead = lead_rows(st)
+    for i in 0 .. list.len(st.msgs) {
+        // The padding, the name line and the gap under it.
+        let h = ROW_CHROME + content.body_height_estimate(st.msgs[i].body, text_w)
+        ui_widgets.vrows.estimate_height(mut st.rows, lead + i, h)
+    }
 }
 
 fn route_of(index: Option[u64]) -> String {
@@ -645,6 +668,7 @@ fn land(mut st: State, now: f64) -> bool {
     } else {
         let held = hold(st)
         if st.loading == LoadPrevious { land_previous(mut st) } else { land_next(mut st) }
+        estimate_rows(mut st)
         restore(mut st, held)
     }
     st.loading = LoadNone
@@ -670,12 +694,38 @@ fn ask_at_edge(mut st: State, now: f64) -> bool {
     false
 }
 
+// The message an address like "/messages/message-037" names.
+fn message_of_route(url: String) -> Option[u64] {
+    let raw = string.as_bytes(url)
+    let n = list.len(raw)
+    let mut a = n
+    while a > 0 && raw[a - 1] >= b'0' && raw[a - 1] <= b'9' { a -= 1 }
+    if a == n || !string.starts_with(url, "/messages/message-") { return None }
+    let mut v: u64 = 0
+    for i in a .. n {
+        let d: u64 = int.widen(raw[i] - b'0')
+        v = v * 10 + d
+    }
+    Some(v)
+}
+
+fn open(mut st: State, target: u64, now: f64) {
+    // One request at a time: a link pressed while a page is on its way does nothing.
+    if st.loading != LoadNone || target >= st.count { return }
+    ask(mut st, LoadRoute, DirAround, target, now)
+}
+
 pub fn update(mut st: State, take msg: Msg, now: f64) {
     match msg {
-        Navigate(target) => {
-            // One request at a time: a link pressed while a page is on its way does nothing.
-            if st.loading != LoadNone || target >= st.count { return }
-            ask(mut st, LoadRoute, DirAround, target, now)
+        Navigate(target) => { open(mut st, target, now) },
+        OpenLink(index) => {
+            let first = first_index(st)
+            if index < first || index >= end_index(st) { return }
+            let at = index - first
+            match message_of_route(content.body_link(st.msgs[at].body, 1)) {
+                Some(target) => { open(mut st, target, now) },
+                None => {},
+            }
         },
     }
 }
@@ -699,18 +749,8 @@ fn label[M](take s: String, font: u32, size: f32, color: ui_core.geom.Color) -> 
     ui_core.vnode.text_v(take s, [FontId(font), FontSize(size), TextColor(color)])
 }
 
-// Width of the column a message's text is laid out in, in a window `w` wide.
-fn text_width(w: f32) -> f32 noalloc {
-    let inner = std.float.min_f32(ROW_MAX_W, w - ROW_PAD_X * 2.0)
-    std.float.max_f32(40.0f32, inner - AVATAR - AVATAR_GAP)
-}
-
 pub fn message_key(index: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("infinite_message", index)
-}
-
-pub fn link_key(index: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("infinite_link", index)
 }
 
 fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.View[Msg] {
@@ -725,19 +765,9 @@ fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.View[Msg] {
         label(string.from(m.time), st.fonts.regular, 12.0, c_tertiary()),
         label(string.from(m.id), st.fonts.regular, 11.0, c_tertiary()),
     ])
-    let link: ui_core.vnode.View[Msg] = ui_core.vnode.row([], [ui_core.vnode.clickable(
-        link_key(m.index),
-        [Cursor(CursorPointer), SemRole(RoleLink)],
-        [],
-        Navigate(m.target),
-        [label(link_text(m.target), st.fonts.regular, 14.0, c_accent())],
-    )])
     let body = ui_core.vnode.col([W(text_w), Gap(7.0)], [
         take head,
-        ui_core.vnode.col([W(text_w), Gap(16.0)], [
-            content.body_view(theme(), st.fonts, ui_core.vnode.key_indexed("infinite_body", m.index), m.body, text_w),
-            take link,
-        ]),
+        content.body_view_linked(theme(), st.fonts, ui_core.vnode.key_indexed("infinite_body", m.index), m.body, text_w, [OpenLink(m.index)]),
     ])
     let inner = ui_core.vnode.row([Gap(AVATAR_GAP), AlignItems(AlignStart)], [take avatar, take body])
     let row = ui_core.vnode.keyed_box(

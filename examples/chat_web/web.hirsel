@@ -1,0 +1,272 @@
+// The chat examples in a browser: the shared views (examples/chat_app) compiled to
+// freestanding wasm32 (Compute ABI v2) and driven by ui_host_web's page runtime.
+//
+// The page opens the machine, says which app to show (`choose`, from the URL query:
+// `?app=infinite&turns=1000`), hands over the fonts, then steps it with the events of each
+// animation frame.
+
+pub type WebChat {
+    host: ui_host_web.protocol.WebHostState,
+    // Which of the two apps is shown; the other one stays as it was opened and is never drawn.
+    infinite: bool,
+    chat_sess: ui_core.app.AppSession[chat_app.chat.Msg],
+    chat: chat_app.chat.State,
+    inf_sess: ui_core.app.AppSession[chat_app.infinite.Msg],
+    inf: chat_app.infinite.State,
+    fonts: chat_app.content.Fonts,
+    dirty: bool,
+    seen_w: f32,
+    seen_h: f32,
+}
+
+pub fn open(width: f32, height: f32, scale: f32) -> WebChat {
+    let host = ui_host_web.protocol.host_new(width, height, scale, "Hirsel Chat")
+    let mut chat_sess: ui_core.app.AppSession[chat_app.chat.Msg] = ui_core.app.session_new(host.width, host.height, host.scale)
+    let mut inf_sess: ui_core.app.AppSession[chat_app.infinite.Msg] = ui_core.app.session_new(host.width, host.height, host.scale)
+    // The page's renderers draw in painter's order and take depth from the instance index.
+    chat_sess.root.scene.track_draw_order = false
+    inf_sess.root.scene.track_draw_order = false
+    let fonts = chat_app.content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
+    WebChat(
+        host: take host,
+        infinite: false,
+        chat_sess: take chat_sess,
+        chat: chat_app.chat.init(chat_app.chat.SEED_TURNS, fonts),
+        inf_sess: take inf_sess,
+        inf: chat_app.infinite.init(0, fonts),
+        fonts: fonts,
+        dirty: true,
+        seen_w: 0.0,
+        seen_h: 0.0,
+    )
+}
+
+// Shows the infinite history (`app` 1) or the chat window (anything else) with `turns` turns;
+// 0 is the app's own count. Called once, before the fonts are handed over. Returns the number
+// of turns shown.
+pub fn choose(mut app: WebChat, which: u32, turns: u64) -> u64 {
+    let c = chat_app.run.Choice(infinite: which == 1, turns: turns)
+    app.infinite = c.infinite
+    app.dirty = true
+    if c.infinite {
+        app.inf = chat_app.infinite.init(c.turns, app.fonts)
+        app.host.title = "Hirsel Chat: infinite history"
+        app.inf.count
+    } else {
+        let n = chat_app.run.chat_turns(c)
+        app.chat = chat_app.chat.init(n, app.fonts)
+        n
+    }
+}
+
+pub fn stage_font_chunk(mut app: WebChat, chunk: Bytes) -> u64 {
+    ui_host_web.protocol.stage_font_chunk(mut app.host, chunk)
+}
+
+fn register[Msg](mut rr: ui_core.root.RenderRoot[Msg], take raw: Bytes, fallback: bool) -> u32 {
+    match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+        Ok(id) => {
+            if fallback { ui_text.text.register_fallback(mut rr.fonts, id) }
+            id
+        },
+        Error(_) => 0,
+    }
+}
+
+// Takes the staged bytes as a face of the app that is shown. slot: 0 = regular, 1 = bold,
+// 2 = mono (also the fallback for glyphs the others lack), 3 = italic. Returns the font's
+// id, 0 when the bytes are not a font.
+pub fn commit_font(mut app: WebChat, slot: u32) -> u32 {
+    let raw = ui_host_web.protocol.take_staged_font(mut app.host)
+    let id = if app.infinite {
+        register(mut app.inf_sess.root, take raw, slot == 2)
+    } else {
+        register(mut app.chat_sess.root, take raw, slot == 2)
+    }
+    if slot == 0 {
+        app.fonts.regular = id
+    } else if slot == 1 {
+        app.fonts.bold = id
+    } else if slot == 2 {
+        app.fonts.mono = id
+    } else {
+        app.fonts.italic = id
+    }
+    app.chat.fonts = app.fonts
+    app.inf.fonts = app.fonts
+    app.dirty = true
+    id
+}
+
+fn bg() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x1A1A1A)
+}
+
+fn nanos(now_ms: f64) -> u64 {
+    let res: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
+    match res {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+}
+
+// True when the canvas is not the size the last frame was laid out for.
+fn resized(mut app: WebChat, w: f32, h: f32) -> bool noalloc {
+    if float.gt(float.abs(w - app.seen_w), 0.0f32) || float.gt(float.abs(h - app.seen_h), 0.0f32) {
+        app.seen_w = w
+        app.seen_h = h
+        true
+    } else {
+        false
+    }
+}
+
+// Hands the chat window the signals its root has raised. True when there were any.
+fn route_chat(mut app: WebChat, now: f64) -> bool {
+    let mut any = false
+    let sigs = ui_core.root.drain_signals(mut app.chat_sess.root)
+    for take s in take sigs {
+        any = true
+        match chat_app.chat.on_signal(mut app.chat, mut app.chat_sess.root, take s, now) {
+            None => {},
+            Some(SigKeyAction(aid)) => {
+                let _ = ui_core.app.handle_builtin_key_action(mut app.chat_sess, aid)
+            },
+            // Title, cursor, IME and clipboard are the page's to carry out.
+            Some(other) => { ui_host_web.protocol.handle_host_signal(mut app.host, take other) },
+        }
+    }
+    any
+}
+
+fn route_infinite(mut app: WebChat, now: f64) -> bool {
+    let mut any = false
+    let sigs = ui_core.root.drain_signals(mut app.inf_sess.root)
+    for take s in take sigs {
+        any = true
+        match chat_app.run.infinite_signal(mut app.inf, take s, now) {
+            None => {},
+            Some(SigKeyAction(aid)) => {
+                let _ = ui_core.app.handle_builtin_key_action(mut app.inf_sess, aid)
+            },
+            Some(other) => { ui_host_web.protocol.handle_host_signal(mut app.host, take other) },
+        }
+    }
+    any
+}
+
+// What the page reads back from the host state with every frame.
+fn finish(host: ui_host_web.protocol.WebHostState, mut frame: ui_host_web.protocol.WebFrame, wants_frames: bool) {
+    frame.wants_frames = wants_frames
+    frame.cursor = host.cursor
+    frame.title = clone(host.title)
+    frame.ime_active = host.ime_active
+    frame.ime_x = host.ime_x
+    frame.ime_y = host.ime_y
+    frame.ime_w = host.ime_w
+    frame.ime_h = host.ime_h
+}
+
+fn step_chat(mut app: WebChat, take events: List[ui_host_web.protocol.WebEvent], now_ms: f64) -> ui_host_web.protocol.WebFrame {
+    for take ev in take events {
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.chat_sess.root, take ev)
+    }
+    let now = now_ms / 1000.0
+    let mut changed = app.dirty
+    app.dirty = false
+    if route_chat(mut app, now) { changed = true }
+    if ui_core.app.take_meter_dirty(mut app.chat_sess) { changed = true }
+    // Before the view is built: scrolling since the last frame moved the transcript.
+    if chat_app.chat.sync(mut app.chat, mut app.chat_sess.root, now) { changed = true }
+    let w = app.chat_sess.root.viewport.w
+    let h = app.chat_sess.root.viewport.h
+    if resized(mut app, w, h) { changed = true }
+    let mut again = false
+    if changed {
+        again = chat_app.run.chat_frame(mut app.chat_sess, mut app.chat, app.fonts.mono, now)
+    }
+    let rendered = changed || app.chat_sess.root.needs_redraw
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.chat_sess.root, bg(), rendered, false)
+    if rendered {
+        let _ = ui_core.app.record_presented_frame(mut app.chat_sess, nanos(now_ms))
+    }
+    // Input the root took by itself (a wheel turn) shows up here and asks for a frame, as
+    // does anything drawing the frame raised.
+    if !changed { again = chat_app.chat.sync(mut app.chat, mut app.chat_sess.root, now) }
+    if route_chat(mut app, now) { again = true }
+    if again || app.chat_sess.meter.visible { app.dirty = true }
+    finish(app.host, mut frame, app.dirty)
+    frame
+}
+
+fn step_infinite(mut app: WebChat, take events: List[ui_host_web.protocol.WebEvent], now_ms: f64) -> ui_host_web.protocol.WebFrame {
+    for take ev in take events {
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.inf_sess.root, take ev)
+    }
+    let now = now_ms / 1000.0
+    let mut changed = app.dirty
+    app.dirty = false
+    if route_infinite(mut app, now) { changed = true }
+    if ui_core.app.take_meter_dirty(mut app.inf_sess) { changed = true }
+    // Before the view is built: scrolling, and a page whose time has come.
+    if chat_app.infinite.sync(mut app.inf, mut app.inf_sess.root, now) { changed = true }
+    let w = app.inf_sess.root.viewport.w
+    let h = app.inf_sess.root.viewport.h
+    if resized(mut app, w, h) { changed = true }
+    let mut again = false
+    if changed {
+        again = chat_app.run.infinite_frame(mut app.inf_sess, mut app.inf, app.fonts.mono, now)
+    }
+    let rendered = changed || app.inf_sess.root.needs_redraw
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.inf_sess.root, bg(), rendered, false)
+    if rendered {
+        let _ = ui_core.app.record_presented_frame(mut app.inf_sess, nanos(now_ms))
+    }
+    if !changed { again = chat_app.infinite.sync(mut app.inf, mut app.inf_sess.root, now) }
+    if route_infinite(mut app, now) { again = true }
+    if again || app.inf_sess.meter.visible { app.dirty = true }
+    finish(app.host, mut frame, app.dirty)
+    frame
+}
+
+// One animation frame: takes the page's events, lays the app out until it is at rest and
+// hands back what to draw. `wants_frames` in the answer asks for the next step without
+// waiting for input.
+pub fn step(mut app: WebChat, take events: List[ui_host_web.protocol.WebEvent], now_ms: f64) -> ui_host_web.protocol.WebFrame {
+    if app.infinite {
+        step_infinite(mut app, take events, now_ms)
+    } else {
+        step_chat(mut app, take events, now_ms)
+    }
+}
+
+@test
+fn the_chat_window_steps_and_draws() -> Result[(), ()] {
+    let mut app = open(1180.0, 820.0, 2.0)
+    assert(choose(mut app, 0, 0) == chat_app.chat.SEED_TURNS)
+    let f = step(mut app, list.new(), 16.0)
+    assert(f.rendered && f.instance_count > 40 && f.a11y_dirty)
+    assert(f.title == "Hirsel Chat")
+    Ok(())
+}
+
+// Frames are asked for while the view settles, then the machine goes quiet until there is input.
+@test
+fn the_infinite_history_steps_until_it_is_at_rest() -> Result[(), ()] {
+    let mut app = open(920.0, 760.0, 1.0)
+    assert(choose(mut app, 1, 1000) == 1000)
+    let first = step(mut app, list.new(), 16.0)
+    assert(first.rendered && first.wants_frames && first.instance_count > 40)
+    assert(first.title == "Hirsel Chat: infinite history")
+    let mut now: f64 = 5000.0
+    let mut last = step(mut app, list.new(), now)
+    for _ in 0u64 .. 20 {
+        if !last.wants_frames { break }
+        now += 16.0
+        last = step(mut app, list.new(), now)
+    }
+    assert(!last.wants_frames)
+    let idle = step(mut app, list.new(), now + 16.0)
+    assert(!idle.rendered && !idle.wants_frames)
+    Ok(())
+}
