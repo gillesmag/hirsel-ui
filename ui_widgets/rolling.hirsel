@@ -1,0 +1,405 @@
+// Text whose numbers roll: when the text changes, each digit that stays in its place (units,
+// tens, the first decimal) turns like a wheel to its new value, the way the number moved;
+// digits and characters that are new fade in a moment apart, and those that are gone fade
+// out and close up.
+//
+// The app keeps a `Rolling`, gives it new text (`set_text`), and calls `tick` every frame
+// while `animating`. `rolling_view` draws it; assistive technology reads the text itself.
+//
+// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
+// crates/rune-kit/src/containers/rolling_text.rs, rolling_text/tokens.rs (numbers and digit
+// places), rolling_text/wheel.rs (where a wheel rolls to, the cascade) and
+// rolling_text/memory.rs (what stays, comes and goes between two texts).
+
+// Seconds a roll takes unless told otherwise.
+pub const DURATION: f32 = 0.5
+// Seconds between one new glyph starting to show and the next.
+const CASCADE: f32 = 0.03
+
+pub type Cell {
+    // What says the cell is the same one in the next text: a digit's number and place, or a
+    // character and where it stands between the numbers.
+    id: u64,
+    digit: bool,
+    // What a cell that is not a digit shows.
+    text: String,
+    // Where the wheel is: a whole number shows the digit that is its remainder by ten.
+    wheel: ui_core.machine.SpringState,
+    // 0 unseen, 1 shown.
+    alpha: ui_core.machine.SpringState,
+    leaving: bool,
+    // Seconds before a new cell starts to show.
+    wait: f32,
+}
+
+pub type Rolling {
+    text: String,
+    cells: List[Cell],
+    stiffness: f32,
+    damping: f32,
+    moving: bool,
+}
+
+// A token of a text: a digit of number `number` at `place` (units 0, tens 1, the first
+// decimal -1), or another character.
+type Token {
+    id: u64,
+    digit: bool,
+    value: u32,
+    text: String,
+}
+
+fn is_digit(b: u8) -> bool noalloc {
+    b >= 48 && b <= 57
+}
+
+// Splits `text` into tokens and gives, for each number in it, its whole part without leading
+// zeros and its fraction, to tell which way it moved.
+fn split(text: String) -> (List[Token], List[String], List[String]) {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut tokens: List[Token] = list.new()
+    let mut wholes: List[String] = list.new()
+    let mut fracs: List[String] = list.new()
+    let mut number: u64 = 0
+    // Characters since the last number, to tell one comma from the next.
+    let mut since: u64 = 0
+    let mut at: u64 = 0
+    while at < n {
+        if !is_digit(raw[at]) {
+            match string.next_scalar(text, at) {
+                Some((c, next)) => {
+                    let mut one = string.new()
+                    string.push_char(mut one, c)
+                    let code: u64 = int.widen(char.to_u32(c))
+                    list.push(mut tokens, Token(id: (2u64 << 60) | (number << 44) | (since << 24) | code, digit: false, value: 0u32, text: take one))
+                    since += 1
+                    at = next
+                },
+                None => { at = n },
+            }
+            continue
+        }
+        // A number: digits, groups of three after commas, then a point and more digits.
+        let mut end = at
+        while end < n && is_digit(raw[end]) { end += 1 }
+        while end + 3 < n && raw[end] == 44 && is_digit(raw[end + 1]) && is_digit(raw[end + 2]) && is_digit(raw[end + 3])
+            && (end + 4 >= n || !is_digit(raw[end + 4])) {
+            end += 4
+        }
+        let mut places: u64 = 0
+        for k in at .. end {
+            if is_digit(raw[k]) { places += 1 }
+        }
+        let mut whole = string.new()
+        let mut place = places
+        for k in at .. end {
+            if is_digit(raw[k]) {
+                place -= 1
+                if string.byte_len(whole) > 0 || raw[k] != 48 || place == 0 { string.push(mut whole, string.slice(text, k, k + 1)) }
+                let value: u32 = int.widen(raw[k] - 48)
+                list.push(mut tokens, Token(id: (1u64 << 60) | (number << 32) | (1000 + place), digit: true, value: value, text: string.new()))
+            } else {
+                // A comma goes with the digit to its right.
+                list.push(mut tokens, Token(id: (3u64 << 60) | (number << 32) | (1000 + place), digit: false, value: 0u32, text: ","))
+            }
+        }
+        let mut frac = string.new()
+        let mut stop = end
+        if end + 1 < n && raw[end] == 46 && is_digit(raw[end + 1]) {
+            list.push(mut tokens, Token(id: (4u64 << 60) | (number << 32), digit: false, value: 0u32, text: "."))
+            stop = end + 1
+            let mut below: u64 = 0
+            while stop < n && is_digit(raw[stop]) {
+                below += 1
+                string.push(mut frac, string.slice(text, stop, stop + 1))
+                let value: u32 = int.widen(raw[stop] - 48)
+                list.push(mut tokens, Token(id: (1u64 << 60) | (number << 32) | (1000 - below), digit: true, value: value, text: string.new()))
+                stop += 1
+            }
+        }
+        list.push(mut wholes, take whole)
+        list.push(mut fracs, take frac)
+        number += 1
+        since = 0
+        at = stop
+    }
+    (tokens, wholes, fracs)
+}
+
+// -1, 0 or 1 as the bytes of `a` come before, with or after those of `b`; a missing byte
+// counts as `fill`.
+fn order(a: String, b: String, fill: u8) -> i32 noalloc {
+    let x = string.as_bytes(a)
+    let y = string.as_bytes(b)
+    let n = if list.len(x) > list.len(y) { list.len(x) } else { list.len(y) }
+    for i in 0 .. n {
+        let p = if i < list.len(x) { x[i] } else { fill }
+        let q = if i < list.len(y) { y[i] } else { fill }
+        if p < q { return -1 }
+        if p > q { return 1 }
+    }
+    0
+}
+
+// Which way a number moved from (`whole`, `frac`) to (`next_whole`, `next_frac`): 1 up, -1
+// down, 0 not at all. Its sign is not looked at: digits roll up as they grow.
+fn trend(whole: String, frac: String, next_whole: String, next_frac: String) -> i32 noalloc {
+    let a = string.byte_len(whole)
+    let b = string.byte_len(next_whole)
+    if a != b { return if b > a { 1 } else { -1 } }
+    let by_whole = order(whole, next_whole, 48)
+    if by_whole != 0 { return 0 - by_whole }
+    0 - order(frac, next_frac, 48)
+}
+
+// The wheel position nearest `position` that shows `digit`, going only the way `way` points
+// (the short way for 0).
+pub fn roll_target(position: i64, digit: i64, way: i32) -> i64 noalloc {
+    let turns = if position >= 0 { position / 10 } else { (position - 9) / 10 }
+    let mut target = turns * 10 + digit
+    if way > 0 && target < position {
+        target += 10
+    } else if way < 0 && target > position {
+        target -= 10
+    } else if way == 0 {
+        if position - target > 5 { target += 10 }
+    }
+    target
+}
+
+fn whole_of(v: f32) -> i64 noalloc {
+    let r: Result[i64, FloatError] = float.to_int(float.floor(v + 0.5))
+    match r {
+        Ok(i) => i,
+        Error(_) => 0,
+    }
+}
+
+fn spring_at(r: Rolling, v: f32) -> ui_core.machine.SpringState noalloc {
+    ui_core.machine.spring_new(v, r.stiffness, r.damping)
+}
+
+fn fresh(r: Rolling, tok: Token, shown: bool, wait: f32, way: i32) -> Cell {
+    let face: f32 = float.from_int(tok.value)
+    // A digit that comes in rolls its last step into place.
+    let from = if shown || !tok.digit { face } else if way < 0 { face + 1.0 } else { face - 1.0 }
+    let mut wheel = spring_at(r, from)
+    ui_core.machine.spring_retarget(mut wheel, face)
+    let mut alpha = spring_at(r, if shown { 1.0 } else { 0.0 })
+    ui_core.machine.spring_retarget(mut alpha, 1.0)
+    Cell(id: tok.id, digit: tok.digit, text: string.from(tok.text), wheel: wheel, alpha: alpha, leaving: false, wait: wait)
+}
+
+// Text that shows `text` at rest.
+pub fn rolling_new(take text: String) -> Rolling {
+    // Critically damped, and all but there after `DURATION`.
+    let rate = 5.0 / DURATION
+    let mut r = Rolling(text: string.new(), cells: list.new(), stiffness: rate * rate, damping: 2.0 * rate, moving: false)
+    let (tokens, _, _) = split(text)
+    let mut cells: List[Cell] = list.with_capacity(list.len(tokens))
+    for tok in tokens {
+        list.push(mut cells, fresh(r, tok, true, 0.0, 0))
+    }
+    r.cells = take cells
+    r.text = take text
+    r
+}
+
+// A roll takes about `seconds`.
+pub fn set_duration(mut r: Rolling, seconds: f32) {
+    let rate = 5.0f32 / std.float.max_f32(seconds, 0.05f32)
+    r.stiffness = rate * rate
+    r.damping = 2.0 * rate
+    for i in 0u64 .. list.len(r.cells) {
+        r.cells[i].wheel.stiffness = r.stiffness
+        r.cells[i].wheel.damping = r.damping
+        r.cells[i].alpha.stiffness = r.stiffness
+        r.cells[i].alpha.damping = r.damping
+    }
+}
+
+// Something is still rolling or fading: keep frames coming and call `tick`.
+pub fn animating(r: Rolling) -> bool noalloc {
+    r.moving
+}
+
+// Shows `text` from now on, rolling to it from what is showing. True when the text changed.
+pub fn set_text(mut r: Rolling, take text: String) -> bool {
+    if text == r.text { return false }
+    let (tokens, wholes, fracs) = split(text)
+    let (_, old_wholes, old_fracs) = split(r.text)
+    let mut old: List[Option[Cell]] = list.with_capacity(list.len(r.cells))
+    let mut was = replace(mut r.cells, list.new())
+    for take c in take was {
+        list.push(mut old, Some(take c))
+    }
+    let n_old = list.len(old)
+    let mut cells: List[Cell] = list.with_capacity(list.len(tokens) + n_old)
+    let mut kept: List[bool] = list.with_capacity(list.len(tokens) + n_old)
+    let mut ptr: u64 = 0
+    for tok in tokens {
+        // The cell of the last text that this token carries on, if there is one still to come.
+        let mut found: Option[u64] = None
+        for j in ptr .. n_old {
+            match old[j] {
+                Some(c) => {
+                    if c.id == tok.id && (tok.digit || c.text == tok.text) {
+                        found = Some(j)
+                        break
+                    }
+                },
+                None => {},
+            }
+        }
+        let number: u64 = (tok.id >> 32) & 0xFFFFFFF
+        let way = if tok.digit && number < list.len(wholes) && number < list.len(old_wholes) {
+            trend(old_wholes[number], old_fracs[number], wholes[number], fracs[number])
+        } else {
+            0
+        }
+        match found {
+            Some(j) => {
+                // What stood between is gone.
+                for k in ptr .. j {
+                    if let Some(take gone) = replace(mut old[k], None) {
+                        let mut g = take gone
+                        g.leaving = true
+                        ui_core.machine.spring_retarget(mut g.alpha, 0.0)
+                        list.push(mut cells, take g)
+                        list.push(mut kept, false)
+                    }
+                }
+                ptr = j + 1
+                if let Some(take same) = replace(mut old[j], None) {
+                    let mut c = take same
+                    c.leaving = false
+                    ui_core.machine.spring_retarget(mut c.alpha, 1.0)
+                    if tok.digit {
+                        let to = roll_target(whole_of(c.wheel.target), int.widen(tok.value), way)
+                        let goal: f32 = float.from_int(to)
+                        ui_core.machine.spring_retarget(mut c.wheel, goal)
+                    }
+                    list.push(mut cells, take c)
+                    list.push(mut kept, true)
+                }
+            },
+            None => {
+                list.push(mut cells, fresh(r, tok, false, 0.0, way))
+                list.push(mut kept, false)
+            },
+        }
+    }
+    for k in ptr .. n_old {
+        if let Some(take gone) = replace(mut old[k], None) {
+            let mut g = take gone
+            g.leaving = true
+            ui_core.machine.spring_retarget(mut g.alpha, 0.0)
+            list.push(mut cells, take g)
+            list.push(mut kept, false)
+        }
+    }
+    // New cells show one after another, outward from what stayed; left to right when nothing did.
+    let n = list.len(cells)
+    let mut any = false
+    for k in kept {
+        if k { any = true }
+    }
+    for i in 0 .. n {
+        if !kept[i] && !cells[i].leaving {
+            let mut rank = i
+            if any {
+                let mut near = n
+                for j in 0 .. n {
+                    if kept[j] {
+                        let apart = if j > i { j - i } else { i - j }
+                        if apart < near { near = apart }
+                    }
+                }
+                rank = near - 1
+            }
+            let steps: f32 = float.from_int(rank)
+            cells[i].wait = steps * CASCADE
+        }
+    }
+    r.cells = take cells
+    r.text = take text
+    r.moving = true
+    true
+}
+
+// Moves everything on by `dt` seconds. True while something is still moving.
+pub fn tick(mut r: Rolling, dt: f32) -> bool {
+    if !r.moving { return false }
+    let mut busy = false
+    let mut gone = false
+    for i in 0u64 .. list.len(r.cells) {
+        if float.gt(r.cells[i].wait, 0.0f32) {
+            r.cells[i].wait = r.cells[i].wait - dt
+            busy = true
+        } else {
+            if ui_core.machine.spring_step(mut r.cells[i].alpha, dt) { busy = true }
+        }
+        if ui_core.machine.spring_step(mut r.cells[i].wheel, dt) { busy = true }
+        if r.cells[i].leaving && float.lt(r.cells[i].alpha.value, 0.02f32) { gone = true }
+    }
+    if gone {
+        let mut was = replace(mut r.cells, list.new())
+        let mut kept: List[Cell] = list.with_capacity(list.len(was))
+        for take c in take was {
+            if !(c.leaving && float.lt(c.alpha.value, 0.02f32)) { list.push(mut kept, take c) }
+        }
+        r.cells = take kept
+    }
+    r.moving = busy
+    busy
+}
+
+fn face_of(position: i64) -> String {
+    let d = if position >= 0 { position % 10 } else { (10 - ((0 - position) % 10)) % 10 }
+    let mut out = string.new()
+    let code: u32 = int.narrow(d + 48)
+    if let Some(c) = char.from_u32(code) { string.push_char(mut out, c) }
+    out
+}
+
+// The digit the wheel of cell `i` is nearest to showing.
+pub fn shown_digit(r: Rolling, i: u64) -> Option[u32] {
+    if i >= list.len(r.cells) || !r.cells[i].digit { return None }
+    let p = whole_of(r.cells[i].wheel.value)
+    let d = if p >= 0 { p % 10 } else { (10 - ((0 - p) % 10)) % 10 }
+    Some(int.narrow(d))
+}
+
+// The text, `size` high in `color`, digits in the theme's monospaced face so that a number
+// keeps its width as it rolls.
+pub fn rolling_view[Msg](th: theme.Theme, r: Rolling, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    let line = float.ceil(size * 1.3)
+    let digit_w = float.ceil(size * 0.62)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(r.cells))
+    for c in r.cells {
+        let alpha = std.float.clamp_f32(c.alpha.value, 0.0f32, 1.0f32)
+        if c.digit {
+            let base = float.floor(c.wheel.value)
+            let part = c.wheel.value - base
+            let at = whole_of(base)
+            let mut faces: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
+            for step in 0i64 .. 2 {
+                let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+                list.push(mut one, ui_core.vnode.text_v(face_of(at + step), [FontSize(size), FontId(th.font_mono), TextColor(color)]))
+                list.push(mut faces, ui_core.vnode.box_v([Row, W(digit_w), H(line), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take one))
+            }
+            let mut strip: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+            list.push(mut strip, ui_core.vnode.col([W(digit_w), Offset(x: 0.0f32, y: 0.0 - part * line)], take faces))
+            // A digit coming or going opens or closes its column as it fades.
+            list.push(mut kids, ui_core.vnode.box_v([Col, W(digit_w * alpha), H(line), Clip, Opacity(alpha)], take strip))
+        } else {
+            let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+            list.push(mut one, ui_core.vnode.text_v(string.from(c.text), [FontSize(size), FontId(th.font_ui), TextColor(color), NoWrap]))
+            list.push(mut kids, ui_core.vnode.box_v([Row, H(line), AlignItems(AlignCenter), Opacity(alpha)], take one))
+        }
+    }
+    let mut inner: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
+    list.push(mut inner, ui_core.vnode.row([H(line), AlignItems(AlignCenter), SemHidden], take kids))
+    ui_core.vnode.named(ui_core.vnode.box_v([Row, H(line), SemRole(RoleLabel)], take inner), string.from(r.text))
+}

@@ -1,0 +1,494 @@
+// Tests for the small containers: sections that open (`disclosure`), cards (`card`), key caps
+// (`keybind`), the grouped list (`grouped_list`) and rolling text (`rolling`).
+
+type CMsg =
+    Flip
+    | FlipSection(u32)
+    | Act
+    | PickItem(u32)
+    | AddItem
+
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.51f32)
+}
+
+fn ckey() -> u64 {
+    ui_core.vnode.key_str("ct")
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[CMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+// The view inside the window's root, laid out, with the accessibility tree brought up to date.
+fn show(mut rr: ui_core.root.RenderRoot[CMsg], take v: ui_core.vnode.View[CMsg]) {
+    let mut kids: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut kids, take v)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], take kids))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+fn click_key(mut rr: ui_core.root.RenderRoot[CMsg], key: u64) {
+    let r = rect_of(rr, key)
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0, clicks: 1))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0))
+}
+
+// The messages the presses since the last call sent.
+fn sent(mut rr: ui_core.root.RenderRoot[CMsg]) -> List[CMsg] {
+    let mut out: List[CMsg] = list.new()
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        match s {
+            SigAction(m) => { list.push(mut out, m) },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn find(rr: ui_core.root.RenderRoot[CMsg], role: ui_core.a11y.A11yRole, label: String) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label { return Some(i) }
+    }
+    None
+}
+
+fn clean(rr: ui_core.root.RenderRoot[CMsg]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn note[Msg](take s: String) -> ui_core.vnode.View[Msg] {
+    let th = theme.theme_dark()
+    ui_core.vnode.text_v(take s, [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)])
+}
+
+fn act_button(take name: String) -> ui_core.vnode.View[CMsg] {
+    let th = theme.theme_dark()
+    ui_core.vnode.button(ui_core.vnode.key_str(name), take name, [H(24.0), PadXY(x: 8.0, y: 4.0), Bg(th.surface_raised), FontSize(12.0), TextColor(th.text)], [Bg(th.border)], Act)
+}
+
+// ============================================================================
+// disclosure
+// ============================================================================
+
+fn section_view(t: disclosure.Trigger) -> ui_core.vnode.View[CMsg] {
+    let th = theme.theme_dark()
+    let mut trailing: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut trailing, act_button("Edit"))
+    let mut content: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut content, note("Inside"))
+    disclosure.collapsible(th, ckey(), t, Flip, take trailing, take content)
+}
+
+@test
+fn a_collapsible_opens_under_its_header_and_its_trailing_controls_are_their_own() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    show(mut rr, section_view(disclosure.trigger("Details", false)))
+    let head = rect_of(rr, disclosure.trigger_key(ckey()))
+    assert(near(head.h, disclosure.TRIGGER_H) && near(head.x, 0.0))
+    // Closed: no content, and the button says so.
+    assert(float.lt(rect_of(rr, disclosure.content_key(ckey())).x, -500.0f32))
+    let closed = option.unwrap(find(rr, RoleButton, "Details"))
+    assert(rr.a11y.nodes[closed].sem.expanded == SemOff && rr.a11y.nodes[closed].clickable)
+    assert(clean(rr))
+
+    click_key(mut rr, disclosure.trigger_key(ckey()))
+    let msgs = sent(mut rr)
+    assert(list.len(msgs) == 1)
+    match msgs[0] {
+        Flip => {},
+        _ => { fail("the header sends its own message") },
+    }
+    // The control beside the header is not part of it.
+    click_key(mut rr, ui_core.vnode.key_str("Edit"))
+    let more = sent(mut rr)
+    assert(list.len(more) == 1)
+    match more[0] {
+        Act => {},
+        _ => { fail("the trailing control sends its own message") },
+    }
+
+    show(mut rr, section_view(disclosure.trigger("Details", true)))
+    let body = rect_of(rr, disclosure.content_key(ckey()))
+    assert(near(body.y, disclosure.TRIGGER_H) && float.gt(body.h, 20.0f32))
+    let open = option.unwrap(find(rr, RoleButton, "Details"))
+    assert(rr.a11y.nodes[open].sem.expanded == SemOn)
+    assert(find(rr, RoleGroup, "Details") != None)
+    assert(clean(rr))
+
+    // A disabled header is not pressed, and says it is disabled.
+    show(mut rr, section_view(disclosure.disabled(disclosure.ghost(disclosure.arrow_at_end(disclosure.trigger("Details", false))))))
+    click_key(mut rr, disclosure.trigger_key(ckey()))
+    assert(list.len(sent(mut rr)) == 0)
+    let off = option.unwrap(find(rr, RoleButton, "Details"))
+    assert(rr.a11y.nodes[off].disabled && clean(rr))
+    Ok(())
+}
+
+fn flip_section(i: u32) -> CMsg {
+    FlipSection(i)
+}
+
+fn stack_view(open: List[bool]) -> ui_core.vnode.View[CMsg] {
+    let th = theme.theme_dark()
+    let mut sections: List[disclosure.Section] = list.with_capacity(3)
+    list.push(mut sections, disclosure.section("General", open[0]))
+    list.push(mut sections, disclosure.section("Network", open[1]))
+    list.push(mut sections, disclosure.section_disabled(disclosure.section("Locked", open[2])))
+    let mut contents: List[ui_core.vnode.View[CMsg]] = list.with_capacity(3)
+    list.push(mut contents, note("general settings"))
+    list.push(mut contents, note("network settings"))
+    list.push(mut contents, note("locked settings"))
+    disclosure.accordion(th, ckey(), [W(300.0)], sections, flip_section, take contents)
+}
+
+@test
+fn an_accordion_stacks_sections_that_open_one_at_a_time_or_together() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let mut open: List[bool] = list.with_capacity(3)
+    list.fill(mut open, 3, false)
+    show(mut rr, stack_view(open))
+    let first = rect_of(rr, disclosure.section_key(ckey(), 0))
+    let second = rect_of(rr, disclosure.section_key(ckey(), 1))
+    // One rule between the headers; the box is as wide as it was told.
+    assert(near(second.y, first.y + first.h + 1.0) && near(rect_of(rr, ckey()).w, 300.0))
+    assert(clean(rr))
+
+    click_key(mut rr, disclosure.section_key(ckey(), 1))
+    let msgs = sent(mut rr)
+    assert(list.len(msgs) == 1)
+    match msgs[0] {
+        FlipSection(i) => {
+            assert(i == 1)
+            disclosure.toggled(mut open, int.widen(i), true)
+        },
+        _ => { fail("a header sends its section") },
+    }
+    assert(!open[0] && open[1])
+    show(mut rr, stack_view(open))
+    // The content sits between its header and the next.
+    let third = rect_of(rr, disclosure.section_key(ckey(), 2))
+    let second_now = rect_of(rr, disclosure.section_key(ckey(), 1))
+    assert(float.gt(third.y, second_now.y + second_now.h + 30.0))
+    let net = option.unwrap(find(rr, RoleButton, "Network"))
+    assert(rr.a11y.nodes[net].sem.expanded == SemOn && find(rr, RoleGroup, "Network") != None)
+    assert(clean(rr))
+
+    // Exclusive: opening another closes the open one; otherwise both stay.
+    disclosure.toggled(mut open, 0, true)
+    assert(open[0] && !open[1])
+    disclosure.toggled(mut open, 1, false)
+    assert(open[0] && open[1])
+    disclosure.toggled(mut open, 1, true)
+    assert(open[0] && !open[1])
+    disclosure.toggled(mut open, 9, true)
+    // A disabled section's header is not pressed.
+    click_key(mut rr, disclosure.section_key(ckey(), 2))
+    assert(list.len(sent(mut rr)) == 0)
+    let locked = option.unwrap(find(rr, RoleButton, "Locked"))
+    assert(rr.a11y.nodes[locked].disabled)
+    Ok(())
+}
+
+// ============================================================================
+// card
+// ============================================================================
+
+@test
+fn a_card_is_a_group_named_by_its_title_with_its_actions_under_the_title_text() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let th = theme.theme_dark()
+    let c = card.with_accent(card.with_icon(card.with_description(card.card_new("Deploy"), "Ships the build to production."), ui_text.outline.ICON_ZAP), th.success)
+    let mut children: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut children, note("3 checks passed"))
+    let mut actions: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut actions, act_button("Run"))
+    show(mut rr, card.card(th, ckey(), [W(320.0)], c, take children, take actions))
+    let whole = rect_of(rr, ckey())
+    assert(near(whole.w, 320.0) && float.gt(whole.h, 90.0f32) && float.lt(whole.h, 140.0f32))
+    let grp = option.unwrap(find(rr, RoleGroup, "Deploy"))
+    assert(list.len(rr.a11y.nodes[grp].children) >= 4)
+    assert(find(rr, RoleLabel, "Ships the build to production.") != None && find(rr, RoleLabel, "3 checks passed") != None)
+    // The action starts under the title's text: 2 of rule, 8 of padding, 16 of icon, 8 of gap.
+    let run = rect_of(rr, ui_core.vnode.key_str("Run"))
+    assert(near(run.x, 2.0 + 8.0 + 24.0))
+    click_key(mut rr, ui_core.vnode.key_str("Run"))
+    assert(list.len(sent(mut rr)) == 1)
+    assert(clean(rr))
+
+    // Without a title there is no title row, and the actions start at the body's edge.
+    let mut bare_actions: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut bare_actions, act_button("Run"))
+    let none: List[ui_core.vnode.View[CMsg]] = list.new()
+    show(mut rr, card.card(th, ckey(), [W(320.0)], card.with_description(card.card_new(string.new()), "Only a note."), take none, take bare_actions))
+    assert(near(rect_of(rr, ui_core.vnode.key_str("Run")).x, 10.0))
+    assert(float.lt(rect_of(rr, ckey()).h, whole.h) && clean(rr))
+    Ok(())
+}
+
+// ============================================================================
+// keybind
+// ============================================================================
+
+@test
+fn key_caps_show_single_letters_in_upper_case_and_read_as_the_keys_in_order() -> Result[(), ()] {
+    assert(keybind.cap_text("k", false) == "K" && keybind.cap_text("k", true) == "k")
+    assert(keybind.cap_text("Ctrl", false) == "Ctrl" && keybind.cap_text("é", false) == "é" && keybind.cap_text("/", false) == "/")
+    let mut keys: List[String] = list.with_capacity(3)
+    list.push(mut keys, "Ctrl")
+    list.push(mut keys, "Shift")
+    list.push(mut keys, "p")
+    assert(keybind.spoken(keys, false) == "Ctrl Shift P")
+
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let th = theme.theme_dark()
+    let mut rows: List[ui_core.vnode.View[CMsg]] = list.with_capacity(2)
+    list.push(mut rows, keybind.keybind(th, keys, KeysNeutral, false))
+    list.push(mut rows, keybind.keybind(th, keys, KeysGhost, true))
+    show(mut rr, ui_core.vnode.col([AlignItems(AlignStart), Gap(8.0)], take rows))
+    // One group per shortcut, named by its keys; the caps themselves are not read twice.
+    let caps = option.unwrap(find(rr, RoleGroup, "Ctrl Shift P"))
+    assert(list.len(rr.a11y.nodes[caps].children) == 0 && near(rr.a11y.nodes[caps].bounds.h, 18.0))
+    assert(find(rr, RoleGroup, "Ctrl Shift p") != None)
+    assert(find(rr, RoleLabel, "Ctrl") == None)
+    assert(clean(rr))
+    Ok(())
+}
+
+// ============================================================================
+// grouped_list
+// ============================================================================
+
+fn sample_groups() -> List[grouped_list.Group] {
+    let mut fruit: List[grouped_list.Item] = list.with_capacity(3)
+    list.push(mut fruit, grouped_list.with_icon(grouped_list.item(1, "Apple"), ui_text.outline.ICON_FOLDER))
+    list.push(mut fruit, grouped_list.checked(grouped_list.with_detail(grouped_list.item(2, "Banana"), "ripe"), true))
+    list.push(mut fruit, grouped_list.disabled(grouped_list.item(3, "Cherry")))
+    let mut veg: List[grouped_list.Item] = list.with_capacity(2)
+    list.push(mut veg, grouped_list.item(4, "Carrot"))
+    list.push(mut veg, grouped_list.with_detail(grouped_list.item(5, "Leek"), "Green"))
+    let mut out: List[grouped_list.Group] = list.with_capacity(2)
+    list.push(mut out, grouped_list.group("Fruit", take fruit))
+    list.push(mut out, grouped_list.group("Vegetables", take veg))
+    out
+}
+
+fn pick_item(id: u32) -> CMsg {
+    PickItem(id)
+}
+
+fn glist_view(groups: List[grouped_list.Group], l: grouped_list.Look, query: String, active: Option[u32]) -> ui_core.vnode.View[CMsg] {
+    let th = theme.theme_dark()
+    let add: Option[CMsg] = Some(AddItem)
+    grouped_list.list_view(th, ckey(), [W(260.0)], groups, l, query, active, true, "Produce", pick_item, take add)
+}
+
+fn moved_to(k: grouped_list.ListKey) -> u32 {
+    match k {
+        ListMoved(id) => id,
+        _ => 0,
+    }
+}
+
+@test
+fn a_grouped_list_filters_steps_past_disabled_rows_and_says_where_each_row_stands() -> Result[(), ()] {
+    let groups = sample_groups()
+    // Either the title or the detail, whatever the case.
+    let green = grouped_list.filtered(groups, "GREEN")
+    assert(list.len(green) == 1 && green[0].title == "Vegetables" && list.len(green[0].items) == 1 && green[0].items[0].id == 5)
+    let an = grouped_list.filtered(groups, "an")
+    assert(list.len(an) == 1 && an[0].items[0].id == 2 && an[0].items[0].checked && an[0].items[0].detail == "ripe")
+    assert(list.len(grouped_list.filtered(groups, "")) == 2 && list.len(grouped_list.filtered(groups, "zzz")) == 0)
+
+    // Down from nothing lands on the first row; the disabled one is stepped over.
+    let none: Option[u32] = None
+    assert(moved_to(grouped_list.key_pressed(groups, none, ui_core.root.KEY_DOWN, 0)) == 1)
+    assert(moved_to(grouped_list.key_pressed(groups, Some(2u32), ui_core.root.KEY_DOWN, 0)) == 4)
+    assert(moved_to(grouped_list.key_pressed(groups, Some(4u32), ui_core.root.KEY_UP, 0)) == 2)
+    assert(moved_to(grouped_list.key_pressed(groups, Some(2u32), ui_core.root.KEY_END, 0)) == 5)
+    assert(moved_to(grouped_list.key_pressed(groups, Some(5u32), ui_core.root.KEY_HOME, 0)) == 1)
+    match grouped_list.key_pressed(groups, Some(4u32), ui_core.root.KEY_ENTER, 0) {
+        ListPicked(id) => { assert(id == 4) },
+        _ => { fail("Enter picks the active row") },
+    }
+    match grouped_list.key_pressed(groups, Some(3u32), ui_core.root.KEY_ENTER, 0) {
+        ListIgnored => {},
+        _ => { fail("a disabled row is not picked") },
+    }
+    match grouped_list.key_pressed(groups, Some(4u32), ui_core.root.KEY_TAB, 0) {
+        ListIgnored => {},
+        _ => { fail("Tab is not the list's") },
+    }
+
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 400.0f32, 1.0f32)
+    let l = grouped_list.with_search(grouped_list.with_add(grouped_list.with_dividers(grouped_list.look()), "New item"), "Filter produce")
+    show(mut rr, glist_view(groups, l, string.new(), Some(4u32)))
+    let lb = option.unwrap(find(rr, RoleListBox, "Produce"))
+    assert(rr.a11y.nodes[lb].role == RoleListBox)
+    let banana = option.unwrap(find(rr, RoleOption, "Banana"))
+    assert(rr.a11y.nodes[banana].sem.selected == SemOn && rr.a11y.nodes[banana].sem.pos == 2 && rr.a11y.nodes[banana].sem.count == 3)
+    let carrot = option.unwrap(find(rr, RoleOption, "Carrot"))
+    assert(rr.a11y.nodes[carrot].sem.active && rr.a11y.nodes[carrot].sem.pos == 1 && rr.a11y.nodes[carrot].sem.count == 2)
+    let cherry = option.unwrap(find(rr, RoleOption, "Cherry"))
+    assert(rr.a11y.nodes[cherry].disabled)
+    assert(find(rr, RoleTextInput, "Filter produce") != None)
+    assert(clean(rr))
+    // Rows are a row high, a rule apart inside a group.
+    let a = rect_of(rr, grouped_list.item_key(ckey(), 1))
+    let b = rect_of(rr, grouped_list.item_key(ckey(), 2))
+    assert(near(a.h, grouped_list.ROW_H) && near(b.y, a.y + grouped_list.ROW_H + 1.0) && near(a.w, 260.0))
+
+    // A press on a row picks it; on a disabled one nothing; the foot row adds.
+    click_key(mut rr, grouped_list.item_key(ckey(), 5))
+    click_key(mut rr, grouped_list.item_key(ckey(), 3))
+    click_key(mut rr, grouped_list.add_key(ckey()))
+    let msgs = sent(mut rr)
+    assert(list.len(msgs) == 2)
+    match msgs[0] {
+        PickItem(id) => { assert(id == 5) },
+        _ => { fail("a row sends its id") },
+    }
+    match msgs[1] {
+        AddItem => {},
+        _ => { fail("the foot row adds") },
+    }
+
+    // Typing in the field reaches the app as a change to the field with `search_key`.
+    assert(ui_core.root.focus_key(mut rr, grouped_list.search_key(ckey())))
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 108, key_code: 76, mods: 0))
+    let mut typed = string.new()
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        match s {
+            SigTextChanged(key: k, value: take v) => { if k == grouped_list.search_key(ckey()) { typed = take v } },
+            _ => {},
+        }
+    }
+    assert(typed == "l")
+    show(mut rr, glist_view(grouped_list.filtered(groups, typed), l, typed, Some(5u32)))
+    assert(find(rr, RoleOption, "Leek") != None && find(rr, RoleOption, "Carrot") == None)
+    // Apple matches too ("l"); with nothing left the list says so.
+    assert(find(rr, RoleOption, "Apple") != None)
+    show(mut rr, glist_view(grouped_list.filtered(groups, "zzz"), grouped_list.with_empty(take l, "Nothing here"), "zzz", none))
+    assert(find(rr, RoleStatus, "Nothing here") != None || find(rr, RoleLabel, "Nothing here") != None)
+    assert(find(rr, RoleListBox, "Produce") == None && clean(rr))
+    Ok(())
+}
+
+// ============================================================================
+// rolling
+// ============================================================================
+
+// Ticks at sixty frames a second until nothing moves; how many frames it took.
+fn roll_out(mut r: rolling.Rolling) -> u64 {
+    let mut frames: u64 = 0
+    while rolling.animating(r) && frames < 600 {
+        let _ = rolling.tick(mut r, 0.016)
+        frames += 1
+    }
+    frames
+}
+
+fn digits_of(r: rolling.Rolling) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(r.cells) {
+        match rolling.shown_digit(r, i) {
+            Some(d) => { string.push_u64(mut out, int.widen(d)) },
+            None => { string.push(mut out, r.cells[i].text) },
+        }
+    }
+    out
+}
+
+@test
+fn a_wheel_rolls_the_way_the_number_moved_to_the_nearest_turn_that_shows_its_digit() -> Result[(), ()] {
+    assert(rolling.roll_target(8, 1, 1) == 11 && rolling.roll_target(8, 1, -1) == 1)
+    assert(rolling.roll_target(11, 9, -1) == 9 && rolling.roll_target(11, 9, 1) == 19)
+    assert(rolling.roll_target(3, 3, 1) == 3 && rolling.roll_target(3, 3, -1) == 3)
+    // With no way given, the short way round.
+    assert(rolling.roll_target(9, 1, 0) == 11 && rolling.roll_target(1, 9, 0) == 9 && rolling.roll_target(2, 6, 0) == 6)
+    // Below zero the turns still count in tens.
+    assert(rolling.roll_target(-3, 5, -1) == -5 && rolling.roll_target(-3, 5, 1) == 5)
+    Ok(())
+}
+
+@test
+fn digits_roll_in_their_places_new_ones_fade_in_and_those_gone_close_up() -> Result[(), ()] {
+    let mut r = rolling.rolling_new("128 ms")
+    assert(!rolling.animating(r) && list.len(r.cells) == 6 && digits_of(r) == "128 ms")
+    assert(!rolling.set_text(mut r, "128 ms") && !rolling.tick(mut r, 0.016))
+
+    // Up to 131: the hundreds stay, the tens go up one, the units go on past nine to one.
+    assert(rolling.set_text(mut r, "131 ms") && rolling.animating(r))
+    assert(near(r.cells[0].wheel.target, 1.0) && near(r.cells[1].wheel.target, 3.0) && near(r.cells[2].wheel.target, 11.0))
+    assert(list.len(r.cells) == 6)
+    let _ = rolling.tick(mut r, 0.05)
+    assert(float.gt(r.cells[2].wheel.value, 8.0f32) && float.lt(r.cells[2].wheel.value, 11.0f32))
+    let frames = roll_out(mut r)
+    // About half a second, and it ends on the text.
+    assert(frames > 15 && frames < 120 && digits_of(r) == "131 ms")
+
+    // Down to 99: the hundreds digit goes, the others roll down.
+    assert(rolling.set_text(mut r, "99 ms"))
+    assert(list.len(r.cells) == 6 && r.cells[0].leaving && near(r.cells[0].alpha.target, 0.0))
+    assert(float.lt(r.cells[1].wheel.target, 3.0f32) && near(r.cells[2].wheel.target, 9.0))
+    let _ = roll_out(mut r)
+    assert(list.len(r.cells) == 5 && digits_of(r) == "99 ms")
+
+    // Up to 1,204.5: new digits and the comma come in unseen, a moment apart, outward from
+    // the digits that stayed.
+    assert(rolling.set_text(mut r, "1,204.5 ms"))
+    assert(list.len(r.cells) == 10)
+    assert(near(r.cells[0].alpha.value, 0.0) && near(r.cells[1].alpha.value, 0.0) && near(r.cells[2].alpha.value, 0.0))
+    assert(near(r.cells[3].alpha.value, 1.0) && near(r.cells[4].alpha.value, 1.0))
+    assert(float.gt(r.cells[0].wait, r.cells[2].wait) && near(r.cells[2].wait, 0.0))
+    let _ = rolling.tick(mut r, 0.016)
+    assert(float.gt(r.cells[2].alpha.value, 0.0f32) && near(r.cells[0].alpha.value, 0.0))
+    let _ = roll_out(mut r)
+    assert(digits_of(r) == "1,204.5 ms" && near(r.cells[0].alpha.value, 1.0))
+
+    // A new text before the last has settled starts from where things are; a slower roll
+    // takes longer.
+    rolling.set_duration(mut r, 1.0)
+    assert(rolling.set_text(mut r, "1,204.9 ms"))
+    let _ = rolling.tick(mut r, 0.1)
+    assert(rolling.set_text(mut r, "1,205.0 ms"))
+    let slow = roll_out(mut r)
+    assert(slow > frames && digits_of(r) == "1,205.0 ms")
+    // Words change letter by letter.
+    assert(rolling.set_text(mut r, "1,205.0 s"))
+    let _ = roll_out(mut r)
+    assert(digits_of(r) == "1,205.0 s")
+    Ok(())
+}
+
+@test
+fn rolling_text_reads_as_its_text_and_a_number_keeps_its_width_while_it_rolls() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[CMsg] = ui_core.root.root_new(400.0f32, 300.0f32, 1.0f32)
+    let th = theme.theme_dark()
+    let mut r = rolling.rolling_new("42%")
+    let mut row: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut row, rolling.rolling_view(th, r, 20.0, th.text))
+    show(mut rr, ui_core.vnode.keyed_box(ckey(), [Row], take row))
+    let at_rest = rect_of(rr, ckey())
+    let lbl = option.unwrap(find(rr, RoleLabel, "42%"))
+    assert(list.len(rr.a11y.nodes[lbl].children) == 0 && clean(rr))
+
+    let _ = rolling.set_text(mut r, "57%")
+    let _ = rolling.tick(mut r, 0.08)
+    let mut mid: List[ui_core.vnode.View[CMsg]] = list.with_capacity(1)
+    list.push(mut mid, rolling.rolling_view(th, r, 20.0, th.text))
+    show(mut rr, ui_core.vnode.keyed_box(ckey(), [Row], take mid))
+    assert(find(rr, RoleLabel, "57%") != None && find(rr, RoleLabel, "42%") == None)
+    let rolling_now = rect_of(rr, ckey())
+    assert(near(rolling_now.w, at_rest.w) && near(rolling_now.h, at_rest.h) && clean(rr))
+    Ok(())
+}
