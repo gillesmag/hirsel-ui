@@ -535,13 +535,6 @@ fn block_scale(block: ui_edit.model.Block) -> f32 noalloc {
     }
 }
 
-// A highlighter for a code area: called with a line's text, it returns the line as
-// coloured spans.
-type Highlighter {
-    look: TextAreaLook,
-    spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
-}
-
 // The spans of line `line` and, when the caret is to be drawn on it, the byte of the
 // row's text it stands before.
 type LineSpans {
@@ -549,9 +542,10 @@ type LineSpans {
     caret: Option[u64],
 }
 
-// `selected`: the selection and the caret show (the area has the focus). `hl`: a
-// highlighter to colour the line with.
-fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: AreaExtras, selected: bool, hl: Option[Highlighter]) -> LineSpans {
+// `selected`: the selection and the caret show (the area has the focus). With a look in
+// `hl`, `hl_spans` colours the line; it is a parameter, not a field, so that every target
+// resolves it at build time.
+fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: AreaExtras, selected: bool, hl: Option[TextAreaLook], hl_spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan]) -> LineSpans {
     let start = ui_edit.edit.line_start(ed, line)
     let end = ui_edit.edit.line_end(ed, line)
     let len = end - start
@@ -569,9 +563,8 @@ fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: Area
     )
     let mut segs: List[Seg] = list.new()
     match hl {
-        Some(h) => {
-            let f = h.spans
-            let colored = f(text, h.look)
+        Some(hl_look) => {
+            let colored = hl_spans(text, hl_look)
             let mut at: u64 = 0
             for sp in colored {
                 let n = string.byte_len(sp.text)
@@ -805,7 +798,8 @@ fn row_view[Msg](
     focused: bool,
     look: AreaLook,
     extras: AreaExtras,
-    hl: Option[Highlighter],
+    hl: Option[TextAreaLook],
+    hl_spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
 ) -> ui_core.vnode.View[Msg] {
     let block = ui_edit.edit.block_of(st.edit, line)
     let is_cur = focused && line == ui_edit.edit.line_of(st.edit, st.edit.focus)
@@ -825,7 +819,7 @@ fn row_view[Msg](
         return ui_core.vnode.row([H(look.line_h), PadXY(x: ROW_PAD, y: 0.0), AlignItems(AlignCenter), SemHidden], take kids)
     }
     lead(mut kids, st.edit, line, look)
-    let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl)
+    let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl, hl_spans)
     let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
     if !look.wrap { list.push(mut text_ops, NoWrap) }
     match caret {
@@ -870,7 +864,8 @@ fn build[Msg](
     look: AreaLook,
     ops: List[ui_core.style.StyleOp],
     extras: AreaExtras,
-    hl: Option[Highlighter],
+    hl: Option[TextAreaLook],
+    hl_spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
     take on_press: Msg,
 ) -> ui_core.vnode.View[Msg] {
     let n = ui_edit.edit.line_count(st.edit)
@@ -884,7 +879,7 @@ fn build[Msg](
         list.push(mut rows, ui_core.vnode.box_v([H(above * pitch - look.line_gap)], take none))
     }
     for i in first .. last {
-        list.push(mut rows, row_view(key, st, i, focused, look, extras, hl))
+        list.push(mut rows, row_view(key, st, i, focused, look, extras, hl, hl_spans))
     }
     if last < n {
         let below: f32 = float.from_int(n - last)
@@ -942,7 +937,7 @@ pub fn textarea_view[Msg](
     spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan],
     take on_press: Msg,
 ) -> ui_core.vnode.View[Msg] {
-    build(key, take name, st, focused, code_look(look), ops, no_extras(), Some(Highlighter(look: look, spans: spans)), take on_press)
+    build(key, take name, st, focused, code_look(look), ops, no_extras(), Some(look), spans, take on_press)
 }
 
 // The area in any look: prose that wraps, a composer, or code with decorations and line
@@ -958,7 +953,7 @@ pub fn area_view[Msg](
     extras: AreaExtras,
     take on_press: Msg,
 ) -> ui_core.vnode.View[Msg] {
-    build(key, take name, st, focused, look, ops, extras, None, take on_press)
+    build(key, take name, st, focused, look, ops, extras, None, plain_spans, take on_press)
 }
 
 // ---------------------------------------------------------------------------
@@ -968,7 +963,7 @@ pub fn area_view[Msg](
 // Line `line` shaped on one line in the look's fonts: how a row of a code area is measured
 // without its node.
 fn shaped[Msg](mut rr: ui_core.root.RenderRoot[Msg], st: TextAreaState, line: u64, look: AreaLook) -> ui_text.text.TextLayout {
-    let LineSpans(spans: take spans, ..) = line_spans(st.edit, line, look, no_extras(), false, None)
+    let LineSpans(spans: take spans, ..) = line_spans(st.edit, line, look, no_extras(), false, None, plain_spans)
     let mut styled: List[ui_text.text.StyledSpan] = list.with_capacity(list.len(spans))
     for i in 0u64 .. list.len(spans) {
         let bi: u32 = int.narrow(i)
