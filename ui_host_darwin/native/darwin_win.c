@@ -123,8 +123,8 @@ enum {
 
 typedef struct { uint64_t location; uint64_t length; } NSRange;
 
-// ui_core.a11y.pack_wire: 12 words per node.
-#define A11Y_WORDS 12u
+// ui_core.a11y.pack_wire: A11Y_NODE_WORDS words per node.
+#define A11Y_WORDS 20u
 #define A11Y_MAX 1024u
 #define A11Y_NONE 0xffffffffu
 #define A11Y_TOP 0xfffffffeu // stack marker: children attach directly to the view
@@ -1348,17 +1348,118 @@ static float a11y_f32(uint32_t bits) {
     return f;
 }
 
-// ui_core.a11y.role_to_u32 -> NSAccessibilityRole. The root window node becomes a group inside
-// the view, since the NSWindow is already the accessibility window.
-static const char *a11y_role_name(uint32_t role) {
+// ui_core.a11y.A11Y_FLAG_*.
+#define A11Y_FOCUSED    (1u << 0)
+#define A11Y_DISABLED   (1u << 1)
+#define A11Y_CHECKABLE  (1u << 2)
+#define A11Y_CHECKED    (1u << 3)
+#define A11Y_MIXED      (1u << 4)
+#define A11Y_SELECTABLE (1u << 5)
+#define A11Y_SELECTED   (1u << 6)
+#define A11Y_EXPANDABLE (1u << 7)
+#define A11Y_EXPANDED   (1u << 8)
+#define A11Y_TOGGLE     (1u << 9)
+#define A11Y_PRESSED    (1u << 10)
+#define A11Y_POPUP      (1u << 11)
+#define A11Y_MODAL      (1u << 12)
+#define A11Y_READ_ONLY  (1u << 13)
+#define A11Y_MULTILINE  (1u << 14)
+#define A11Y_RANGE      (1u << 15)
+#define A11Y_VERTICAL   (1u << 16)
+#define A11Y_CLICKABLE  (1u << 17)
+
+// ui_core.a11y.role_to_u32.
+enum {
+    AR_WINDOW = 0, AR_GROUP, AR_BUTTON, AR_LABEL, AR_TEXT_INPUT, AR_SCROLL_VIEW, AR_IMAGE,
+    AR_DIALOG, AR_CHECKBOX, AR_SWITCH, AR_RADIO, AR_RADIO_GROUP, AR_SLIDER, AR_SPIN_BUTTON,
+    AR_PROGRESS_BAR, AR_COMBO_BOX, AR_LIST_BOX, AR_OPTION, AR_MENU, AR_MENU_BAR, AR_MENU_ITEM,
+    AR_MENU_ITEM_CHECKBOX, AR_MENU_ITEM_RADIO, AR_TAB_LIST, AR_TAB, AR_TAB_PANEL, AR_TREE,
+    AR_TREE_ITEM, AR_TABLE, AR_ROW, AR_CELL, AR_COLUMN_HEADER, AR_LIST, AR_LIST_ITEM,
+    AR_TOOLBAR, AR_SEPARATOR, AR_TOOLTIP, AR_ALERT, AR_STATUS, AR_HEADING, AR_LINK
+};
+
+// The NSAccessibilityRole of a node. Where AppKit has no role of its own it is the role its
+// own controls use: a tab is a radio button with the tab-button subrole, a list option is
+// static text, a tree row is an outline row.
+static const char *a11y_role_name(uint32_t role, uint32_t flags) {
     switch (role) {
-        case 2u: return "AXButton";
-        case 3u: return "AXStaticText";
-        case 4u: return "AXTextField";
-        case 5u: return "AXScrollArea";
-        case 6u: return "AXImage";
+        case AR_BUTTON:
+            if (flags & A11Y_TOGGLE) return "AXCheckBox";
+            return (flags & A11Y_POPUP) ? "AXPopUpButton" : "AXButton";
+        case AR_LABEL: return "AXStaticText";
+        case AR_TEXT_INPUT: return (flags & A11Y_MULTILINE) ? "AXTextArea" : "AXTextField";
+        case AR_SCROLL_VIEW: return "AXScrollArea";
+        case AR_IMAGE: return "AXImage";
+        case AR_CHECKBOX: return "AXCheckBox";
+        case AR_SWITCH: return "AXCheckBox";
+        case AR_RADIO: return "AXRadioButton";
+        case AR_RADIO_GROUP: return "AXRadioGroup";
+        case AR_SLIDER: return "AXSlider";
+        case AR_SPIN_BUTTON: return "AXIncrementor";
+        case AR_PROGRESS_BAR: return "AXProgressIndicator";
+        // One that is pressed to open its list is a pop-up button; one that is typed into is
+        // a combo box around its text field.
+        case AR_COMBO_BOX: return (flags & A11Y_CLICKABLE) ? "AXPopUpButton" : "AXComboBox";
+        case AR_LIST_BOX: return "AXList";
+        case AR_OPTION: return "AXStaticText";
+        case AR_MENU: return "AXMenu";
+        case AR_MENU_BAR: return "AXMenuBar";
+        case AR_MENU_ITEM:
+        case AR_MENU_ITEM_CHECKBOX:
+        case AR_MENU_ITEM_RADIO: return "AXMenuItem";
+        case AR_TAB_LIST: return "AXTabGroup";
+        case AR_TAB: return "AXRadioButton";
+        case AR_TREE: return "AXOutline";
+        case AR_TREE_ITEM: return "AXRow";
+        case AR_TABLE: return "AXTable";
+        case AR_ROW: return "AXRow";
+        case AR_CELL:
+        case AR_COLUMN_HEADER: return "AXCell";
+        case AR_LIST: return "AXList";
+        case AR_TOOLBAR: return "AXToolbar";
+        case AR_SEPARATOR: return "AXSplitter";
+        case AR_TOOLTIP: return "AXHelpTag";
+        case AR_HEADING: return "AXHeading";
+        case AR_LINK: return "AXLink";
         default: return "AXGroup";
     }
+}
+
+static const char *a11y_subrole_name(uint32_t role, uint32_t flags) {
+    switch (role) {
+        case AR_BUTTON: return (flags & A11Y_TOGGLE) ? "AXToggle" : NULL;
+        case AR_DIALOG: return "AXDialog";
+        case AR_SWITCH: return "AXSwitch";
+        case AR_TAB: return "AXTabButton";
+        case AR_TAB_PANEL: return "AXTabPanel";
+        case AR_TREE_ITEM: return "AXOutlineRow";
+        case AR_ROW: return "AXTableRow";
+        case AR_ALERT: return "AXApplicationAlert";
+        case AR_STATUS: return "AXApplicationStatus";
+        default: return NULL;
+    }
+}
+
+// Read as static text: what it says is its value, not a label on top of one.
+static BOOL a11y_is_static_text(uint32_t role) {
+    return role == AR_LABEL || role == AR_OPTION;
+}
+
+static id a11y_number(double v) {
+    return MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"), double, v);
+}
+
+// UTF-16 length of the first `bytes` bytes of UTF-8 text (text selections are sent as byte
+// offsets, NSAccessibility counts UTF-16 units).
+static uint64_t a11y_utf16_units(const uint8_t *utf8, uint32_t len, uint32_t bytes) {
+    uint64_t units = 0u;
+    if (bytes > len) bytes = len;
+    for (uint32_t i = 0; i < bytes; i++) {
+        uint8_t c = utf8[i];
+        if ((c & 0xC0u) == 0x80u) continue;
+        units += (c >= 0xF0u) ? 2u : 1u;
+    }
+    return units;
 }
 
 static id a11y_string(const uint8_t *utf8, uint64_t utf8_len, uint32_t off, uint32_t len) {
@@ -1416,20 +1517,19 @@ static Class a11y_element_class(void) {
     return cls;
 }
 
-// Mirrors the packed ui_core.a11y tree (pack_wire: node id, role, flags, bounds x/y/w/h in
-// window points, label offset/length, value offset/length, child count; nodes in pre-order)
-// as NSAccessibilityElement objects under the view, and tells assistive clients when the
-// focused node changes. Returns the number of elements.
+// Mirrors the packed ui_core.a11y tree (pack_wire; nodes in pre-order with child counts) as
+// NSAccessibilityElement objects under the view, with each node's role, name, value and
+// state, and tells assistive clients when the focused node changes. Returns the number of
+// elements.
 //
-// What a listener hears is kept to what means something: a group or image without a label gets
-// no element (its children attach to the nearest ancestor that has one), and a button is a
-// leaf, since its children only repeat its title.
+// The core has already left out what says nothing (unnamed layout boxes, the text inside a
+// control), so every node gets an element. The one exception is the root: the NSWindow is
+// the accessibility window, and the root's children attach directly to the view.
 uint32_t hdarw_sync_a11y(
     void *win, uint32_t root_id, uint32_t focused_id,
     const uint32_t *nodes_ptr, uint64_t nodes_len,
     const uint8_t *utf8_ptr, uint64_t utf8_len)
 {
-    (void)root_id;
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
     if (!st || !st->view || !st->window) {
@@ -1442,8 +1542,11 @@ uint32_t hdarw_sync_a11y(
     static uint32_t ids[A11Y_MAX];
     static CGRect rects[A11Y_MAX];
     static id kids[A11Y_MAX];            // NSMutableArray of an element's children, or NULL
-    // One entry per open ancestor: its element index (A11Y_NONE when the subtree is left out)
-    // and how many of its children are still to come.
+    static uint32_t el_role[A11Y_MAX];
+    static uint32_t el_parent[A11Y_MAX]; // element index of the parent, or A11Y_TOP
+    static uint32_t el_pos[A11Y_MAX];
+    // One entry per open ancestor: its element index (A11Y_NONE when the subtree is left out,
+    // A11Y_TOP when its children attach to the view) and how many children are still to come.
     static uint32_t stack_elem[A11Y_MAX];
     static uint32_t stack_left[A11Y_MAX];
     uint32_t depth = 0u;
@@ -1457,15 +1560,16 @@ uint32_t hdarw_sync_a11y(
         const uint32_t *w = nodes_ptr + i * A11Y_WORDS;
         uint32_t node_id = w[0];
         uint32_t role = w[1];
+        uint32_t flags = w[2];
         uint32_t child_count = w[11];
 
         // Pre-order with child counts: the parent is the innermost ancestor still expecting children.
         while (depth > 0u && stack_left[depth - 1u] == 0u) depth -= 1u;
         BOOL has_parent = depth > 0u;
-        uint32_t parent = has_parent ? stack_elem[depth - 1u] : 0u;
+        uint32_t parent = has_parent ? stack_elem[depth - 1u] : A11Y_TOP;
         if (has_parent) stack_left[depth - 1u] -= 1u;
-        // Inside a button (or a subtree already left out), or out of room: no element.
-        BOOL skip = (has_parent && parent == A11Y_NONE) || count >= A11Y_MAX || depth >= A11Y_MAX;
+        // Out of room (or inside a subtree that was): no element.
+        BOOL skip = parent == A11Y_NONE || count >= A11Y_MAX || depth >= A11Y_MAX;
         if (skip) {
             if (child_count > 0u && depth < A11Y_MAX) {
                 stack_elem[depth] = A11Y_NONE;
@@ -1474,13 +1578,9 @@ uint32_t hdarw_sync_a11y(
             }
             continue;
         }
-
-        // Containers and images say something only when they carry a label. Without one the
-        // node is left out and its children move up to its parent.
-        BOOL labelled = w[8] > 0u || w[10] > 0u;
-        if ((role == 0u || role == 1u || role == 6u || role == 7u) && !labelled) {
+        if (node_id == root_id && role == AR_WINDOW) {
             if (child_count > 0u) {
-                stack_elem[depth] = has_parent ? parent : A11Y_TOP;
+                stack_elem[depth] = A11Y_TOP;
                 stack_left[depth] = child_count;
                 depth += 1u;
             }
@@ -1502,27 +1602,121 @@ uint32_t hdarw_sync_a11y(
         elems[idx] = el;
         ids[idx] = node_id;
         kids[idx] = NULL;
+        el_role[idx] = role;
+        el_parent[idx] = parent;
+        el_pos[idx] = w[16];
         rects[idx].origin.x = (CGFloat)a11y_f32(w[3]);
         rects[idx].origin.y = (CGFloat)a11y_f32(w[4]);
         rects[idx].size.width = (CGFloat)a11y_f32(w[5]);
         rects[idx].size.height = (CGFloat)a11y_f32(w[6]);
 
         id label = a11y_string(utf8_ptr, utf8_len, w[7], w[8]);
-        id value = a11y_string(utf8_ptr, utf8_len, w[9], w[10]);
+        id text = a11y_string(utf8_ptr, utf8_len, w[9], w[10]);
+        const char *subrole = a11y_subrole_name(role, flags);
         MSG1(void, el, sel_registerName("setAccessibilityElement:"), BOOL, 1);
-        MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, a11y_cstring(a11y_role_name(role)));
-        if (role == 7u) {
-            MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, a11y_cstring("AXDialog"));
-        }
-        MSG1(void, el, sel_registerName("setAccessibilityLabel:"), id, label);
-        // A title too would make VoiceOver read a control's name twice; static text is read
-        // from its value, and a text field's value is what was typed.
-        MSG1(void, el, sel_registerName("setAccessibilityValue:"), id, (role == 3u && w[10] == 0u) ? label : value);
-        if (role == 3u) MSG1(void, el, sel_registerName("setAccessibilityLabel:"), id, NULL);
-        MSG1(void, el, sel_registerName("setAccessibilityEnabled:"), BOOL, (w[2] & 2u) ? 0 : 1);
-        MSG1(void, el, sel_registerName("setAccessibilityFocused:"), BOOL, (w[2] & 1u) ? 1 : 0);
+        MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, a11y_cstring(a11y_role_name(role, flags)));
+        MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, subrole ? a11y_cstring(subrole) : NULL);
 
-        if (has_parent && parent != A11Y_TOP) {
+        // An element is reused for as long as its node id lives, and a node id can come back
+        // as a different kind of node: every attribute is set each time, to its value or to
+        // nothing.
+        //
+        // A title too would make VoiceOver read a control's name twice, so the name is the
+        // label only; static text is read from its value.
+        BOOL static_text = a11y_is_static_text(role);
+        MSG1(void, el, sel_registerName("setAccessibilityLabel:"), id, static_text ? NULL : label);
+
+        id value = (w[10] > 0u) ? text : NULL;
+        id value_text = NULL;
+        id min_value = NULL;
+        id max_value = NULL;
+        if (flags & A11Y_RANGE) {
+            value = a11y_number((double)a11y_f32(w[12]));
+            min_value = a11y_number((double)a11y_f32(w[13]));
+            max_value = a11y_number((double)a11y_f32(w[14]));
+            value_text = (w[10] > 0u) ? text : NULL;
+        } else if (flags & A11Y_CHECKABLE) {
+            // 0 off, 1 on, 2 mixed: what a check box, switch, radio button or marked menu item holds.
+            value = a11y_number((flags & A11Y_MIXED) ? 2.0 : ((flags & A11Y_CHECKED) ? 1.0 : 0.0));
+        } else if (flags & A11Y_TOGGLE) {
+            value = a11y_number((flags & A11Y_PRESSED) ? 1.0 : 0.0);
+        } else if (role == AR_TAB) {
+            value = a11y_number((flags & A11Y_SELECTED) ? 1.0 : 0.0);
+        } else if (role == AR_HEADING) {
+            value = a11y_number((double)(w[15] > 0u ? w[15] : 1u));
+        } else if (role == AR_TEXT_INPUT) {
+            value = text ? text : a11y_cstring("");
+        } else if (static_text && w[10] == 0u) {
+            value = label;
+        }
+        MSG1(void, el, sel_registerName("setAccessibilityValue:"), id, value);
+        MSG1(void, el, sel_registerName("setAccessibilityValueDescription:"), id, value_text);
+        MSG1(void, el, sel_registerName("setAccessibilityMinValue:"), id, min_value);
+        MSG1(void, el, sel_registerName("setAccessibilityMaxValue:"), id, max_value);
+
+        MSG1(void, el, sel_registerName("setAccessibilityEnabled:"), BOOL, (flags & A11Y_DISABLED) ? 0 : 1);
+        MSG1(void, el, sel_registerName("setAccessibilityFocused:"), BOOL, (flags & A11Y_FOCUSED) ? 1 : 0);
+        MSG1(void, el, sel_registerName("setAccessibilitySelected:"), BOOL, (flags & A11Y_SELECTED) ? 1 : 0);
+        MSG1(void, el, sel_registerName("setAccessibilityModal:"), BOOL, (flags & A11Y_MODAL) ? 1 : 0);
+        if (role == AR_TREE_ITEM) {
+            // An outline row is disclosed (open) at a disclosure level counted from 0.
+            MSG1(void, el, sel_registerName("setAccessibilityDisclosed:"), BOOL, (flags & A11Y_EXPANDED) ? 1 : 0);
+            MSG1(void, el, sel_registerName("setAccessibilityDisclosureLevel:"), long, w[15] > 0u ? (long)w[15] - 1 : 0);
+            MSG1(void, el, sel_registerName("setAccessibilityExpanded:"), BOOL, 0);
+        } else {
+            MSG1(void, el, sel_registerName("setAccessibilityDisclosed:"), BOOL, 0);
+            MSG1(void, el, sel_registerName("setAccessibilityDisclosureLevel:"), long, 0);
+            MSG1(void, el, sel_registerName("setAccessibilityExpanded:"), BOOL, (flags & A11Y_EXPANDED) ? 1 : 0);
+        }
+        // NSAccessibilityOrientation: 0 unknown, 1 vertical, 2 horizontal. Sliders, splitters,
+        // tab groups and toolbars lie flat unless the view says otherwise.
+        long orientation = 0;
+        if (flags & A11Y_VERTICAL) orientation = 1;
+        else if (role == AR_SLIDER || role == AR_SEPARATOR || role == AR_TAB_LIST || role == AR_TOOLBAR) orientation = 2;
+        MSG1(void, el, sel_registerName("setAccessibilityOrientation:"), long, orientation);
+        // A row's place in its table or outline, counted from 0; the tree may hold only the
+        // rows on screen.
+        if ((role == AR_ROW || role == AR_TREE_ITEM) && w[16] > 0u) {
+            MSG1(void, el, sel_registerName("setAccessibilityIndex:"), long, (long)w[16] - 1);
+        }
+        if (role == AR_TEXT_INPUT && w[9] + w[10] <= utf8_len) {
+            const uint8_t *val = utf8_ptr + w[9];
+            uint64_t a = a11y_utf16_units(val, w[10], w[18]);
+            uint64_t f = a11y_utf16_units(val, w[10], w[19]);
+            NSRange sel;
+            sel.location = a < f ? a : f;
+            sel.length = a < f ? f - a : a - f;
+            MSG1(void, el, sel_registerName("setAccessibilitySelectedTextRange:"), NSRange, sel);
+            MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, (long)a11y_utf16_units(val, w[10], w[10]));
+        }
+
+        // Rows and cells tell their table how many there are of them, and a cell where it is.
+        if ((role == AR_ROW || role == AR_CELL || role == AR_COLUMN_HEADER) && (w[16] > 0u || w[17] > 0u)) {
+            uint32_t row = A11Y_TOP;
+            uint32_t table = parent;
+            while (table != A11Y_TOP && el_role[table] != AR_TABLE) {
+                if (row == A11Y_TOP && el_role[table] == AR_ROW) row = table;
+                table = el_parent[table];
+            }
+            if (table != A11Y_TOP && w[17] > 0u) {
+                const char *setter = (role == AR_ROW) ? "setAccessibilityRowCount:" : "setAccessibilityColumnCount:";
+                MSG1(void, elems[table], sel_registerName(setter), long, (long)w[17]);
+            }
+            if (role != AR_ROW && w[16] > 0u) {
+                NSRange col;
+                col.location = (uint64_t)w[16] - 1u;
+                col.length = 1u;
+                MSG1(void, el, sel_registerName("setAccessibilityColumnIndexRange:"), NSRange, col);
+                if (row != A11Y_TOP && el_pos[row] > 0u) {
+                    NSRange rr;
+                    rr.location = (uint64_t)el_pos[row] - 1u;
+                    rr.length = 1u;
+                    MSG1(void, el, sel_registerName("setAccessibilityRowIndexRange:"), NSRange, rr);
+                }
+            }
+        }
+
+        if (parent != A11Y_TOP) {
             if (!kids[parent]) kids[parent] = MSG0(id, (id)array_cls, sel_registerName("array"));
             MSG1(void, kids[parent], sel_registerName("addObject:"), id, el);
             MSG1(void, el, sel_registerName("setAccessibilityParent:"), id, elems[parent]);
@@ -1531,8 +1725,7 @@ uint32_t hdarw_sync_a11y(
             MSG1(void, el, sel_registerName("setAccessibilityParent:"), id, st->view);
         }
         if (child_count > 0u) {
-            // A button is a leaf: what is inside it only repeats its title.
-            stack_elem[depth] = (role == 2u) ? A11Y_NONE : idx;
+            stack_elem[depth] = idx;
             stack_left[depth] = child_count;
             depth += 1u;
         }
