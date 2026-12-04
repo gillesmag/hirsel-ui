@@ -286,12 +286,26 @@ pub type StyledSpan {
     size_px: f32,
     brush_index: u32,
     underline: bool,
+    // A line through the middle of the text.
+    strike: bool,
+    // A filled box behind the text (inline code); the painter picks the colour.
+    fill: bool,
 }
 
+// A horizontal line under or through one span's glyphs on one line.
 pub type UnderlineRun {
     x0: f32,
     x1: f32,
     y: f32,
+    brush_index: u32,
+}
+
+// The box behind one span's glyphs on one line.
+pub type FillRun {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
     brush_index: u32,
 }
 
@@ -307,6 +321,8 @@ pub type TextLayout {
     glyphs: List[ShapedGlyph],
     lines: List[TextLine],
     underlines: List[UnderlineRun],
+    strikes: List[UnderlineRun],
+    fills: List[FillRun],
     width: f32,
     height: f32,
 }
@@ -531,111 +547,135 @@ pub fn layout_text(
     max_line_w = std.float.max_f32(max_line_w, cur_x)
     let n_lines_f: f32 = float.from_int(list.len(lines))
     let total_h = n_lines_f * lh
-    let underlines: List[UnderlineRun] = list.new()
-    TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, width: max_line_w, height: total_h)
+    TextLayout(glyphs: take glyphs, lines: take lines, underlines: [], strikes: [], fills: [], width: max_line_w, height: total_h)
 }
 
-// Shapes a sequence of styled spans (mixed fonts, sizes, brush indices, underlines) into one wrapped paragraph.
+// Moves the lines of a layout to `line_h` apart, each line's text centred in its slot.
+pub fn respace_lines(mut lay: TextLayout, line_h: f32) noalloc {
+    let n = list.len(lay.lines)
+    for li in 0 .. n {
+        let line = lay.lines[li]
+        let li_f: f32 = float.from_int(li)
+        let dy = li_f * (line_h - line.height) + (line_h - line.height) / 2.0
+        let first: u64 = int.widen(line.glyph_start)
+        let count: u64 = int.widen(line.glyph_count)
+        for gi in first .. first + count {
+            lay.glyphs[gi].y += dy
+        }
+        lay.lines[li].baseline_y = line.baseline_y + dy
+        lay.lines[li].height = line_h
+    }
+    let n_f: f32 = float.from_int(n)
+    lay.height = n_f * line_h
+}
+
+fn rich_close_line(mut lines: List[TextLine], start: u32, end: u32, width: f32, lh: f32, asc: f32) {
+    let li_f: f32 = float.from_int(list.len(lines))
+    list.push(mut lines, TextLine(glyph_start: start, glyph_count: end - start, baseline_y: li_f * lh + asc, width: width, height: lh))
+}
+
+// Shapes a sequence of styled spans (mixed fonts, sizes, brush indices) into one paragraph,
+// wrapped at spaces to `max_width`; a word wider than the line is cut where it runs out.
+// `line_height` sets the distance between lines; without it the tallest span's own line
+// height is used. Underlines, strikes and fills come back as runs, one per span per line.
 pub fn layout_rich_text(
     mut reg: FontRegistry,
     spans: List[StyledSpan],
     max_width: Option[f32],
+    line_height: Option[f32],
 ) -> TextLayout {
     let mut glyphs: List[ShapedGlyph] = list.new()
     let mut lines: List[TextLine] = list.new()
     let mut underlines: List[UnderlineRun] = list.new()
+    let mut strikes: List[UnderlineRun] = list.new()
+    let mut fills: List[FillRun] = list.new()
     if list.len(spans) == 0 {
-        return TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, width: 0.0f32, height: 0.0f32)
+        return TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, strikes: take strikes, fills: take fills, width: 0.0f32, height: 0.0f32)
     }
 
     let mut lh: f32 = 0.0
     let mut asc: f32 = 0.0
+    let mut marked = false
     for sp in spans {
         lh = std.float.max_f32(lh, line_height_px(reg, sp.font_id, sp.size_px))
         asc = std.float.max_f32(asc, ascent_px(reg, sp.font_id, sp.size_px))
+        if sp.underline || sp.strike || sp.fill { marked = true }
     }
 
     let mut cur_x: f32 = 0.0
-    let mut line_idx: u64 = 0
     let mut line_start: u32 = 0
     let mut max_line_w: f32 = 0.0
     let mut prev_gid: Option[u32] = None
     let mut prev_fid: u32 = spans[0].font_id
     let mut global_byte: u64 = 0
+    let mut last_space: Option[u64] = None
 
     for sp in spans {
         let mut at: u64 = 0
-        let mut ul_start_x: Option[f32] = None
-        let mut ul_y: f32 = 0.0
         while let Some((ch, next_at)) = string.next_scalar(sp.text, at) {
             let cp: u32 = char.to_u32(ch)
             let this_byte = global_byte + at
+            at = next_at
             if cp == 10 {
-                if let Some(ux0) = ul_start_x {
-                    if float.gt(cur_x, ux0) {
-                        list.push(mut underlines, UnderlineRun(x0: ux0, x1: cur_x, y: ul_y, brush_index: sp.brush_index))
-                    }
-                    ul_start_x = None
-                }
                 let g_now: u32 = int.narrow(list.len(glyphs))
-                let li_f: f32 = float.from_int(line_idx)
-                let bl = li_f * lh + asc
-                list.push(mut lines, TextLine(glyph_start: line_start, glyph_count: g_now - line_start, baseline_y: bl, width: cur_x, height: lh))
+                rich_close_line(mut lines, line_start, g_now, cur_x, lh, asc)
                 max_line_w = std.float.max_f32(max_line_w, cur_x)
                 line_start = g_now
-                line_idx += 1
                 cur_x = 0.0
                 prev_gid = None
-                at = next_at
+                last_space = None
                 continue
             }
 
             let (use_fid, gid) = resolve_font_and_gid(reg, sp.font_id, cp)
             let rec = ensure_glyph_by_id(mut reg, use_fid, gid)
-            let kern = match prev_gid {
+            let mut kern = match prev_gid {
                 Some(pg) => if prev_fid == use_fid { pair_kern_em(mut reg, use_fid, pg, gid) * sp.size_px } else { 0.0f32 },
                 None => 0.0f32,
             }
             let adv = rec.advance_em * sp.size_px
 
             if let Some(limit_w) = max_width {
-                if float.gt(cur_x + kern + adv, limit_w + 0.25) && float.gt(cur_x, 0.0f32) {
-                    if let Some(ux0) = ul_start_x {
-                        if float.gt(cur_x, ux0) {
-                            list.push(mut underlines, UnderlineRun(x0: ux0, x1: cur_x, y: ul_y, brush_index: sp.brush_index))
-                        }
-                        ul_start_x = None
+                if float.gt(cur_x + kern + adv, limit_w + 0.25) && float.gt(cur_x, 0.0f32) && cp != 32 {
+                    kern = 0.0
+                    match last_space {
+                        Some(sp_idx) => {
+                            // The line ends before its last space; the word after it moves down.
+                            let break_at: u32 = int.narrow(sp_idx + 1)
+                            let line_w = glyphs[sp_idx].x
+                            rich_close_line(mut lines, line_start, break_at, line_w, lh, asc)
+                            max_line_w = std.float.max_f32(max_line_w, line_w)
+                            line_start = break_at
+                            let mut shift_x: f32 = 0.0
+                            for wi in sp_idx + 1 .. list.len(glyphs) {
+                                glyphs[wi].x = shift_x
+                                shift_x += glyphs[wi].advance
+                            }
+                            cur_x = shift_x
+                        },
+                        None => {
+                            let g_now: u32 = int.narrow(list.len(glyphs))
+                            rich_close_line(mut lines, line_start, g_now, cur_x, lh, asc)
+                            max_line_w = std.float.max_f32(max_line_w, cur_x)
+                            line_start = g_now
+                            cur_x = 0.0
+                            prev_gid = None
+                        },
                     }
-                    let g_now: u32 = int.narrow(list.len(glyphs))
-                    let li_f: f32 = float.from_int(line_idx)
-                    let bl = li_f * lh + asc
-                    list.push(mut lines, TextLine(glyph_start: line_start, glyph_count: g_now - line_start, baseline_y: bl, width: cur_x, height: lh))
-                    max_line_w = std.float.max_f32(max_line_w, cur_x)
-                    line_start = g_now
-                    line_idx += 1
-                    cur_x = 0.0
-                    prev_gid = None
+                    last_space = None
                 }
             }
 
-            let cur_li_f: f32 = float.from_int(line_idx)
-            let cur_bl = cur_li_f * lh + asc
-            let gx = cur_x + kern
-            if sp.underline {
-                match ul_start_x {
-                    None => {
-                        ul_start_x = Some(gx)
-                        ul_y = cur_bl + 2.0
-                    },
-                    Some(_) => {},
-                }
+            if cp == 32 {
+                last_space = Some(list.len(glyphs))
             }
+            let gx = cur_x + kern
             list.push(mut glyphs, ShapedGlyph(
                 glyph_id: gid,
                 font_id: use_fid,
                 brush_index: sp.brush_index,
                 x: gx,
-                y: cur_bl,
+                y: 0.0,
                 advance: adv,
                 size_px: sp.size_px,
                 byte_index: this_byte,
@@ -643,23 +683,65 @@ pub fn layout_rich_text(
             cur_x = gx + adv
             prev_gid = Some(gid)
             prev_fid = use_fid
-            at = next_at
-        }
-        if let Some(ux0) = ul_start_x {
-            if float.gt(cur_x, ux0) {
-                list.push(mut underlines, UnderlineRun(x0: ux0, x1: cur_x, y: ul_y, brush_index: sp.brush_index))
-            }
         }
         global_byte += string.byte_len(sp.text)
     }
 
     let g_end: u32 = int.narrow(list.len(glyphs))
-    let final_li_f: f32 = float.from_int(line_idx)
-    let final_bl = final_li_f * lh + asc
-    list.push(mut lines, TextLine(glyph_start: line_start, glyph_count: g_end - line_start, baseline_y: final_bl, width: cur_x, height: lh))
+    rich_close_line(mut lines, line_start, g_end, cur_x, lh, asc)
     max_line_w = std.float.max_f32(max_line_w, cur_x)
     let n_lines_f: f32 = float.from_int(list.len(lines))
-    TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, width: max_line_w, height: n_lines_f * lh)
+    for line in lines {
+        let first: u64 = int.widen(line.glyph_start)
+        let count: u64 = int.widen(line.glyph_count)
+        for gi in first .. first + count {
+            glyphs[gi].y = line.baseline_y
+        }
+    }
+    let mut lay = TextLayout(glyphs: take glyphs, lines: take lines, underlines: take underlines, strikes: take strikes, fills: take fills, width: max_line_w, height: n_lines_f * lh)
+    if let Some(want) = line_height {
+        if float.gt(want, 0.0f32) { respace_lines(mut lay, want) }
+    }
+    if marked { rich_marks(mut lay, spans) }
+    lay
+}
+
+// The decoration runs of a laid-out paragraph: for every line, one run per stretch of
+// glyphs that came from the same span.
+fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
+    // Spans are told apart by brush index, which need not be the span's position.
+    let mut by_brush: Map[u32, u64] = map.new()
+    for i in 0 .. list.len(spans) {
+        let _ = map.insert(mut by_brush, spans[i].brush_index, i)
+    }
+    for li in 0 .. list.len(lay.lines) {
+        let line = lay.lines[li]
+        let first: u64 = int.widen(line.glyph_start)
+        let end: u64 = first + int.widen(line.glyph_count)
+        let mut gi = first
+        while gi < end {
+            let brush = lay.glyphs[gi].brush_index
+            let x0 = lay.glyphs[gi].x
+            let size = lay.glyphs[gi].size_px
+            let mut x1 = x0
+            while gi < end && lay.glyphs[gi].brush_index == brush {
+                x1 = lay.glyphs[gi].x + lay.glyphs[gi].advance
+                gi += 1
+            }
+            if let Some(si) = map.get(by_brush, brush) {
+                let sp = spans[si]
+                if sp.fill {
+                    list.push(mut lay.fills, FillRun(x0: x0, x1: x1, y0: line.baseline_y - size * 0.95, y1: line.baseline_y + size * 0.3, brush_index: brush))
+                }
+                if sp.underline {
+                    list.push(mut lay.underlines, UnderlineRun(x0: x0, x1: x1, y: line.baseline_y + 2.0, brush_index: brush))
+                }
+                if sp.strike {
+                    list.push(mut lay.strikes, UnderlineRun(x0: x0, x1: x1, y: line.baseline_y - size * 0.3, brush_index: brush))
+                }
+            }
+        }
+    }
 }
 
 pub type CaretPos {

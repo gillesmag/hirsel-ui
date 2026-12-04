@@ -465,6 +465,14 @@ fn push_run(mut lines: List[DiffLine], old: List[String], old_at: u64, d: u64, n
     for i in 0 .. d { list.push(mut removed, string.from(old[old_at + i])) }
     let mut added: List[String] = list.new()
     for j in 0 .. a { list.push(mut added, string.from(new[new_at + j])) }
+    push_changes(mut lines, removed, old_at, added, new_at)
+}
+
+// The same for the lines themselves: `removed` followed line `old_at` of the old text and
+// `added` line `new_at` of the new one (both counted from 0).
+fn push_changes(mut lines: List[DiffLine], removed: List[String], old_at: u64, added: List[String], new_at: u64) {
+    let d = list.len(removed)
+    let a = list.len(added)
     let offset = pair_offset(removed, added)
     let pairs = if d < a { d } else { a }
     let lead_removed = if d > a { offset } else { 0u64 }
@@ -554,6 +562,12 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
             }
         }
     }
+    let widest = widest_line(lines)
+    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions, widest: widest)
+}
+
+// Characters in the longest of `lines`.
+fn widest_line(lines: List[DiffLine]) -> u64 noalloc {
     let mut widest: u64 = 0
     for l in lines {
         let mut n: u64 = 0
@@ -564,7 +578,160 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
         }
         if n > widest { widest = n }
     }
-    FileDiff(lines: take lines, gaps: take gaps, additions: additions, deletions: deletions, widest: widest)
+    widest
+}
+
+// ============================================================================
+// Patches
+// ============================================================================
+
+// One file's changes as a patch states them. Lines the patch leaves out are not known, so
+// there are no gaps to open: every line it has is shown.
+pub type Patch {
+    // The file's name before and after; equal unless it was renamed, empty for a file that
+    // was added or deleted.
+    old_path: String,
+    new_path: String,
+    diff: FileDiff,
+}
+
+// The name on a `--- ` or `+++ ` line: without the `a/` or `b/` git puts before it and
+// without a date after a tab; empty for `/dev/null`.
+fn patch_path(line: String) -> String {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut end: u64 = 4
+    while end < n && raw[end] != 0x09 { end += 1 }
+    let mut from: u64 = 4
+    if end >= from + 2 && (raw[from] == b'a' || raw[from] == b'b') && raw[from + 1] == b'/' { from += 2 }
+    let name = string.from(string.slice(line, from, end))
+    if name == "/dev/null" { string.new() } else { name }
+}
+
+fn has_prefix(line: String, word: String) -> bool noalloc {
+    let raw = string.as_bytes(line)
+    let w = string.as_bytes(word)
+    if list.len(w) > list.len(raw) { return false }
+    for i in 0 .. list.len(w) {
+        if raw[i] != w[i] { return false }
+    }
+    true
+}
+
+// The number that starts at byte `at`, and the byte after it.
+fn read_number(raw: Bytes, at: u64) -> (u64, u64) noalloc {
+    let mut i = at
+    let mut value: u64 = 0
+    while i < list.len(raw) && raw[i] >= b'0' && raw[i] <= b'9' && i - at < 18 {
+        value = value * 10 + int.widen(raw[i] - b'0')
+        i += 1
+    }
+    (value, i)
+}
+
+// The first line of each side from a hunk header, `@@ -old[,count] +new[,count] @@`.
+fn hunk_starts(line: String) -> Option[(u64, u64)] noalloc {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    if n < 7 || raw[3] != b'-' { return None }
+    let (old_start, after_old) = read_number(raw, 4)
+    if after_old == 4 { return None }
+    let mut i = after_old
+    while i < n && raw[i] != b'+' { i += 1 }
+    if i >= n { return None }
+    let (new_start, after_new) = read_number(raw, i + 1)
+    if after_new == i + 1 { return None }
+    Some((old_start, new_start))
+}
+
+// Lays out the removed and added lines gathered so far, which begin at lines `old_no` and
+// `new_no`, and moves both numbers past them.
+fn flush_run(mut lines: List[DiffLine], mut removed: List[String], mut added: List[String], mut old_no: u64, mut new_no: u64) {
+    if list.len(removed) == 0 && list.len(added) == 0 { return }
+    push_changes(mut lines, removed, old_no - 1, added, new_no - 1)
+    old_no += list.len(removed)
+    new_no += list.len(added)
+    list.clear(mut removed)
+    list.clear(mut added)
+}
+
+// The changes to one file from a unified diff (`git diff`, `diff -u`): the first file of a
+// patch that has several. None when the text has no hunk. Removed and added lines are paired
+// and their changed words marked, as `diff_texts` does.
+pub fn parse_patch(patch: String) -> Option[Patch] {
+    let all = split_lines(patch)
+    let mut old_path = string.new()
+    let mut new_path = string.new()
+    let mut lines: List[DiffLine] = list.new()
+    let mut removed: List[String] = list.new()
+    let mut added: List[String] = list.new()
+    let mut additions: u64 = 0
+    let mut deletions: u64 = 0
+    // The numbers the next line of each side has, once a hunk has started.
+    let mut old_no: u64 = 0
+    let mut new_no: u64 = 0
+    let mut in_hunk = false
+    let mut files: u64 = 0
+    for l in all {
+        if has_prefix(l, "diff --git ") {
+            files += 1
+            if files > 1 { break }
+            in_hunk = false
+            continue
+        }
+        if has_prefix(l, "@@ ") {
+            match hunk_starts(l) {
+                Some((o, n)) => {
+                    flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
+                    // A side with no lines is numbered 0; its first line would be 1.
+                    old_no = if o == 0 { 1 } else { o }
+                    new_no = if n == 0 { 1 } else { n }
+                    in_hunk = true
+                },
+                None => {},
+            }
+            continue
+        }
+        if !in_hunk {
+            if has_prefix(l, "--- ") { old_path = patch_path(l) }
+            if has_prefix(l, "+++ ") { new_path = patch_path(l) }
+            continue
+        }
+        let raw = string.as_bytes(l)
+        let n = list.len(raw)
+        let sign: u8 = if n == 0 { b' ' } else { raw[0] }
+        let text = if n == 0 { string.new() } else { string.from(string.slice(l, 1u64, n)) }
+        if sign == b'-' {
+            // Removed lines after added ones begin a new run.
+            if list.len(added) > 0 {
+                flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
+            }
+            list.push(mut removed, take text)
+            deletions += 1
+        } else if sign == b'+' {
+            list.push(mut added, take text)
+            additions += 1
+        } else if sign == b' ' {
+            flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
+            list.push(mut lines, DiffLine(kind: LineContext, old_no: old_no, new_no: new_no, text: take text, change: None, pair: None))
+            old_no += 1
+            new_no += 1
+        }
+        // Anything else is a note such as "\ No newline at end of file".
+    }
+    flush_run(mut lines, mut removed, mut added, mut old_no, mut new_no)
+    if list.len(lines) == 0 { return None }
+    let widest = widest_line(lines)
+    Some(Patch(
+        old_path: take old_path,
+        new_path: take new_path,
+        diff: FileDiff(lines: take lines, gaps: [], additions: additions, deletions: deletions, widest: widest),
+    ))
+}
+
+// The name to show for a patch's file: its new name, or the old one of a deleted file.
+pub fn patch_name(p: Patch) -> String {
+    if string.byte_len(p.new_path) > 0 { string.from(p.new_path) } else { string.from(p.old_path) }
 }
 
 // Lines of gap `g` still folded away.
@@ -1037,4 +1204,69 @@ pub fn diff_view[Msg](
         take thumb,
     )
     ui_core.vnode.col([W(w), H(h), AlignItems(AlignStretch)], [take scroller, take bar])
+}
+
+// ============================================================================
+// A patch on a card
+// ============================================================================
+
+// Height of the strip that names a patch's file.
+pub const PATCH_HEADER_H: f32 = 34.0
+
+// Height of `patch_card`: the header, its rule, every line and the border.
+pub fn patch_card_height(p: Patch) -> f32 noalloc {
+    PATCH_HEADER_H + 1.0 + content_height(list.len(p.diff.lines)) + 2.0
+}
+
+// The key of the part of `patch_card` that scrolls sideways.
+pub fn patch_scroll_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("patch_scroll", key)
+}
+
+// A patch as a message shows it: a strip with the file's name and how many lines were added
+// and removed, over every line of the patch in the unified layout. It is `w` wide and as
+// tall as its lines (`patch_card_height`); lines longer than that scroll sideways under the
+// wheel and the view keeps its own place, so the app holds nothing for it.
+pub fn patch_card[Msg](th: theme.Theme, key: u64, p: Patch, w: f32) -> ui_core.vnode.View[Msg] {
+    let look = look_of(th)
+    let inner_w = std.float.max_f32(w - 2.0, 0.0f32)
+    let content_w = std.float.max_f32(inner_w, 2.0 * NUM_W + text_width(p.diff, FONT * 0.6))
+    let total = list.len(p.diff.lines)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(total)
+    for i in 0 .. total {
+        let l = p.diff.lines[i]
+        let mut cells: List[ui_core.vnode.View[Msg]] = [number_cell(th, look, l.old_no)]
+        half(th, look, Some(line_copy(l)), 1u32, 0.0f32, mut cells)
+        let mut spoken = string.new()
+        push_spoken(mut spoken, l)
+        list.push(mut kids, line_row(key, i, total, content_w, 0.0f32, take spoken, take cells))
+    }
+    let mut name = "Changes to "
+    string.push(mut name, patch_name(p))
+    let lines: ui_core.vnode.View[Msg] = ui_core.vnode.named(
+        ui_core.vnode.scroll_free(
+            patch_scroll_key(key),
+            [H(content_height(total)), ScrollXY, Bg(th.surface), SemRole(RoleList)],
+            ui_core.vnode.col([W(content_w), Shrink(0.0), AlignItems(AlignStart)], take kids),
+        ),
+        take name,
+    )
+    let mut added = "+"
+    string.push_u64(mut added, p.diff.additions)
+    let mut removed = "-"
+    string.push_u64(mut removed, p.diff.deletions)
+    let header: ui_core.vnode.View[Msg] = ui_core.vnode.row(
+        [H(PATCH_HEADER_H), PadXY(x: 12.0, y: 0.0), Gap(8.0), AlignItems(AlignCenter), Bg(look.gutter)],
+        [
+            ui_core.vnode.text_v(patch_name(p), [FontSize(FONT), FontId(th.font_mono), TextColor(th.text), SemHidden]),
+            ui_core.vnode.box_v([WGrow(1.0)], []),
+            mono(th, take added, th.success),
+            mono(th, take removed, th.danger),
+        ],
+    )
+    ui_core.vnode.keyed_box(
+        key,
+        [Col, W(w), Pad(1.0), AlignItems(AlignStretch), Radius(10.0), Border(width: 1.0, color: th.border), Clip],
+        [take header, ui_core.vnode.box_v([H(1.0), Bg(th.border)], []), take lines],
+    )
 }

@@ -1,0 +1,1301 @@
+// Markdown: `parse` reads a text once into blocks of styled runs, `doc_view` draws them.
+//
+// What is read: paragraphs (a line break inside one is a space; two trailing spaces or a
+// backslash make it a real break), `#` headings, `>` quotes, bullet, numbered and nested
+// lists, GFM task items and tables, fenced code (drawn by `code`), thematic breaks, and the
+// `<Callout title="..">..</Callout>` block chat messages use. Inside text: `**strong**`,
+// `*emphasis*`, `~~struck~~`, `` `code` ``, `[links](url)`, `<https://auto.links>`, images
+// (their alternative text), backslash escapes and the common entities.
+//
+// It is a reader for messages, not a CommonMark implementation: there are no setext
+// headings, reference links, raw HTML or indented code blocks, and emphasis is matched by
+// the nearest closing mark instead of the full delimiter rules.
+//
+// A paragraph is one rich text node, wrapped by the layout. Where links can be pressed
+// (`doc_view` is given `on_link`), a paragraph that has links is laid out word by word in a
+// wrapping row instead, so each link is a node of its own that takes the press.
+//
+// A view cannot measure text, so a table's column is as wide as its longest cell is
+// estimated to be from its characters; text heights in `height_estimate` are estimates too.
+
+// A stretch of text in one style.
+pub type Run {
+    text: String,
+    bold: bool,
+    em: bool,
+    strike: bool,
+    code: bool,
+    // The link it belongs to: its index in `Doc.links` plus one, 0 for none.
+    link: u32,
+}
+
+pub type CellAlign: key = CellLeft | CellCenter | CellRight
+
+pub type Task: key = TaskNone | TaskOpen | TaskDone
+
+pub type Item {
+    task: Task,
+    blocks: List[Block],
+}
+
+pub type Block =
+    MdPara(runs: List[Run])
+    | MdHeading(level: u32, runs: List[Run])
+    | MdQuote(blocks: List[Block])
+    | MdList(ordered: bool, start: u64, items: List[Item])
+    | MdCode(code: code.Code)
+    // `widths`: per column, the widest cell in hundredths of an em of the text size.
+    | MdTable(aligns: List[CellAlign], widths: List[u64], head: List[List[Run]], rows: List[List[List[Run]]])
+    | MdRule
+    | MdCallout(title: String, blocks: List[Block])
+
+pub type Doc {
+    blocks: List[Block],
+    // Where each link goes.
+    links: List[String],
+}
+
+// ============================================================================
+// Lines
+// ============================================================================
+
+fn is_blank(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    for c in raw {
+        if c != b' ' && c != 0x09 && c != 0x0D { return false }
+    }
+    true
+}
+
+// Leading spaces of a line; a tab counts as four.
+fn indent_of(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let mut n: u64 = 0
+    for c in raw {
+        if c == b' ' { n += 1 } else if c == 0x09 { n += 4 } else { return n }
+    }
+    n
+}
+
+// The byte where a line's text starts.
+fn text_start(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i: u64 = 0
+    while i < n && (raw[i] == b' ' || raw[i] == 0x09) { i += 1 }
+    i
+}
+
+// The byte after a line's last character that is not white space.
+fn text_end(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let mut n = list.len(raw)
+    while n > 0 && (raw[n - 1] == b' ' || raw[n - 1] == 0x09 || raw[n - 1] == 0x0D) { n -= 1 }
+    n
+}
+
+fn trimmed(s: String, from: u64) -> String {
+    let end = text_end(s)
+    if from >= end { return string.new() }
+    let mut a = from
+    let raw = string.as_bytes(s)
+    while a < end && (raw[a] == b' ' || raw[a] == 0x09) { a += 1 }
+    string.from(string.slice(s, a, end))
+}
+
+// The line without up to `cols` columns of leading white space.
+fn dedent(s: String, cols: u64) -> String {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i: u64 = 0
+    let mut got: u64 = 0
+    while i < n && got < cols && (raw[i] == b' ' || raw[i] == 0x09) {
+        got += if raw[i] == 0x09 { 4 } else { 1 }
+        i += 1
+    }
+    string.from(string.slice(s, i, n))
+}
+
+fn split_lines(src: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let raw = string.as_bytes(src)
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    while start < n {
+        let stop = match std.list.find_byte(raw, start, n, 0x0Au8) {
+            Some(i) => i,
+            None => n,
+        }
+        let end = if stop > start && raw[stop - 1] == 0x0D { stop - 1 } else { stop }
+        list.push(mut out, string.from(string.slice(src, start, end)))
+        start = stop + 1
+    }
+    out
+}
+
+fn starts_with(s: String, at: u64, word: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    let w = string.as_bytes(word)
+    if at + list.len(w) > list.len(raw) { return false }
+    for i in 0 .. list.len(w) {
+        if raw[at + i] != w[i] { return false }
+    }
+    true
+}
+
+// The length of a code fence opening at the line's text: three or more backticks or tildes.
+fn fence_len(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let a = text_start(s)
+    let n = list.len(raw)
+    if a >= n || (raw[a] != b'`' && raw[a] != b'~') { return 0 }
+    let mut i = a
+    while i < n && raw[i] == raw[a] { i += 1 }
+    if i - a >= 3 { i - a } else { 0 }
+}
+
+// The level of an ATX heading, 0 for a line that is not one.
+fn heading_level(s: String) -> u32 noalloc {
+    let raw = string.as_bytes(s)
+    let a = text_start(s)
+    let n = list.len(raw)
+    let mut i = a
+    while i < n && raw[i] == b'#' { i += 1 }
+    let marks = i - a
+    if marks == 0 || marks > 6 { return 0 }
+    if i < n && raw[i] != b' ' && raw[i] != 0x09 { return 0 }
+    int.narrow(marks)
+}
+
+fn is_rule(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    let a = text_start(s)
+    let end = text_end(s)
+    if a >= end { return false }
+    let mark = raw[a]
+    if mark != b'-' && mark != b'*' && mark != b'_' { return false }
+    let mut count: u64 = 0
+    for i in a .. end {
+        if raw[i] == mark { count += 1 } else if raw[i] != b' ' && raw[i] != 0x09 { return false }
+    }
+    count >= 3
+}
+
+type Marker {
+    ordered: bool,
+    start: u64,
+    // Columns before the item's text: what its later lines are indented by.
+    content: u64,
+    // The byte where the item's text starts on the marker's line.
+    text_at: u64,
+}
+
+fn list_marker(s: String) -> Option[Marker] noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let a = text_start(s)
+    let cols = indent_of(s)
+    if a >= n { return None }
+    let c = raw[a]
+    if c == b'-' || c == b'*' || c == b'+' {
+        if a + 1 == n { return Some(Marker(ordered: false, start: 1u64, content: cols + 2, text_at: n)) }
+        if raw[a + 1] != b' ' && raw[a + 1] != 0x09 { return None }
+        return Some(Marker(ordered: false, start: 1u64, content: cols + 2, text_at: a + 2))
+    }
+    let mut i = a
+    let mut value: u64 = 0
+    while i < n && raw[i] >= b'0' && raw[i] <= b'9' && i - a < 9 {
+        value = value * 10 + int.widen(raw[i] - b'0')
+        i += 1
+    }
+    if i == a || i >= n || (raw[i] != b'.' && raw[i] != b')') { return None }
+    let width = i + 1 - a
+    if i + 1 == n { return Some(Marker(ordered: true, start: value, content: cols + width + 1, text_at: n)) }
+    if raw[i + 1] != b' ' && raw[i + 1] != 0x09 { return None }
+    Some(Marker(ordered: true, start: value, content: cols + width + 1, text_at: i + 2))
+}
+
+fn is_marker(s: String) -> bool noalloc {
+    match list_marker(s) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// A line that begins a block other than a paragraph, and so ends the paragraph before it.
+fn starts_block(s: String) -> bool noalloc {
+    let a = text_start(s)
+    fence_len(s) > 0 || heading_level(s) > 0 || is_rule(s) || starts_with(s, a, ">") || is_marker(s)
+        || starts_with(s, a, "<Callout") || starts_with(s, a, "</Callout>")
+}
+
+// ============================================================================
+// Tables
+// ============================================================================
+
+// The cells of a table row: the text between its `|`s, less a leading and a trailing one.
+fn split_cells(s: String) -> List[String] {
+    let raw = string.as_bytes(s)
+    let mut a = text_start(s)
+    let mut end = text_end(s)
+    if a < end && raw[a] == b'|' { a += 1 }
+    if end > a && raw[end - 1] == b'|' && (end < 2 || raw[end - 2] != b'\\') { end -= 1 }
+    let mut out: List[String] = list.new()
+    let mut cell = string.new()
+    let mut seg = a
+    let mut i = a
+    while i < end {
+        if raw[i] == b'\\' && i + 1 < end && raw[i + 1] == b'|' {
+            // An escaped bar is a bar in the cell.
+            string.push(mut cell, string.slice(s, seg, i))
+            seg = i + 1
+            i += 2
+        } else if raw[i] == b'|' {
+            string.push(mut cell, string.slice(s, seg, i))
+            list.push(mut out, trimmed(cell, 0))
+            cell = string.new()
+            seg = i + 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    string.push(mut cell, string.slice(s, seg, end))
+    list.push(mut out, trimmed(cell, 0))
+    out
+}
+
+// The alignments a delimiter row (`|:--|--:|`) states; None for any other line.
+fn delimiter_row(s: String) -> Option[List[CellAlign]] {
+    if !has_bar(s) { return None }
+    let cells = split_cells(s)
+    let mut out: List[CellAlign] = list.new()
+    for c in cells {
+        let raw = string.as_bytes(c)
+        let n = list.len(raw)
+        if n == 0 { return None }
+        let left = raw[0] == b':'
+        let right = raw[n - 1] == b':'
+        let from: u64 = if left { 1 } else { 0 }
+        let to = if right && n > from { n - 1 } else { n }
+        if to <= from { return None }
+        for i in from .. to {
+            if raw[i] != b'-' { return None }
+        }
+        list.push(mut out, if left && right { CellCenter } else if right { CellRight } else { CellLeft })
+    }
+    Some(take out)
+}
+
+fn has_bar(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    for c in raw {
+        if c == b'|' { return true }
+    }
+    false
+}
+
+// How wide runs are, in hundredths of an em of the text size: a guess from the number of
+// characters, on the generous side, so a cell's text keeps to one line.
+fn runs_width(runs: List[Run], bold: bool) -> u64 noalloc {
+    let mut total: u64 = 0
+    for r in runs {
+        let per: u64 = if r.code || bold || r.bold { 62 } else { 56 }
+        let mut n: u64 = 0
+        let raw = string.as_bytes(r.text)
+        for c in raw {
+            if c < 0x80 || c >= 0xC0 { n += 1 }
+        }
+        total += n * per
+    }
+    total
+}
+
+// ============================================================================
+// Inline text
+// ============================================================================
+
+type Marks {
+    bold: bool,
+    em: bool,
+    strike: bool,
+    link: u32,
+}
+
+fn is_word_byte(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c >= 0x80
+}
+
+fn is_space_byte(c: u8) -> bool noalloc {
+    c == b' ' || c == 0x09 || c == 0x0A
+}
+
+fn is_punct(c: u8) -> bool noalloc {
+    (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
+}
+
+fn flush(mut runs: List[Run], mut buf: String, m: Marks) {
+    if string.byte_len(buf) == 0 { return }
+    let text = replace(mut buf, string.new())
+    list.push(mut runs, Run(text: take text, bold: m.bold, em: m.em, strike: m.strike, code: false, link: m.link))
+}
+
+// Whether `len` marks `c` that can close what opened before `from` come before `end`: the
+// mark has a character that is not a space before it and, for `_`, no word after it.
+fn has_closer(raw: Bytes, from: u64, end: u64, c: u8, len: u64) -> bool noalloc {
+    let mut i = from + 1
+    while i + len <= end {
+        if raw[i] == b'\\' {
+            i += 2
+            continue
+        }
+        if raw[i] == c && (len == 1 || raw[i + 1] == c) {
+            let lone = len == 2 || ((i + 1 >= end || raw[i + 1] != c) && raw[i - 1] != c)
+            let after_ok = c != b'_' || i + len >= end || !is_word_byte(raw[i + len])
+            if lone && !is_space_byte(raw[i - 1]) && after_ok { return true }
+            i += len
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+// The `]` that closes the `[` at `at`.
+fn bracket_end(raw: Bytes, at: u64, end: u64) -> Option[u64] noalloc {
+    let mut depth: u64 = 0
+    let mut i = at
+    while i < end {
+        let c = raw[i]
+        if c == b'\\' {
+            i += 2
+            continue
+        }
+        if c == b'[' {
+            depth += 1
+        } else if c == b']' {
+            depth -= 1
+            if depth == 0 { return Some(i) }
+        }
+        i += 1
+    }
+    None
+}
+
+// The `)` that closes the `(` at `at`, on the same line.
+fn paren_end(raw: Bytes, at: u64, end: u64) -> Option[u64] noalloc {
+    let mut depth: u64 = 0
+    let mut i = at
+    while i < end {
+        let c = raw[i]
+        if c == 0x0A { return None }
+        if c == b'(' {
+            depth += 1
+        } else if c == b')' {
+            depth -= 1
+            if depth == 0 { return Some(i) }
+        }
+        i += 1
+    }
+    None
+}
+
+// A link's destination from what stands between its parentheses: the address without an
+// optional title after it.
+fn destination(text: String, a: u64, b: u64) -> String {
+    let raw = string.as_bytes(text)
+    let mut from = a
+    while from < b && raw[from] == b' ' { from += 1 }
+    let mut to = from
+    while to < b && raw[to] != b' ' { to += 1 }
+    if to - from >= 2 && raw[from] == b'<' && raw[to - 1] == b'>' {
+        return string.from(string.slice(text, from + 1, to - 1))
+    }
+    string.from(string.slice(text, from, to))
+}
+
+type Entity {
+    len: u64,
+    text: String,
+}
+
+fn entity_at(text: String, at: u64) -> Option[Entity] {
+    if starts_with(text, at, "&amp;") { return Some(Entity(len: 5u64, text: "&")) }
+    if starts_with(text, at, "&lt;") { return Some(Entity(len: 4u64, text: "<")) }
+    if starts_with(text, at, "&gt;") { return Some(Entity(len: 4u64, text: ">")) }
+    if starts_with(text, at, "&quot;") { return Some(Entity(len: 6u64, text: "\"")) }
+    if starts_with(text, at, "&#39;") { return Some(Entity(len: 5u64, text: "'")) }
+    if starts_with(text, at, "&nbsp;") { return Some(Entity(len: 6u64, text: "\u{00A0}")) }
+    None
+}
+
+// Reads `text[a..end]` into runs, starting in the style `base`.
+fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run], mut links: List[String]) {
+    let raw = string.as_bytes(text)
+    let mut m = base
+    let mut buf = string.new()
+    // Plain text is copied a stretch at a time: `seg` is where the stretch being passed over began.
+    let mut seg = a
+    let mut i = a
+    while i < end {
+        let c = raw[i]
+        if c == b'\\' && i + 1 < end && is_punct(raw[i + 1]) {
+            string.push(mut buf, string.slice(text, seg, i))
+            seg = i + 1
+            i += 2
+            continue
+        }
+        if c == b'`' {
+            let mut ticks = i
+            while ticks < end && raw[ticks] == b'`' { ticks += 1 }
+            let len = ticks - i
+            // The next run of exactly as many backticks closes the span.
+            let mut j = ticks
+            let mut close: Option[u64] = None
+            while j < end {
+                if raw[j] == b'`' {
+                    let mut k = j
+                    while k < end && raw[k] == b'`' { k += 1 }
+                    if k - j == len {
+                        close = Some(j)
+                        break
+                    }
+                    j = k
+                } else {
+                    j += 1
+                }
+            }
+            if let Some(stop) = close {
+                string.push(mut buf, string.slice(text, seg, i))
+                flush(mut runs, mut buf, m)
+                let mut from = ticks
+                let mut to = stop
+                if to - from >= 2 && raw[from] == b' ' && raw[to - 1] == b' ' {
+                    from += 1
+                    to -= 1
+                }
+                list.push(mut runs, Run(
+                    text: string.from(string.slice(text, from, to)), bold: m.bold, em: m.em, strike: m.strike, code: true, link: m.link,
+                ))
+                i = stop + len
+                seg = i
+            } else {
+                i = ticks
+            }
+            continue
+        }
+        if c == b'*' || c == b'_' || c == b'~' {
+            let double = i + 1 < end && raw[i + 1] == c
+            let len: u64 = if double { 2 } else { 1 }
+            if c == b'~' && !double {
+                i += 1
+                continue
+            }
+            let on = if c == b'~' { m.strike } else if double { m.bold } else { m.em }
+            let before_word = i > a && is_word_byte(raw[i - 1])
+            let after_word = i + len < end && is_word_byte(raw[i + len])
+            let closes = on && i > a && !is_space_byte(raw[i - 1]) && (c != b'_' || !after_word)
+            let opens = !on && i + len < end && !is_space_byte(raw[i + len]) && (c != b'_' || !before_word)
+                && has_closer(raw, i + len, end, c, len)
+            if closes || opens {
+                string.push(mut buf, string.slice(text, seg, i))
+                flush(mut runs, mut buf, m)
+                if c == b'~' {
+                    m.strike = opens
+                } else if double {
+                    m.bold = opens
+                } else {
+                    m.em = opens
+                }
+                seg = i + len
+            }
+            i += len
+            continue
+        }
+        if c == b'[' || (c == b'!' && i + 1 < end && raw[i + 1] == b'[') {
+            let open = if c == b'!' { i + 1 } else { i }
+            let mut done = false
+            if let Some(close) = bracket_end(raw, open, end) {
+                if close + 1 < end && raw[close + 1] == b'(' {
+                    if let Some(stop) = paren_end(raw, close + 1, end) {
+                        string.push(mut buf, string.slice(text, seg, i))
+                        flush(mut runs, mut buf, m)
+                        let mut inner = m
+                        if c == b'[' {
+                            list.push(mut links, destination(text, close + 2, stop))
+                            inner.link = int.narrow(list.len(links))
+                        }
+                        // An image is drawn as its alternative text.
+                        inline_into(text, open + 1, close, inner, mut runs, mut links)
+                        i = stop + 1
+                        seg = i
+                        done = true
+                    }
+                }
+            }
+            if !done { i += 1 }
+            continue
+        }
+        if c == b'<' && (starts_with(text, i, "<https://") || starts_with(text, i, "<http://") || starts_with(text, i, "<mailto:")) {
+            let mut j = i + 1
+            while j < end && raw[j] != b'>' && !is_space_byte(raw[j]) { j += 1 }
+            if j < end && raw[j] == b'>' {
+                string.push(mut buf, string.slice(text, seg, i))
+                flush(mut runs, mut buf, m)
+                list.push(mut links, string.from(string.slice(text, i + 1, j)))
+                let link: u32 = int.narrow(list.len(links))
+                list.push(mut runs, Run(
+                    text: string.from(string.slice(text, i + 1, j)), bold: m.bold, em: m.em, strike: m.strike, code: false, link: link,
+                ))
+                i = j + 1
+                seg = i
+                continue
+            }
+        }
+        if c == b'&' {
+            if let Some(e) = entity_at(text, i) {
+                string.push(mut buf, string.slice(text, seg, i))
+                string.push(mut buf, e.text)
+                i += e.len
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if end > seg { string.push(mut buf, string.slice(text, seg, end)) }
+    flush(mut runs, mut buf, m)
+}
+
+fn inline_runs(text: String, mut links: List[String]) -> List[Run] {
+    let mut runs: List[Run] = list.new()
+    inline_into(text, 0, string.byte_len(text), Marks(bold: false, em: false, strike: false, link: 0u32), mut runs, mut links)
+    runs
+}
+
+// ============================================================================
+// Blocks
+// ============================================================================
+
+// The value of `title="..."` on a `<Callout ...>` line.
+fn callout_title(s: String) -> String {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i: u64 = 0
+    while i < n {
+        if starts_with(s, i, "title=\"") {
+            let from = i + 7
+            let mut to = from
+            while to < n && raw[to] != b'"' { to += 1 }
+            return string.from(string.slice(s, from, to))
+        }
+        i += 1
+    }
+    string.new()
+}
+
+// The byte after the `>` that ends the opening `<Callout ...>` tag.
+fn tag_end(s: String) -> u64 noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = text_start(s)
+    let mut quoted = false
+    while i < n {
+        if raw[i] == b'"' { quoted = !quoted }
+        if raw[i] == b'>' && !quoted { return i + 1 }
+        i += 1
+    }
+    n
+}
+
+// Where `word` first starts in `s` at or after `from`.
+fn find(s: String, from: u64, word: String) -> Option[u64] noalloc {
+    let n = string.byte_len(s)
+    let w = string.byte_len(word)
+    let mut i = from
+    while i + w <= n {
+        if starts_with(s, i, word) { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+// A heading's text without closing `#`s.
+fn heading_text(whole: String) -> String {
+    let raw = string.as_bytes(whole)
+    let len = list.len(raw)
+    let mut end = len
+    while end > 0 && raw[end - 1] == b'#' { end -= 1 }
+    if end < len && (end == 0 || raw[end - 1] == b' ') {
+        return trimmed(string.from(string.slice(whole, 0u64, end)), 0)
+    }
+    string.from(whole)
+}
+
+fn parse_lines(lines: List[String], mut links: List[String]) -> List[Block] {
+    let mut out: List[Block] = list.new()
+    let n = list.len(lines)
+    let mut i: u64 = 0
+    while i < n {
+        if is_blank(lines[i]) {
+            i += 1
+            continue
+        }
+        let a = text_start(lines[i])
+
+        let fence = fence_len(lines[i])
+        if fence > 0 {
+            let cols = indent_of(lines[i])
+            let info = trimmed(lines[i], a + fence)
+            // The language is the first word after the fence.
+            let info_raw = string.as_bytes(info)
+            let mut word: u64 = 0
+            while word < list.len(info_raw) && info_raw[word] != b' ' { word += 1 }
+            let lang = string.from(string.slice(info, 0u64, word))
+            let mark = string.as_bytes(lines[i])[a]
+            let mut body = string.new()
+            i += 1
+            while i < n {
+                let closing = fence_len(lines[i]) >= fence && string.as_bytes(lines[i])[text_start(lines[i])] == mark
+                    && text_end(lines[i]) == text_start(lines[i]) + fence_len(lines[i])
+                if closing { break }
+                if string.byte_len(body) > 0 { string.push(mut body, "\n") }
+                string.push(mut body, dedent(lines[i], cols))
+                i += 1
+            }
+            i += 1
+            list.push(mut out, MdCode(code: code.highlight(lang, body)))
+            continue
+        }
+
+        if starts_with(lines[i], a, "<Callout") {
+            let title = callout_title(lines[i])
+            let mut inner: List[String] = list.new()
+            let open_end = tag_end(lines[i])
+            let mut closed = false
+            match find(lines[i], open_end, "</Callout>") {
+                Some(stop) => {
+                    list.push(mut inner, trimmed(string.from(string.slice(lines[i], open_end, stop)), 0))
+                    closed = true
+                },
+                None => {
+                    let rest = trimmed(lines[i], open_end)
+                    if string.byte_len(rest) > 0 { list.push(mut inner, take rest) }
+                },
+            }
+            i += 1
+            while !closed && i < n {
+                match find(lines[i], 0, "</Callout>") {
+                    Some(stop) => {
+                        let rest = trimmed(string.from(string.slice(lines[i], 0u64, stop)), 0)
+                        if string.byte_len(rest) > 0 { list.push(mut inner, take rest) }
+                        closed = true
+                    },
+                    None => { list.push(mut inner, trimmed(lines[i], 0)) },
+                }
+                i += 1
+            }
+            list.push(mut out, MdCallout(title: take title, blocks: parse_lines(inner, mut links)))
+            continue
+        }
+
+        let level = heading_level(lines[i])
+        if level > 0 {
+            let whole = trimmed(lines[i], a + int.widen(level))
+            list.push(mut out, MdHeading(level: level, runs: inline_runs(heading_text(whole), mut links)))
+            i += 1
+            continue
+        }
+
+        if is_rule(lines[i]) {
+            list.push(mut out, MdRule)
+            i += 1
+            continue
+        }
+
+        if starts_with(lines[i], a, ">") {
+            let mut inner: List[String] = list.new()
+            while i < n && starts_with(lines[i], text_start(lines[i]), ">") {
+                let at = text_start(lines[i]) + 1
+                let raw = string.as_bytes(lines[i])
+                let from = if at < list.len(raw) && raw[at] == b' ' { at + 1 } else { at }
+                list.push(mut inner, string.from(string.slice(lines[i], from, list.len(raw))))
+                i += 1
+            }
+            list.push(mut out, MdQuote(blocks: parse_lines(inner, mut links)))
+            continue
+        }
+
+        if let Some(first) = list_marker(lines[i]) {
+            let mut items: List[Item] = list.new()
+            let mut open = true
+            while open && i < n {
+                let m = match list_marker(lines[i]) {
+                    Some(found) => found,
+                    None => break,
+                }
+                if m.ordered != first.ordered { break }
+                let mut inner: List[String] = [string.from(string.slice(lines[i], m.text_at, string.byte_len(lines[i])))]
+                i += 1
+                while i < n {
+                    if is_blank(lines[i]) {
+                        // A blank line stays in the item when indented text follows it.
+                        let mut j = i
+                        while j < n && is_blank(lines[j]) { j += 1 }
+                        if j < n && indent_of(lines[j]) >= m.content {
+                            for _ in i .. j { list.push(mut inner, string.new()) }
+                            i = j
+                            continue
+                        }
+                        // Otherwise the item ends; the list goes on if another marker follows.
+                        open = j < n && is_marker(lines[j]) && indent_of(lines[j]) < m.content
+                        i = j
+                        break
+                    }
+                    if indent_of(lines[i]) >= m.content {
+                        list.push(mut inner, dedent(lines[i], m.content))
+                        i += 1
+                    } else if is_marker(lines[i]) {
+                        break
+                    } else if starts_block(lines[i]) {
+                        open = false
+                        break
+                    } else {
+                        // A paragraph's later line need not be indented.
+                        list.push(mut inner, trimmed(lines[i], 0))
+                        i += 1
+                    }
+                }
+                let mut task = TaskNone
+                if starts_with(inner[0], 0, "[ ] ") {
+                    task = TaskOpen
+                } else if starts_with(inner[0], 0, "[x] ") || starts_with(inner[0], 0, "[X] ") {
+                    task = TaskDone
+                }
+                if task != TaskNone {
+                    let rest = string.from(string.slice(inner[0], 4u64, string.byte_len(inner[0])))
+                    inner[0] = take rest
+                }
+                list.push(mut items, Item(task: task, blocks: parse_lines(inner, mut links)))
+            }
+            list.push(mut out, MdList(ordered: first.ordered, start: first.start, items: take items))
+            continue
+        }
+
+        if has_bar(lines[i]) && i + 1 < n {
+            if let Some(aligns) = delimiter_row(lines[i + 1]) {
+                let cols = list.len(aligns)
+                let mut head: List[List[Run]] = list.new()
+                let mut widths: List[u64] = list.new()
+                let head_cells = split_cells(lines[i])
+                for c in 0 .. cols {
+                    let runs = if c < list.len(head_cells) { inline_runs(head_cells[c], mut links) } else { list.new() }
+                    list.push(mut widths, runs_width(runs, true))
+                    list.push(mut head, take runs)
+                }
+                i += 2
+                let mut rows: List[List[List[Run]]] = list.new()
+                while i < n && !is_blank(lines[i]) && has_bar(lines[i]) {
+                    let cells = split_cells(lines[i])
+                    let mut row: List[List[Run]] = list.new()
+                    for c in 0 .. cols {
+                        let runs = if c < list.len(cells) { inline_runs(cells[c], mut links) } else { list.new() }
+                        let w = runs_width(runs, false)
+                        if w > widths[c] { widths[c] = w }
+                        list.push(mut row, take runs)
+                    }
+                    list.push(mut rows, take row)
+                    i += 1
+                }
+                list.push(mut out, MdTable(aligns: take aligns, widths: take widths, head: take head, rows: take rows))
+                continue
+            }
+        }
+
+        // A paragraph: this line and those after it up to a blank line or another block.
+        let mut text = string.new()
+        let mut first_line = true
+        while i < n && !is_blank(lines[i]) && (first_line || !starts_block(lines[i])) {
+            let raw = string.as_bytes(lines[i])
+            let from = text_start(lines[i])
+            let mut end = text_end(lines[i])
+            // Two spaces or a backslash at the end of a line break it for real.
+            let mut hard = list.len(raw) >= end + 2 && raw[end] == b' ' && raw[end + 1] == b' '
+            if end > from && raw[end - 1] == b'\\' {
+                hard = true
+                end -= 1
+            }
+            string.push(mut text, string.slice(lines[i], from, end))
+            i += 1
+            first_line = false
+            if i < n && !is_blank(lines[i]) && !starts_block(lines[i]) {
+                string.push(mut text, if hard { "\n" } else { " " })
+            }
+        }
+        list.push(mut out, MdPara(runs: inline_runs(text, mut links)))
+    }
+    out
+}
+
+// `src` read into blocks. Do it once and keep the result: drawing never reads the text again.
+pub fn parse(src: String) -> Doc {
+    let mut links: List[String] = list.new()
+    let blocks = parse_lines(split_lines(src), mut links)
+    Doc(blocks: take blocks, links: take links)
+}
+
+// The text of runs without its marks.
+pub fn plain_text(runs: List[Run]) -> String {
+    let mut out = string.new()
+    for r in runs { string.push(mut out, r.text) }
+    out
+}
+
+// ============================================================================
+// Views
+// ============================================================================
+
+// Fonts, colours and sizes a document is drawn in.
+pub type Look {
+    regular: u32,
+    bold: u32,
+    // 0 where there is no italic font: emphasis is then drawn in `muted`.
+    italic: u32,
+    mono: u32,
+    text: ui_core.geom.Color,
+    // Quotes, list markers and emphasis without an italic font.
+    muted: ui_core.geom.Color,
+    // Struck text.
+    faint: ui_core.geom.Color,
+    // Links, the quote bar and a callout's title.
+    accent: ui_core.geom.Color,
+    border: ui_core.geom.Color,
+    // Behind inline code, and a callout's card.
+    raised: ui_core.geom.Color,
+    // Behind table cells.
+    cell: ui_core.geom.Color,
+    // The colour of inline code.
+    code_text: ui_core.geom.Color,
+    sizes: Sizes,
+    code: code.Look,
+}
+
+// Text sizes and spacing.
+pub type Sizes {
+    size: f32,
+    line_h: f32,
+    // Space between blocks.
+    gap: f32,
+    // Size and line height of headings of level 1, 2, 3, and 4 and deeper.
+    h1: f32,
+    h1_line: f32,
+    h2: f32,
+    h2_line: f32,
+    h3: f32,
+    h3_line: f32,
+    h4: f32,
+    h4_line: f32,
+    // Line height of fenced code.
+    code_line: f32,
+}
+
+// 14 px text on 22 px lines, blocks 14 px apart, headings of 20, 16, 14 and 14 px.
+pub fn sizes_default() -> Sizes noalloc {
+    Sizes(
+        size: 14.0, line_h: 22.0, gap: 14.0, h1: 20.0, h1_line: 28.0, h2: 16.0, h2_line: 24.0, h3: 14.0, h3_line: 22.0,
+        h4: 14.0, h4_line: 22.0, code_line: 20.0,
+    )
+}
+
+// The look on a dark surface in `sizes_default`. `bold` and `italic` are the theme font's
+// other faces; pass 0 for a face there is none of.
+pub fn look_dark(th: theme.Theme, bold: u32, italic: u32) -> Look noalloc {
+    Look(
+        regular: th.font_ui,
+        bold: if bold == 0 { th.font_ui } else { bold },
+        italic: italic,
+        mono: th.font_mono,
+        text: th.text,
+        muted: th.text_muted,
+        faint: palette.mix_oklab(th.text_muted, th.bg, 0.45),
+        accent: th.accent,
+        border: th.border,
+        raised: th.surface_raised,
+        cell: th.bg,
+        code_text: ui_core.geom.hex(0xE0A882),
+        sizes: sizes_default(),
+        code: code.look_dark(th),
+    )
+}
+
+// How runs are drawn: the size and colour of plain text, and whether all of it is bold.
+type Ink {
+    size: f32,
+    line_h: f32,
+    color: ui_core.geom.Color,
+    bold: bool,
+}
+
+fn span_of(look: Look, ink: Ink, r: Run, take text: String) -> ui_core.vnode.RichSpan {
+    let mut font = look.regular
+    let mut color = ink.color
+    let mut size = ink.size
+    if r.em {
+        if look.italic == 0 { color = look.muted } else { font = look.italic }
+    }
+    if r.bold || ink.bold { font = look.bold }
+    if r.strike { color = look.faint }
+    if r.link != 0 { color = look.accent }
+    if r.code {
+        font = look.mono
+        size = ink.size - 1.0
+        if r.link == 0 { color = look.code_text }
+    }
+    ui_core.vnode.RichSpan(
+        text: take text,
+        font_id: font,
+        size_px: size,
+        color: color,
+        underline: r.link != 0,
+        strike: r.strike,
+        bg: if r.code { look.raised } else { ui_core.geom.transparent() },
+    )
+}
+
+fn has_links(runs: List[Run]) -> bool noalloc {
+    for r in runs {
+        if r.link != 0 { return true }
+    }
+    false
+}
+
+// Runs as one wrapping rich text node.
+fn runs_text[Msg](look: Look, ink: Ink, runs: List[Run], ops: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
+    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(runs))
+    for r in runs {
+        list.push(mut spans, span_of(look, ink, r, string.from(r.text)))
+    }
+    let mut all: List[ui_core.style.StyleOp] = [LineHeight(ink.line_h)]
+    for op in ops { list.push(mut all, op) }
+    ui_core.vnode.rich_text(take spans, all)
+}
+
+// Runs laid out a word at a time in a wrapping row, each link one node that takes a press.
+// Words are read out through the row's name; only the links are listed inside it.
+fn runs_flow[Msg](look: Look, ink: Ink, runs: List[Run], on_link: fn(u32) -> Msg) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let n = list.len(runs)
+    let mut i: u64 = 0
+    while i < n {
+        let r = runs[i]
+        if r.link != 0 {
+            // The runs of one link stay together, with the space that follows them.
+            let mut spans: List[ui_core.vnode.RichSpan] = list.new()
+            let link = r.link
+            let mut name = string.new()
+            while i < n && runs[i].link == link {
+                string.push(mut name, runs[i].text)
+                list.push(mut spans, span_of(look, ink, runs[i], string.from(runs[i].text)))
+                i += 1
+            }
+            list.push(mut kids, ui_core.vnode.named(
+                ui_core.vnode.clickable(
+                    0u64,
+                    [Cursor(CursorPointer), SemRole(RoleLink)],
+                    [],
+                    on_link(link),
+                    [ui_core.vnode.rich_text(take spans, [LineHeight(ink.line_h), SemHidden])],
+                ),
+                take name,
+            ))
+            continue
+        }
+        // Words keep the space after them, so the row needs no gap and a space is as wide
+        // as the font makes it.
+        let raw = string.as_bytes(r.text)
+        let len = list.len(raw)
+        let mut a: u64 = 0
+        while a < len {
+            let mut b = a
+            while b < len && raw[b] != b' ' && raw[b] != 0x0A { b += 1 }
+            let broke = b < len && raw[b] == 0x0A
+            while b < len && raw[b] == b' ' { b += 1 }
+            if b > a {
+                let one: List[ui_core.vnode.RichSpan] = [span_of(look, ink, r, string.from(string.slice(r.text, a, b)))]
+                list.push(mut kids, ui_core.vnode.rich_text(take one, [LineHeight(ink.line_h), SemHidden]))
+            }
+            if broke {
+                // A line break: a full-width item of no height ends the row.
+                list.push(mut kids, ui_core.vnode.box_v([WPct(100.0), H(0.0)], []))
+                b += 1
+            }
+            a = b
+        }
+        i += 1
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.row([Wrap, AlignItems(AlignStart), SemRole(RoleGroup)], take kids),
+        plain_text(runs),
+    )
+}
+
+fn runs_view[Msg](look: Look, ink: Ink, runs: List[Run], on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+    if has_links(runs) {
+        if let Some(f) = on_link {
+            return runs_flow(look, ink, runs, f)
+        }
+    }
+    runs_text(look, ink, runs, [])
+}
+
+fn heading_size(z: Sizes, level: u32) -> f32 noalloc {
+    if level <= 1 { z.h1 } else if level == 2 { z.h2 } else if level == 3 { z.h3 } else { z.h4 }
+}
+
+fn heading_line(z: Sizes, level: u32) -> f32 noalloc {
+    if level <= 1 { z.h1_line } else if level == 2 { z.h2_line } else if level == 3 { z.h3_line } else { z.h4_line }
+}
+
+fn heading_ink(look: Look, level: u32) -> Ink noalloc {
+    Ink(size: heading_size(look.sizes, level), line_h: heading_line(look.sizes, level), color: look.text, bold: true)
+}
+
+const CELL_PAD: f32 = 8.0
+const CELL_MIN_W: f32 = 96.0
+
+fn column_width(z: Sizes, units: u64) -> f32 noalloc {
+    let u: f32 = float.from_int(units)
+    std.float.max_f32(CELL_MIN_W, float.ceil(u * z.size / 100.0) + 2.0 * CELL_PAD)
+}
+
+fn row_height(z: Sizes) -> f32 noalloc {
+    z.line_h + 2.0 * CELL_PAD
+}
+
+fn cell_view[Msg](look: Look, runs: List[Run], w: f32, align: CellAlign, header: bool, on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+    let ink = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: look.text, bold: header)
+    let justify: ui_core.style.Justify = match align {
+        CellLeft => JustifyStart,
+        CellCenter => JustifyCenter,
+        CellRight => JustifyEnd,
+    }
+    ui_core.vnode.row(
+        [
+            W(w), H(row_height(look.sizes)), Shrink(0.0), Pad(CELL_PAD), JustifyContent(justify), AlignItems(AlignCenter), Bg(look.cell),
+            SemRole(if header { RoleColumnHeader } else { RoleCell }),
+        ],
+        [runs_view(look, ink, runs, on_link)],
+    )
+}
+
+// What `doc_view` threads through the blocks: the scrolling parts need keys of their own.
+type Walk {
+    key: u64,
+    next: u64,
+}
+
+fn next_key(mut w: Walk) -> u64 noalloc {
+    w.next += 1
+    ui_core.vnode.key_indexed("md_part", w.key ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
+}
+
+fn table_view[Msg](
+    look: Look,
+    mut walk: Walk,
+    aligns: List[CellAlign],
+    widths: List[u64],
+    head: List[List[Run]],
+    rows: List[List[List[Run]]],
+    on_link: Option[fn(u32) -> Msg],
+) -> ui_core.vnode.View[Msg] {
+    let cols = list.len(aligns)
+    let mut name = "Table"
+    let mut head_cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
+    let mut total: f32 = 0.0
+    for c in 0 .. cols {
+        let w = column_width(look.sizes, widths[c])
+        total += w
+        string.push(mut name, if c == 0 { ": " } else { ", " })
+        string.push(mut name, plain_text(head[c]))
+        list.push(mut head_cells, cell_view(look, head[c], w, aligns[c], true, on_link))
+    }
+    if cols > 1 {
+        let gaps: f32 = float.from_int(cols - 1)
+        total += gaps
+    }
+    let mut lines: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take head_cells)]
+    for r in rows {
+        let mut cells: List[ui_core.vnode.View[Msg]] = list.with_capacity(cols)
+        for c in 0 .. cols {
+            list.push(mut cells, cell_view(look, r[c], column_width(look.sizes, widths[c]), aligns[c], false, on_link))
+        }
+        list.push(mut lines, ui_core.vnode.row([Gap(1.0), SemRole(RoleRow)], take cells))
+    }
+    let count: f32 = float.from_int(list.len(rows) + 1)
+    let h = count * row_height(look.sizes) + (count - 1.0)
+    // The gaps between the cells show the grid's background: the rules of the table.
+    let grid: ui_core.vnode.View[Msg] = ui_core.vnode.named(
+        ui_core.vnode.col([W(total), H(h), Shrink(0.0), Gap(1.0), Bg(look.border), SemRole(RoleTable)], take lines),
+        take name,
+    )
+    ui_core.vnode.scroll_free(next_key(mut walk), [H(h), ScrollXY], take grid)
+}
+
+fn task_box[Msg](look: Look, done: bool) -> ui_core.vnode.View[Msg] {
+    let mark: List[ui_core.vnode.View[Msg]] = if done {
+        [ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 9.0f32, look.text)]
+    } else {
+        []
+    }
+    // The item says whether it is done; the box is only its picture.
+    let square: ui_core.vnode.View[Msg] = ui_core.vnode.row(
+        [W(13.0), H(13.0), Radius(3.5), Border(width: 1.0, color: look.muted), JustifyContent(JustifyCenter), AlignItems(AlignCenter), SemHidden],
+        take mark,
+    )
+    ui_core.vnode.row([H(look.sizes.line_h), Shrink(0.0), AlignItems(AlignCenter)], [take square])
+}
+
+fn blocks_into[Msg](
+    look: Look,
+    mut walk: Walk,
+    blocks: List[Block],
+    color: ui_core.geom.Color,
+    on_link: Option[fn(u32) -> Msg],
+    mut out: List[ui_core.vnode.View[Msg]],
+) {
+    let body = Ink(size: look.sizes.size, line_h: look.sizes.line_h, color: color, bold: false)
+    for b in blocks {
+        match b {
+            MdPara(runs) => { list.push(mut out, runs_view(look, body, runs, on_link)) },
+            MdHeading(level, runs) => {
+                list.push(mut out, runs_text(look, heading_ink(look, level), runs, [SemRole(RoleHeading), SemLevel(level)]))
+            },
+            MdQuote(blocks: inner) => {
+                let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+                blocks_into(look, mut walk, inner, look.muted, on_link, mut kids)
+                list.push(mut out, ui_core.vnode.row([Gap(12.0), AlignItems(AlignStretch)], [
+                    ui_core.vnode.box_v([W(3.0), Shrink(0.0), Bg(look.accent), SemHidden], []),
+                    ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(6.0), AlignItems(AlignStretch)], take kids),
+                ]))
+            },
+            MdList(ordered, start, items) => {
+                let mut rows: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(items))
+                let mut number = start
+                for it in items {
+                    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+                    blocks_into(look, mut walk, it.blocks, color, on_link, mut kids)
+                    let marker: ui_core.vnode.View[Msg] = if it.task != TaskNone {
+                        task_box(look, it.task == TaskDone)
+                    } else {
+                        let mut label = string.new()
+                        if ordered {
+                            string.push_u64(mut label, number)
+                            string.push(mut label, ".")
+                        } else {
+                            string.push(mut label, "\u{2022}")
+                        }
+                        ui_core.vnode.text_v(take label, [
+                            FontId(look.regular), FontSize(look.sizes.size), LineHeight(look.sizes.line_h), TextColor(look.muted), Shrink(0.0), SemHidden,
+                        ])
+                    }
+                    number += 1
+                    let mut ops: List[ui_core.style.StyleOp] = [Gap(9.0), AlignItems(AlignStart), SemRole(RoleListItem)]
+                    if it.task != TaskNone { list.push(mut ops, SemChecked(it.task == TaskDone)) }
+                    list.push(mut rows, ui_core.vnode.row(ops, [
+                        take marker,
+                        ui_core.vnode.col([WGrow(1.0), Shrink(1.0), Gap(6.0), AlignItems(AlignStretch)], take kids),
+                    ]))
+                }
+                list.push(mut out, ui_core.vnode.col([Gap(4.0), AlignItems(AlignStretch), SemRole(RoleList)], take rows))
+            },
+            MdCode(code: c) => {
+                let none: Option[Msg] = None
+                list.push(mut out, code.code_block(look.code, next_key(mut walk), c, true, take none))
+            },
+            MdTable(aligns, widths, head, rows) => {
+                list.push(mut out, table_view(look, mut walk, aligns, widths, head, rows, on_link))
+            },
+            MdRule => { list.push(mut out, ui_core.vnode.box_v([H(1.0), Bg(look.border), SemRole(RoleSeparator)], [])) },
+            MdCallout(title, blocks: inner) => {
+                let mut kids: List[ui_core.vnode.View[Msg]] = [
+                    ui_core.vnode.text_v(string.from(title), [FontId(look.bold), FontSize(13.0), TextColor(look.accent), SemHidden]),
+                ]
+                blocks_into(look, mut walk, inner, color, on_link, mut kids)
+                list.push(mut out, ui_core.vnode.named(
+                    ui_core.vnode.col(
+                        [Gap(6.0), Pad(12.0), AlignItems(AlignStretch), Bg(look.raised), Radius(10.0), Border(width: 1.0, color: look.border), SemRole(RoleGroup)],
+                        take kids,
+                    ),
+                    string.from(title),
+                ))
+            },
+        }
+    }
+}
+
+// The document as a column of blocks that takes the width it is given. `key` must be unique
+// among the documents on screen. With `on_link`, a press on a link sends the message made
+// from the link's number, which `link_url` turns into where it goes. (A message holds no
+// text, so the address stays in the document.)
+pub fn doc_view[Msg](look: Look, key: u64, doc: Doc, on_link: Option[fn(u32) -> Msg]) -> ui_core.vnode.View[Msg] {
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(doc.blocks))
+    let mut walk = Walk(key: key, next: 0u64)
+    blocks_into(look, mut walk, doc.blocks, look.text, on_link, mut kids)
+    ui_core.vnode.keyed_box(key, [Col, Gap(look.sizes.gap), AlignItems(AlignStretch)], take kids)
+}
+
+// ============================================================================
+// Height estimate
+// ============================================================================
+
+// Lines runs take in `width`, guessing half an em per character.
+fn runs_lines(runs: List[Run], size: f32, width: f32) -> f32 noalloc {
+    let mut count: u64 = 0
+    for r in runs { count += string.byte_len(r.text) }
+    let chars: f32 = float.from_int(count)
+    let per_line = std.float.max_f32(1.0f32, float.floor(std.float.max_f32(width, 1.0f32) / (size * 0.5)))
+    std.float.max_f32(1.0f32, float.ceil(chars / per_line))
+}
+
+fn blocks_height(z: Sizes, blocks: List[Block], width: f32, gap: f32) -> f32 noalloc {
+    let mut total: f32 = 0.0
+    let mut first = true
+    for b in blocks {
+        if !first { total += gap }
+        first = false
+        match b {
+            MdPara(runs) => { total += runs_lines(runs, z.size, width) * z.line_h },
+            MdHeading(level, runs) => { total += runs_lines(runs, heading_size(z, level), width) * heading_line(z, level) },
+            MdQuote(blocks: inner) => { total += blocks_height(z, inner, width - 15.0, 6.0) },
+            MdList(ordered: _, start: _, items) => {
+                let mut rows: f32 = 0.0
+                for it in items {
+                    if float.gt(rows, 0.0f32) { rows += 4.0 }
+                    rows += blocks_height(z, it.blocks, width - 22.0, 6.0)
+                }
+                total += rows
+            },
+            MdCode(code: c) => { total += code.block_height(c, z.code_line) },
+            MdTable(aligns: _, widths: _, head: _, rows) => {
+                let count: f32 = float.from_int(list.len(rows) + 1)
+                total += count * row_height(z) + (count - 1.0)
+            },
+            MdRule => { total += 1.0 },
+            MdCallout(title: _, blocks: inner) => { total += 26.0 + 19.0 + 6.0 + blocks_height(z, inner, width - 26.0, 6.0) },
+        }
+    }
+    total
+}
+
+// Roughly how tall `doc_view` is at `width`: exact for code, tables and rules, a guess from
+// the number of characters for wrapped text. For a virtual list's first layout.
+pub fn height_estimate(z: Sizes, doc: Doc, width: f32) -> f32 noalloc {
+    blocks_height(z, doc.blocks, width, z.gap)
+}
+
+// Where the link numbered `link` goes, or nothing when the document has no such link.
+pub fn link_url(doc: Doc, link: u32) -> String {
+    let at: u64 = int.widen(link)
+    if at == 0 || at > list.len(doc.links) { return string.new() }
+    string.from(doc.links[at - 1])
+}

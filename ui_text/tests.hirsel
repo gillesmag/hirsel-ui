@@ -362,9 +362,9 @@ fn windfoil_vector_icons_and_rich_text_spans() -> Result[(), ()] {
 
     // Rich text spans: two brush indices + underline on span 1.
     let mut reg = text.registry_new()
-    let mut spans: List[text.StyledSpan] = [text.StyledSpan(text: "pub fn ", font_id: 0u32, size_px: 14.0f32, brush_index: 0u32, underline: false),
-        text.StyledSpan(text: "render", font_id: 0u32, size_px: 14.0f32, brush_index: 1u32, underline: true)]
-    let lay = text.layout_rich_text(mut reg, spans, None)
+    let mut spans: List[text.StyledSpan] = [text.StyledSpan(text: "pub fn ", font_id: 0u32, size_px: 14.0f32, brush_index: 0u32, underline: false, strike: false, fill: false),
+        text.StyledSpan(text: "render", font_id: 0u32, size_px: 14.0f32, brush_index: 1u32, underline: true, strike: false, fill: false)]
+    let lay = text.layout_rich_text(mut reg, spans, None, None)
     assert(list.len(lay.glyphs) == 13)
     assert(lay.glyphs[0].brush_index == 0)
     assert(lay.glyphs[7].brush_index == 1)
@@ -459,5 +459,71 @@ fn grapheme_clusters_keep_accents_flags_and_joined_emoji_whole() -> Result[(), (
     assert(grapheme.cluster_count("a\r\nb") == 3)
     assert(grapheme.cluster_count("héllo") == 5)
     assert(grapheme.cluster_count("") == 0)
+    Ok(())
+}
+
+fn plain_span(s: String) -> text.StyledSpan {
+    text.StyledSpan(text: string.from(s), font_id: 0u32, size_px: 14.0f32, brush_index: 0u32, underline: false, strike: false, fill: false)
+}
+
+@test
+fn rich_text_wraps_at_spaces_cuts_long_words_and_spaces_its_lines() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let one = text.layout_rich_text(mut reg, [plain_span("aaaa bbbb cccc dddd")], None, None)
+    assert(list.len(one.lines) == 1)
+    // Half the room: no line is wider than it, and no word is cut.
+    let half = one.width * 0.55
+    let two = text.layout_rich_text(mut reg, [plain_span("aaaa bbbb cccc dddd")], Some(half), None)
+    assert(list.len(two.lines) == 2)
+    for l in two.lines { assert(float.le(l.width, half + 0.01)) }
+    assert(float.le(two.width, half + 0.01))
+    // A line break in the text is kept as well.
+    let broken = text.layout_rich_text(mut reg, [plain_span("aaaa\nbbbb cccc dddd")], Some(half), None)
+    assert(list.len(broken.lines) == 3)
+    // A word longer than the room is cut to fit.
+    let long = text.layout_rich_text(mut reg, [plain_span("aaaaaaaaaaaaaaaaaaaa")], Some(half), None)
+    assert(list.len(long.lines) >= 2)
+    for l in long.lines { assert(float.le(l.width, half + 0.01)) }
+
+    // A given line height sets the distance between baselines and the height of the whole.
+    let spaced = text.layout_rich_text(mut reg, [plain_span("aaaa bbbb cccc dddd")], Some(half), Some(30.0f32))
+    assert(list.len(spaced.lines) == 2)
+    assert(float.lt(float.abs(spaced.lines[1].baseline_y - spaced.lines[0].baseline_y - 30.0), 0.01f32))
+    assert(float.lt(float.abs(spaced.height - 60.0), 0.01f32))
+    // The same for plain text that was laid out with the font's own height.
+    let mut lay = text.layout_text(mut reg, "ab\ncd\nef", 0, 14.0, 0, None)
+    text.respace_lines(mut lay, 25.0)
+    assert(float.lt(float.abs(lay.height - 75.0), 0.01f32))
+    assert(float.lt(float.abs(lay.lines[2].baseline_y - lay.lines[1].baseline_y - 25.0), 0.01f32))
+    Ok(())
+}
+
+@test
+fn a_span_is_marked_once_on_each_line_it_is_on() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let mut struck = plain_span("bbbb cccc")
+    struck.strike = true
+    struck.brush_index = 1
+    let mut boxed = plain_span("dddd")
+    boxed.fill = true
+    boxed.brush_index = 2
+    let spans: List[text.StyledSpan] = [plain_span("aaaa "), take struck, plain_span(" "), take boxed]
+    let whole = text.layout_rich_text(mut reg, spans, None, None)
+    assert(list.len(whole.strikes) == 1 && list.len(whole.fills) == 1 && list.len(whole.underlines) == 0)
+    assert(whole.strikes[0].brush_index == 1 && whole.fills[0].brush_index == 2)
+    // The line goes through the text and the box holds it.
+    let base = whole.lines[0].baseline_y
+    assert(float.lt(whole.strikes[0].y, base) && float.gt(whole.strikes[0].y, base - 14.0))
+    assert(float.lt(whole.fills[0].y0, whole.strikes[0].y) && float.gt(whole.fills[0].y1, base))
+    assert(float.lt(whole.strikes[0].x1, whole.fills[0].x0) && float.gt(whole.strikes[0].x1, whole.strikes[0].x0))
+    assert(float.lt(float.abs(whole.fills[0].x1 - whole.width), 0.01f32))
+
+    // Wrapped between "bbbb" and "cccc", the struck span has a line on each of its lines.
+    let wrapped = text.layout_rich_text(mut reg, spans, Some(whole.width * 0.55), None)
+    assert(list.len(wrapped.lines) == 2)
+    assert(list.len(wrapped.strikes) == 2 && list.len(wrapped.fills) == 1)
+    assert(float.lt(wrapped.strikes[0].y, wrapped.lines[0].baseline_y))
+    assert(float.gt(wrapped.strikes[1].y, wrapped.lines[0].baseline_y))
+    assert(float.lt(float.abs(wrapped.strikes[1].x0), 0.01f32))
     Ok(())
 }

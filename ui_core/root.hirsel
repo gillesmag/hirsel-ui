@@ -1352,6 +1352,31 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
 
 // A wheel turn of (`dx`, `dy`) at (`x`, `y`) scrolls what is under it: a text area that
 // overflows, else the nearest scroll view.
+// The scroll view a wheel turn of `delta` along one axis moves: the nearest one, from
+// `first` outwards, that still has room that way. A code block that only scrolls sideways
+// lets an up-and-down turn through to the list it sits in, and a list at its end hands the
+// turn to the page.
+fn wheel_taker[Msg](rr: RenderRoot[Msg], first: u32, delta: f32, sideways: bool) -> u32 noalloc {
+    if !float.gt(float.abs(delta), 0.0f32) {
+        return arena.NONE_NODE
+    }
+    let mut cur = first
+    while cur != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        let sc = rr.tree.scrolls[idx]
+        let port = rr.tree.local_rects[idx]
+        let at = if sideways { sc.offset_x } else { sc.offset_y }
+        let room = if sideways { sc.content_w - port.w } else { sc.content_h - port.h }
+        let to = std.float.clamp_f32(at - delta, 0.0f32, std.float.max_f32(0.0f32, room))
+        if float.gt(float.abs(to - at), 0.001f32) {
+            return cur
+        }
+        let parent = rr.tree.links[idx].parent
+        cur = if parent == arena.NONE_NODE { arena.NONE_NODE } else { find_scroll_ancestor(rr, parent) }
+    }
+    arena.NONE_NODE
+}
+
 fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) {
     // First check if pointer is over a scrollable multiline TextInputNode.
     let mut handled_ta = false
@@ -1393,9 +1418,15 @@ fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) 
     }
     if !handled_ta {
         let target = hit_test_scroll_target(rr, geom.pt(x, y))
-        if target != arena.NONE_NODE {
-            let st = rr.tree.scrolls[int.widen(target)]
-            set_scroll(mut rr, target, st.offset_x - dx, st.offset_y - dy)
+        let take_x = wheel_taker(rr, target, dx, true)
+        let take_y = wheel_taker(rr, target, dy, false)
+        if take_x != arena.NONE_NODE {
+            let st = rr.tree.scrolls[int.widen(take_x)]
+            set_scroll(mut rr, take_x, st.offset_x - dx, if take_y == take_x { st.offset_y - dy } else { st.offset_y })
+        }
+        if take_y != arena.NONE_NODE && take_y != take_x {
+            let st = rr.tree.scrolls[int.widen(take_y)]
+            set_scroll(mut rr, take_y, st.offset_x, st.offset_y - dy)
         }
     }
 }
@@ -2132,6 +2163,21 @@ fn paint_node_into_fragment[Msg](
         let oy = wr.y + st.pad.top
         let span_n = list.len(t.rich_spans[idx])
         if let Some(lay) = t.text_layouts[idx] {
+            for f in lay.fills {
+                let bi: u64 = int.widen(f.brush_index)
+                if bi < span_n {
+                    scene.scene_push_rect(
+                        mut scratch,
+                        geom.rect(ox + f.x0 - 3.0, oy + f.y0, std.float.max_f32(f.x1 - f.x0, 0.0f32) + 6.0, f.y1 - f.y0),
+                        geom.corners_all(4.0),
+                        false,
+                        geom.color_scale_alpha(t.rich_spans[idx][bi].bg, eff_opacity),
+                        geom.transparent(),
+                        0.0,
+                        id,
+                    )
+                }
+            }
             for g in lay.glyphs {
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
@@ -2141,6 +2187,21 @@ fn paint_node_into_fragment[Msg](
                 }
             }
             for u in lay.underlines {
+                let bi: u64 = int.widen(u.brush_index)
+                let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
+                let col = geom.color_scale_alpha(base_col, eff_opacity)
+                scene.scene_push_rect(
+                    mut scratch,
+                    geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
+                    geom.corners_zero(),
+                    false,
+                    col,
+                    geom.transparent(),
+                    0.0,
+                    id,
+                )
+            }
+            for u in lay.strikes {
                 let bi: u64 = int.widen(u.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
