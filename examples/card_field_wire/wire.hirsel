@@ -1,0 +1,81 @@
+// The two halves of one WebSocket connection, for the card field's store and its native
+// viewers. The reading half runs as its own task and reports to the connection's owner on a
+// channel. The owner's other sources (the store's hub, or the app's main loop) write to that
+// same channel, so the owner waits in one place and nothing is polled.
+
+pub type Notice: send =
+    // What the peer sent, or that it closed.
+    Wire(std.websocket.Event)
+    // A message for the peer.
+    | Push(Bytes)
+    // The connection failed.
+    | Lost
+    // The owner is to close the connection.
+    | Kick
+
+pub type Reading: send {
+    reader: std.wsock.Reader,
+    to: Sender[Notice],
+}
+
+// Reads until the peer closes or the connection fails, then hands the reader back.
+pub fn read_loop(take job: Reading) -> std.wsock.Reader waits {
+    let Reading(reader: initial, to: owner) = take job
+    let mut input = take initial
+    loop {
+        match std.wsock.read(mut input, Never) {
+            Ok(take frame) => {
+                let last = match frame {
+                    Closed(_) => true,
+                    Reject(_) => true,
+                    Ended => true,
+                    _ => false,
+                }
+                if let Error(_) = channel.send(owner, Wire(take frame)) {
+                    return take input
+                }
+                if last {
+                    return take input
+                }
+            },
+            Error(_) => {
+                let _ = channel.send(owner, Lost)
+                return take input
+            },
+        }
+    }
+}
+
+// Writes whatever the writer holds: a staged frame, or a Pong it owes.
+pub fn drain(mut writer: std.wsock.Writer, mut output: std.wsock.Outbound, until: Until) -> Result[(), std.wsock.Error] waits {
+    while !std.wsock.flush(mut writer, mut output, until)? {}
+    Ok(())
+}
+
+// Sends `payload` as one binary message.
+pub fn write_message(
+    mut writer: std.wsock.Writer,
+    mut output: std.wsock.Outbound,
+    payload: Bytes,
+    until: Until,
+) -> Result[(), std.wsock.Error] waits {
+    let mut frame: Bytes = list.new()
+    std.wsock.encode(mut output, mut frame, true, 2, payload)?
+    let _ = std.wsock.stage(mut writer, take frame)
+    drain(mut writer, mut output, until)
+}
+
+// Answers the peer's Close with one of its own, which ends the connection cleanly.
+pub fn close_reply(
+    mut writer: std.wsock.Writer,
+    mut output: std.wsock.Outbound,
+    theirs: std.websocket.Control,
+    until: Until,
+) -> Result[(), std.wsock.Error] waits {
+    let mut payload: Bytes = list.new()
+    std.websocket.control(theirs, mut payload)
+    let mut frame: Bytes = list.new()
+    std.wsock.encode(mut output, mut frame, true, 8, payload)?
+    let _ = std.wsock.stage(mut writer, take frame)
+    drain(mut writer, mut output, until)
+}

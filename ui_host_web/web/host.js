@@ -76,6 +76,9 @@ export async function mountHirselApp({
   // the place for a page to pass on what its URL asks for. Returns a call outcome.
   setup = null,
   onStatus = () => {},
+  // Called after each step with the machine, for a page that carries something else for
+  // the app, such as messages for a server.
+  afterStep = () => {},
 }) {
   onStatus('Initializing GPU renderer...');
   const params = new URLSearchParams(window.location.search);
@@ -182,6 +185,7 @@ export async function mountHirselApp({
     const t0 = performance.now();
     const frame = unwrapOutcome('step', machine.step.web.step(batch, nowMs, LIMITS));
     lastStepMs = performance.now() - t0;
+    afterStep(machine);
 
     if (frame.outlines_dirty && frame.outlines_le.byteLength > 0) {
       renderer.uploadOutlines(frame.outlines_le, frame.outlines_offset_words);
@@ -338,5 +342,5 @@ export async function mountHirselApp({
   });
 
   schedule();
-  return { renderer, machine };
+  return { renderer, machine, schedule };
 }

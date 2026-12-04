@@ -17,6 +17,11 @@ pub const KIND_LAYER: u32 = 8
 pub const KIND_LAYER_END: u32 = 9
 pub const KIND_DASHED: u32 = 10
 pub const KIND_BACKDROP_BLUR: u32 = 11
+// An endless grid of control cards the GPU evaluates per pixel (`scene_push_card_field`), and
+// the records after it that carry its waves and digit outlines. Drawn by the Metal, WebGPU
+// and WebGL2 renderers; the Vulkan host and the CPU reference skip both kinds.
+pub const KIND_CARD_FIELD: u32 = 12
+pub const KIND_FIELD_DATA: u32 = 13
 
 // Instance word offsets (8 x vec4 = 32 x u32 = 128 bytes):
 //  0..4 : rect     [x, y, w, h] (f32)
@@ -544,6 +549,140 @@ pub fn scene_push_layer_end(mut sc: Scene, r: geom.Rect, node_id: u32) {
         0,
         node_id,
     )
+}
+
+// ============================================================================
+// Card field: one instance, any number of cards
+// ============================================================================
+
+// The most waves and digit outlines one field carries.
+pub const FIELD_MAX_WAVES: u64 = 24
+pub const FIELD_DIGITS: u64 = 10
+// Ticks of the field's clock per second.
+pub const FIELD_TICKS_PER_S: u64 = 4
+
+// A front spreading over the field from (`x`, `y`), in cells relative to the field's origin
+// cell. `age` seconds old, moving `speed` cells per second, fading out at `reach` cells.
+// `strength` 0..1 scales everything it does to a card.
+pub type FieldWave {
+    x: f32,
+    y: f32,
+    age: f32,
+    speed: f32,
+    reach: f32,
+    strength: f32,
+    color: geom.Color,
+}
+
+// A grid of square cells over `rect`, a control card in each: a switch, a vertical slider
+// and the slider's value in three digits. No card is stored anywhere. The shader works out
+// each card's state from its cell and the time, for every pixel, so the count of cards in
+// view costs nothing and may be anything.
+//
+// The cell at `rect`'s top-left corner is (`origin_x` + `off_x`, `origin_y` + `off_y`): a
+// whole origin cell, wrapping in u32, and an offset small enough for f32 to hold exactly.
+// `pitch` is the size of a cell in points; keep it at least one physical pixel. The time is
+// `ticks` + `tick_frac` in units of 1 / FIELD_TICKS_PER_S seconds. `digits` are the outlines
+// of '0' to '9' (FIELD_DIGITS of them, or none for no numbers), set `digit_advance` em apart.
+pub type CardField {
+    rect: geom.Rect,
+    origin_x: u32,
+    origin_y: u32,
+    off_x: f32,
+    off_y: f32,
+    pitch: f32,
+    ticks: u32,
+    tick_frac: f32,
+    opacity: f32,
+    waves: List[FieldWave],
+    digits: List[ui_text.outline.GlyphRecord],
+    digit_advance: f32,
+}
+
+// A record the instance before it reads and nothing draws: its rect is empty.
+fn push_field_data(mut sc: Scene, a: geom.Corners, fill: geom.Color, b0: f32, b1: f32, aux0: u32, aux1: u32) {
+    for _ in 0u64 .. 4 {
+        list.push(mut sc.words, 0u32)
+    }
+    list.push(mut sc.words, float.to_bits32(a.tl))
+    list.push(mut sc.words, float.to_bits32(a.tr))
+    list.push(mut sc.words, float.to_bits32(a.br))
+    list.push(mut sc.words, float.to_bits32(a.bl))
+    list.push(mut sc.words, float.to_bits32(fill.r))
+    list.push(mut sc.words, float.to_bits32(fill.g))
+    list.push(mut sc.words, float.to_bits32(fill.b))
+    list.push(mut sc.words, float.to_bits32(fill.a))
+    list.push(mut sc.words, float.to_bits32(b0))
+    list.push(mut sc.words, float.to_bits32(b1))
+    list.push(mut sc.words, 0u32)
+    list.push(mut sc.words, 0u32)
+    list.push(mut sc.words, 0u32)
+    list.push(mut sc.words, KIND_FIELD_DATA)
+    for _ in 0u64 .. 10 {
+        list.push(mut sc.words, 0u32)
+    }
+    list.push(mut sc.words, aux0)
+    list.push(mut sc.words, aux1)
+    list.push(mut sc.words, 0u32)
+    list.push(mut sc.words, 0u32)
+}
+
+// Emits the field and the data records it reads: its waves, then its digit outlines.
+pub fn scene_push_card_field(mut sc: Scene, f: CardField) {
+    let clipped = geom.rect_intersect(f.rect, sc.current_clip)
+    if geom.rect_is_empty(clipped) || !float.gt(f.pitch, 0.0f32) {
+        return
+    }
+    let n_waves = if list.len(f.waves) < FIELD_MAX_WAVES { list.len(f.waves) } else { FIELD_MAX_WAVES }
+    let n_digits = if list.len(f.digits) >= FIELD_DIGITS { FIELD_DIGITS } else { 0u64 }
+    let counts: u32 = int.narrow(n_waves | (n_digits << 8))
+    // The time goes through f32 words in two whole parts, each small enough to be exact.
+    let ticks_hi: f32 = float.from_int(f.ticks >> 12u32)
+    let ticks_lo: f32 = float.from_int(f.ticks & 0xFFF)
+    let opacity = std.float.clamp_f32(f.opacity, 0.0f32, 1.0f32)
+    scene_push_raw(
+        mut sc,
+        f.rect,
+        geom.Corners(tl: f.off_x, tr: f.off_y, br: f.pitch, bl: 0.0f32),
+        false,
+        geom.rgba(opacity, opacity, opacity, opacity),
+        geom.transparent(),
+        0.0,
+        KIND_CARD_FIELD,
+        0.0,
+        ticks_hi,
+        ticks_lo,
+        f.tick_frac,
+        f.digit_advance,
+        f.origin_x,
+        f.origin_y,
+        0,
+        counts,
+    )
+    for i in 0 .. n_waves {
+        let w = f.waves[i]
+        push_field_data(
+            mut sc,
+            geom.Corners(tl: w.x, tr: w.y, br: w.age, bl: std.float.max_f32(w.speed, 1.0e-3f32)),
+            w.color,
+            std.float.max_f32(w.reach, 1.0e-3f32),
+            w.strength,
+            0,
+            0,
+        )
+    }
+    for i in 0 .. n_digits {
+        let g = f.digits[i]
+        push_field_data(
+            mut sc,
+            geom.Corners(tl: g.x_min, tr: g.y_min, br: g.x_max, bl: g.y_max),
+            geom.transparent(),
+            g.advance_em,
+            0.0,
+            g.band_texel_base,
+            g.band_count,
+        )
+    }
 }
 
 // Emits one Windfoil GPU-outline glyph instance referencing `ui_text.outline.OutlineStore`.

@@ -16,6 +16,8 @@ constant uint KIND_IMAGE         = 7u;
 constant uint KIND_LAYER         = 8u;
 constant uint KIND_LAYER_END     = 9u;
 constant uint KIND_DASHED        = 10u;
+constant uint KIND_CARD_FIELD    = 12u; // ui_core.scene.KIND_CARD_FIELD
+constant uint KIND_FIELD_DATA    = 13u; // ui_core.scene.KIND_FIELD_DATA
 constant uint FLAG_OPAQUE       = 1u;
 
 struct Globals {
@@ -170,7 +172,8 @@ vertex VertexOut vs_main(
 ) {
     VertexOut out;
     Instance inst = insts[iid];
-    if ((inst.aux.z & FLAG_OPAQUE) != 0u) {
+    // Opaque instances were drawn by the pre-pass; field data records are read, never drawn.
+    if ((inst.aux.z & FLAG_OPAQUE) != 0u || inst.params.y == KIND_FIELD_DATA) {
         out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         out.local_pos = float2(0.0f);
         out.inst_id = iid;
@@ -209,6 +212,274 @@ static float4 sample_image_bilinear(device const uint* pixels, uint base, uint w
     float4 c01 = unpack_rgba8(pixels[base + y1 * w + x0]);
     float4 c11 = unpack_rgba8(pixels[base + y1 * w + x1]);
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
+// ============================================================================
+// KIND_CARD_FIELD: an endless grid of control cards, evaluated per pixel
+// ============================================================================
+//
+// One instance covers its rect with a grid of square cells, one card per cell: a switch, a
+// vertical slider and the slider's value as three digits. Nothing is stored per card. A
+// card's state is a function of its cell and the time, so any number of cards costs the same
+// per pixel, and a card that comes into view is already where it would have been.
+//
+// The field instance (see ui_core.scene.scene_push_card_field):
+//   rect   the area covered, in points
+//   radii  [off_x, off_y, pitch, _]: the cell position of rect's top-left corner relative to
+//          the origin cell, and the size of a cell in points
+//   uv     [ticks_hi, ticks_lo, tick_frac, digit_advance]: the time in quarter seconds as
+//          ticks_hi * 4096 + ticks_lo + tick_frac, and the em advance of one digit slot
+//   aux    [origin_x, origin_y, 0, n_waves | n_digits << 8]: the origin cell
+// It is followed by n_waves + n_digits KIND_FIELD_DATA records:
+//   wave   radii [x, y, age_s, speed], fill rgb, border [reach, strength, _, _]; x, y and
+//          reach in cells relative to the origin cell, speed in cells per second
+//   digit  radii [x_min, y_min, x_max, y_max] in em, border [advance, _, _, _],
+//          aux [band_base, band_count, _, _]: the Windfoil outline of '0' + its index
+
+constant float FIELD_TICK_S    = 0.25f;  // one tick of the field's clock, in seconds
+constant float FIELD_MARGIN    = 0.07f;  // gap around a card, as a fraction of its cell
+constant float FIELD_RADIUS    = 0.11f;  // card corner radius, in cells
+
+static uint field_hash(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+static float field_unit(uint h) {
+    return float(h >> 8u) * (1.0f / 16777216.0f);
+}
+
+// How far a spring released `t` seconds ago has come towards its target (0 at the start,
+// settling on 1, overshooting on the way). `decay` is damping ratio * natural frequency,
+// `freq` the damped frequency, `ratio` decay / freq.
+static float field_spring(float t, float decay, float freq, float ratio) {
+    return 1.0f - exp(-decay * t) * (cos(freq * t) + ratio * sin(freq * t));
+}
+
+struct FieldEpoch {
+    uint  index;   // which of the card's moves this is
+    float since;   // seconds since it began
+};
+
+// Each control of each card moves on its own period, a whole number of ticks between n_min
+// and n_min + n_span - 1, shifted by its own phase. Kept in integers so the motion stays
+// exact however long the field has run.
+static FieldEpoch field_epoch(uint ticks, float frac, uint h, uint n_min, uint n_span) {
+    uint n = n_min + (h & 0xffffu) % n_span;
+    float s = frac + field_unit(field_hash(h ^ 0x68bc21ebu));
+    uint whole = uint(s);
+    uint i = ticks + (h >> 16u) % n + n + whole;
+    FieldEpoch e;
+    e.index = i / n;
+    e.since = (float(i % n) + (s - float(whole))) * FIELD_TICK_S;
+    return e;
+}
+
+static float field_box_sdf(float2 p, float2 half_sz, float r) {
+    float2 q = abs(p) - half_sz + r;
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static float field_cover(float d, float px) {
+    return clamp(0.5f - d / px, 0.0f, 1.0f);
+}
+
+// Colour and coverage of the card in `cell` at `local` (cell units, the cell is 0..1), for
+// a pixel `px` cells wide. Returns premultiplied colour.
+static float4 field_card(
+    device const Instance* insts,
+    device const uint4* outlines,
+    uint field_id,
+    float4 time_uv,
+    uint counts,
+    int2 cell,
+    int2 origin,
+    float2 local,
+    float px
+) {
+    // How much of the pixel the card covers: exact for the straight edges, so a card a few
+    // pixels wide keeps its true weight; the round corners take over once they are visible.
+    float m = FIELD_MARGIN;
+    float hw = 0.5f * px;
+    float2 ov = clamp((min(local + hw, float2(1.0f - m)) - max(local - hw, float2(m))) / px, 0.0f, 1.0f);
+    float cov = ov.x * ov.y;
+    if (cov <= 0.0f) return float4(0.0f);
+    float card_d = field_box_sdf(local - 0.5f, float2(0.5f - m), FIELD_RADIUS);
+    float2 cq = abs(local - 0.5f) - (0.5f - m) + FIELD_RADIUS;
+    if (cq.x > 0.0f && cq.y > 0.0f) {
+        float corner_w = 1.0f - smoothstep(0.4f * FIELD_RADIUS, 0.9f * FIELD_RADIUS, px);
+        cov = mix(cov, field_cover(card_d, px), corner_w);
+        if (cov <= 0.0f) return float4(0.0f);
+    }
+
+    uint ticks = uint(time_uv.x) * 4096u + uint(time_uv.y);
+    float frac = time_uv.z;
+    uint2 gc = uint2(cell + origin);
+    uint h = field_hash(gc.x + field_hash(gc.y + 0x9e3779b9u));
+
+    // The slider: every few seconds it springs to a new value.
+    uint hs = field_hash(h + 1u);
+    FieldEpoch es = field_epoch(ticks, frac, hs, 8u, 13u);
+    float v_to = 0.06f + 0.9f * field_unit(field_hash(hs ^ (es.index * 0x9e3779b9u)));
+    float v_from = 0.06f + 0.9f * field_unit(field_hash(hs ^ ((es.index - 1u) * 0x9e3779b9u)));
+    float value = v_from + (v_to - v_from) * field_spring(es.since, 3.8f, 9.25f, 0.4108f);
+
+    // The switch: every few seconds it may flip, and the knob springs across.
+    uint hsw = field_hash(h + 2u);
+    FieldEpoch ew = field_epoch(ticks, frac, hsw, 10u, 27u);
+    float on_to = float(field_hash(hsw ^ (ew.index * 0x9e3779b9u)) >> 31u);
+    float on_from = float(field_hash(hsw ^ ((ew.index - 1u) * 0x9e3779b9u)) >> 31u);
+    float sw = on_to;
+    if (on_to != on_from) {
+        sw = on_from + (on_to - on_from) * field_spring(ew.since, 7.14f, 15.43f, 0.4628f);
+    }
+    float sw_on = clamp(sw, 0.0f, 1.0f);
+
+    // Waves: a front crosses the field from each wave's origin. Where it passes, the card
+    // flashes, takes the wave's colour for a while, and its slider is knocked and rings.
+    float glow = 0.0f;
+    float stain = 0.0f;
+    float3 tint = float3(0.0f);
+    float kick = 0.0f;
+    uint n_waves = counts & 0xffu;
+    float2 centre = float2(cell) + 0.5f;
+    for (uint i = 0u; i < n_waves; ++i) {
+        uint wi = field_id + 1u + i;
+        float4 w = insts[wi].radii;
+        float2 lim = insts[wi].border.xy;
+        float d = distance(centre, w.xy);
+        float since = w.z - d / w.w;
+        if (since <= 0.0f || d >= lim.x) continue;
+        float fall = 1.0f - (d / lim.x) * (d / lim.x);
+        float amp = fall * fall * lim.y * (1.0f - exp(-16.0f * since));
+        glow += amp * exp(-2.6f * since);
+        float st = amp * exp(-0.45f * since);
+        stain += st;
+        tint += insts[wi].fill.rgb * st;
+        kick += amp * exp(-3.5f * since) * sin(12.0f * since);
+    }
+    glow = clamp(glow, 0.0f, 1.0f);
+    value = clamp(value + 0.22f * kick, 0.0f, 1.0f);
+
+    // Palette.
+    const float3 surface = float3(0.110f, 0.118f, 0.180f);
+    const float3 raised = float3(0.200f, 0.212f, 0.300f);
+    const float3 ink = float3(0.835f, 0.867f, 0.965f);
+    const float3 ink_dim = float3(0.470f, 0.498f, 0.620f);
+    float3 accent = mix(float3(0.380f, 0.520f, 1.000f), float3(0.300f, 0.760f, 0.900f), 0.6f * field_unit(field_hash(h + 3u)));
+    accent = mix(accent, tint / max(stain, 1e-4f), clamp(stain, 0.0f, 1.0f));
+    float3 tile = mix(surface, accent, 0.09f + 0.17f * sw_on + 0.5f * glow);
+    float3 fill_col = mix(mix(raised, accent, 0.35f), accent, sw_on);
+    fill_col = mix(fill_col, float3(1.0f), 0.3f * glow);
+    float3 groove = mix(tile, float3(0.035f, 0.039f, 0.070f), 0.55f);
+    float3 sw_track = mix(float3(0.275f, 0.290f, 0.380f), accent, sw_on);
+    float3 knob = float3(0.965f, 0.970f, 0.985f);
+    float3 digit_col = mix(ink_dim, ink, sw_on);
+
+    // Card coordinates: 0..1 across the card. Each control fades into its own average
+    // colour as it shrinks below what the pixels can show, so the card's overall colour
+    // holds steady from full detail down to a single flat tile.
+    float span = 1.0f - 2.0f * m;
+    float2 u = (local - m) / span;
+    float upx = px / span;
+    float card_px = span / px;
+    float f_slider = smoothstep(5.0f, 14.0f, card_px);
+    float f_switch = smoothstep(16.0f, 40.0f, card_px);
+    float f_digits = smoothstep(26.0f, 64.0f, card_px);
+    float f_edge = smoothstep(24.0f, 60.0f, card_px);
+
+    float3 col = tile;
+
+    // Slider groove and fill, on the right.
+    const float2 s_c = float2(0.80f, 0.50f);
+    const float2 s_half = float2(0.065f, 0.39f);
+    float fill_h = 0.13f + 0.65f * value;
+    float fill_part = fill_h / 0.78f;
+    col = mix(col, mix(groove, fill_col, fill_part), (1.0f - f_slider) * 0.098f);
+    if (f_slider > 0.0f) {
+        col = mix(col, groove, field_cover(field_box_sdf(u - s_c, s_half, s_half.x), upx) * f_slider);
+        float bottom = s_c.y + s_half.y;
+        float2 f_c = float2(s_c.x, bottom - 0.5f * fill_h);
+        float fd = field_box_sdf(u - f_c, float2(s_half.x, 0.5f * fill_h), s_half.x);
+        col = mix(col, fill_col, field_cover(fd, upx) * f_slider);
+        float2 thumb_c = float2(s_c.x, bottom - fill_h + s_half.x);
+        col = mix(col, knob, field_cover(length(u - thumb_c) - 0.036f, upx) * f_slider * f_switch);
+    }
+
+    // Switch, top left.
+    const float2 w_c = float2(0.30f, 0.235f);
+    const float2 w_half = float2(0.17f, 0.095f);
+    col = mix(col, sw_track, (1.0f - f_switch) * 0.057f);
+    col = mix(col, knob, (1.0f - f_switch) * 0.0154f);
+    if (f_switch > 0.0f) {
+        col = mix(col, sw_track, field_cover(field_box_sdf(u - w_c, w_half, w_half.y), upx) * f_switch);
+        float2 k_c = float2(w_c.x - 0.075f + 0.15f * sw, w_c.y);
+        col = mix(col, knob, field_cover(length(u - k_c) - 0.07f, upx) * f_switch);
+    }
+
+    // The slider's value, 000 to 999, bottom left.
+    uint n_digits = (counts >> 8u) & 0xffu;
+    col = mix(col, digit_col, (1.0f - f_digits) * 0.035f);
+    if (f_digits > 0.0f && n_digits >= 10u) {
+        const float size = 0.30f;        // em size in card units
+        const float2 base = float2(0.125f, 0.865f);
+        float adv = time_uv.w;
+        float2 em = float2((u.x - base.x) / size, (base.y - u.y) / size);
+        float em_px = upx / size;
+        if (em.x > -em_px && em.x < 3.0f * adv + em_px && em.y > -0.3f && em.y < 1.1f) {
+            uint number = uint(round(value * 999.0f));
+            uint slot = min(uint(max(em.x, 0.0f) / adv), 2u);
+            uint digit = (slot == 0u) ? number / 100u : ((slot == 1u) ? (number / 10u) % 10u : number % 10u);
+            uint gi = field_id + 1u + n_waves + digit;
+            float4 gb = insts[gi].radii;
+            float g_adv = insts[gi].border.x;
+            float2 gp = float2(em.x - float(slot) * adv - 0.5f * (adv - g_adv), em.y);
+            if (gp.x > gb.x - em_px && gp.x < gb.z + em_px && gp.y > gb.y - em_px && gp.y < gb.w + em_px) {
+                float gc_cov = eval_windfoil_coverage(outlines, insts[gi].aux.x, insts[gi].aux.y, gb.y, gb.w, gp, em_px);
+                col = mix(col, digit_col, gc_cov * f_digits);
+            }
+        }
+    }
+
+    // A hairline just inside the card's edge.
+    if (f_edge > 0.0f) {
+        float ring = field_cover(card_d, px) - field_cover(card_d + 0.012f, px);
+        col = mix(col, tile + 0.07f, max(ring, 0.0f) * f_edge);
+    }
+
+    return float4(col * cov, cov);
+}
+
+static float4 eval_card_field(
+    Instance inst,
+    uint field_id,
+    device const Instance* insts,
+    device const uint4* outlines,
+    float2 p,
+    float scale_factor
+) {
+    float pitch = max(inst.radii.z, 1e-3f);
+    // A pixel is `px` cells wide. It can lie across two cells on each axis, never more: the
+    // field is not drawn with cells smaller than a pixel.
+    float px = min(1.0f / (pitch * max(scale_factor, 0.25f)), 1.0f);
+    float2 pc = (p - inst.rect.xy) / pitch + inst.radii.xy;
+    float2 lo = floor(pc - 0.5f * px);
+    float2 hi = floor(pc + 0.5f * px);
+    int2 origin = int2(int(inst.aux.x), int(inst.aux.y));
+    float4 acc = float4(0.0f);
+    for (int j = 0; j < 2; ++j) {
+        if (j == 1 && hi.y == lo.y) break;
+        for (int i = 0; i < 2; ++i) {
+            if (i == 1 && hi.x == lo.x) break;
+            float2 c = lo + float2(float(i), float(j));
+            acc += field_card(insts, outlines, field_id, inst.uv, inst.aux.w, int2(c), origin, pc - c, px);
+        }
+    }
+    return acc * inst.fill.a;
 }
 
 fragment float4 fs_main(
@@ -292,8 +563,10 @@ fragment float4 fs_main(
     } else if (kind == KIND_BACKDROP_BLUR) {
         // Drawn by the host's post passes (vs_post / fs_post), never as an uber quad.
         discard_fragment();
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
         discard_fragment();
+    } else if (kind == KIND_CARD_FIELD) {
+        return eval_card_field(inst, in.inst_id, insts, outlines, p, g.scale_factor);
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));

@@ -106,7 +106,27 @@ hirsel build examples/demo_darwin -o target/demo_darwin
 ./target/demo_darwin
 hirsel build examples/workbench_darwin -o target/workbench_darwin
 ./target/workbench_darwin
+hirsel build --release examples/card_field_darwin -o target/card_field_darwin
+./target/card_field_darwin
 ```
+
+`examples/card_field_app` is an endless canvas of control cards (a switch, a vertical slider and its value in three digits on each), with a macOS entry point (`examples/card_field_darwin`, above) and a browser one (`examples/card_field_web`). Scroll to zoom from about ten cards to hundreds of thousands, drag to pan, click to start a wave of colour. The cards are a single `ui_core.scene.CardField` instance (`KIND_CARD_FIELD`): the shader works out every card's state from its cell and the time for each pixel, so a frame costs the same at every zoom. The Metal, WebGPU and WebGL2 renderers draw this kind; the Vulkan shaders and the `ui_test` CPU reference skip it.
+
+```bash
+./examples/card_field_web/build.sh          # needs a toolchain with the wasm32 compute kit
+python3 examples/card_field_web/serve.py    # http://127.0.0.1:8788, add ?renderer=webgl2 for the fallback
+```
+
+Every viewer of the card field can share one view. `examples/card_field_store` is a small store written in Hirsel on `std` alone: it holds the shared state (the camera, the waves in flight and when the clock started), keeps it in `out/card_field.state`, serves the browser build, and takes WebSocket viewers on the same port. A viewer sends it operations (pan, zoom, start a wave); the store puts them in order and sends each to everyone, and every viewer applies it with the same function (`examples/card_field_app/sync.hirsel`), so all hold the same state to the bit. A viewer shows its own input at once and replays it over the store's order as that arrives. The cards need no syncing: each is a function of its cell and the shared clock. The macOS window and the page each join the store when it is running and run by themselves when it is not.
+
+```bash
+./examples/card_field_web/build.sh
+hirsel build --release examples/card_field_store -o target/card_field_store
+mkdir -p out && ./target/card_field_store   # serves http://127.0.0.1:8790/ and ws://127.0.0.1:8790/hirsel
+./target/card_field_darwin                  # joins the store; open the page in as many tabs as you like
+```
+
+The one part not in Hirsel is the page's socket: a Wasm module cannot open one, so about forty lines of JavaScript in `examples/card_field_web/index.html` carry bytes between the module and the store without reading them. The store listens on loopback only and takes anyone who connects.
 
 ## Platform bring-up
 
