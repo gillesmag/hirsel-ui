@@ -1,5 +1,7 @@
-// AccessKit-style pure-Hirsel retained Accessibility Tree built incrementally from
-// RetainedTree[Msg] whenever `dirty_a11y` has bits set (shared by AT-SPI / NSAccessibility / Fuchsia).
+// The accessibility tree: what assistive technology is told the window holds. Rebuilt from the
+// retained tree whenever a node's `dirty_a11y` bit is set or focus moved, and handed to the
+// hosts as a flat wire (pack_wire). Views say what their nodes are with the `Sem*` style ops
+// and `vnode.named` / `vnode.described`; anything unmarked is worked out from the node.
 
 pub type A11yRole: key =
     RoleWindow
@@ -10,6 +12,39 @@ pub type A11yRole: key =
     | RoleScrollView
     | RoleImage
     | RoleDialog
+    | RoleCheckbox
+    | RoleSwitch
+    | RoleRadio
+    | RoleRadioGroup
+    | RoleSlider
+    | RoleSpinButton
+    | RoleProgressBar
+    | RoleComboBox
+    | RoleListBox
+    | RoleOption
+    | RoleMenu
+    | RoleMenuBar
+    | RoleMenuItem
+    | RoleMenuItemCheckbox
+    | RoleMenuItemRadio
+    | RoleTabList
+    | RoleTab
+    | RoleTabPanel
+    | RoleTree
+    | RoleTreeItem
+    | RoleTable
+    | RoleRow
+    | RoleCell
+    | RoleColumnHeader
+    | RoleList
+    | RoleListItem
+    | RoleToolbar
+    | RoleSeparator
+    | RoleTooltip
+    | RoleAlert
+    | RoleStatus
+    | RoleHeading
+    | RoleLink
 
 pub type A11yNode {
     node_id: u32,
@@ -19,6 +54,11 @@ pub type A11yNode {
     value: String,
     focused: bool,
     disabled: bool,
+    // The node answers a press (a click at its centre).
+    clickable: bool,
+    multiline: bool,
+    // Role-specific state, as the view gave it (style.Sem* ops).
+    sem: style.SemStyle,
     sel_anchor: u64,
     sel_focus: u64,
     children: List[u32],
@@ -26,65 +66,117 @@ pub type A11yNode {
 
 pub type A11yTree {
     root_id: u32,
+    // The node assistive technology treats as focused: the `SemActive` item if there is one,
+    // else the node that holds keyboard focus (or the first thing inside it that is in this
+    // tree), else NONE_NODE.
     focused_id: u32,
+    // The retained tree's focused node the last sync saw.
+    source_focused: u32,
     nodes: List[A11yNode],
     update_count: u64,
 }
 
 pub fn tree_new() -> A11yTree noalloc {
     let nodes: List[A11yNode] = list.new()
-    A11yTree(root_id: arena.NONE_NODE, focused_id: arena.NONE_NODE, nodes: take nodes, update_count: 0u64)
+    A11yTree(
+        root_id: arena.NONE_NODE,
+        focused_id: arena.NONE_NODE,
+        source_focused: arena.NONE_NODE,
+        nodes: take nodes,
+        update_count: 0u64,
+    )
 }
 
-fn join_rich_spans(spans: List[vnode.RichSpan]) -> String {
-    let mut out: List[u8] = list.new()
-    for sp in spans {
-        list.append(mut out, string.as_bytes(sp.text))
+// A control read as one thing: its name is the text inside it, and that text is not listed
+// again as separate labels under it. Controls nested inside it are still listed.
+pub fn role_is_leaf(r: A11yRole) -> bool noalloc {
+    match r {
+        RoleButton => true,
+        RoleCheckbox => true,
+        RoleSwitch => true,
+        RoleRadio => true,
+        RoleSlider => true,
+        RoleSpinButton => true,
+        RoleProgressBar => true,
+        RoleComboBox => true,
+        RoleOption => true,
+        RoleMenuItem => true,
+        RoleMenuItemCheckbox => true,
+        RoleMenuItemRadio => true,
+        RoleTab => true,
+        RoleTreeItem => true,
+        RoleCell => true,
+        RoleColumnHeader => true,
+        RoleListItem => true,
+        RoleSeparator => true,
+        RoleTooltip => true,
+        RoleAlert => true,
+        RoleStatus => true,
+        RoleHeading => true,
+        RoleLink => true,
+        _ => false,
     }
+}
+
+fn push_text(mut out: List[u8], text: String) {
+    if string.byte_len(text) == 0 {
+        return
+    }
+    if list.len(out) > 0 {
+        list.push(mut out, 32u8)
+    }
+    list.append(mut out, string.as_bytes(text))
+}
+
+// All text inside `id`, in order, separated by spaces; hidden parts left out.
+fn collect_text[Msg](t: arena.RetainedTree[Msg], id: u32, mut out: List[u8]) {
+    let idx: u64 = int.widen(id)
+    if !t.links[idx].alive || t.flags[idx].stashed || t.sems[idx].hidden {
+        return
+    }
+    let kind = t.links[idx].kind
+    if kind == KindText {
+        push_text(mut out, t.texts[idx])
+        return
+    }
+    if kind == KindRichText {
+        let mut joined: List[u8] = list.new()
+        for sp in t.rich_spans[idx] {
+            list.append(mut joined, string.as_bytes(sp.text))
+        }
+        if list.len(joined) > 0 {
+            if list.len(out) > 0 {
+                list.push(mut out, 32u8)
+            }
+            list.append(mut out, joined)
+        }
+        return
+    }
+    if string.byte_len(t.labels[idx]) > 0 {
+        push_text(mut out, t.labels[idx])
+        return
+    }
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        collect_text(t, ch, mut out)
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+}
+
+fn text_of[Msg](t: arena.RetainedTree[Msg], id: u32) -> String {
+    let mut out: List[u8] = list.new()
+    collect_text(t, id, mut out)
     match string.from_utf8(take out) {
         Ok(take s) => take s,
         Error(_) => string.new(),
     }
 }
 
-fn collect_first_text[Msg](t: arena.RetainedTree[Msg], id: u32) -> String {
+// What a node is when its view did not say: worked out from the kind of node.
+fn derived_role[Msg](t: arena.RetainedTree[Msg], id: u32) -> A11yRole noalloc {
     let idx: u64 = int.widen(id)
-    if t.links[idx].kind == KindText {
-        return string.from(t.texts[idx])
-    }
-    if t.links[idx].kind == KindRichText {
-        return join_rich_spans(t.rich_spans[idx])
-    }
-    let mut ch = t.links[idx].first_child
-    while ch != arena.NONE_NODE {
-        let s = collect_first_text(t, ch)
-        if string.byte_len(s) > 0 {
-            return s
-        }
-        ch = t.links[int.widen(ch)].next_sibling
-    }
-    string.new()
-}
-
-fn build_a11y_subtree[Msg](
-    mut t: arena.RetainedTree[Msg],
-    id: u32,
-    is_root: bool,
-    mut out: List[A11yNode],
-) {
-    if id == arena.NONE_NODE {
-        return
-    }
-    let idx: u64 = int.widen(id)
-    if !t.links[idx].alive || t.flags[idx].stashed {
-        return
-    }
-    std.bitset.clear(mut t.dirty_a11y, idx)
-
     let kind = t.links[idx].kind
-    let role = if is_root {
-        RoleWindow
-    } else if kind == KindText || kind == KindRichText {
+    if kind == KindText || kind == KindRichText {
         RoleLabel
     } else if kind == KindTextInput {
         RoleTextInput
@@ -100,17 +192,89 @@ fn build_a11y_subtree[Msg](
             None => RoleGroup,
         }
     }
+}
 
-    let label = if kind == KindText {
-        string.from(t.texts[idx])
-    } else if kind == KindRichText {
-        join_rich_spans(t.rich_spans[idx])
+type Build {
+    nodes: List[A11yNode],
+    // The retained tree's focused node.
+    source_focused: u32,
+    // Keyboard focus is on a node that is not in this tree (a focus wrapper, an unnamed
+    // group): the next node listed inside it takes the focus.
+    pending_focus: bool,
+    focused_out: u32,
+    active_out: u32,
+}
+
+// Lists `id` and what is inside it, in pre-order, adding the ids listed directly under the
+// nearest listed ancestor to `siblings`. Left out: hidden subtrees, text and pictures inside a
+// leaf control (they are its name), pictures and empty text with nothing to say, and groups
+// without a role or a name, whose children are listed in their place.
+fn build_subtree[Msg](
+    t: arena.RetainedTree[Msg],
+    id: u32,
+    is_root: bool,
+    in_leaf: bool,
+    mut b: Build,
+    mut siblings: List[u32],
+) {
+    if id == arena.NONE_NODE {
+        return
+    }
+    let idx: u64 = int.widen(id)
+    if !t.links[idx].alive || t.flags[idx].stashed {
+        return
+    }
+    let sem = t.sems[idx]
+    if sem.hidden {
+        return
+    }
+    let kind = t.links[idx].kind
+    let role = if is_root {
+        RoleWindow
+    } else if sem.has_role {
+        sem.role
+    } else {
+        derived_role(t, id)
+    }
+    let leaf = role_is_leaf(role)
+    let named = string.byte_len(t.labels[idx]) > 0 || string.byte_len(t.values[idx]) > 0
+
+    let is_text = kind == KindText || kind == KindRichText
+    if role == RoleLabel && is_text && in_leaf {
+        return
+    }
+    if role == RoleImage && (in_leaf || !named) {
+        return
+    }
+    let label = if string.byte_len(t.labels[idx]) > 0 {
+        string.from(t.labels[idx])
+    } else if is_text || leaf {
+        text_of(t, id)
     } else if kind == KindTextInput {
         string.from(t.placeholders[idx])
-    } else if role == RoleButton {
-        collect_first_text(t, id)
     } else {
         string.new()
+    }
+    if role == RoleLabel && string.byte_len(label) == 0 {
+        return
+    }
+
+    if role == RoleGroup && !sem.has_role && !named && !is_root {
+        // Not listed: its children stand in its place.
+        let had_pending = b.pending_focus
+        let holds_focus = id == b.source_focused
+        if holds_focus {
+            b.pending_focus = true
+        }
+        let mut ch0 = t.links[idx].first_child
+        while ch0 != arena.NONE_NODE {
+            build_subtree(t, ch0, false, in_leaf, mut b, mut siblings)
+            ch0 = t.links[int.widen(ch0)].next_sibling
+        }
+        if holds_focus {
+            b.pending_focus = had_pending
+        }
+        return
     }
 
     let (val, sel_a, sel_f) = if kind == KindTextInput {
@@ -119,38 +283,46 @@ fn build_a11y_subtree[Msg](
             None => (string.new(), 0u64, 0u64),
         }
     } else {
-        (string.new(), 0u64, 0u64)
+        (string.from(t.values[idx]), 0u64, 0u64)
     }
-
-    let mut kids: List[u32] = list.new()
-    let mut ch = t.links[idx].first_child
-    while ch != arena.NONE_NODE {
-        let cidx: u64 = int.widen(ch)
-        if t.links[cidx].alive && !t.flags[cidx].stashed {
-            list.push(mut kids, ch)
-        }
-        ch = t.links[cidx].next_sibling
+    let focused = id == b.source_focused || b.pending_focus
+    b.pending_focus = false
+    if focused {
+        b.focused_out = id
     }
-
-    list.push(mut out, A11yNode(
+    if sem.active {
+        b.active_out = id
+    }
+    let clickable = match t.clicks[idx] {
+        Some(_) => true,
+        None => false,
+    }
+    let at = list.len(b.nodes)
+    let no_kids: List[u32] = list.new()
+    list.push(mut b.nodes, A11yNode(
         node_id: id,
         role: role,
         bounds: t.window_rects[idx],
         label: take label,
         value: take val,
-        focused: t.flags[idx].focused,
-        disabled: t.flags[idx].disabled,
+        focused: focused,
+        disabled: t.flags[idx].disabled || sem.disabled,
+        clickable: clickable,
+        multiline: t.styles[idx].multiline,
+        sem: sem,
         sel_anchor: sel_a,
         sel_focus: sel_f,
-        children: take kids,
+        children: take no_kids,
     ))
+    list.push(mut siblings, id)
 
-    let mut ch2 = t.links[idx].first_child
-    while ch2 != arena.NONE_NODE {
-        let next = t.links[int.widen(ch2)].next_sibling
-        build_a11y_subtree(mut t, ch2, false, mut out)
-        ch2 = next
+    let mut kids: List[u32] = list.new()
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        build_subtree(t, ch, false, leaf, mut b, mut kids)
+        ch = t.links[int.widen(ch)].next_sibling
     }
+    b.nodes[at].children = take kids
 }
 
 pub fn sync_from_tree[Msg](
@@ -161,9 +333,9 @@ pub fn sync_from_tree[Msg](
     if t.root == arena.NONE_NODE {
         return false
     }
-    let mut any_dirty = a11y.root_id != t.root || a11y.focused_id != focused_id
+    let n = list.len(t.links)
+    let mut any_dirty = a11y.root_id != t.root || a11y.source_focused != focused_id
     if !any_dirty {
-        let n = list.len(t.links)
         for i in 0u64 .. n {
             if t.links[i].alive && std.bitset.get(t.dirty_a11y, i) {
                 any_dirty = true
@@ -174,22 +346,62 @@ pub fn sync_from_tree[Msg](
     if !any_dirty {
         return false
     }
+    for i in 0u64 .. n {
+        std.bitset.clear(mut t.dirty_a11y, i)
+    }
 
-    let mut nodes: List[A11yNode] = list.new()
-    build_a11y_subtree(mut t, t.root, true, mut nodes)
+    let nodes: List[A11yNode] = list.new()
+    let mut b = Build(nodes: take nodes, source_focused: focused_id, pending_focus: false, focused_out: arena.NONE_NODE, active_out: arena.NONE_NODE)
+    let mut top: List[u32] = list.new()
+    build_subtree(t, t.root, true, false, mut b, mut top)
+    if b.active_out != arena.NONE_NODE {
+        let active = b.active_out
+        for i in 0u64 .. list.len(b.nodes) {
+            b.nodes[i].focused = b.nodes[i].node_id == active
+        }
+    }
     a11y.root_id = t.root
-    a11y.focused_id = focused_id
-    a11y.nodes = take nodes
+    a11y.source_focused = focused_id
+    let resolved = if b.active_out != arena.NONE_NODE { b.active_out } else { b.focused_out }
+    a11y.focused_id = resolved
+    let Build(nodes: take built, ..) = take b
+    a11y.nodes = take built
     a11y.update_count += 1u64
     true
 }
 
-// Flat scalar wire encoding shared by OS accessibility bridges (Linux AT-SPI2, macOS NSAccessibility, Fuchsia).
-// 12 u32 words per node:
-//   0: node_id   1: role_u32   2: flags (bit 0 = focused, bit 1 = disabled)
-//   3: x_bits    4: y_bits     5: w_bits     6: h_bits
-//   7: label_off 8: label_len  9: value_off 10: value_len  11: child_count
-pub const A11Y_NODE_WORDS: u64 = 12
+// Flat scalar wire encoding shared by the OS accessibility bridges (macOS NSAccessibility, the
+// web DOM mirror, Linux, Fuchsia). Nodes are in pre-order; A11Y_NODE_WORDS u32 words each:
+//    0: node_id    1: role (role_to_u32)    2: flags (A11Y_FLAG_*)
+//    3: x  4: y  5: w  6: h          (f32 bits, window points)
+//    7: label_off  8: label_len  9: value_off  10: value_len   (into `utf8`)
+//   11: child_count
+//   12: range now  13: range min  14: range max   (f32 bits; meaningful with A11Y_FLAG_RANGE)
+//   15: level      16: position in set (from 1, 0 = not given)   17: set size
+//   18: selection anchor  19: selection focus   (byte offsets into the value of a text input)
+pub const A11Y_NODE_WORDS: u64 = 20
+
+pub const A11Y_FLAG_FOCUSED: u32 = 1
+pub const A11Y_FLAG_DISABLED: u32 = 2
+// The node has a checked state; A11Y_FLAG_CHECKED is on, A11Y_FLAG_MIXED is partly on.
+pub const A11Y_FLAG_CHECKABLE: u32 = 4
+pub const A11Y_FLAG_CHECKED: u32 = 8
+pub const A11Y_FLAG_MIXED: u32 = 16
+pub const A11Y_FLAG_SELECTABLE: u32 = 32
+pub const A11Y_FLAG_SELECTED: u32 = 64
+pub const A11Y_FLAG_EXPANDABLE: u32 = 128
+pub const A11Y_FLAG_EXPANDED: u32 = 256
+// A toggle button; A11Y_FLAG_PRESSED is down.
+pub const A11Y_FLAG_TOGGLE: u32 = 512
+pub const A11Y_FLAG_PRESSED: u32 = 1024
+pub const A11Y_FLAG_POPUP: u32 = 2048
+pub const A11Y_FLAG_MODAL: u32 = 4096
+pub const A11Y_FLAG_READ_ONLY: u32 = 8192
+pub const A11Y_FLAG_MULTILINE: u32 = 16384
+pub const A11Y_FLAG_RANGE: u32 = 32768
+pub const A11Y_FLAG_VERTICAL: u32 = 65536
+// The node answers a press: a click at the centre of its bounds.
+pub const A11Y_FLAG_CLICKABLE: u32 = 131072
 
 pub type A11yWire {
     root_id: u32,
@@ -209,7 +421,67 @@ pub fn role_to_u32(r: A11yRole) -> u32 noalloc {
         RoleScrollView => 5u32,
         RoleImage => 6u32,
         RoleDialog => 7u32,
+        RoleCheckbox => 8u32,
+        RoleSwitch => 9u32,
+        RoleRadio => 10u32,
+        RoleRadioGroup => 11u32,
+        RoleSlider => 12u32,
+        RoleSpinButton => 13u32,
+        RoleProgressBar => 14u32,
+        RoleComboBox => 15u32,
+        RoleListBox => 16u32,
+        RoleOption => 17u32,
+        RoleMenu => 18u32,
+        RoleMenuBar => 19u32,
+        RoleMenuItem => 20u32,
+        RoleMenuItemCheckbox => 21u32,
+        RoleMenuItemRadio => 22u32,
+        RoleTabList => 23u32,
+        RoleTab => 24u32,
+        RoleTabPanel => 25u32,
+        RoleTree => 26u32,
+        RoleTreeItem => 27u32,
+        RoleTable => 28u32,
+        RoleRow => 29u32,
+        RoleCell => 30u32,
+        RoleColumnHeader => 31u32,
+        RoleList => 32u32,
+        RoleListItem => 33u32,
+        RoleToolbar => 34u32,
+        RoleSeparator => 35u32,
+        RoleTooltip => 36u32,
+        RoleAlert => 37u32,
+        RoleStatus => 38u32,
+        RoleHeading => 39u32,
+        RoleLink => 40u32,
     }
+}
+
+fn state_flags(st: style.SemState, has: u32, on: u32, mixed: u32) -> u32 noalloc {
+    match st {
+        SemNone => 0u32,
+        SemOff => has,
+        SemOn => has | on,
+        SemMixedState => has | mixed,
+    }
+}
+
+pub fn node_flags(node: A11yNode) -> u32 noalloc {
+    let mut flags: u32 = 0u32
+    if node.focused { flags = flags | A11Y_FLAG_FOCUSED }
+    if node.disabled { flags = flags | A11Y_FLAG_DISABLED }
+    flags = flags | state_flags(node.sem.checked, A11Y_FLAG_CHECKABLE, A11Y_FLAG_CHECKED, A11Y_FLAG_MIXED)
+    flags = flags | state_flags(node.sem.selected, A11Y_FLAG_SELECTABLE, A11Y_FLAG_SELECTED, 0u32)
+    flags = flags | state_flags(node.sem.expanded, A11Y_FLAG_EXPANDABLE, A11Y_FLAG_EXPANDED, 0u32)
+    flags = flags | state_flags(node.sem.pressed, A11Y_FLAG_TOGGLE, A11Y_FLAG_PRESSED, 0u32)
+    if node.sem.has_popup { flags = flags | A11Y_FLAG_POPUP }
+    if node.sem.modal { flags = flags | A11Y_FLAG_MODAL }
+    if node.sem.read_only { flags = flags | A11Y_FLAG_READ_ONLY }
+    if node.multiline { flags = flags | A11Y_FLAG_MULTILINE }
+    if node.sem.has_range { flags = flags | A11Y_FLAG_RANGE }
+    if node.sem.vertical { flags = flags | A11Y_FLAG_VERTICAL }
+    if node.clickable { flags = flags | A11Y_FLAG_CLICKABLE }
+    flags
 }
 
 pub fn pack_wire(tree: A11yTree) -> A11yWire {
@@ -227,9 +499,7 @@ pub fn pack_wire(tree: A11yTree) -> A11yWire {
         let val_len: u32 = int.narrow(list.len(val_bytes))
         list.append(mut utf8, val_bytes)
 
-        let mut flags: u32 = 0u32
-        if node.focused { flags = flags | 1u32 }
-        if node.disabled { flags = flags | 2u32 }
+        let flags = node_flags(node)
 
         list.push(mut words, node.node_id)
         list.push(mut words, role_to_u32(node.role))
@@ -244,6 +514,16 @@ pub fn pack_wire(tree: A11yTree) -> A11yWire {
         list.push(mut words, val_len)
         let ch_cnt: u32 = int.narrow(list.len(node.children))
         list.push(mut words, ch_cnt)
+        list.push(mut words, float.to_bits32(node.sem.val_now))
+        list.push(mut words, float.to_bits32(node.sem.val_min))
+        list.push(mut words, float.to_bits32(node.sem.val_max))
+        list.push(mut words, node.sem.level)
+        list.push(mut words, node.sem.pos)
+        list.push(mut words, node.sem.count)
+        let sel_a: u32 = int.narrow(node.sel_anchor)
+        let sel_f: u32 = int.narrow(node.sel_focus)
+        list.push(mut words, sel_a)
+        list.push(mut words, sel_f)
     }
     let cnt: u32 = int.narrow(n)
     A11yWire(

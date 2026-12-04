@@ -114,10 +114,29 @@ pub fn click_role[Msg: plain](mut h: TestHarness[Msg], role: ui_core.a11y.A11yRo
     empty
 }
 
-// Automated Accessibility Audit checking interactive controls for labels, non-empty bounds,
-// and consistent focus tracking in the retained A11yTree.
+// The node with `role` whose name is `label`, with its role-specific state.
+pub fn find_node[Msg](mut h: TestHarness[Msg], role: ui_core.a11y.A11yRole, label: String) -> Option[ui_core.a11y.A11yNode] {
+    let _ = ui_core.root.sync_a11y(mut h.root)
+    for n in h.root.a11y.nodes {
+        if n.role == role && n.label == label {
+            return Some(clone(n))
+        }
+    }
+    None
+}
+
+// A container assistive technology lists by name: one without a name reads as "list" or
+// "table" with nothing to tell it from the next.
+fn wants_name(role: ui_core.a11y.A11yRole) -> bool noalloc {
+    role == RoleTable || role == RoleTree || role == RoleListBox || role == RoleRadioGroup
+        || role == RoleTabList
+}
+
+// Accessibility audit: every control has a name and a size, named containers have names, and
+// exactly one node is focused when the tree says one is.
 pub type A11yAuditIssue =
     UnlabeledControl(node_id: u32, role: ui_core.a11y.A11yRole)
+    | UnnamedContainer(node_id: u32, role: ui_core.a11y.A11yRole)
     | ZeroBoundsControl(node_id: u32, role: ui_core.a11y.A11yRole)
     | BrokenFocusState(focused_id: u32)
 
@@ -133,7 +152,12 @@ pub fn audit_a11y[Msg](mut h: TestHarness[Msg]) -> List[A11yAuditIssue] {
                 focus_matches = true
             }
         }
-        if n.role == RoleButton || n.role == RoleTextInput {
+        if wants_name(n.role) && string.byte_len(n.label) == 0 {
+            list.push(mut issues, UnnamedContainer(node_id: n.node_id, role: n.role))
+        }
+        let is_control = n.role == RoleTextInput
+            || (ui_core.a11y.role_is_leaf(n.role) && n.role != RoleSeparator && n.role != RoleCell)
+        if is_control {
             if float.le(n.bounds.w, 0.0f32) || float.le(n.bounds.h, 0.0f32) {
                 list.push(mut issues, ZeroBoundsControl(node_id: n.node_id, role: n.role))
             }

@@ -88,6 +88,11 @@ pub type RetainedTree[Msg] {
     texts: List[String],
     rich_spans: List[List[vnode.RichSpan]],
     placeholders: List[String],
+    // Accessibility: role and state from the style, and the name and value text given with
+    // `vnode.named` / `vnode.described`.
+    sems: List[style.SemStyle],
+    labels: List[String],
+    values: List[String],
     edits: List[Option[ui_text.text.TextEdit]],
     text_layouts: List[Option[ui_text.text.TextLayout]],
     clicks: List[Option[Msg]],
@@ -156,6 +161,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let texts: List[String] = list.new()
     let rich_spans: List[List[vnode.RichSpan]] = list.new()
     let placeholders: List[String] = list.new()
+    let sems: List[style.SemStyle] = list.new()
+    let labels: List[String] = list.new()
+    let values: List[String] = list.new()
     let edits: List[Option[ui_text.text.TextEdit]] = list.new()
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
     let clicks: List[Option[Msg]] = list.new()
@@ -188,6 +196,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         texts: take texts,
         rich_spans: take rich_spans,
         placeholders: take placeholders,
+        sems: take sems,
+        labels: take labels,
+        values: take values,
         edits: take edits,
         text_layouts: take text_layouts,
         clicks: take clicks,
@@ -258,6 +269,9 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         let empty_spans: List[vnode.RichSpan] = list.new()
         t.rich_spans[idx] = take empty_spans
         t.placeholders[idx] = string.new()
+        t.sems[idx] = style.sem_default()
+        t.labels[idx] = string.new()
+        t.values[idx] = string.new()
         t.edits[idx] = None
         t.text_layouts[idx] = None
         t.clicks[idx] = None
@@ -303,6 +317,9 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     let empty_spans2: List[vnode.RichSpan] = list.new()
     list.push(mut t.rich_spans, take empty_spans2)
     list.push(mut t.placeholders, string.new())
+    list.push(mut t.sems, style.sem_default())
+    list.push(mut t.labels, string.new())
+    list.push(mut t.values, string.new())
     list.push(mut t.edits, None)
     list.push(mut t.text_layouts, None)
     list.push(mut t.clicks, None)
@@ -649,6 +666,27 @@ fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
     }
 }
 
+// Stores a node's accessibility state and marks the accessibility tree stale when it changed.
+fn set_sem[Msg](mut t: RetainedTree[Msg], id: u32, sem: style.SemStyle, take label: String, take value: String) {
+    let idx: u64 = int.widen(id)
+    let mut changed = false
+    if !style.sem_eq(t.sems[idx], sem) {
+        t.sems[idx] = sem
+        changed = true
+    }
+    if t.labels[idx] != label {
+        t.labels[idx] = take label
+        changed = true
+    }
+    if t.values[idx] != value {
+        t.values[idx] = take value
+        changed = true
+    }
+    if changed {
+        std.bitset.set(mut t.dirty_a11y, idx)
+    }
+}
+
 // Reconciles a pure View[Msg] tree into the retained SoA tree, preserving untouched nodes,
 // MeasurementCaches, scroll state, and cached paint fragments whenever unchanged!
 pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.View[Msg]) {
@@ -676,7 +714,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
     let idx: u64 = int.widen(id)
     match take v {
         Empty => {},
-        BoxNode(key: _, style: rs, hover_style, on_click: take oc, children: take kids) => {
+        BoxNode(key: _, style: rs, hover_style, on_click: take oc, label: take lb, value: take vl, children: take kids) => {
+            set_sem(mut t, id, rs.sem, take lb, take vl)
             if !compact_style_eq(t.styles[idx], rs.layout) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
@@ -699,7 +738,11 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             reconcile_children(mut t, id, take kids)
         },
         TextNode(key: _, content: take content, style: rs) => {
+            set_sem(mut t, id, rs.sem, string.new(), string.new())
             let text_changed = t.texts[idx] != content
+            if text_changed {
+                std.bitset.set(mut t.dirty_a11y, idx)
+            }
             let font_changed = t.visuals[idx].font_id != rs.visual.font_id
                 || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
             if !compact_style_eq(t.styles[idx], rs.layout) || text_changed || font_changed {
@@ -715,6 +758,7 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             }
         },
         RichTextNode(key: _, spans: take spans, style: rs) => {
+            set_sem(mut t, id, rs.sem, string.new(), string.new())
             let lay_changed = !rich_spans_layout_eq(t.rich_spans[idx], spans)
             let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
             if !compact_style_eq(t.styles[idx], rs.layout) || lay_changed {
@@ -732,7 +776,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 mark_dirty_paint_only(mut t, id)
             }
         },
-        TextInputNode(key: _, value: take value, placeholder: take placeholder, style: rs, focus_style, on_submit: take os) => {
+        TextInputNode(key: _, value: take value, placeholder: take placeholder, style: rs, focus_style, on_submit: take os, label: take lb) => {
+            set_sem(mut t, id, rs.sem, take lb, string.new())
             let value_changed = match t.edits[idx] {
                 None => true,
                 Some(ed) => ed.text != value,
@@ -768,7 +813,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 std.bitset.set(mut t.dirty_a11y, idx)
             }
         },
-        ImageNode(key: _, image_id, style: rs) => {
+        ImageNode(key: _, image_id, style: rs, label: take lb) => {
+            set_sem(mut t, id, rs.sem, take lb, string.new())
             let img_changed = t.image_ids[idx] != image_id
             if !compact_style_eq(t.styles[idx], rs.layout) || img_changed {
                 t.styles[idx] = rs.layout
@@ -780,7 +826,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 mark_dirty_paint_only(mut t, id)
             }
         },
-        IconNode(key: _, icon_id, size, style: rs) => {
+        IconNode(key: _, icon_id, size, style: rs, label: take lb) => {
+            set_sem(mut t, id, rs.sem, take lb, string.new())
             let id_changed = t.icon_ids[idx] != icon_id
             let sz_changed = float.to_bits32(t.icon_sizes[idx]) != float.to_bits32(size)
             if !compact_style_eq(t.styles[idx], rs.layout) || sz_changed || id_changed {
@@ -794,7 +841,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
                 mark_dirty_paint_only(mut t, id)
             }
         },
-        ScrollNode(key: _, style: rs, scroll_x, scroll_y, child: take ch) => {
+        ScrollNode(key: _, style: rs, scroll_x, scroll_y, label: take lb, child: take ch) => {
+            set_sem(mut t, id, rs.sem, take lb, string.new())
             if !compact_style_eq(t.styles[idx], rs.layout) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
@@ -815,7 +863,8 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             list.push(mut one_kid, box.unbox(take ch))
             reconcile_children(mut t, id, take one_kid)
         },
-        OverlayNode(key: _, spec, style: rs, on_dismiss: take od, child: take ch) => {
+        OverlayNode(key: _, spec, style: rs, on_dismiss: take od, label: take lb, child: take ch) => {
+            set_sem(mut t, id, rs.sem, take lb, string.new())
             t.dismisses[idx] = take od
             if !compact_style_eq(t.styles[idx], rs.layout) {
                 t.styles[idx] = rs.layout

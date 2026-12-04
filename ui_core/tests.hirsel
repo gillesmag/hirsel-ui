@@ -290,7 +290,7 @@ fn a11y_tree_syncs_roles_focus_and_clears_dirty() -> Result[(), ()] {
     let mut kids: List[vnode.View[TestMsg]] = list.new()
     list.push(mut kids, vnode.button(vnode.key_str("btn"), string.from("Save"), [W(80.0), H(30.0)], [], Clicked(1u32)))
     list.push(mut kids, vnode.text_input(vnode.key_str("inp"), string.from("val"), string.from("Hint"), [W(120.0), H(30.0)], [], None))
-    list.push(mut kids, vnode.image(vnode.key_str("pic"), img_id, [W(24.0), H(24.0)]))
+    list.push(mut kids, vnode.named(vnode.image(vnode.key_str("pic"), img_id, [W(24.0), H(24.0)]), string.from("Logo")))
     root.set_view(mut rr, vnode.col([W(320.0), H(160.0)], take kids))
 
     assert(root.sync_a11y(mut rr))
@@ -1494,7 +1494,7 @@ fn wide_scroller(both: bool) -> vnode.View[TestMsg] {
     let none: List[vnode.View[TestMsg]] = list.new()
     let wide: vnode.View[TestMsg] = vnode.box_v([W(500.0), H(900.0)], take none)
     let ops: List[style.StyleOp] = if both { [W(200.0), H(100.0), ScrollXY] } else { [W(200.0), H(100.0), ScrollY] }
-    ScrollNode(key: vnode.key_str("pan"), style: style.resolve_ops(ops), scroll_x: 0.0f32, scroll_y: 0.0f32, child: box.new(take wide))
+    ScrollNode(key: vnode.key_str("pan"), style: style.resolve_ops(ops), scroll_x: 0.0f32, scroll_y: 0.0f32, label: string.new(), child: box.new(take wide))
 }
 
 @test
@@ -1671,5 +1671,156 @@ fn an_app_taking_text_itself_gets_the_input_method_and_its_commits_as_keys() -> 
     root.set_text_entry(mut rr, true)
     root.set_text_entry(mut rr, false)
     assert(count_ime(root.drain_signals(mut rr)) == (1u64, 1u64))
+    Ok(())
+}
+
+fn a11y_find(rr: root.RenderRoot[TestMsg], role: a11y.A11yRole, label: String) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn a11y_has(rr: root.RenderRoot[TestMsg], role: a11y.A11yRole, label: String) -> bool {
+    match a11y_find(rr, role, label) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn a11y_count(rr: root.RenderRoot[TestMsg], role: a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role { n += 1 }
+    }
+    n
+}
+
+fn sem_view(dark: bool, volume: f32) -> vnode.View[TestMsg] {
+    let mut kids: List[vnode.View[TestMsg]] = list.new()
+    // A switch named by the text inside it, with a decorative icon.
+    let mut sw: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut sw, vnode.icon(ui_text.outline.ICON_PLAY, 12.0f32, geom.hex(0xFFFFFF)))
+    list.push(mut sw, vnode.text_v(string.from("Dark mode"), []))
+    list.push(mut kids, vnode.clickable(vnode.key_str("sw"), [W(120.0), H(24.0), SemRole(RoleSwitch), SemChecked(dark)], [], Clicked(1u32), take sw))
+    // A slider with no text of its own: named and valued by the view.
+    let none: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut kids, vnode.described(
+        vnode.keyed_box(vnode.key_str("vol"), [W(120.0), H(12.0), SemRole(RoleSlider), SemRange(now: volume, min: 0.0, max: 10.0)], take none),
+        string.from("Volume"),
+        string.from("loud"),
+    ))
+    // A tab list inside two plain layout boxes.
+    let mut tabs: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut tabs, vnode.button(vnode.key_str("t1"), string.from("Files"), [W(60.0), H(24.0), SemRole(RoleTab), SemSelected(true), SemPos(pos: 1u32, count: 9u32)], [], Clicked(2u32)))
+    list.push(mut tabs, vnode.button(vnode.key_str("t2"), string.from("Search"), [W(60.0), H(24.0), SemRole(RoleTab), SemSelected(false), SemPos(pos: 2u32, count: 9u32)], [], Clicked(3u32)))
+    let strip: vnode.View[TestMsg] = vnode.named(vnode.row([SemRole(RoleTabList)], take tabs), string.from("Sidebar"))
+    let mut wrap: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut wrap, take strip)
+    let mut wrap2: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut wrap2, vnode.col([], take wrap))
+    list.push(mut kids, vnode.col([], take wrap2))
+    // Decoration, and a tree row that opens.
+    let mut deco: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut deco, vnode.text_v(string.from("ornament"), []))
+    list.push(mut kids, vnode.col([SemHidden], take deco))
+    let mut tr: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut tr, vnode.text_v(string.from("src"), []))
+    list.push(mut kids, vnode.row([H(20.0), SemRole(RoleTreeItem), SemExpanded(false), SemLevel(2u32)], take tr))
+    vnode.col([W(320.0), H(240.0)], take kids)
+}
+
+@test
+fn a11y_roles_states_and_names_come_from_the_view() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0f32, 240.0f32, 1.0f32)
+    root.set_view(mut rr, sem_view(false, 3.0f32))
+    assert(root.sync_a11y(mut rr))
+
+    // The switch is one node named by its text; the text and icon inside are not listed again.
+    let sw = option.unwrap(a11y_find(rr, RoleSwitch, string.from("Dark mode")))
+    assert(rr.a11y.nodes[sw].sem.checked == SemOff && rr.a11y.nodes[sw].clickable)
+    assert(list.len(rr.a11y.nodes[sw].children) == 0u64)
+    assert(a11y_count(rr, RoleImage) == 0u64)
+    assert(!a11y_has(rr, RoleLabel, string.from("Dark mode")))
+
+    let vol = option.unwrap(a11y_find(rr, RoleSlider, string.from("Volume")))
+    assert(rr.a11y.nodes[vol].value == "loud" && rr.a11y.nodes[vol].sem.has_range)
+    assert(float.to_bits32(rr.a11y.nodes[vol].sem.val_now) == float.to_bits32(3.0f32))
+
+    // Layout boxes without a role or name are not listed: the tab list hangs off the window.
+    assert(a11y_count(rr, RoleGroup) == 0u64)
+    let strip = option.unwrap(a11y_find(rr, RoleTabList, string.from("Sidebar")))
+    assert(list.len(rr.a11y.nodes[strip].children) == 2u64)
+    let files = option.unwrap(a11y_find(rr, RoleTab, string.from("Files")))
+    assert(rr.a11y.nodes[files].sem.selected == SemOn && rr.a11y.nodes[files].sem.count == 9u32)
+    assert(rr.a11y.nodes[0].role == RoleWindow && list.len(rr.a11y.nodes[0].children) == 4u64)
+
+    // Hidden parts are gone; the tree row carries its level and that it is closed.
+    assert(!a11y_has(rr, RoleLabel, string.from("ornament")))
+    let row = option.unwrap(a11y_find(rr, RoleTreeItem, string.from("src")))
+    assert(rr.a11y.nodes[row].sem.expanded == SemOff && rr.a11y.nodes[row].sem.level == 2u32)
+
+    // A state change alone rebuilds the tree, without a new layout.
+    assert(!root.sync_a11y(mut rr))
+    root.set_view(mut rr, sem_view(true, 3.0f32))
+    assert(root.sync_a11y(mut rr))
+    let sw2 = option.unwrap(a11y_find(rr, RoleSwitch, string.from("Dark mode")))
+    assert(rr.a11y.nodes[sw2].sem.checked == SemOn)
+
+    // The wire carries the role number, state flags, range and position.
+    let wire = a11y.pack_wire(rr.a11y)
+    assert(list.len(wire.words) == list.len(rr.a11y.nodes) * a11y.A11Y_NODE_WORDS)
+    let b = sw2 * a11y.A11Y_NODE_WORDS
+    assert(wire.words[b + 1] == 9u32)
+    let want = a11y.A11Y_FLAG_CHECKABLE | a11y.A11Y_FLAG_CHECKED | a11y.A11Y_FLAG_CLICKABLE
+    assert(wire.words[b + 2] & want == want)
+    let vb = vol * a11y.A11Y_NODE_WORDS
+    assert(wire.words[vb + 2] & a11y.A11Y_FLAG_RANGE != 0u32)
+    assert(wire.words[vb + 12] == float.to_bits32(3.0f32) && wire.words[vb + 14] == float.to_bits32(10.0f32))
+    let fb = files * a11y.A11Y_NODE_WORDS
+    assert(wire.words[fb + 16] == 1u32 && wire.words[fb + 17] == 9u32)
+    Ok(())
+}
+
+fn listbox_view(active: u64) -> vnode.View[TestMsg] {
+    let mut opts: List[vnode.View[TestMsg]] = list.new()
+    for i in 0u64 .. 3 {
+        let mut one: List[vnode.View[TestMsg]] = list.new()
+        list.push(mut one, vnode.text_v(if i == 0 { string.from("Red") } else if i == 1 { string.from("Green") } else { string.from("Blue") }, []))
+        let ops: List[style.StyleOp] = if i == active {
+            [H(20.0), SemRole(RoleOption), SemSelected(true), SemActive]
+        } else {
+            [H(20.0), SemRole(RoleOption), SemSelected(false)]
+        }
+        list.push(mut opts, vnode.row(ops, take one))
+    }
+    let inner: vnode.View[TestMsg] = vnode.named(vnode.col([W(120.0), SemRole(RoleListBox)], take opts), string.from("Colour"))
+    let mut page: List[vnode.View[TestMsg]] = list.new()
+    list.push(mut page, vnode.focusable(vnode.key_str("lb"), 0, 0u64, take inner))
+    vnode.col([W(200.0), H(120.0)], take page)
+}
+
+@test
+fn a11y_focus_lands_on_the_listed_node_and_follows_the_active_item() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 120.0f32, 1.0f32)
+    root.set_view(mut rr, listbox_view(9u64))
+    assert(root.focus_key(mut rr, vnode.key_str("lb")))
+    assert(root.sync_a11y(mut rr))
+    // The focus wrapper is not listed; the list box inside it is what has focus.
+    let lb = option.unwrap(a11y_find(rr, RoleListBox, string.from("Colour")))
+    assert(rr.a11y.nodes[lb].focused && rr.a11y.focused_id == rr.a11y.nodes[lb].node_id)
+
+    // With an active item, that item is the focused one and the only one flagged.
+    root.set_view(mut rr, listbox_view(1u64))
+    assert(root.sync_a11y(mut rr))
+    let green = option.unwrap(a11y_find(rr, RoleOption, string.from("Green")))
+    assert(rr.a11y.focused_id == rr.a11y.nodes[green].node_id)
+    let mut flagged: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.focused { flagged += 1 }
+    }
+    assert(flagged == 1u64 && rr.a11y.nodes[green].focused)
     Ok(())
 }

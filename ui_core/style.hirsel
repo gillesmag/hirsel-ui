@@ -99,9 +99,80 @@ pub type VisualStyle {
     font_id: u32,
 }
 
+// A three-way state: the node has no such state, or has it and it is off or on.
+pub type SemState: key = SemNone | SemOff | SemOn | SemMixedState
+
+// What a node is and what state it is in, for assistive technology (ui_core.a11y). Nothing
+// here affects layout, paint or input.
+pub type SemStyle {
+    has_role: bool,
+    role: a11y.A11yRole,
+    checked: SemState,
+    selected: SemState,
+    expanded: SemState,
+    pressed: SemState,
+    disabled: bool,
+    has_popup: bool,
+    modal: bool,
+    read_only: bool,
+    hidden: bool,
+    active: bool,
+    vertical: bool,
+    has_range: bool,
+    val_now: f32,
+    val_min: f32,
+    val_max: f32,
+    level: u32,
+    pos: u32,
+    count: u32,
+}
+
+pub fn sem_default() -> SemStyle noalloc {
+    SemStyle(
+        has_role: false,
+        role: RoleGroup,
+        checked: SemNone,
+        selected: SemNone,
+        expanded: SemNone,
+        pressed: SemNone,
+        disabled: false,
+        has_popup: false,
+        modal: false,
+        read_only: false,
+        hidden: false,
+        active: false,
+        vertical: false,
+        has_range: false,
+        val_now: 0.0,
+        val_min: 0.0,
+        val_max: 0.0,
+        level: 0u32,
+        pos: 0u32,
+        count: 0u32,
+    )
+}
+
+fn sem_flag(on: bool) -> SemState noalloc {
+    if on { SemOn } else { SemOff }
+}
+
+pub fn sem_eq(a: SemStyle, b: SemStyle) -> bool noalloc {
+    a.has_role == b.has_role && a.role == b.role
+        && a.checked == b.checked && a.selected == b.selected
+        && a.expanded == b.expanded && a.pressed == b.pressed
+        && a.disabled == b.disabled && a.has_popup == b.has_popup && a.modal == b.modal
+        && a.read_only == b.read_only && a.hidden == b.hidden && a.active == b.active
+        && a.vertical == b.vertical && a.has_range == b.has_range
+        && float.to_bits32(a.val_now) == float.to_bits32(b.val_now)
+        && float.to_bits32(a.val_min) == float.to_bits32(b.val_min)
+        && float.to_bits32(a.val_max) == float.to_bits32(b.val_max)
+        && a.level == b.level && a.pos == b.pos && a.count == b.count
+}
+
 pub type ResolvedStyle {
     layout: CompactStyle,
     visual: VisualStyle,
+    sem: SemStyle,
 }
 
 // Ergonomic declarative modifier sum type:
@@ -170,6 +241,40 @@ pub type StyleOp =
     // Takes a clickable node out of the Tab order: one of a group that shares a single tab
     // stop and moves focus among its members with the arrow keys.
     | NoTabStop
+    // Accessibility (ui_core.a11y). The role says what the node is; without one it is worked
+    // out from the node: text is a label, a clickable box a button, and so on.
+    | SemRole(a11y.A11yRole)
+    // A check box, switch, radio button or checkable menu item, and whether it is on.
+    | SemChecked(bool)
+    // A check box standing for a group that is partly on.
+    | SemMixed
+    // A tab, option, row or cell that can be selected, and whether it is.
+    | SemSelected(bool)
+    // A tree row, disclosure, combo box or menu button that opens, and whether it is open.
+    | SemExpanded(bool)
+    // A toggle button, and whether it is down.
+    | SemPressed(bool)
+    | SemDisabled
+    // Pressing the node opens a menu or list.
+    | SemPopup
+    // A dialog that keeps the rest of the window out of reach while it is open.
+    | SemModal
+    | SemReadOnly
+    // The node and everything inside it are decoration: left out of the accessibility tree.
+    | SemHidden
+    // The item keyboard focus is on inside a widget whose own node holds the real focus: the
+    // highlighted option of an open list, the current cell of a grid. Set it only while the
+    // widget is focused or its popup is open; assistive technology is told this node has focus.
+    | SemActive
+    // A slider, separator, tab list or scroll bar that runs top to bottom.
+    | SemVertical
+    // A slider, spin button, progress bar or splitter: where it is, and its limits.
+    | SemRange(now: f32, min: f32, max: f32)
+    // Depth of a tree row or level of a heading, from 1.
+    | SemLevel(u32)
+    // The node is item `pos` (from 1) of `count`, where the tree holds only some of them: rows
+    // of a virtual list, cells of a table (a row gives its row number, a cell its column).
+    | SemPos(pos: u32, count: u32)
 
 pub const INF_SIZE: f32 = 1.0e9f32
 
@@ -229,7 +334,7 @@ pub fn visual_default() -> VisualStyle noalloc {
 }
 
 pub fn resolved_default() -> ResolvedStyle noalloc {
-    ResolvedStyle(layout: compact_default(), visual: visual_default())
+    ResolvedStyle(layout: compact_default(), visual: visual_default(), sem: sem_default())
 }
 
 pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
@@ -325,6 +430,27 @@ pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
         Multiline => { s.layout.multiline = true },
         CompositorLayer => { s.layout.compositor_layer = true },
         NoTabStop => { s.layout.tab_skip = true },
+        SemRole(r) => { s.sem.has_role = true; s.sem.role = r },
+        SemChecked(on) => { s.sem.checked = sem_flag(on) },
+        SemMixed => { s.sem.checked = SemMixedState },
+        SemSelected(on) => { s.sem.selected = sem_flag(on) },
+        SemExpanded(on) => { s.sem.expanded = sem_flag(on) },
+        SemPressed(on) => { s.sem.pressed = sem_flag(on) },
+        SemDisabled => { s.sem.disabled = true },
+        SemPopup => { s.sem.has_popup = true },
+        SemModal => { s.sem.modal = true },
+        SemReadOnly => { s.sem.read_only = true },
+        SemHidden => { s.sem.hidden = true },
+        SemActive => { s.sem.active = true },
+        SemVertical => { s.sem.vertical = true },
+        SemRange(now, min, max) => {
+            s.sem.has_range = true
+            s.sem.val_now = now
+            s.sem.val_min = min
+            s.sem.val_max = max
+        },
+        SemLevel(n) => { s.sem.level = n },
+        SemPos(pos, count) => { s.sem.pos = pos; s.sem.count = count },
     }
 }
 
