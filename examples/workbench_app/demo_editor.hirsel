@@ -1,0 +1,890 @@
+// The editing engine on show: a rich text editor with a toolbar and its HTML and plain
+// text written under it, two labelled fields (one validated), and a message composer with
+// mention pills that sends on Enter.
+//
+// The module keeps its own state and messages; the app maps them in (`demo_view`, `update`
+// and the `on_*` functions, `sync` after layout). Two things it asks of the app beyond the
+// other pages: `text_entry_wanted` says when typed text is the page's own (hand it to
+// `ui_core.root.set_text_entry`), and clipboard text that arrives as `SigPaste` goes to
+// `on_paste`.
+//
+// Ported from Rune (MIT): crates/rune-kit/examples/rich_editor.rs (the toolbar, the
+// document and the readouts) and crates/rune-kit/src/controls/field.rs (the field card).
+
+// Toolbar marks.
+pub const MARK_BOLD: u32 = 0
+pub const MARK_ITALIC: u32 = 1
+pub const MARK_UNDERLINE: u32 = 2
+pub const MARK_STRIKE: u32 = 3
+pub const MARK_CODE: u32 = 4
+pub const MARK_LINK: u32 = 5
+
+// Toolbar blocks.
+pub const BLOCK_BULLET: u32 = 0
+pub const BLOCK_NUMBERED: u32 = 1
+pub const BLOCK_QUOTE: u32 = 2
+pub const BLOCK_HEADING: u32 = 3
+pub const BLOCK_CODE: u32 = 4
+
+pub type DemoMsg: key =
+    // A press on the document or the composer: the caret itself is placed by the drag.
+    PressDoc
+    | PressComposer
+    | ToggleMark(u32)
+    | ToggleBlock(u32)
+    | InsertRule
+    | InsertPill
+    | Undo
+    | Redo
+    | ToggleReadOnly
+    | Mention
+    | Send
+    | EmailSubmit
+
+// A press or a drag step on an area, kept until `sync` has the root to measure with.
+type Press {
+    key: u64,
+    x: f32,
+    y: f32,
+    extend: bool,
+}
+
+pub type Demo {
+    doc: ui_widgets.textarea.TextAreaState,
+    composer: ui_widgets.textarea.TextAreaState,
+    // What the composer sent, oldest first.
+    sent: List[String],
+    name: String,
+    email: String,
+    // The address as it was when Enter was last pressed in its input.
+    email_checked: bool,
+    // Pills put into the document so far.
+    pills: u32,
+    // The bold and italic faces of the interface font; 0 for none.
+    bold_font: u32,
+    italic_font: u32,
+    // Key of the node with the keyboard, as `sync` last read it.
+    focus_key: u64,
+    // A node to give the keyboard to once it is laid out, and how often that was tried.
+    focus_want: Option[u64],
+    focus_tries: u32,
+    presses: List[Press],
+    // The area a drag is selecting in; 0 for none.
+    dragging: u64,
+    // Text for the system clipboard, and a paste to ask it for: `sync` does both.
+    clip_out: Option[String],
+    paste_wanted: bool,
+}
+
+fn k(name: String) -> u64 { ui_core.vnode.key_str(name) }
+
+pub fn doc_key() -> u64 { k("editor_doc") }
+pub fn composer_key() -> u64 { k("editor_composer") }
+pub fn name_key() -> u64 { k("editor_name") }
+pub fn email_key() -> u64 { k("editor_email") }
+pub fn mark_key(which: u32) -> u64 { ui_core.vnode.key_indexed("editor_mark", int.widen(which)) }
+pub fn block_key(which: u32) -> u64 { ui_core.vnode.key_indexed("editor_block", int.widen(which)) }
+pub fn rule_key() -> u64 { k("editor_rule") }
+pub fn pill_key() -> u64 { k("editor_pill") }
+pub fn undo_key() -> u64 { k("editor_undo") }
+pub fn redo_key() -> u64 { k("editor_redo") }
+pub fn lock_key() -> u64 { k("editor_lock") }
+pub fn mention_key() -> u64 { k("editor_mention") }
+pub fn send_key() -> u64 { k("editor_send") }
+
+const GAP: f32 = 12.0
+const SAMPLE: String = "<h2>Release notes</h2><p>One <b>editing engine</b> for every field: <i>marks</i>, blocks, <code>pills</code> and <a href=\"https://example.org/undo\">undo</a>.</p><ul><li>Typing joins into one undo step</li><li>Reviewed by <span data-pill=\"user:ada\">@ada</span></li></ul><blockquote>Ported from Rune.</blockquote>"
+
+pub fn demo_new() -> Demo {
+    let mut doc = ui_edit.edit.new_rich(string.new())
+    ui_edit.html.load_html(mut doc, SAMPLE)
+    ui_edit.edit.move_doc_end(mut doc, false)
+    let mut composer = ui_edit.edit.new(string.new())
+    composer.enter_submits = true
+    let sent: List[String] = list.new()
+    let presses: List[Press] = list.new()
+    Demo(
+        doc: ui_widgets.textarea.textarea_of(take doc),
+        composer: ui_widgets.textarea.textarea_of(take composer),
+        sent: take sent,
+        name: "Ada Lovelace",
+        email: string.new(),
+        email_checked: false,
+        pills: 0,
+        bold_font: 0,
+        italic_font: 0,
+        focus_key: 0,
+        focus_want: None,
+        focus_tries: 0,
+        presses: take presses,
+        dragging: 0,
+        clip_out: None,
+        paste_wanted: false,
+    )
+}
+
+// The bold and italic faces of the interface font, once the app has loaded them. Without
+// them strong text is drawn in a colour and emphasis muted.
+pub fn set_fonts(mut d: Demo, bold: u32, italic: u32) noalloc {
+    d.bold_font = bold
+    d.italic_font = italic
+}
+
+// The document or the composer has the keyboard: typed text is the page's own.
+pub fn text_entry_wanted(d: Demo) -> bool {
+    d.focus_key == doc_key() || d.focus_key == composer_key()
+}
+
+fn doc_look(th: ui_widgets.theme.Theme, d: Demo) -> ui_widgets.textarea.AreaLook {
+    let mut look = ui_widgets.textarea.area_look(th, d.bold_font, d.italic_font)
+    look.max_h = 220.0
+    look
+}
+
+fn composer_look(th: ui_widgets.theme.Theme, d: Demo) -> ui_widgets.textarea.AreaLook {
+    ui_widgets.textarea.composer_look(th, d.bold_font, d.italic_font, 88.0)
+}
+
+// What is wrong with the address; empty when nothing is, or nothing has been typed.
+pub fn email_error(d: Demo) -> String {
+    let raw = string.as_bytes(d.email)
+    let n = list.len(raw)
+    if n == 0 { return if d.email_checked { "An address is required." } else { string.new() } }
+    let mut at: Option[u64] = None
+    for i in 0 .. n {
+        if raw[i] == 32 { return "An address has no spaces." }
+        if raw[i] == 64 {
+            if at != None { return "An address has one @." }
+            at = Some(i)
+        }
+    }
+    match at {
+        Some(i) => if i == 0 || i + 1 == n { "Something goes on both sides of the @." } else { string.new() },
+        None => "An address has an @ in it.",
+    }
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+fn want_focus(mut d: Demo, key: u64) {
+    d.focus_want = Some(key)
+    d.focus_tries = 0
+}
+
+fn mark_of(which: u32) -> ui_edit.model.Mark {
+    if which == MARK_BOLD { return MkBold }
+    if which == MARK_ITALIC { return MkItalic }
+    if which == MARK_UNDERLINE { return MkUnderline }
+    if which == MARK_STRIKE { return MkStrike }
+    if which == MARK_CODE { return MkCode }
+    MkLink(url: "https://example.org/")
+}
+
+fn block_of(which: u32) -> ui_edit.model.Block noalloc {
+    if which == BLOCK_BULLET { return BlkBullet(level: 0u8) }
+    if which == BLOCK_NUMBERED { return BlkNumbered(level: 0u8) }
+    if which == BLOCK_QUOTE { return BlkQuote }
+    if which == BLOCK_HEADING { return BlkHeading(level: 2u8) }
+    BlkCode
+}
+
+fn link_on(d: Demo) -> bool {
+    match ui_edit.rich.link_at_selection(d.doc.edit) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn mark_on(d: Demo, which: u32) -> bool {
+    if which == MARK_LINK { return link_on(d) }
+    ui_edit.rich.mark_active(d.doc.edit, mark_of(which))
+}
+
+fn block_on(d: Demo, which: u32) -> bool {
+    let line = ui_edit.edit.line_of(d.doc.edit, d.doc.edit.focus)
+    let here = ui_edit.edit.block_of(d.doc.edit, line)
+    match here {
+        BlkBullet(..) => which == BLOCK_BULLET,
+        BlkNumbered(..) => which == BLOCK_NUMBERED,
+        BlkQuote => which == BLOCK_QUOTE,
+        BlkHeading(..) => which == BLOCK_HEADING,
+        BlkCode => which == BLOCK_CODE,
+        _ => false,
+    }
+}
+
+// Sends what the composer holds, pills as their labels, and empties it.
+fn send(mut d: Demo) {
+    let text = ui_edit.html.to_plain(d.composer.edit)
+    if string.byte_len(string.trim(text)) == 0 { return }
+    list.push(mut d.sent, take text)
+    // Three are shown; older ones are dropped.
+    if list.len(d.sent) > 3 {
+        let mut kept: List[String] = list.with_capacity(3)
+        for i in list.len(d.sent) - 3 .. list.len(d.sent) {
+            list.push(mut kept, string.from(d.sent[i]))
+        }
+        d.sent = take kept
+    }
+    let mut next = ui_edit.edit.new(string.new())
+    next.enter_submits = true
+    d.composer = ui_widgets.textarea.textarea_of(take next)
+}
+
+pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+    let _ = now
+    match msg {
+        PressDoc => {},
+        PressComposer => {},
+        ToggleMark(which) => {
+            if which == MARK_LINK {
+                // Over the selection: a link goes on, or the one there comes off.
+                let url = if link_on(d) { string.new() } else { "https://example.org/" }
+                let _ = ui_edit.rich.set_link(mut d.doc.edit, url)
+            } else {
+                let _ = ui_edit.rich.toggle_mark(mut d.doc.edit, mark_of(which))
+            }
+            want_focus(mut d, doc_key())
+        },
+        ToggleBlock(which) => {
+            let _ = ui_edit.rich.toggle_block(mut d.doc.edit, block_of(which))
+            want_focus(mut d, doc_key())
+        },
+        InsertRule => {
+            let _ = ui_edit.rich.insert_rule(mut d.doc.edit)
+            want_focus(mut d, doc_key())
+        },
+        InsertPill => {
+            d.pills += 1
+            let n = d.pills
+            let _ = ui_edit.rich.insert_pill(mut d.doc.edit, "file:\(n)", "notes-\(n).md")
+            want_focus(mut d, doc_key())
+        },
+        Undo => {
+            let _ = ui_widgets.textarea.textarea_undo(mut d.doc)
+            want_focus(mut d, doc_key())
+        },
+        Redo => {
+            let _ = ui_widgets.textarea.textarea_redo(mut d.doc)
+            want_focus(mut d, doc_key())
+        },
+        ToggleReadOnly => {
+            d.doc.edit.read_only = !d.doc.edit.read_only
+            want_focus(mut d, doc_key())
+        },
+        Mention => {
+            let _ = ui_edit.rich.insert_pill(mut d.composer.edit, "user:grace", "@grace")
+            let _ = ui_edit.edit.insert_text(mut d.composer.edit, " ")
+            want_focus(mut d, composer_key())
+        },
+        Send => {
+            send(mut d)
+            want_focus(mut d, composer_key())
+        },
+        EmailSubmit => { d.email_checked = true },
+    }
+}
+
+// A key the root did not use, while the node with `focus_key` has the keyboard.
+pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
+    let _ = now
+    if focus_key != doc_key() && focus_key != composer_key() { return false }
+    let in_doc = focus_key == doc_key()
+    let out = if in_doc {
+        ui_widgets.textarea.textarea_key(mut d.doc, codepoint, key_code, mods)
+    } else {
+        ui_widgets.textarea.textarea_key(mut d.composer, codepoint, key_code, mods)
+    }
+    let ui_edit.keys.KeyOutcome(handled: handled, submit: submit, clipboard: take copied, wants_paste: wants_paste, ..) = take out
+    if let Some(take text) = take copied {
+        d.clip_out = Some(take text)
+    }
+    if wants_paste { d.paste_wanted = true }
+    if submit && !in_doc { send(mut d) }
+    handled
+}
+
+// Clipboard text for the area with the keyboard: the answer to its paste request.
+pub fn on_paste(mut d: Demo, text: String) -> bool {
+    if d.focus_key == doc_key() {
+        ui_widgets.textarea.textarea_paste(mut d.doc, text)
+        return true
+    }
+    if d.focus_key == composer_key() {
+        ui_widgets.textarea.textarea_paste(mut d.composer, text)
+        return true
+    }
+    false
+}
+
+pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let _ = now
+    if drag.key != doc_key() && drag.key != composer_key() { return false }
+    // The press puts the caret down (Shift held extends from where it was); each move
+    // after it stretches the selection.
+    let extend = d.dragging == drag.key || (drag.mods & ui_core.root.MOD_SHIFT) != 0
+    list.push(mut d.presses, Press(key: drag.key, x: drag.x, y: drag.y, extend: extend))
+    d.dragging = drag.key
+    true
+}
+
+pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    let _ = cancelled
+    if key != d.dragging || key == 0 { return false }
+    d.dragging = 0
+    true
+}
+
+pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
+    let _ = d.focus_key
+    let _ = turn.key
+    false
+}
+
+pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
+    let _ = d.focus_key
+    let _ = turn.key
+    let _ = now
+    false
+}
+
+pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
+    if key == name_key() {
+        d.name = string.from(value)
+        return true
+    }
+    if key == email_key() {
+        d.email = string.from(value)
+        return true
+    }
+    false
+}
+
+pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
+    let _ = d.focus_key
+    let _ = key
+    let _ = x
+    let _ = y
+    false
+}
+
+// After layout: places the carets the pointer asked for, redoes Up and Down by measure,
+// keeps the caret in sight, and talks to the clipboard.
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let _ = now
+    let mut changed = false
+    // Only the measures of a look matter here, and they are the same in every theme.
+    let th = ui_widgets.theme.theme_dark()
+    let look_doc = doc_look(th, d)
+    let look_composer = composer_look(th, d)
+    if let Some(key) = d.focus_want {
+        if ui_core.root.focus_key(mut rr, key) || d.focus_tries >= 2 {
+            d.focus_want = None
+        } else {
+            // Not laid out yet: once more after the next frame.
+            d.focus_tries += 1
+        }
+        changed = true
+    }
+    let focus = ui_core.root.focused_key(rr)
+    if focus != d.focus_key {
+        d.focus_key = focus
+        changed = true
+    }
+    let presses = replace(mut d.presses, list.new())
+    for p in presses {
+        if p.key == doc_key() {
+            ui_widgets.textarea.area_press(mut rr, mut d.doc, p.key, look_doc, p.x, p.y, p.extend)
+        } else {
+            ui_widgets.textarea.area_press(mut rr, mut d.composer, p.key, look_composer, p.x, p.y, p.extend)
+        }
+        changed = true
+    }
+    if d.focus_key == doc_key() {
+        if ui_widgets.textarea.area_sync(mut d.doc, mut rr, doc_key(), look_doc) { changed = true }
+        if let Some(at) = ui_widgets.textarea.area_caret_rect(mut rr, d.doc, doc_key(), look_doc) {
+            ui_core.root.set_ime_rect(mut rr, at)
+        }
+    } else if d.focus_key == composer_key() {
+        if ui_widgets.textarea.area_sync(mut d.composer, mut rr, composer_key(), look_composer) { changed = true }
+        if let Some(at) = ui_widgets.textarea.area_caret_rect(mut rr, d.composer, composer_key(), look_composer) {
+            ui_core.root.set_ime_rect(mut rr, at)
+        }
+    }
+    if let Some(take text) = replace(mut d.clip_out, None) {
+        ui_core.root.clipboard_store(mut rr, take text)
+    }
+    if d.paste_wanted {
+        d.paste_wanted = false
+        ui_core.root.clipboard_request(mut rr)
+    }
+    changed
+}
+
+pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
+    let _ = d.focus_key
+    let _ = now
+    let _ = dt_s
+    false
+}
+
+pub fn wants_frames(d: Demo, now: f64) -> bool {
+    let _ = now
+    match d.focus_want {
+        Some(_) => true,
+        None => list.len(d.presses) > 0,
+    }
+}
+
+// ============================================================================
+// View
+// ============================================================================
+
+fn caption(th: ui_widgets.theme.Theme, take s: String, size: f32, strong: bool) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
+}
+
+fn card(th: ui_widgets.theme.Theme, key_name: String, width: f32, title: String, hint: String, take body: List[ui_core.vnode.View[DemoMsg]]) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.text_v(
+        string.from(title),
+        [FontSize(13.5), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)],
+    ),
+        caption(th, string.from(hint), 11.5, false)]
+    for take v in take body {
+        list.push(mut kids, take v)
+    }
+    ui_core.vnode.keyed_box(
+        k(key_name),
+        [Col, W(width), Pad(14.0), Gap(10.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
+        take kids,
+    )
+}
+
+// A toolbar button: `label` drawn, `name` read out, lit while `on`.
+fn tool(th: ui_widgets.theme.Theme, key: u64, label: String, name: String, on: bool, pressable: bool, take msg: DemoMsg) -> ui_core.vnode.View[DemoMsg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        H(26.0), MinW(28.0), PadXY(x: 8.0, y: 4.0), Radius(th.radius_sm),
+        Bg(if on { ui_core.geom.color_scale_alpha(th.accent, 0.28) } else { th.surface_alt }),
+        Border(width: 1.0, color: if on { th.accent } else { th.border }),
+        FontSize(12.0), FontId(th.font_ui), TextColor(if on { th.text } else { th.text_muted }),
+    ]
+    if pressable { list.push(mut ops, SemPressed(on)) }
+    ui_core.vnode.named(
+        ui_core.vnode.button(key, string.from(label), ops, [Bg(th.surface_raised), TextColor(th.text)], take msg),
+        string.from(name),
+    )
+}
+
+fn gap_v(w: f32) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.box_v([W(w)], list.new())
+}
+
+fn toolbar(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.View[DemoMsg] {
+    let mut kids: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(20)
+    list.push(mut kids, tool(th, mark_key(MARK_BOLD), "B", "Bold", mark_on(d, MARK_BOLD), true, ToggleMark(MARK_BOLD)))
+    list.push(mut kids, tool(th, mark_key(MARK_ITALIC), "I", "Italic", mark_on(d, MARK_ITALIC), true, ToggleMark(MARK_ITALIC)))
+    list.push(mut kids, tool(th, mark_key(MARK_UNDERLINE), "U", "Underline", mark_on(d, MARK_UNDERLINE), true, ToggleMark(MARK_UNDERLINE)))
+    list.push(mut kids, tool(th, mark_key(MARK_STRIKE), "S", "Strike through", mark_on(d, MARK_STRIKE), true, ToggleMark(MARK_STRIKE)))
+    list.push(mut kids, tool(th, mark_key(MARK_CODE), "Code", "Inline code", mark_on(d, MARK_CODE), true, ToggleMark(MARK_CODE)))
+    list.push(mut kids, tool(th, mark_key(MARK_LINK), "Link", "Link", mark_on(d, MARK_LINK), true, ToggleMark(MARK_LINK)))
+    list.push(mut kids, gap_v(6.0))
+    list.push(mut kids, tool(th, block_key(BLOCK_HEADING), "H2", "Heading", block_on(d, BLOCK_HEADING), true, ToggleBlock(BLOCK_HEADING)))
+    list.push(mut kids, tool(th, block_key(BLOCK_BULLET), "List", "Bulleted list", block_on(d, BLOCK_BULLET), true, ToggleBlock(BLOCK_BULLET)))
+    list.push(mut kids, tool(th, block_key(BLOCK_NUMBERED), "1.", "Numbered list", block_on(d, BLOCK_NUMBERED), true, ToggleBlock(BLOCK_NUMBERED)))
+    list.push(mut kids, tool(th, block_key(BLOCK_QUOTE), "Quote", "Quote", block_on(d, BLOCK_QUOTE), true, ToggleBlock(BLOCK_QUOTE)))
+    list.push(mut kids, tool(th, block_key(BLOCK_CODE), "Block", "Code block", block_on(d, BLOCK_CODE), true, ToggleBlock(BLOCK_CODE)))
+    list.push(mut kids, tool(th, rule_key(), "Rule", "Insert a rule", false, false, InsertRule))
+    list.push(mut kids, tool(th, pill_key(), "Pill", "Insert a file pill", false, false, InsertPill))
+    list.push(mut kids, gap_v(6.0))
+    list.push(mut kids, tool(th, undo_key(), "Undo", "Undo", false, false, Undo))
+    list.push(mut kids, tool(th, redo_key(), "Redo", "Redo", false, false, Redo))
+    list.push(mut kids, tool(th, lock_key(), "Lock", "Read only", d.doc.edit.read_only, true, ToggleReadOnly))
+    ui_core.vnode.named(
+        ui_core.vnode.box_v([Row, Wrap, Gap(4.0), AlignItems(AlignCenter), SemRole(RoleToolbar)], take kids),
+        "Formatting",
+    )
+}
+
+// What the document exports, in a well of its own: `title` over `body` in the code font.
+fn readout(th: ui_widgets.theme.Theme, title: String, take body: String, height: f32) -> ui_core.vnode.View[DemoMsg] {
+    ui_core.vnode.col([Gap(4.0)], [
+        caption(th, string.from(title), 11.0, false),
+        ui_core.vnode.box_v(
+            [H(height), Clip, Pad(8.0), Radius(th.radius_sm), Bg(th.surface_alt)],
+            [ui_core.vnode.text_v(take body, [FontSize(11.0), FontId(th.font_mono), TextColor(th.accent), LineHeight(15.0)])],
+        ),
+    ])
+}
+
+fn rich_card(th: ui_widgets.theme.Theme, d: Demo, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    let look = doc_look(th, d)
+    let mut extras = ui_widgets.textarea.no_extras()
+    extras.placeholder = "Write something\u{2026}"
+    let area = ui_widgets.textarea.area_view(doc_key(), "Document", d.doc, d.focus_key == doc_key(), look, [MinH(120.0)], extras, PressDoc)
+    let pills = list.len(ui_edit.rich.pills(d.doc.edit))
+    let steps = if ui_edit.edit.can_undo(d.doc.edit) { "undo ready" } else { "nothing to undo" }
+    let mut body: List[ui_core.vnode.View[DemoMsg]] = [
+        toolbar(th, d),
+        take area,
+        caption(th, "\(pills) pills, \(steps)", 11.0, false),
+        readout(th, "HTML", ui_edit.html.to_html(d.doc.edit), 96.0),
+        readout(th, "Plain text", ui_edit.html.to_plain(d.doc.edit), 66.0),
+    ]
+    card(th, "editor_card_rich", w, "Rich text", "Ctrl+B, I, U; Tab in a list; Shift+Enter for a soft break", take body)
+}
+
+fn fields_card(th: ui_widgets.theme.Theme, d: Demo, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    let look = ui_widgets.text_input.input_look(th)
+    let no_submit: Option[DemoMsg] = None
+    let mut name_words = ui_widgets.text_input.field_text("Display name")
+    name_words.suffix = "Shown beside what you write."
+    let name_field = ui_widgets.text_input.field(th, take name_words, [], ui_widgets.text_input.text_input(
+        name_key(),
+        ui_widgets.text_input.input_spec("Display name", string.from(d.name), "Your name"),
+        look,
+        [],
+        take no_submit,
+    ))
+    let error = email_error(d)
+    let mut email_words = ui_widgets.text_input.field_text("Email")
+    email_words.prefix = "Where replies go."
+    email_words.suffix = "Checked as you type."
+    email_words.error = string.from(error)
+    let mut spec = ui_widgets.text_input.input_spec("Email", string.from(d.email), "you@example.org")
+    spec.invalid = string.byte_len(error) > 0
+    let email_field = ui_widgets.text_input.field(th, take email_words, [], ui_widgets.text_input.text_input(
+        email_key(),
+        take spec,
+        look,
+        [],
+        Some(EmailSubmit),
+    ))
+    card(th, "editor_card_fields", w, "Fields", "A label, help and a validation message round an input", [take name_field, take email_field])
+}
+
+fn composer_card(th: ui_widgets.theme.Theme, d: Demo, w: f32) -> ui_core.vnode.View[DemoMsg] {
+    let look = composer_look(th, d)
+    let focused = d.focus_key == composer_key()
+    let mut extras = ui_widgets.textarea.no_extras()
+    extras.placeholder = "Message\u{2026}"
+    // The messages have a box of their own, there even when empty, so that the composer
+    // under it keeps its place in the view (and with it the keyboard) when one is sent.
+    let mut said: List[ui_core.vnode.View[DemoMsg]] = list.with_capacity(3)
+    for m in d.sent {
+        list.push(mut said, ui_core.vnode.box_v(
+            [PadXY(x: 10.0, y: 6.0), Radius(th.radius_md), Bg(th.surface_alt)],
+            [ui_core.vnode.text_v(string.from(m), [FontSize(13.0), FontId(th.font_ui), TextColor(th.text), LineHeight(18.0)])],
+        ))
+    }
+    let mut body: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.keyed_box(k("editor_sent"), [Col, Gap(6.0)], take said)]
+    let area = ui_widgets.textarea.area_view(composer_key(), "Message", d.composer, focused, look, [WGrow(1.0), Shrink(1.0), MinW(0.0)], extras, PressComposer)
+    let buttons = ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], [
+        tool(th, mention_key(), "@", "Mention someone", false, false, Mention),
+        tool(th, send_key(), "Send", "Send", false, false, Send),
+    ])
+    // The composer draws no frame; the box round it and its buttons is the frame.
+    list.push(mut body, ui_core.vnode.box_v(
+        [
+            Row, Gap(8.0), AlignItems(AlignEnd), Pad(8.0), Radius(th.radius_md), Bg(th.surface_alt),
+            Border(width: if focused { 1.5f32 } else { 1.0f32 }, color: if focused { th.border_focus } else { th.border }),
+        ],
+        [take area, take buttons],
+    ))
+    card(th, "editor_card_composer", w, "Composer", "Enter sends, Shift+Enter breaks the line; it grows, then scrolls", take body)
+}
+
+pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
+    if float.lt(w, 700.0f32) {
+        return ui_core.vnode.col([W(w), H(h), Gap(GAP), Clip], [rich_card(th, d, w), fields_card(th, d, w), composer_card(th, d, w)])
+    }
+    let right_w = std.float.clamp_f32(w * 0.36, 260.0f32, 380.0f32)
+    let left_w = w - right_w - GAP
+    ui_core.vnode.row(
+        [W(w), H(h), Gap(GAP), AlignItems(AlignStart), Clip],
+        [
+            rich_card(th, d, left_w),
+            ui_core.vnode.col([W(right_w), Gap(GAP)], [fields_card(th, d, right_w), composer_card(th, d, right_w)]),
+        ],
+    )
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TEST_W: f32 = 1000.0
+const TEST_H: f32 = 640.0
+
+fn settle(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_dark(), d, TEST_W, TEST_H))
+        ui_core.root.redraw(mut rr)
+        // As the app does: typed text is the page's while one of its areas has the keyboard.
+        ui_core.root.set_text_entry(mut rr, text_entry_wanted(d))
+        let _ = sync(mut d, mut rr, 0.0f64)
+    }
+}
+
+// Hands every queued signal to the demo as the app does, then lays out again. What the
+// demo puts on the clipboard lands in `clip`; a paste request is answered with `paste`.
+fn route_clip(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, mut clip: String, paste: String) {
+    for _ in 0u64 .. 3 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match take s {
+                SigAction(m) => { update(mut d, m, 0.0) },
+                SigKey(codepoint: cp, key_code: kc, mods: m) => {
+                    let _ = on_key(mut d, ui_core.root.focused_key(rr), cp, kc, m, 0.0)
+                },
+                SigPointerDrag(drag) => { let _ = on_drag(mut d, drag, 0.0) },
+                SigPointerDragEnd(key: key, cancelled: c) => { let _ = on_drag_end(mut d, key, c) },
+                SigTextChanged(key: key, value: take v) => { let _ = on_text(mut d, key, v) },
+                SigClipboardStore(take t) => { clip = take t },
+                SigClipboardRequest => { ui_core.root.handle_paste(mut rr, paste) },
+                SigPaste(take t) => { let _ = on_paste(mut d, t) },
+                _ => {},
+            }
+        }
+        settle(mut rr, mut d)
+    }
+}
+
+fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
+    let mut clip = string.new()
+    route_clip(mut rr, mut d, mut clip, "")
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+// A click at (`fx`, `fy`) across the node with `key`, each 0 to 1.
+fn click(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, fx: f32, fy: f32) {
+    let r = rect_of(rr, key)
+    assert(float.gt(r.w, 0.0f32))
+    let x = r.x + r.w * fx
+    let y = r.y + r.h * fy
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    route(mut rr, mut d)
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+    route(mut rr, mut d)
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, codepoint: u32, key_code: u32, mods: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: codepoint, key_code: key_code, mods: mods))
+    route(mut rr, mut d)
+}
+
+fn type_text(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, s: String) {
+    for b in string.as_bytes(s) {
+        let cp: u32 = int.widen(b)
+        key_down(mut rr, mut d, cp, 0, 0)
+    }
+}
+
+fn mounted() -> (ui_core.root.RenderRoot[DemoMsg], Demo) {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    settle(mut rr, mut d)
+    (take rr, take d)
+}
+
+fn audit_issues(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    list.len(ui_core.a11y.audit(rr.a11y))
+}
+
+fn ax(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name { return Some(i) }
+    }
+    None
+}
+
+@test
+fn editor_page_types_toggles_marks_inserts_a_pill_and_undoes() -> Result[(), ()] {
+    let (take rr0, take d0) = mounted()
+    let mut rr = take rr0
+    let mut d = take d0
+    assert(audit_issues(mut rr) == 0)
+    let html0 = ui_edit.html.to_html(d.doc.edit)
+    assert(string.contains(html0, "<h2>Release notes</h2>") && string.contains(html0, "<span data-pill=\"user:ada\">@ada</span>"))
+
+    // A press on the document's last line gives it the keyboard and puts the caret there.
+    click(mut rr, mut d, doc_key(), 0.9, 0.95)
+    assert(d.focus_key == doc_key() && text_entry_wanted(d))
+    let last = ui_edit.edit.line_count(d.doc.edit) - 1
+    assert(ui_edit.edit.line_of(d.doc.edit, d.doc.edit.focus) == last)
+    // Enter in the quote makes another quote line; Enter on that empty one leaves the quote.
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0)
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0)
+    type_text(mut rr, mut d, "plain ")
+    // Bold from the toolbar arms the next typing, and the keyboard stays in the document.
+    click(mut rr, mut d, mark_key(MARK_BOLD), 0.5, 0.5)
+    assert(d.focus_key == doc_key() && mark_on(d, MARK_BOLD))
+    type_text(mut rr, mut d, "strong")
+    key_down(mut rr, mut d, 98, 66, ui_core.root.MOD_CTRL)
+    assert(!mark_on(d, MARK_BOLD))
+    type_text(mut rr, mut d, " ")
+    click(mut rr, mut d, pill_key(), 0.5, 0.5)
+    let html1 = ui_edit.html.to_html(d.doc.edit)
+    assert(string.contains(html1, "<p>plain <strong>strong</strong> <span data-pill=\"file:1\">notes-1.md</span></p>"))
+    assert(string.ends_with(ui_edit.html.to_plain(d.doc.edit), "plain strong notes-1.md"))
+    assert(list.len(ui_edit.rich.pills(d.doc.edit)) == 2)
+    // The toolbar says what is on to a screen reader, and the page still audits clean.
+    assert(audit_issues(mut rr) == 0)
+    let bold = option.unwrap(ax(rr, RoleButton, "Bold"))
+    assert(rr.a11y.nodes[bold].sem.pressed == SemOff)
+    let doc = option.unwrap(ax(rr, RoleTextInput, "Document"))
+    assert(rr.a11y.nodes[doc].multiline && string.ends_with(rr.a11y.nodes[doc].value, "notes-1.md"))
+
+    // Backspace takes the pill whole; Undo brings it back, Redo takes it again.
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_BACKSPACE, 0)
+    assert(list.len(ui_edit.rich.pills(d.doc.edit)) == 1)
+    click(mut rr, mut d, undo_key(), 0.5, 0.5)
+    assert(list.len(ui_edit.rich.pills(d.doc.edit)) == 2 && d.focus_key == doc_key())
+    click(mut rr, mut d, redo_key(), 0.5, 0.5)
+    assert(list.len(ui_edit.rich.pills(d.doc.edit)) == 1)
+
+    // A block from the toolbar, and the lock: a read-only document takes no typing.
+    click(mut rr, mut d, block_key(BLOCK_NUMBERED), 0.5, 0.5)
+    assert(block_on(d, BLOCK_NUMBERED) && string.contains(ui_edit.html.to_html(d.doc.edit), "<ol><li>plain"))
+    click(mut rr, mut d, rule_key(), 0.5, 0.5)
+    assert(string.contains(ui_edit.html.to_html(d.doc.edit), "<hr>"))
+    click(mut rr, mut d, lock_key(), 0.5, 0.5)
+    let before = ui_widgets.textarea.textarea_to_string(d.doc)
+    type_text(mut rr, mut d, "x")
+    assert(ui_widgets.textarea.textarea_to_string(d.doc) == before)
+    assert(audit_issues(mut rr) == 0)
+    Ok(())
+}
+
+@test
+fn editor_page_selects_by_drag_copies_and_pastes_through_the_clipboard() -> Result[(), ()] {
+    let (take rr0, take d0) = mounted()
+    let mut rr = take rr0
+    let mut d = take d0
+    let mut clip = string.new()
+    // A drag across the heading selects part of it.
+    let area = rect_of(rr, doc_key())
+    let y = area.y + 26.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: area.x + 18.0, y: y))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: area.x + 18.0, y: y, button: 0u32, mods: 0u32, clicks: 1u32))
+    route(mut rr, mut d)
+    assert(d.doc.edit.focus == 0 && !ui_edit.edit.has_selection(d.doc.edit))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: area.x + 400.0, y: y))
+    route(mut rr, mut d)
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: area.x + 400.0, y: y, button: 0u32, mods: 0u32))
+    route(mut rr, mut d)
+    assert(ui_edit.edit.selected_text(d.doc.edit) == "Release notes")
+    // Ctrl+C puts it on the clipboard; Ctrl+V asks for the clipboard and takes the answer.
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: 67u32, mods: ui_core.root.MOD_CTRL))
+    route_clip(mut rr, mut d, mut clip, "")
+    assert(clip == "Release notes")
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: 86u32, mods: ui_core.root.MOD_CTRL))
+    route_clip(mut rr, mut d, mut clip, "Notes")
+    assert(ui_edit.edit.line_text(d.doc.edit, 0) == "Notes")
+    // The mark bar follows the caret: inside the bold words Bold is lit.
+    let at = option.unwrap(string.find(d.doc.edit.text, 0, "editing"))
+    ui_edit.edit.set_cursor(mut d.doc.edit, at + 2, false)
+    assert(mark_on(d, MARK_BOLD) && !mark_on(d, MARK_ITALIC) && !mark_on(d, MARK_LINK))
+    // A link over a selection, from the toolbar, and off again.
+    ui_edit.edit.set_selection(mut d.doc.edit, at, at + 7)
+    click(mut rr, mut d, mark_key(MARK_LINK), 0.5, 0.5)
+    assert(mark_on(d, MARK_LINK) && string.contains(ui_edit.html.to_html(d.doc.edit), "<a href=\"https://example.org/\">"))
+    click(mut rr, mut d, mark_key(MARK_LINK), 0.5, 0.5)
+    assert(!mark_on(d, MARK_LINK))
+    Ok(())
+}
+
+@test
+fn editor_page_field_validates_and_the_composer_sends_on_enter() -> Result[(), ()] {
+    let (take rr0, take d0) = mounted()
+    let mut rr = take rr0
+    let mut d = take d0
+    // The address: wrong until it has something on both sides of one @.
+    click(mut rr, mut d, email_key(), 0.5, 0.5)
+    assert(d.focus_key == email_key() && !text_entry_wanted(d) && email_error(d) == "")
+    type_text(mut rr, mut d, "ada")
+    assert(email_error(d) == "An address has an @ in it.")
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let group = option.unwrap(ax(rr, RoleGroup, "Email"))
+    assert(rr.a11y.nodes[group].value == "An address has an @ in it.")
+    assert(ax(rr, RoleAlert, "An address has an @ in it.") != None)
+    type_text(mut rr, mut d, "@")
+    assert(email_error(d) == "Something goes on both sides of the @.")
+    type_text(mut rr, mut d, "example.org")
+    assert(email_error(d) == "" && d.email == "ada@example.org")
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let group2 = option.unwrap(ax(rr, RoleGroup, "Email"))
+    assert(rr.a11y.nodes[group2].value == "Where replies go.. Checked as you type." || rr.a11y.nodes[group2].value == "Where replies go. Checked as you type.")
+    assert(audit_issues(mut rr) == 0)
+    // Enter on an empty address says it is required.
+    for _ in 0u64 .. 15 {
+        key_down(mut rr, mut d, 0, ui_core.root.KEY_BACKSPACE, 0)
+    }
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0)
+    assert(email_error(d) == "An address is required.")
+    click(mut rr, mut d, name_key(), 0.99, 0.5)
+    type_text(mut rr, mut d, "!")
+    assert(d.name == "Ada Lovelace!")
+
+    // The composer: Shift+Enter breaks the line, a mention is a pill, Enter sends.
+    click(mut rr, mut d, composer_key(), 0.5, 0.5)
+    assert(d.focus_key == composer_key())
+    let h0 = rect_of(rr, composer_key()).h
+    type_text(mut rr, mut d, "Ask ")
+    click(mut rr, mut d, mention_key(), 0.5, 0.5)
+    assert(d.focus_key == composer_key())
+    type_text(mut rr, mut d, "now")
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, ui_core.root.MOD_SHIFT)
+    type_text(mut rr, mut d, "please")
+    assert(ui_widgets.textarea.textarea_to_string(d.composer) == "Ask @grace now\nplease")
+    assert(float.gt(rect_of(rr, composer_key()).h, h0 + 10.0))
+    assert(audit_issues(mut rr) == 0)
+    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0)
+    assert(list.len(d.sent) == 1 && d.sent[0] == "Ask @grace now\nplease")
+    assert(ui_widgets.textarea.textarea_to_string(d.composer) == "" && d.focus_key == composer_key())
+    // The Send button sends too, and an empty composer sends nothing.
+    type_text(mut rr, mut d, "second")
+    click(mut rr, mut d, send_key(), 0.5, 0.5)
+    click(mut rr, mut d, send_key(), 0.5, 0.5)
+    assert(list.len(d.sent) == 2 && d.sent[1] == "second")
+    // It grows to its limit, then scrolls with the caret kept in sight.
+    for _ in 0u64 .. 8 {
+        type_text(mut rr, mut d, "l")
+        key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, ui_core.root.MOD_SHIFT)
+    }
+    assert(float.le(rect_of(rr, composer_key()).h, 90.0f32))
+    let caret = option.unwrap(ui_widgets.textarea.area_caret_rect(mut rr, d.composer, composer_key(), composer_look(ui_widgets.theme.theme_dark(), d)))
+    let box = rect_of(rr, composer_key())
+    assert(float.ge(caret.y, box.y - 1.0) && float.le(caret.y + caret.h, box.y + box.h + 1.0))
+    Ok(())
+}
+
+@test
+fn editor_page_keeps_the_contract_of_a_demo_page() -> Result[(), ()] {
+    let (take rr0, take d0) = mounted()
+    let mut rr = take rr0
+    let mut d = take d0
+    set_fonts(mut d, 3, 4)
+    assert(doc_look(ui_widgets.theme.theme_dark(), d).bold == 3 && doc_look(ui_widgets.theme.theme_dark(), d).italic == 4)
+    let turn = ui_core.root.WheelTurn(key: doc_key(), x: 0.0, y: 0.0, rel_x: 0.0, rel_y: 0.0, dx: 0.0, dy: 10.0, mods: 0u32)
+    assert(!wheel_wanted(d, turn) && !on_wheel(mut d, turn, 0.0))
+    assert(!on_right_click(mut d, doc_key(), 1.0, 1.0) && !tick(mut d, 0.0, 0.016) && !wants_frames(d, 0.0))
+    assert(!on_paste(mut d, "nowhere") && !on_key(mut d, name_key(), 97, 65, 0, 0.0))
+    // The narrow layout stacks the cards and still audits clean.
+    ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_light(), d, 480.0, 900.0))
+    ui_core.root.redraw(mut rr)
+    assert(audit_issues(mut rr) == 0)
+    let rich = rect_of(rr, k("editor_card_rich"))
+    let fields = rect_of(rr, k("editor_card_fields"))
+    assert(float.gt(fields.y, rich.y + rich.h))
+    Ok(())
+}

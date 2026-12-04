@@ -221,6 +221,51 @@ fn enter_sends_the_draft_and_the_demo_replies() -> Result[(), ()] {
 }
 
 @test
+fn the_composer_breaks_lines_takes_a_file_pill_and_a_paste_and_sends_them() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    assert(click_key(mut a, chat.composer_key()))
+    let h0 = option.unwrap(ui_core.root.rect_of_key(a.rr, chat.composer_key())).h
+    type_text(mut a, "see ")
+    // The file chip puts a pill at the caret and the keyboard stays in the composer.
+    assert(click_key(mut a, chat.attach_key()))
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    assert(chat.draft(a.st) == "see notes-1.md ")
+    // Backspace takes the space, then the pill whole; undo brings both back as one step.
+    press(mut a, ui_core.root.KEY_BACKSPACE)
+    press(mut a, ui_core.root.KEY_BACKSPACE)
+    assert(chat.draft(a.st) == "see ")
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: 0u32, key_code: 90u32, mods: ui_core.root.MOD_CTRL))
+    settle(mut a)
+    assert(chat.draft(a.st) == "see notes-1.md ")
+    // Shift+Enter breaks the line and the composer grows by it.
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ENTER, mods: ui_core.root.MOD_SHIFT))
+    settle(mut a)
+    assert(chat.turn_count(a.st) == chat.SEED_TURNS)
+    assert(float.gt(option.unwrap(ui_core.root.rect_of_key(a.rr, chat.composer_key())).h, h0 + 10.0))
+    // Ctrl+V asks for the clipboard; the answer lands at the caret.
+    ui_core.root.handle_key_event(mut a.rr, KeyDown(codepoint: 0u32, key_code: 86u32, mods: ui_core.root.MOD_CTRL))
+    let mut asked = false
+    // The key reaches the composer in one round of signals; its request comes out in the next.
+    for _ in 0u64 .. 2 {
+        for take s in ui_core.root.drain_signals(mut a.rr) {
+            match chat.on_signal(mut a.st, mut a.rr, take s, a.now) {
+                Some(SigClipboardRequest) => { asked = true },
+                _ => {},
+            }
+        }
+    }
+    assert(asked)
+    ui_core.root.handle_paste(mut a.rr, "pasted")
+    settle(mut a)
+    assert(chat.draft(a.st) == "see notes-1.md \npasted")
+    assert(audit_clean(mut a))
+    press(mut a, ui_core.root.KEY_ENTER)
+    assert(chat.draft(a.st) == "" && chat.turn_count(a.st) == chat.SEED_TURNS + 3)
+    assert(ui_core.root.focused_key(a.rr) == chat.composer_key())
+    Ok(())
+}
+
+@test
 fn an_empty_draft_sends_nothing() -> Result[(), ()] {
     let mut a = app_new(chat.SEED_TURNS)
     assert(click_key(mut a, chat.composer_key()))
