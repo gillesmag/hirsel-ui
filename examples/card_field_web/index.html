@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Card Field</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #090b14;
+      color: #d5ddf6;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      outline: none;
+    }
+    #a11y-root {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+      opacity: 0;
+    }
+    #hud {
+      position: fixed;
+      right: 10px;
+      bottom: 8px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(13, 15, 26, 0.8);
+      border: 1px solid rgba(52, 58, 85, 0.9);
+      font-size: 11px;
+      color: #8a92b2;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #hud.error {
+      color: #ff5c93;
+      border-color: rgba(255, 92, 147, 0.5);
+      max-width: 80vw;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="canvas" tabindex="0" role="application" aria-label="Card field: scroll to zoom, drag to pan, click to start a wave"></canvas>
+    <div id="a11y-root"></div>
+    <div id="hud">Starting the card field...</div>
+  </div>
+  <script type="module">
+    import * as sdk from './sdk/index.js';
+    import { mountHirselApp } from './web/host.js';
+
+    const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
+    const hud = document.getElementById('hud');
+
+    // The link to the card field's store. A Wasm module cannot open a socket, so the page
+    // does, and carries bytes: the store's messages go into the module as they arrive, and
+    // the module's go out after each frame. All of the protocol is inside the module.
+    let machine = null;
+    let socket = null;
+    let retry = 0;
+
+    function returned(outcome) {
+      if (!outcome || outcome.tag !== 'Returned') throw new Error(`sync failed: ${JSON.stringify(outcome)}`);
+      return outcome.value;
+    }
+
+    function connect() {
+      retry = 0;
+      const url = new URL('/hirsel', location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(url, 'hirsel.10');
+      ws.binaryType = 'arraybuffer';
+      socket = ws;
+      let open = false;
+      ws.onopen = () => {
+        open = true;
+        returned(machine.step.web.sync_opened(LIMITS));
+      };
+      ws.onmessage = (event) => {
+        if (socket !== ws) return;
+        returned(machine.step.web.sync_in(new Uint8Array(event.data), performance.now(), LIMITS));
+      };
+      ws.onclose = () => {
+        if (socket !== ws) return;
+        socket = null;
+        if (open) returned(machine.step.web.sync_closed(LIMITS));
+        // No store here, or it went away: the page runs by itself and keeps asking.
+        retry = setTimeout(connect, 1500);
+      };
+    }
+
+    function flush(m) {
+      const [broken, frames] = returned(m.step.web.sync_out(LIMITS));
+      const ws = socket;
+      if (!ws) return;
+      if (broken) {
+        ws.close();
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN) return;
+      for (const frame of frames) ws.send(frame);
+    }
+
+    mountHirselApp({
+      canvas: document.getElementById('canvas'),
+      a11yRoot: document.getElementById('a11y-root'),
+      imeInput: null,
+      sdkModule: sdk,
+      wasmUrl: './sdk/compute.wasm',
+      shaderBaseUrl: './web/shaders',
+      // Slot 0 is the panel's text, slot 1 the numbers on the cards.
+      fonts: ['./fonts/text.ttf', './fonts/digits.ttf'],
+      onStatus(msg) {
+        hud.textContent = msg;
+      },
+      afterStep: flush,
+    }).then((app) => {
+      machine = app.machine;
+      connect();
+    }).catch((err) => {
+      console.error(err);
+      hud.classList.add('error');
+      hud.textContent = `Could not start: ${err && err.message ? err.message : String(err)}`;
+    });
+  </script>
+</body>
+</html>

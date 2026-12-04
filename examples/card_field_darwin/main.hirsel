@@ -1,0 +1,267 @@
+// An endless canvas of control cards (examples/card_field_app) on macOS (AppKit + CADisplayLink + Metal).
+//
+// Every card has a switch, a vertical slider and the slider's value in three digits, and
+// every one of them is moving. Scroll to zoom from about ten cards to hundreds of thousands,
+// drag to pan, click to start a wave of colour. The cards are one `CardField` instance that
+// the GPU evaluates per pixel (shaders/uber.metal), so a frame costs the same at every zoom.
+//
+// When the card field's store (examples/card_field_store) is running on this machine, the
+// window shows the view every other viewer shows, and what is done here is done for all of
+// them. Without it the window runs by itself, and joins the store when one appears.
+
+// Where the store listens (examples/card_field_store).
+const STORE_PORT: u16 = 8790
+const RETRY_NS: u64 = 1000000000
+
+type LinkEvent: send =
+    Up
+    | Down
+    | Got(Bytes)
+
+type Viewing: send {
+    n: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    // What the connection's owner waits on: the peer's frames and the app's messages.
+    notices: Receiver[wire.wire.Notice],
+    to_self: Sender[wire.wire.Notice],
+    events: Sender[LinkEvent],
+}
+
+// Keeps a connection to the store open for as long as the app runs: connects, passes the
+// store's messages to the app and the app's to the store, and tries again a second after
+// the connection drops or cannot be made.
+fn viewing(take job: Viewing) waits {
+    let Viewing(n, clock: c, random, tasks, notices: take notices, to_self: take to_self, events: take events) = take job
+    loop {
+        let socket = match host.connect(n, std.net.localhost(STORE_PORT), At(c, host.mono_ns(c) + RETRY_NS)) {
+            Ok(take s) => take s,
+            Error(_) => {
+                std.clock.sleep_ns(c, RETRY_NS)
+                continue
+            },
+        }
+        let (take incoming, take outgoing) = net.split(take socket)
+        let config = std.wsock.defaults(std.http_origin.native_origin())
+        let connected = match std.wsock.client(take incoming, take outgoing, b"127.0.0.1:8790", "/hirsel", config, c, random) {
+            Ok(take k) => take k,
+            Error(_) => {
+                std.clock.sleep_ns(c, RETRY_NS)
+                continue
+            },
+        }
+        let std.wsock.Connected(reader: take input, writer: take first_writer, outgoing: take first_output, timers: take first_timers) = take connected
+        let mut timers = take first_timers
+        std.wsock.welcomed(mut timers)
+        let mut writer = take first_writer
+        let mut output = take first_output
+        // Nothing queued for an earlier connection belongs on this one.
+        while let Ok(_) = channel.try_receive(notices) {}
+        let mut reading = task.spawn(tasks, bytes 1048576, wire.wire.Reading(reader: take input, to: channel.sender(to_self)), wire.wire.read_loop)
+        let mut peer_closed = false
+        if let Ok(()) = channel.send(events, Up) {
+            loop {
+                let Ok(take notice) = channel.receive(notices) else { break }
+                match take notice {
+                    Wire(Message(take data)) => {
+                        if let Error(_) = channel.send(events, Got(take data)) { break }
+                    },
+                    Wire(Ping(payload)) => {
+                        std.wsock.pong(mut writer, payload)
+                        if let Error(_) = wire.wire.drain(mut writer, mut output, Never) { break }
+                    },
+                    Wire(Closed(theirs)) => {
+                        let _ = wire.wire.close_reply(mut writer, mut output, theirs, At(c, host.mono_ns(c) + RETRY_NS))
+                        peer_closed = true
+                        break
+                    },
+                    Wire(Reject(_)) => { peer_closed = true; break },
+                    Wire(Ended) => { peer_closed = true; break },
+                    Wire(_) => {},
+                    Push(take data) => {
+                        if let Error(_) = wire.wire.write_message(mut writer, mut output, data, Never) { break }
+                    },
+                    Lost => { peer_closed = true; break },
+                    Kick => break,
+                }
+            }
+        }
+        if !peer_closed { task.cancel(mut reading) }
+        let _ = task.join(take reading)
+        if let Error(_) = channel.send(events, Down) { return }
+        std.clock.sleep_ns(c, RETRY_NS)
+    }
+}
+
+fn local_ms(clock: Clock) -> f64 noalloc {
+    let ns: f64 = float.from_int(std.clock.boot_ns(clock))
+    ns / 1000000.0
+}
+
+fn load_font_or_zero(mut rr: ui_core.root.RenderRoot[cards.canvas.CanvasMsg], font_dir: Dir, name: String) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(font_dir, mut raw, name) {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => 0,
+        },
+        Error(_) => 0,
+    }
+}
+
+pub fn main(
+    win_cap: Foreign[ui_host_darwin.host.DarwinWin],
+    gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
+    clock: Clock,
+    font_dir: Dir,
+    tasks: Tasks,
+    random: Random,
+    n: Net,
+) -> Result[(), ui_host_darwin.host.HostError] waits {
+    // No precompiled metallib is passed: the host compiles its embedded copy of shaders/uber.metal.
+    let no_metallib: Bytes = list.new()
+    let mut win = ui_host_darwin.host.open_window(
+        win_cap, gpu_cap, "Card Field", 1280u32, 800u32, no_metallib,
+    )?
+
+    let mut sess: ui_core.app.AppSession[cards.canvas.CanvasMsg] = ui_core.app.session_new(
+        1280.0, 800.0, ui_host_darwin.host.scale_factor(win),
+    )
+    let text_font = load_font_or_zero(mut sess.root, font_dir, "Arial.ttf")
+    // The numbers on the cards: an instrument face where there is one.
+    let din = load_font_or_zero(mut sess.root, font_dir, "DIN Alternate Bold.ttf")
+    let digit_font = if din != 0 { din } else { load_font_or_zero(mut sess.root, font_dir, "Arial Bold.ttf") }
+
+    let mut c = cards.canvas.canvas_new(sess.root.viewport.w, sess.root.viewport.h, sess.root.scale_factor, local_ms(clock))
+    cards.canvas.use_digit_font(mut c, mut sess.root.fonts, digit_font)
+
+    // The connection to the store runs beside the frame loop and talks to it over channels.
+    let (to_net, notices): (Sender[wire.wire.Notice], Receiver[wire.wire.Notice]) = channel.new(1024)
+    let (events_tx, events): (Sender[LinkEvent], Receiver[LinkEvent]) = channel.new(1024)
+    let link_task = task.spawn(tasks, bytes 16777216, Viewing(
+        n: n,
+        clock: clock,
+        random: random,
+        tasks: tasks,
+        notices: take notices,
+        to_self: channel.sender(to_net),
+        events: take events_tx,
+    ), viewing)
+
+    let bg = ui_core.geom.hex(0x090B14)
+    let mut shown_cards = cards.canvas.cards_in_view(c)
+    let mut shown_fps: u64 = 0
+    let mut shown_shared = false
+    ui_core.root.set_card_field(mut sess.root, cards.canvas.field(c))
+    ui_core.app.set_view(mut sess, text_font, cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps))
+    ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
+
+    // Every card moves all the time, so the loop takes a frame on every display refresh.
+    ui_host_darwin.host.set_frame_ticks(win, true)
+
+    while !ui_host_darwin.host.should_close(win) {
+        let _ = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, 16u32)
+        let mut rebuild = ui_core.app.take_meter_dirty(mut sess)
+
+        // pump_into_root has already applied a resize or a change of display to the root.
+        let vp = sess.root.viewport
+        let sf = sess.root.scale_factor
+        if float.to_bits32(vp.w) != float.to_bits32(c.view_w) || float.to_bits32(vp.h) != float.to_bits32(c.view_h) || float.to_bits32(sf) != float.to_bits32(c.scale) {
+            cards.canvas.resize(mut c, vp.w, vp.h, sf)
+            rebuild = true
+        }
+
+        let now_ms = local_ms(clock)
+
+        // What the store sent since the last frame.
+        while let Ok(take ev) = channel.try_receive(events) {
+            match take ev {
+                Up => { cards.canvas.sync_opened(mut c) },
+                Down => { cards.canvas.sync_closed(mut c, now_ms) },
+                Got(take data) => { cards.canvas.sync_in(mut c, data, now_ms) },
+            }
+        }
+
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        for take s in take sigs {
+            match take s {
+                SigWheel(turn) => { cards.canvas.on_wheel(mut c, turn.x, turn.y, turn.dy, now_ms) },
+                SigPointerDrag(d) => { cards.canvas.on_drag(mut c, d.x, d.y, d.dx, d.dy, now_ms) },
+                SigPointerDragEnd(key: _, cancelled: gone) => { cards.canvas.on_drag_end(mut c, gone, now_ms) },
+                SigKeyAction(aid) => {
+                    if ui_core.app.handle_builtin_key_action(mut sess, aid) { rebuild = true }
+                },
+                // Title, cursor, IME and clipboard.
+                other => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
+            }
+        }
+
+        cards.canvas.tick(mut c, now_ms)
+        ui_core.root.set_card_field(mut sess.root, cards.canvas.field(c))
+
+        // This frame's operations go to the store now, not at the next frame.
+        for take frame in cards.canvas.sync_out(mut c) {
+            let _ = channel.try_send(to_net, Push(take frame))
+        }
+        if cards.canvas.sync_broken(c) {
+            // The store and this window disagree: start again from the store's whole state.
+            cards.canvas.sync_closed(mut c, now_ms)
+            let _ = channel.try_send(to_net, Kick)
+        }
+
+        // The panel is rebuilt only when what it says changes.
+        let n_cards = cards.canvas.cards_in_view(c)
+        if n_cards != shown_cards || sess.meter.fps != shown_fps || cards.canvas.is_shared(c) != shown_shared { rebuild = true }
+        if rebuild {
+            shown_cards = n_cards
+            shown_fps = sess.meter.fps
+            shown_shared = cards.canvas.is_shared(c)
+            ui_core.app.set_view(mut sess, text_font, cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps))
+        }
+
+        ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
+        let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
+    }
+
+    let _ = std.task.cancel_join(take link_task)
+    ui_host_darwin.host.close_window(take win)
+    Ok(())
+}
+
+@test
+fn the_canvas_takes_wheel_and_drag_and_emits_one_field() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[cards.canvas.CanvasMsg] = ui_core.root.root_new(1280.0, 800.0, 2.0)
+    let mut c = cards.canvas.canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    cards.canvas.use_digit_font(mut c, mut rr.fonts, 0)
+    ui_core.root.set_card_field(mut rr, cards.canvas.field(c))
+    ui_core.root.set_view(mut rr, cards.canvas.overlay_view(c, 0, cards.canvas.cards_in_view(c), 0))
+    ui_core.root.redraw(mut rr)
+
+    // The first instance is the field; its waves and the ten digits follow as data records.
+    assert(rr.scene.words[17] == ui_core.scene.KIND_CARD_FIELD)
+    let n_data = list.len(cards.canvas.field(c).waves) + 10
+    for i in 1 .. n_data + 1 {
+        assert(rr.scene.words[i * ui_core.scene.INSTANCE_WORDS + 17] == ui_core.scene.KIND_FIELD_DATA)
+    }
+    assert(rr.scene.words[(n_data + 1) * ui_core.scene.INSTANCE_WORDS + 17] != ui_core.scene.KIND_FIELD_DATA)
+
+    // A wheel turn and a press over the cards reach the app.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 400.0, y: 300.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 400.0, y: 300.0, dx: 0.0, dy: -12.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 400.0, y: 300.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0, clicks: 1))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 400.0, y: 300.0, button: ui_core.root.BUTTON_PRIMARY, mods: 0))
+    let mut wheels = 0u64
+    let mut drags = 0u64
+    let mut ends = 0u64
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigWheel(turn) => { if turn.key == cards.canvas.canvas_key() { wheels += 1 } },
+            SigPointerDrag(d) => { if d.key == cards.canvas.canvas_key() { drags += 1 } },
+            SigPointerDragEnd(key: k, cancelled: _) => { if k == cards.canvas.canvas_key() { ends += 1 } },
+            _ => {},
+        }
+    }
+    assert(wheels == 1 && drags == 1 && ends == 1)
+    Ok(())
+}

@@ -64,6 +64,8 @@ const uint KIND_LAYER = 8u;
 const uint KIND_LAYER_END = 9u;
 const uint KIND_DASHED = 10u;
 const uint KIND_BACKDROP_BLUR = 11u;
+const uint KIND_CARD_FIELD = 12u;
+const uint KIND_FIELD_DATA = 13u;
 
 uniform float u_scale;
 uniform int u_opaque_pass;
@@ -182,6 +184,211 @@ vec4 sample_image_bilinear(uint base, uint w, uint h, vec2 uv) {
   return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
+// KIND_CARD_FIELD: an endless grid of control cards, evaluated per pixel. Mirrors
+// shaders/uber.metal, which documents the field instance and its KIND_FIELD_DATA records.
+const float FIELD_TICK_S = 0.25;
+const float FIELD_MARGIN = 0.07;
+const float FIELD_RADIUS = 0.11;
+
+uint field_hash(uint x) {
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+
+float field_unit(uint h) {
+  return float(h >> 8u) * (1.0 / 16777216.0);
+}
+
+float field_spring(float t, float decay, float freq, float ratio) {
+  return 1.0 - exp(-decay * t) * (cos(freq * t) + ratio * sin(freq * t));
+}
+
+// Returns which of the control's moves this is; since is the seconds since it began.
+uint field_epoch(uint ticks, float frac, uint h, uint n_min, uint n_span, out float since) {
+  uint n = n_min + (h & 0xffffu) % n_span;
+  float s = frac + field_unit(field_hash(h ^ 0x68bc21ebu));
+  uint whole = uint(s);
+  uint i = ticks + (h >> 16u) % n + n + whole;
+  since = (float(i % n) + (s - float(whole))) * FIELD_TICK_S;
+  return i / n;
+}
+
+float field_box_sdf(vec2 p, vec2 half_sz, float r) {
+  vec2 q = abs(p) - half_sz + r;
+  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float field_cover(float d, float px) {
+  return clamp(0.5 - d / px, 0.0, 1.0);
+}
+
+vec4 field_card(uint field_id, vec4 time_uv, uint counts, ivec2 cell, ivec2 origin, vec2 local, float px) {
+  float m = FIELD_MARGIN;
+  float hw = 0.5 * px;
+  vec2 ov = clamp((min(local + hw, vec2(1.0 - m)) - max(local - hw, vec2(m))) / px, 0.0, 1.0);
+  float cov = ov.x * ov.y;
+  if (cov <= 0.0) return vec4(0.0);
+  float card_d = field_box_sdf(local - 0.5, vec2(0.5 - m), FIELD_RADIUS);
+  vec2 cq = abs(local - 0.5) - (0.5 - m) + FIELD_RADIUS;
+  if (cq.x > 0.0 && cq.y > 0.0) {
+    float corner_w = 1.0 - smoothstep(0.4 * FIELD_RADIUS, 0.9 * FIELD_RADIUS, px);
+    cov = mix(cov, field_cover(card_d, px), corner_w);
+    if (cov <= 0.0) return vec4(0.0);
+  }
+
+  uint ticks = uint(time_uv.x) * 4096u + uint(time_uv.y);
+  float frac = time_uv.z;
+  uvec2 gc = uvec2(cell + origin);
+  uint h = field_hash(gc.x + field_hash(gc.y + 0x9e3779b9u));
+
+  uint hs = field_hash(h + 1u);
+  float s_since;
+  uint s_index = field_epoch(ticks, frac, hs, 8u, 13u, s_since);
+  float v_to = 0.06 + 0.9 * field_unit(field_hash(hs ^ (s_index * 0x9e3779b9u)));
+  float v_from = 0.06 + 0.9 * field_unit(field_hash(hs ^ ((s_index - 1u) * 0x9e3779b9u)));
+  float value = v_from + (v_to - v_from) * field_spring(s_since, 3.8, 9.25, 0.4108);
+
+  uint hsw = field_hash(h + 2u);
+  float w_since;
+  uint w_index = field_epoch(ticks, frac, hsw, 10u, 27u, w_since);
+  float on_to = float(field_hash(hsw ^ (w_index * 0x9e3779b9u)) >> 31u);
+  float on_from = float(field_hash(hsw ^ ((w_index - 1u) * 0x9e3779b9u)) >> 31u);
+  float sw = on_to;
+  if (on_to != on_from) {
+    sw = on_from + (on_to - on_from) * field_spring(w_since, 7.14, 15.43, 0.4628);
+  }
+  float sw_on = clamp(sw, 0.0, 1.0);
+
+  float glow = 0.0;
+  float stain = 0.0;
+  vec3 tint = vec3(0.0);
+  float kick = 0.0;
+  uint n_waves = counts & 0xffu;
+  vec2 centre = vec2(cell) + 0.5;
+  for (uint i = 0u; i < n_waves; ++i) {
+    uint wi = field_id + 1u + i;
+    vec4 w = uintBitsToFloat(load_inst_vec(wi, 1u));
+    vec2 lim = uintBitsToFloat(load_inst_vec(wi, 3u)).xy;
+    float d = distance(centre, w.xy);
+    float since = w.z - d / w.w;
+    if (since <= 0.0 || d >= lim.x) continue;
+    float fall = 1.0 - (d / lim.x) * (d / lim.x);
+    float amp = fall * fall * lim.y * (1.0 - exp(-16.0 * since));
+    glow += amp * exp(-2.6 * since);
+    float st = amp * exp(-0.45 * since);
+    stain += st;
+    tint += uintBitsToFloat(load_inst_vec(wi, 2u)).rgb * st;
+    kick += amp * exp(-3.5 * since) * sin(12.0 * since);
+  }
+  glow = clamp(glow, 0.0, 1.0);
+  value = clamp(value + 0.22 * kick, 0.0, 1.0);
+
+  vec3 surface = vec3(0.110, 0.118, 0.180);
+  vec3 raised = vec3(0.200, 0.212, 0.300);
+  vec3 ink = vec3(0.835, 0.867, 0.965);
+  vec3 ink_dim = vec3(0.470, 0.498, 0.620);
+  vec3 accent = mix(vec3(0.380, 0.520, 1.000), vec3(0.300, 0.760, 0.900), 0.6 * field_unit(field_hash(h + 3u)));
+  accent = mix(accent, tint / max(stain, 1e-4), clamp(stain, 0.0, 1.0));
+  vec3 tile = mix(surface, accent, 0.09 + 0.17 * sw_on + 0.5 * glow);
+  vec3 fill_col = mix(mix(raised, accent, 0.35), accent, sw_on);
+  fill_col = mix(fill_col, vec3(1.0), 0.3 * glow);
+  vec3 groove = mix(tile, vec3(0.035, 0.039, 0.070), 0.55);
+  vec3 sw_track = mix(vec3(0.275, 0.290, 0.380), accent, sw_on);
+  vec3 knob = vec3(0.965, 0.970, 0.985);
+  vec3 digit_col = mix(ink_dim, ink, sw_on);
+
+  float span = 1.0 - 2.0 * m;
+  vec2 u = (local - m) / span;
+  float upx = px / span;
+  float card_px = span / px;
+  float f_slider = smoothstep(5.0, 14.0, card_px);
+  float f_switch = smoothstep(16.0, 40.0, card_px);
+  float f_digits = smoothstep(26.0, 64.0, card_px);
+  float f_edge = smoothstep(24.0, 60.0, card_px);
+
+  vec3 col = tile;
+
+  vec2 s_c = vec2(0.80, 0.50);
+  vec2 s_half = vec2(0.065, 0.39);
+  float fill_h = 0.13 + 0.65 * value;
+  float fill_part = fill_h / 0.78;
+  col = mix(col, mix(groove, fill_col, fill_part), (1.0 - f_slider) * 0.098);
+  if (f_slider > 0.0) {
+    col = mix(col, groove, field_cover(field_box_sdf(u - s_c, s_half, s_half.x), upx) * f_slider);
+    float bottom = s_c.y + s_half.y;
+    vec2 f_c = vec2(s_c.x, bottom - 0.5 * fill_h);
+    float fd = field_box_sdf(u - f_c, vec2(s_half.x, 0.5 * fill_h), s_half.x);
+    col = mix(col, fill_col, field_cover(fd, upx) * f_slider);
+    vec2 thumb_c = vec2(s_c.x, bottom - fill_h + s_half.x);
+    col = mix(col, knob, field_cover(length(u - thumb_c) - 0.036, upx) * f_slider * f_switch);
+  }
+
+  vec2 w_c = vec2(0.30, 0.235);
+  vec2 w_half = vec2(0.17, 0.095);
+  col = mix(col, sw_track, (1.0 - f_switch) * 0.057);
+  col = mix(col, knob, (1.0 - f_switch) * 0.0154);
+  if (f_switch > 0.0) {
+    col = mix(col, sw_track, field_cover(field_box_sdf(u - w_c, w_half, w_half.y), upx) * f_switch);
+    vec2 k_c = vec2(w_c.x - 0.075 + 0.15 * sw, w_c.y);
+    col = mix(col, knob, field_cover(length(u - k_c) - 0.07, upx) * f_switch);
+  }
+
+  uint n_digits = (counts >> 8u) & 0xffu;
+  col = mix(col, digit_col, (1.0 - f_digits) * 0.035);
+  if (f_digits > 0.0 && n_digits >= 10u) {
+    float size = 0.30;
+    vec2 base = vec2(0.125, 0.865);
+    float adv = time_uv.w;
+    vec2 em = vec2((u.x - base.x) / size, (base.y - u.y) / size);
+    float em_px = upx / size;
+    if (em.x > -em_px && em.x < 3.0 * adv + em_px && em.y > -0.3 && em.y < 1.1) {
+      uint number = uint(round(value * 999.0));
+      uint slot = min(uint(max(em.x, 0.0) / adv), 2u);
+      uint digit = (slot == 0u) ? number / 100u : ((slot == 1u) ? (number / 10u) % 10u : number % 10u);
+      uint gi = field_id + 1u + n_waves + digit;
+      vec4 gb = uintBitsToFloat(load_inst_vec(gi, 1u));
+      float g_adv = uintBitsToFloat(load_inst_vec(gi, 3u)).x;
+      uvec4 g_aux = load_inst_vec(gi, 7u);
+      vec2 gp = vec2(em.x - float(slot) * adv - 0.5 * (adv - g_adv), em.y);
+      if (gp.x > gb.x - em_px && gp.x < gb.z + em_px && gp.y > gb.y - em_px && gp.y < gb.w + em_px) {
+        float g_cov = eval_windfoil_coverage(g_aux.x, g_aux.y, gb.y, gb.w, gp, em_px);
+        col = mix(col, digit_col, g_cov * f_digits);
+      }
+    }
+  }
+
+  if (f_edge > 0.0) {
+    float ring = field_cover(card_d, px) - field_cover(card_d + 0.012, px);
+    col = mix(col, tile + 0.07, max(ring, 0.0) * f_edge);
+  }
+
+  return vec4(col * cov, cov);
+}
+
+vec4 eval_card_field(uint field_id, vec4 rect, vec4 radii, vec4 fill, vec4 uv, uvec4 aux, vec2 p) {
+  float pitch = max(radii.z, 1e-3);
+  // A pixel is px cells wide: it lies across at most two cells on each axis.
+  float px = min(1.0 / (pitch * max(u_scale, 0.25)), 1.0);
+  vec2 pc = (p - rect.xy) / pitch + radii.xy;
+  vec2 lo = floor(pc - 0.5 * px);
+  vec2 hi = floor(pc + 0.5 * px);
+  ivec2 origin = ivec2(int(aux.x), int(aux.y));
+  vec4 acc = vec4(0.0);
+  for (int j = 0; j < 2; ++j) {
+    if (j == 1 && hi.y == lo.y) break;
+    for (int i = 0; i < 2; ++i) {
+      if (i == 1 && hi.x == lo.x) break;
+      vec2 c = lo + vec2(float(i), float(j));
+      acc += field_card(field_id, uv, aux.w, ivec2(c), origin, pc - c, px);
+    }
+  }
+  return acc * fill.a;
+}
+
 void main() {
   uint iid = v_inst_id;
   vec4 rect = uintBitsToFloat(load_inst_vec(iid, 0u));
@@ -279,8 +486,11 @@ void main() {
     float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
     out_color = vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
     return;
-  } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+  } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
     discard;
+  } else if (kind == KIND_CARD_FIELD) {
+    out_color = eval_card_field(iid, rect, radii, fill, uv, aux, p);
+    return;
   } else if (kind == KIND_GLYPH) {
     vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
     vec2 em_pt = vec2(mix(uv.x, uv.z, t.x), mix(uv.w, uv.y, t.y));

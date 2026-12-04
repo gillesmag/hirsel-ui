@@ -1,0 +1,466 @@
+// The card field's store: the one copy of the shared state (cards.sync) that every viewer
+// follows, kept on disk, served over WebSocket to browsers and native viewers alike.
+//
+// One task, the hub, owns the state. Each connection has a task of its own that passes the
+// viewer's operations to the hub and writes what the hub sends back. The hub applies each
+// operation in the order it arrives, sends it on to every viewer with the time it took
+// effect, starts the automatic waves, and writes the state to `card_field.state` in its
+// directory a moment after any change. A store that starts again carries on from that file,
+// on the same clock.
+//
+// The same listener serves the browser build (examples/card_field_web/dist), so a page and
+// its WebSocket share an origin: http://127.0.0.1:8790/ and ws://127.0.0.1:8790/hirsel.
+
+pub const PORT: u16 = 8790
+const STATE_FILE: String = "card_field.state"
+const STATE_MAX_BYTES: u64 = 1048576
+// How long a change may wait before it is on disk.
+const SAVE_EVERY_NS: u64 = 250000000
+// How long the hub sleeps with nothing to do.
+const IDLE_NS: u64 = 250000000
+// Messages a connection may have waiting to be written before the store gives up on it.
+const VIEWER_QUEUE: u64 = 512
+const SESSION_BYTES: u64 = 16777216
+
+pub type HubMsg: send =
+    Join(id: u64, to: Sender[wire.wire.Notice])
+    | Leave(id: u64)
+    | From(id: u64, data: Bytes)
+
+type Viewer {
+    id: u64,
+    to: Sender[wire.wire.Notice],
+}
+
+pub type HubJob: send {
+    inbox: Receiver[HubMsg],
+    clock: Clock,
+    dir: Option[Dir],
+}
+
+// The store's wall clock in milliseconds, advanced by the steady clock so it never jumps.
+type Wall {
+    base_ms: f64,
+    base_ns: u64,
+}
+
+fn wall_new(c: Clock) -> Wall noalloc {
+    let ms: f64 = float.from_int(host.wall_ms(c))
+    Wall(base_ms: ms, base_ns: host.mono_ns(c))
+}
+
+fn wall_ms(w: Wall, c: Clock) -> f64 noalloc {
+    let ns = host.mono_ns(c)
+    let since: f64 = float.from_int(if ns > w.base_ns { ns - w.base_ns } else { 0u64 })
+    w.base_ms + since / 1000000.0
+}
+
+fn whole_ms(ms: f64) -> u64 noalloc {
+    let r: Result[u64, FloatError] = float.to_int(float.floor(ms))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+}
+
+fn load(dir: Option[Dir], now_ms: f64) -> cards.sync.Shared waits {
+    if let Some(d) = dir {
+        let mut raw: Bytes = list.new()
+        if let Ok(()) = std.file.read_bounded(d, mut raw, STATE_FILE, STATE_MAX_BYTES) {
+            if let Some(take saved) = cards.sync.decode_state(raw) {
+                return take saved
+            }
+        }
+    }
+    cards.sync.fresh(whole_ms(now_ms))
+}
+
+fn save(dir: Option[Dir], state: cards.sync.Shared) waits {
+    if let Some(d) = dir {
+        let _ = std.file.replace(d, STATE_FILE, cards.sync.encode_state(state))
+    }
+}
+
+// Sends `data` to every viewer. One whose queue is full has fallen too far behind to catch
+// up message by message: it is dropped, and told to close when its queue has room.
+fn send_all(mut viewers: List[Viewer], mut kicked: List[Sender[wire.wire.Notice]], data: Bytes) {
+    let mut kept: List[Viewer] = list.with_capacity(list.len(viewers))
+    let all = replace(mut viewers, list.new())
+    for take v in take all {
+        let dup: Bytes = clone(data)
+        match channel.try_send(v.to, Push(take dup)) {
+            Ok(()) => { list.push(mut kept, take v) },
+            Error(Full(_)) => {
+                let Viewer(id: _, to: take gone) = take v
+                list.push(mut kicked, take gone)
+            },
+            Error(Closed(_)) => {},
+        }
+    }
+    viewers = take kept
+}
+
+fn send_one(viewers: List[Viewer], id: u64, take data: Bytes) {
+    for v in viewers {
+        if v.id == id {
+            let _ = channel.try_send(v.to, Push(take data))
+            return
+        }
+    }
+}
+
+pub fn hub(take job: HubJob) waits {
+    let HubJob(inbox: take inbox, clock: c, dir: store_dir) = take job
+    let wall = wall_new(c)
+    let mut state = load(store_dir, wall_ms(wall, c))
+    let mut viewers: List[Viewer] = list.new()
+    let mut kicked: List[Sender[wire.wire.Notice]] = list.new()
+    let mut dirty = false
+    let mut save_at: u64 = 0
+    loop {
+        // Sleep until a viewer has something, the next automatic wave is due, or a change
+        // is due on disk.
+        let now_ns = host.mono_ns(c)
+        let epoch: f64 = float.from_int(state.epoch_ms)
+        let now_s = (wall_ms(wall, c) - epoch) / 1000.0
+        let next_slot: f64 = float.from_int(state.auto_slot + 1)
+        let auto_in_s = std.float.clamp(next_slot * cards.sync.AUTO_EVERY_S - now_s, 0.0f64, 0.25f64)
+        let auto_in_ns: Result[u64, FloatError] = float.to_int(float.ceil(auto_in_s * 1000000000.0))
+        let mut wake = now_ns + (match auto_in_ns { Ok(v) => v, Error(_) => IDLE_NS })
+        if dirty && save_at < wake { wake = save_at }
+        if list.len(kicked) > 0 && now_ns + 5000000 < wake { wake = now_ns + 5000000 }
+
+        match channel.receive_until(inbox, At(c, wake)) {
+            Ok(Join(id, to: take to)) => {
+                let hello = cards.sync.encode_server(Welcome(you: id, now_ms: whole_ms(wall_ms(wall, c)), state: clone(state)))
+                if let Ok(()) = channel.try_send(to, Push(take hello)) {
+                    list.push(mut viewers, Viewer(id: id, to: take to))
+                }
+            },
+            Ok(Leave(id)) => {
+                let mut kept: List[Viewer] = list.with_capacity(list.len(viewers))
+                let all = replace(mut viewers, list.new())
+                for take v in take all {
+                    if v.id != id { list.push(mut kept, take v) }
+                }
+                viewers = take kept
+            },
+            Ok(From(id, data: take data)) => {
+                let at = (wall_ms(wall, c) - epoch) / 1000.0
+                match cards.sync.decode_client(data) {
+                    Some(Do(seq, op)) => {
+                        if cards.sync.apply(mut state, op, at) {
+                            let told = cards.sync.encode_server(Applied(by: id, seq: seq, revision: state.revision, op: op, now_s: at))
+                            send_all(mut viewers, mut kicked, told)
+                            if !dirty {
+                                dirty = true
+                                save_at = host.mono_ns(c) + SAVE_EVERY_NS
+                            }
+                        } else {
+                            send_one(viewers, id, cards.sync.encode_server(Skipped(seq: seq)))
+                        }
+                    },
+                    Some(Ping(sent_ms)) => {
+                        send_one(viewers, id, cards.sync.encode_server(Pong(sent_ms: sent_ms, now_ms: whole_ms(wall_ms(wall, c)))))
+                    },
+                    None => {},
+                }
+            },
+            Error(Empty) => {},
+            Error(Closed) => break,
+        }
+
+        let at = (wall_ms(wall, c) - epoch) / 1000.0
+        if let Some(slot) = cards.sync.due_auto(state, at) {
+            let op: cards.sync.Op = Auto(slot: slot)
+            if cards.sync.apply(mut state, op, at) {
+                let told = cards.sync.encode_server(Applied(by: 0, seq: 0, revision: state.revision, op: op, now_s: at))
+                send_all(mut viewers, mut kicked, told)
+                if !dirty {
+                    dirty = true
+                    save_at = host.mono_ns(c) + SAVE_EVERY_NS
+                }
+            }
+        }
+
+        if dirty && host.mono_ns(c) >= save_at {
+            save(store_dir, state)
+            dirty = false
+        }
+
+        if list.len(kicked) > 0 {
+            let mut still: List[Sender[wire.wire.Notice]] = list.with_capacity(list.len(kicked))
+            let all = replace(mut kicked, list.new())
+            for take k in take all {
+                if let Error(Full(_)) = channel.try_send(k, Kick) {
+                    list.push(mut still, take k)
+                }
+            }
+            kicked = take still
+        }
+    }
+    if dirty { save(store_dir, state) }
+}
+
+// The files of the browser build, by request path.
+fn asset(path: Bytes) -> Option[std.wsock.Asset] {
+    if path == b"/" {
+        return Some(std.wsock.Asset(name: "index.html", content_type: "text/html; charset=utf-8"))
+    }
+    let files: List[(String, String)] = [
+        ("sdk/index.js", "text/javascript; charset=utf-8"),
+        ("sdk/codec.js", "text/javascript; charset=utf-8"),
+        ("sdk/compute.wasm", "application/wasm"),
+        ("web/host.js", "text/javascript; charset=utf-8"),
+        ("web/a11y_dom.js", "text/javascript; charset=utf-8"),
+        ("web/renderer_webgpu.js", "text/javascript; charset=utf-8"),
+        ("web/renderer_webgl2.js", "text/javascript; charset=utf-8"),
+        ("web/shaders/uber.wgsl", "text/plain; charset=utf-8"),
+        ("web/shaders/post.wgsl", "text/plain; charset=utf-8"),
+        ("fonts/text.ttf", "font/ttf"),
+        ("fonts/digits.ttf", "font/ttf"),
+    ]
+    for (name, kind) in files {
+        let mut route = string.from("/")
+        string.push(mut route, name)
+        if path == string.as_bytes(route) {
+            return Some(std.wsock.Asset(name: string.from(name), content_type: string.from(kind)))
+        }
+    }
+    None
+}
+
+pub type SessionJob: send {
+    socket: Socket,
+    peer: Addr,
+    slot: std.wsock.Pending,
+    config: std.wsock.Config,
+    clock: Clock,
+    tasks: Tasks,
+    hub: Sender[HubMsg],
+    id: u64,
+    web: Option[Dir],
+}
+
+// One connection: answers a request for a file of the browser build, or becomes a viewer's
+// WebSocket and stays until it closes.
+pub fn session(take job: SessionJob) waits {
+    let SessionJob(socket: take socket, peer, slot: take slot, config: take config, clock: c, tasks, hub: take to_hub, id, web) = take job
+    let site: Option[std.wsock.Site] = match web {
+        Some(d) => Some(std.wsock.Site(dir: d, path: "dist", find: asset, sdk: false)),
+        None => None,
+    }
+    let ingress: List[std.net.Prefix] = list.new()
+    let served = std.wsock.server_with_site(
+        take socket, take slot, peer.ip, ingress, config, c, host.mono_ns(c), take site,
+        scoped fn(_target: Bytes) -> Result[Option[(bool, String)], Capacity] { Ok(None) },
+        scoped fn(_from: Ip) -> bool { true },
+    )
+    let upgraded = match take served {
+        Ok(Some(take u)) => take u,
+        _ => return,
+    }
+    let std.wsock.Upgraded(reader: take input, writer: take first_writer, timers: take first_timers, pending: take lease, ..) = take upgraded
+    let mut timers = take first_timers
+    std.wsock.welcomed(mut timers)
+    std.wsock.hello_accepted(take lease)
+    let mut writer = take first_writer
+    let Ok(take first_output) = std.wsock.outbound(Server, config, None) else {
+        return
+    }
+    let mut output = take first_output
+
+    let (tx, rx): (Sender[wire.wire.Notice], Receiver[wire.wire.Notice]) = channel.new(VIEWER_QUEUE)
+    let mut reading = task.spawn(tasks, bytes 1048576, wire.wire.Reading(reader: take input, to: channel.sender(tx)), wire.wire.read_loop)
+    let mut peer_closed = false
+    if let Ok(()) = channel.send(to_hub, Join(id: id, to: take tx)) {
+        loop {
+            let Ok(take notice) = channel.receive(rx) else { break }
+            match take notice {
+                Wire(Message(take data)) => {
+                    if let Error(_) = channel.send(to_hub, From(id: id, data: take data)) { break }
+                },
+                Wire(Ping(payload)) => {
+                    std.wsock.pong(mut writer, payload)
+                    if let Error(_) = wire.wire.drain(mut writer, mut output, Never) { break }
+                },
+                Wire(Closed(theirs)) => {
+                    let _ = wire.wire.close_reply(mut writer, mut output, theirs, At(c, host.mono_ns(c) + 1000000000))
+                    peer_closed = true
+                    break
+                },
+                Wire(Reject(_)) => { peer_closed = true; break },
+                Wire(Ended) => { peer_closed = true; break },
+                Wire(_) => {},
+                Push(take data) => {
+                    if let Error(_) = wire.wire.write_message(mut writer, mut output, data, Never) { break }
+                },
+                Lost => { peer_closed = true; break },
+                Kick => break,
+            }
+        }
+        let _ = channel.send(to_hub, Leave(id: id))
+    }
+    if !peer_closed { task.cancel(mut reading) }
+    let _ = task.join(take reading)
+}
+
+fn announce(out: Stdout, port: u16) waits {
+    let mut line = string.from("card field store: http://127.0.0.1:")
+    string.push(mut line, "\(port)")
+    string.push(mut line, "/ (viewers connect to ws://127.0.0.1:")
+    string.push(mut line, "\(port)")
+    string.push(mut line, "/hirsel)\n")
+    let _ = stdout.write(out, line)
+}
+
+fn origins(port: u16) -> std.http_origin.OriginPolicy {
+    let mut a = string.from("http://127.0.0.1:")
+    string.push(mut a, "\(port)")
+    let mut b = string.from("http://localhost:")
+    string.push(mut b, "\(port)")
+    let mut allowed: List[String] = list.new()
+    list.push(mut allowed, take a)
+    list.push(mut allowed, take b)
+    // Browsers must come from the store's own pages; native viewers send no Origin.
+    match std.http_origin.origin_policy(take allowed, false) {
+        Ok(take p) => take p,
+        Error(_) => std.http_origin.native_origin(),
+    }
+}
+
+// Accepts connections on `listener` until the task is cancelled.
+pub fn accept_loop(
+    take listener: Listener,
+    port: u16,
+    clock: Clock,
+    tasks: Tasks,
+    to_hub: Sender[HubMsg],
+    web: Option[Dir],
+) waits {
+    let config = std.wsock.defaults(origins(port))
+    let Ok(take pool) = std.wsock.pending(config) else {
+        return
+    }
+    let mut accepting = take listener
+    let mut sessions: List[Task[()]] = list.new()
+    let mut next_id: u64 = 1
+    loop {
+        // A pause in the accepts is when the sessions that have ended are tidied away.
+        let accepted = host.accept(mut accepting, At(clock, host.mono_ns(clock) + 250000000))
+        let mut running: List[Task[()]] = list.with_capacity(list.len(sessions))
+        let all = replace(mut sessions, list.new())
+        for take h in take all {
+            match task.try_join(take h) {
+                Ok(_) => {},
+                Error(take back) => { list.push(mut running, take back) },
+            }
+        }
+        sessions = take running
+
+        let (socket, peer) = match take accepted {
+            Ok(take pair) => take pair,
+            Error(TimedOut) => continue,
+            Error(_) => return,
+        }
+        let slot = match std.wsock.acquire(pool) {
+            Ok(Some(take lease)) => take lease,
+            _ => {
+                let _ = std.wsock.refuse_socket(take socket, 503, At(clock, host.mono_ns(clock) + 1000000000))
+                continue
+            },
+        }
+        let job = SessionJob(
+            socket: take socket,
+            peer: peer,
+            slot: take slot,
+            config: clone(config),
+            clock: clock,
+            tasks: tasks,
+            hub: channel.sender(to_hub),
+            id: next_id,
+            web: web,
+        )
+        next_id += 1
+        list.push(mut sessions, task.spawn(tasks, bytes SESSION_BYTES, take job, session))
+    }
+}
+
+pub fn main(store_dir: Dir, web: Dir, clock: Clock, tasks: Tasks, out: Stdout, n: Net) -> Result[(), Exit] waits {
+    let listened = host.listen(n, std.net.localhost(PORT), 128)
+    let (listener, address) = match take listened {
+        Ok(take pair) => take pair,
+        Error(_) => return Error(Exit(status: 1u8)),
+    }
+    let (to_hub, inbox): (Sender[HubMsg], Receiver[HubMsg]) = channel.new(1024)
+    let running = task.spawn(tasks, bytes 67108864, HubJob(inbox: take inbox, clock: clock, dir: Some(store_dir)), hub)
+    announce(out, address.port)
+    accept_loop(take listener, address.port, clock, tasks, to_hub, Some(web))
+    drop(take to_hub)
+    let _ = task.join(take running)
+    Ok(())
+}
+
+fn next_push(rx: Receiver[wire.wire.Notice], c: Clock) -> Option[cards.sync.ServerMsg] waits {
+    match channel.receive_until(rx, At(c, host.mono_ns(c) + 5000000000)) {
+        Ok(Push(take data)) => cards.sync.decode_server(data),
+        _ => None,
+    }
+}
+
+@test
+fn the_hub_orders_operations_and_tells_every_viewer(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (to_hub, inbox): (Sender[HubMsg], Receiver[HubMsg]) = channel.new(64)
+    let running = task.spawn(tasks, bytes 16777216, HubJob(inbox: take inbox, clock: clock, dir: None), hub)
+    let (a_tx, a_rx): (Sender[wire.wire.Notice], Receiver[wire.wire.Notice]) = channel.new(64)
+    let (b_tx, b_rx): (Sender[wire.wire.Notice], Receiver[wire.wire.Notice]) = channel.new(64)
+    result.unwrap(channel.send(to_hub, Join(id: 1, to: take a_tx)))
+    result.unwrap(channel.send(to_hub, Join(id: 2, to: take b_tx)))
+
+    // Each viewer is welcomed with its id and the whole state.
+    let mut a = cards.sync.link_new()
+    let mut b = cards.sync.link_new()
+    let Some(Welcome(you: a_id, now_ms: a_now, state: take a_state)) = next_push(a_rx, clock) else { fail("no welcome for the first viewer") }
+    let Some(Welcome(you: b_id, now_ms: b_now, state: take b_state)) = next_push(b_rx, clock) else { fail("no welcome for the second viewer") }
+    assert(a_id == 1 && b_id == 2)
+    let _ = cards.sync.hear(mut a, cards.sync.encode_server(Welcome(you: a_id, now_ms: a_now, state: take a_state)), 0.0f64)
+    let _ = cards.sync.hear(mut b, cards.sync.encode_server(Welcome(you: b_id, now_ms: b_now, state: take b_state)), 0.0f64)
+
+    // Both act at once; the hub's order is the order for both.
+    cards.sync.act(mut a, Pan(dx: 2.0, dy: 1.0), 5.0f64)
+    cards.sync.act(mut b, Zoom(step: -0.25, ax: 6.0, ay: 3.0), 5.0f64)
+    for take f in cards.sync.take_outbox(mut a) {
+        result.unwrap(channel.send(to_hub, From(id: 1, data: take f)))
+    }
+    for take f in cards.sync.take_outbox(mut b) {
+        result.unwrap(channel.send(to_hub, From(id: 2, data: take f)))
+    }
+    // Automatic waves may be told in between; two operations of the viewers' own follow.
+    let mut own: u64 = 0
+    while own < 2 {
+        let Some(take told_a) = next_push(a_rx, clock) else { fail("the first viewer was not told") }
+        let Some(take told_b) = next_push(b_rx, clock) else { fail("the second viewer was not told") }
+        if let Applied(by, ..) = told_a {
+            if by != 0 { own += 1 }
+        }
+        let _ = cards.sync.hear(mut a, cards.sync.encode_server(take told_a), 20.0f64)
+        let _ = cards.sync.hear(mut b, cards.sync.encode_server(take told_b), 20.0f64)
+    }
+    assert(!a.broken && !b.broken)
+    assert(list.len(a.pending) == 0 && list.len(b.pending) == 0)
+    assert(cards.sync.encode_state(a.truth) == cards.sync.encode_state(b.truth))
+    assert(a.truth.revision >= 2)
+
+    // An operation that changes nothing is answered to its sender alone.
+    result.unwrap(channel.send(to_hub, From(id: 1, data: cards.sync.encode_client(Do(seq: 99, op: Auto(slot: 0))))))
+    loop {
+        let Some(take told) = next_push(a_rx, clock) else { fail("no answer to the empty operation") }
+        if let Skipped(seq) = told {
+            assert(seq == 99)
+            break
+        }
+    }
+    drop(take to_hub)
+    let _ = task.join(take running)
+    Ok(())
+}

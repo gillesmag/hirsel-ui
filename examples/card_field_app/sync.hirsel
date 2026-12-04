@@ -1,0 +1,594 @@
+// What every viewer of the card field shares, and how they keep it the same.
+//
+// The shared state is small: where the camera is, the waves in flight, and when the field's
+// clock started. The cards themselves are not in it. Each card's state is a function of its
+// cell and the clock, so viewers who agree on the clock agree on every card.
+//
+// One store (examples/card_field_store) holds the state and decides the order of changes. A
+// viewer sends it operations (`Op`). The store applies each to its copy with `apply`, and
+// sends the operation, with the time it took effect, to every viewer, who applies it to
+// theirs with the same function. `apply` uses only integer and f64 arithmetic from std, so
+// every viewer computes the same state to the bit.
+//
+// A viewer does not wait for the store to see its own input. `Link` keeps the last state the
+// store confirmed (`truth`) and the viewer's operations still on their way (`pending`); what
+// it shows is truth with the pending operations applied on top. When the store confirms one,
+// it moves from pending into truth, and when someone else's operation arrives first, the
+// pending ones are replayed over the new truth.
+//
+// With no store to talk to, a `Link` is its own authority: it applies operations at once and
+// starts the automatic waves itself.
+
+// Natural log of the smallest, largest and opening cell size in points. The limits are the
+// same for every viewer, whatever their display, so that all show the same zoom.
+pub const MIN_ZOOM: f64 = 0.6931471805599453
+pub const MAX_ZOOM: f64 = 6.461468176353717
+pub const OPENING_ZOOM: f64 = 5.768320995793772
+// The most a single wheel event moves the zoom.
+pub const MAX_ZOOM_STEP: f64 = 0.3
+// The most waves in flight; the oldest gives way.
+pub const MAX_WAVES: u64 = 24
+// Seconds a wave takes to cross the view it started in, and to fade once it has.
+pub const WAVE_CROSS_S: f64 = 2.6
+pub const WAVE_FADE_S: f64 = 9.0
+// Seconds between the waves that start by themselves.
+pub const AUTO_EVERY_S: f64 = 1.9
+// The view an automatic wave is sized for, in points.
+const AUTO_VIEW_W: f64 = 1280.0
+const AUTO_VIEW_H: f64 = 800.0
+// How far in the past a viewer may date its own wave, in seconds.
+const RIPPLE_BACKDATE_S: f64 = 1.0
+// Milliseconds between a viewer's clock checks.
+const PING_EVERY_MS: f64 = 2000.0
+
+pub type Wave: codec {
+    // Where it started, in cells.
+    x: f64,
+    y: f64,
+    // When, in seconds on the shared clock.
+    born_s: f64,
+    // Cells per second, and how far it travels.
+    speed: f64,
+    reach: f64,
+    // 0xRRGGBB.
+    color: u32,
+}
+
+pub type Shared: codec {
+    // Counts the operations that have changed this state.
+    revision: u64,
+    // The store's wall clock, in milliseconds, at second 0 of the shared clock.
+    epoch_ms: u64,
+    // The cell position at the centre of every view, and the natural log of the cell size.
+    cx: f64,
+    cy: f64,
+    zoom: f64,
+    // The cell the last zoom held still: a view easing to `zoom` holds it still too.
+    anchor_x: f64,
+    anchor_y: f64,
+    // The last automatic wave started: number `auto_slot`, at `auto_slot * AUTO_EVERY_S`.
+    auto_slot: u64,
+    waves: List[Wave],
+}
+
+pub type Op: codec =
+    // Move the centre by this many cells.
+    Pan(dx: f64, dy: f64)
+    // Add `step` to the zoom, holding the cell (`ax`, `ay`) where it is in the view.
+    | Zoom(step: f64, ax: f64, ay: f64)
+    // Start a wave at cell (`x`, `y`) at `at_s` on the shared clock, sized for a view `span`
+    // cells across.
+    | Ripple(x: f64, y: f64, span: f64, at_s: f64)
+    // Start automatic wave number `slot`, if it has not started.
+    | Auto(slot: u64)
+
+pub type ClientMsg: codec =
+    Do(seq: u64, op: Op)
+    // `sent_ms` on the viewer's own clock comes back in the `Pong`.
+    | Ping(sent_ms: f64)
+
+pub type ServerMsg: codec =
+    // The first message: the viewer's id, the store's wall clock and the whole state.
+    Welcome(you: u64, now_ms: u64, state: Shared)
+    // Viewer `by`'s operation `seq` took effect at `now_s` and made revision `revision`.
+    | Applied(by: u64, seq: u64, revision: u64, op: Op, now_s: f64)
+    // To its sender only: operation `seq` changed nothing.
+    | Skipped(seq: u64)
+    | Pong(sent_ms: f64, now_ms: u64)
+
+pub fn fresh(epoch_ms: u64) -> Shared {
+    let waves: List[Wave] = list.new()
+    Shared(
+        revision: 0u64,
+        epoch_ms: epoch_ms,
+        cx: 0.5f64,
+        cy: 0.5f64,
+        zoom: OPENING_ZOOM,
+        anchor_x: 0.5f64,
+        anchor_y: 0.5f64,
+        auto_slot: 0u64,
+        waves: take waves,
+    )
+}
+
+fn mix64(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9E3779B97F4A7C15u64)
+    z = int.wrapping_mul(z ^ (z >> 30), 0xBF58476D1CE4E5B9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94D049BB133111EBu64)
+    z ^ (z >> 31)
+}
+
+fn unit64(x: u64) -> f64 noalloc {
+    let top: f64 = float.from_int(x >> 11)
+    top / 9007199254740992.0
+}
+
+fn palette(pick: u64) -> u32 noalloc {
+    let i = pick % 6
+    if i == 0 {
+        0xFF5C93u32
+    } else if i == 1 {
+        0xFFB03Bu32
+    } else if i == 2 {
+        0x8EE35Bu32
+    } else if i == 3 {
+        0xB07CFFu32
+    } else if i == 4 {
+        0xFF7A4Du32
+    } else {
+        0x35E0C8u32
+    }
+}
+
+// Seconds from a wave's start until nothing of it is left.
+pub fn wave_life(w: Wave) -> f64 noalloc {
+    w.reach / w.speed + WAVE_FADE_S
+}
+
+fn usable(x: f64) -> bool noalloc {
+    std.float.is_finite(x) && float.lt(float.abs(x), 1.0e15f64)
+}
+
+// Adds a wave, dropping those that have faded out and, when full, the oldest.
+fn push_wave(mut s: Shared, w: Wave, now_s: f64) {
+    let mut kept: List[Wave] = list.with_capacity(MAX_WAVES)
+    let n = list.len(s.waves)
+    let mut live: u64 = 0
+    for old in s.waves {
+        if !float.gt(now_s - old.born_s, wave_life(old)) { live += 1 }
+    }
+    let mut skip: u64 = if live >= MAX_WAVES { live + 1 - MAX_WAVES } else { 0u64 }
+    for i in 0 .. n {
+        let old = s.waves[i]
+        if float.gt(now_s - old.born_s, wave_life(old)) { continue }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        list.push(mut kept, old)
+    }
+    list.push(mut kept, w)
+    s.waves = take kept
+}
+
+fn wave_for(x: f64, y: f64, span: f64, born_s: f64) -> Wave noalloc {
+    let across = std.float.clamp(span, 3.0f64, 1.0e7f64)
+    let pick = mix64(float.to_bits64(x) ^ mix64(float.to_bits64(y) ^ mix64(float.to_bits64(born_s))))
+    Wave(x: x, y: y, born_s: born_s, speed: across / WAVE_CROSS_S, reach: across * 0.85, color: palette(pick))
+}
+
+// Applies `op` at `now_s` on the shared clock. Returns whether it changed anything; one that
+// did raises the revision by one. The store and every viewer run this same function.
+pub fn apply(mut s: Shared, op: Op, now_s: f64) -> bool {
+    let changed = match op {
+        Pan(dx, dy) => {
+            if !usable(dx) || !usable(dy) || !usable(s.cx + dx) || !usable(s.cy + dy) {
+                false
+            } else {
+                s.cx += dx
+                s.cy += dy
+                true
+            }
+        },
+        Zoom(step, ax, ay) => {
+            if !usable(step) || !usable(ax) || !usable(ay) {
+                false
+            } else {
+                let to = std.float.clamp(
+                    s.zoom + std.float.clamp(step, -MAX_ZOOM_STEP, MAX_ZOOM_STEP),
+                    MIN_ZOOM,
+                    MAX_ZOOM,
+                )
+                // The anchor cell keeps its place in the view: its offset from the centre,
+                // in points, is the same before and after.
+                let ratio = std.float.exp(s.zoom - to)
+                s.cx = ax + (s.cx - ax) * ratio
+                s.cy = ay + (s.cy - ay) * ratio
+                s.zoom = to
+                s.anchor_x = ax
+                s.anchor_y = ay
+                true
+            }
+        },
+        Ripple(x, y, span, at_s) => {
+            if !usable(x) || !usable(y) || !usable(span) || !usable(at_s) {
+                false
+            } else {
+                let born = std.float.clamp(at_s, now_s - RIPPLE_BACKDATE_S, now_s)
+                push_wave(mut s, wave_for(x, y, span, born), now_s)
+                true
+            }
+        },
+        Auto(slot) => {
+            if slot <= s.auto_slot {
+                false
+            } else {
+                s.auto_slot = slot
+                // Anywhere in a typical view, or a little way outside it; the place and
+                // the time follow from the slot alone.
+                let pitch = std.float.exp(s.zoom)
+                let vw = AUTO_VIEW_W / pitch
+                let vh = AUTO_VIEW_H / pitch
+                let rx = unit64(mix64(slot)) * 1.3 - 0.65
+                let ry = unit64(mix64(slot ^ 0xA5A5A5A5A5A5A5A5u64)) * 1.3 - 0.65
+                let slot_f: f64 = float.from_int(slot)
+                let born = slot_f * AUTO_EVERY_S
+                let w = wave_for(s.cx + rx * vw, s.cy + ry * vh, float.sqrt(vw * vw + vh * vh), born)
+                push_wave(mut s, w, now_s)
+                true
+            }
+        },
+    }
+    if changed { s.revision += 1 }
+    changed
+}
+
+// The automatic wave due at `now_s` that has not started, if any. Whoever holds the
+// authority (the store, or a viewer with no store) applies `Auto` of it.
+pub fn due_auto(s: Shared, now_s: f64) -> Option[u64] noalloc {
+    if !float.gt(now_s, 0.0f64) { return None }
+    let slot_res: Result[u64, FloatError] = float.to_int(float.floor(now_s / AUTO_EVERY_S))
+    match slot_res {
+        Ok(slot) => if slot > s.auto_slot { Some(slot) } else { None },
+        Error(_) => None,
+    }
+}
+
+pub fn encode_client(msg: ClientMsg) -> Bytes {
+    let coding: std.codec.Codec[ClientMsg] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let _ = std.codec.encode(coding, mut out, msg)
+    out
+}
+
+pub fn decode_client(data: Bytes) -> Option[ClientMsg] {
+    let coding: std.codec.Codec[ClientMsg] = std.codec.of()
+    match std.codec.decode(coding, data) {
+        Ok(take m) => Some(take m),
+        Error(_) => None,
+    }
+}
+
+pub fn encode_server(msg: ServerMsg) -> Bytes {
+    let coding: std.codec.Codec[ServerMsg] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let _ = std.codec.encode(coding, mut out, msg)
+    out
+}
+
+pub fn decode_server(data: Bytes) -> Option[ServerMsg] {
+    let coding: std.codec.Codec[ServerMsg] = std.codec.of()
+    match std.codec.decode(coding, data) {
+        Ok(take m) => Some(take m),
+        Error(_) => None,
+    }
+}
+
+pub fn encode_state(s: Shared) -> Bytes {
+    let coding: std.codec.Codec[Shared] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let _ = std.codec.encode(coding, mut out, s)
+    out
+}
+
+pub fn decode_state(data: Bytes) -> Option[Shared] {
+    let coding: std.codec.Codec[Shared] = std.codec.of()
+    match std.codec.decode(coding, data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+// ============================================================================
+// A viewer's side
+// ============================================================================
+
+pub type PendingOp {
+    seq: u64,
+    op: Op,
+}
+
+pub type Link {
+    // Whether a store is on the other end. Without one the link is its own authority.
+    online: bool,
+    you: u64,
+    // The last state the store confirmed, or the viewer's own when there is no store.
+    truth: Shared,
+    // This viewer's operations the store has not answered, oldest first.
+    pending: List[PendingOp],
+    next_seq: u64,
+    // The store's wall clock minus this viewer's own clock, in milliseconds.
+    offset_ms: f64,
+    // The quickest round trip seen, which gave `offset_ms`.
+    best_trip_ms: f64,
+    last_ping_ms: f64,
+    // Encoded `ClientMsg`s to send, oldest first.
+    outbox: List[Bytes],
+    // Messages that did not decode, or arrived out of order: the transport reconnects.
+    broken: bool,
+}
+
+// A link with no store: the shared clock starts at 0 of the viewer's own clock.
+pub fn link_new() -> Link {
+    let pending: List[PendingOp] = list.new()
+    let outbox: List[Bytes] = list.new()
+    Link(
+        online: false,
+        you: 0u64,
+        truth: fresh(0u64),
+        pending: take pending,
+        next_seq: 1u64,
+        offset_ms: 0.0f64,
+        best_trip_ms: 1.0e9f64,
+        last_ping_ms: -1.0e9f64,
+        outbox: take outbox,
+        broken: false,
+    )
+}
+
+// Seconds on the shared clock at `local_ms` of the viewer's own.
+pub fn clock_s(link: Link, local_ms: f64) -> f64 noalloc {
+    let epoch: f64 = float.from_int(link.truth.epoch_ms)
+    (local_ms + link.offset_ms - epoch) / 1000.0
+}
+
+// What the viewer shows: the confirmed state with its own unanswered operations on top.
+pub fn shown(link: Link, local_ms: f64) -> Shared {
+    let mut s: Shared = clone(link.truth)
+    let at = clock_s(link, local_ms)
+    for p in link.pending {
+        let _ = apply(mut s, p.op, at)
+    }
+    s
+}
+
+// The viewer did `op`. It shows at once (`shown`), and goes to the store when there is one.
+pub fn act(mut link: Link, op: Op, local_ms: f64) {
+    if link.online {
+        let seq = link.next_seq
+        link.next_seq += 1
+        list.push(mut link.outbox, encode_client(Do(seq: seq, op: op)))
+        list.push(mut link.pending, PendingOp(seq: seq, op: op))
+    } else {
+        let at = clock_s(link, local_ms)
+        let _ = apply(mut link.truth, op, at)
+    }
+}
+
+// The connection to a store is up. Its `Welcome` follows.
+pub fn opened(mut link: Link) {
+    list.clear(mut link.outbox)
+    link.broken = false
+}
+
+// The connection is gone. The viewer carries on by itself from what it was showing, on the
+// same clock, until a store welcomes it again.
+pub fn closed(mut link: Link, local_ms: f64) {
+    if link.online {
+        link.truth = shown(link, local_ms)
+    }
+    link.online = false
+    list.clear(mut link.pending)
+    list.clear(mut link.outbox)
+    link.broken = false
+}
+
+fn drop_pending(mut link: Link, seq: u64) {
+    let mut kept: List[PendingOp] = list.with_capacity(list.len(link.pending))
+    for p in link.pending {
+        if p.seq != seq { list.push(mut kept, p) }
+    }
+    link.pending = take kept
+}
+
+// A message from the store arrived at `local_ms`. Returns whether the shown state may have
+// changed. A message that cannot be right marks the link `broken`.
+pub fn hear(mut link: Link, data: Bytes, local_ms: f64) -> bool {
+    let Some(msg) = decode_server(data) else {
+        link.broken = true
+        return false
+    }
+    match msg {
+        Welcome(you, now_ms, state: take state) => {
+            link.online = true
+            link.you = you
+            link.truth = take state
+            list.clear(mut link.pending)
+            let server_ms: f64 = float.from_int(now_ms)
+            link.offset_ms = server_ms - local_ms
+            link.best_trip_ms = 1.0e9f64
+            link.last_ping_ms = -1.0e9f64
+            true
+        },
+        Applied(by, seq, revision, op, now_s: at) => {
+            if !link.online { return false }
+            if revision != link.truth.revision + 1 {
+                link.broken = true
+                return false
+            }
+            let _ = apply(mut link.truth, op, at)
+            if link.truth.revision != revision {
+                link.broken = true
+                return false
+            }
+            if by == link.you { drop_pending(mut link, seq) }
+            true
+        },
+        Skipped(seq) => {
+            drop_pending(mut link, seq)
+            true
+        },
+        Pong(sent_ms, now_ms) => {
+            // The store's clock read halfway through the quickest round trip is the best
+            // estimate of how far it is from this viewer's.
+            let trip = local_ms - sent_ms
+            if float.ge(trip, 0.0f64) && float.lt(trip, link.best_trip_ms) {
+                let server_ms: f64 = float.from_int(now_ms)
+                link.best_trip_ms = trip
+                link.offset_ms = server_ms - (sent_ms + trip * 0.5)
+            }
+            false
+        },
+    }
+}
+
+// Upkeep, once a frame: with no store, starts the automatic wave that is due; with one,
+// checks the clock against it now and then.
+pub fn tick(mut link: Link, local_ms: f64) {
+    if link.online {
+        if float.ge(local_ms - link.last_ping_ms, PING_EVERY_MS) {
+            link.last_ping_ms = local_ms
+            list.push(mut link.outbox, encode_client(Ping(sent_ms: local_ms)))
+        }
+    } else {
+        let at = clock_s(link, local_ms)
+        if let Some(slot) = due_auto(link.truth, at) {
+            let _ = apply(mut link.truth, Auto(slot: slot), at)
+        }
+    }
+}
+
+// The messages to send to the store, oldest first. The link keeps none of them.
+pub fn take_outbox(mut link: Link) -> List[Bytes] {
+    let empty: List[Bytes] = list.new()
+    replace(mut link.outbox, take empty)
+}
+
+@test
+fn every_viewer_computes_the_same_state() -> Result[(), ()] {
+    let mut a = fresh(1000u64)
+    let mut b = fresh(1000u64)
+    let ops: List[Op] = [
+        Pan(dx: 1.25, dy: -0.5),
+        Zoom(step: -0.3, ax: 3.0, ay: 2.0),
+        Ripple(x: 2.0, y: 1.0, span: 12.0, at_s: 4.9),
+        Auto(slot: 3),
+        Zoom(step: 0.11, ax: -7.5, ay: 0.25),
+        Auto(slot: 3),
+    ]
+    let mut changes: u64 = 0
+    for op in ops {
+        let did = apply(mut a, op, 5.0f64)
+        if did { changes += 1 }
+        assert(apply(mut b, op, 5.0f64) == did)
+    }
+    assert(changes == 5 && a.revision == 5)
+    assert(encode_state(a) == encode_state(b))
+    assert(list.len(a.waves) == 2)
+    Ok(())
+}
+
+@test
+fn zoom_holds_its_anchor_and_stays_in_bounds() -> Result[(), ()] {
+    let mut s = fresh(0u64)
+    let before = (3.0 - s.cx) * std.float.exp(s.zoom)
+    let _ = apply(mut s, Zoom(step: -0.25, ax: 3.0, ay: 1.0), 0.0f64)
+    let after = (3.0 - s.cx) * std.float.exp(s.zoom)
+    assert(float.lt(float.abs(after - before), 0.000000001f64))
+    for _ in 0u64 .. 100 {
+        let _ = apply(mut s, Zoom(step: -5.0, ax: 0.0, ay: 0.0), 0.0f64)
+    }
+    assert(float.eq(s.zoom, MIN_ZOOM))
+    Ok(())
+}
+
+@test
+fn a_full_field_gives_up_its_oldest_wave() -> Result[(), ()] {
+    let mut s = fresh(0u64)
+    for i in 0u64 .. 40 {
+        let at: f64 = float.from_int(i)
+        let _ = apply(mut s, Ripple(x: at, y: 0.0, span: 2000.0, at_s: at * 0.01), at * 0.01)
+    }
+    assert(list.len(s.waves) == MAX_WAVES)
+    assert(float.eq(s.waves[0].x, 16.0f64))
+    // Long after, a new wave finds the old ones faded and gone.
+    let _ = apply(mut s, Ripple(x: 0.0, y: 0.0, span: 10.0, at_s: 5000.0), 5000.0f64)
+    assert(list.len(s.waves) == 1)
+    Ok(())
+}
+
+@test
+fn a_viewer_sees_its_own_input_at_once_and_converges_on_the_store() -> Result[(), ()] {
+    // The store, and two viewers it has welcomed.
+    let mut store = fresh(50000u64)
+    let mut a = link_new()
+    let mut b = link_new()
+    let _ = hear(mut a, encode_server(Welcome(you: 1, now_ms: 60000, state: clone(store))), 100.0f64)
+    let _ = hear(mut b, encode_server(Welcome(you: 2, now_ms: 60000, state: clone(store))), 7000.0f64)
+    assert(a.online && b.online)
+
+    // A pans; it shows before the store has heard of it.
+    act(mut a, Pan(dx: 2.0, dy: 0.0), 110.0f64)
+    assert(float.eq(shown(a, 110.0f64).cx, 2.5f64))
+    assert(float.eq(shown(b, 7010.0f64).cx, 0.5f64))
+
+    // B's zoom reaches the store first, then A's pan.
+    act(mut b, Zoom(step: -0.2, ax: 0.5, ay: 0.5), 7010.0f64)
+    let from_b = take_outbox(mut b)
+    let from_a = take_outbox(mut a)
+    let mut feed: List[Bytes] = list.new()
+    for (who, frames) in [(2u64, from_b), (1u64, from_a)] {
+        for f in frames {
+            let Some(Do(seq, op)) = decode_client(f) else { fail("not an operation") }
+            assert(apply(mut store, op, 10.02f64))
+            list.push(mut feed, encode_server(Applied(by: who, seq: seq, revision: store.revision, op: op, now_s: 10.02f64)))
+        }
+    }
+    for f in feed {
+        assert(hear(mut a, f, 130.0f64))
+        assert(hear(mut b, f, 7030.0f64))
+    }
+    assert(!a.broken && !b.broken)
+    assert(list.len(a.pending) == 0 && list.len(b.pending) == 0)
+    assert(encode_state(shown(a, 130.0f64)) == encode_state(store))
+    assert(encode_state(shown(b, 7030.0f64)) == encode_state(store))
+    Ok(())
+}
+
+@test
+fn a_viewer_without_a_store_runs_by_itself() -> Result[(), ()] {
+    let mut link = link_new()
+    act(mut link, Pan(dx: 1.0, dy: 1.0), 500.0f64)
+    assert(float.eq(shown(link, 500.0f64).cx, 1.5f64))
+    assert(list.len(take_outbox(mut link)) == 0)
+    tick(mut link, 4000.0f64)
+    assert(list.len(link.truth.waves) == 1 && link.truth.auto_slot == 2)
+
+    // It keeps what it was showing when a store it had drops away.
+    let _ = hear(mut link, encode_server(Welcome(you: 9, now_ms: 1000000, state: fresh(900000u64))), 4000.0f64)
+    act(mut link, Pan(dx: 3.0, dy: 0.0), 4100.0f64)
+    closed(mut link, 4200.0f64)
+    assert(!link.online && float.eq(link.truth.cx, 3.5f64))
+    Ok(())
+}
+
+@test
+fn a_viewer_learns_the_stores_clock() -> Result[(), ()] {
+    let mut link = link_new()
+    let _ = hear(mut link, encode_server(Welcome(you: 1, now_ms: 5000000, state: fresh(4000000u64))), 250.0f64)
+    assert(float.eq(clock_s(link, 250.0f64), 1000.0f64))
+    // A round trip of 20 ms whose middle the store read as 5,000,120 ms.
+    let _ = hear(mut link, encode_server(Pong(sent_ms: 300.0, now_ms: 5000120)), 320.0f64)
+    assert(float.eq(link.offset_ms, 5000120.0 - 310.0))
+    Ok(())
+}

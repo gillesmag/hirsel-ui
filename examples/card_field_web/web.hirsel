@@ -1,0 +1,217 @@
+// The endless canvas of control cards (examples/card_field_app) compiled to freestanding
+// wasm32-unknown-unknown (Compute ABI v2), for ui_host_web's WebGPU and WebGL2 renderers.
+// Shares all of its canvas logic with the macOS host (examples/card_field_darwin).
+//
+// A Wasm module has no socket of its own, so the page carries the bytes between this
+// module and the card field's store: what `sync_out` returns goes out on the page's
+// WebSocket, and what arrives on it comes in through `sync_in`. The page reads none of it.
+// Opened from the store, the page shows the view every other viewer shows; opened from
+// anywhere else, or while the store is away, it runs by itself.
+
+pub type WebCards {
+    host: ui_host_web.protocol.WebHostState,
+    sess: ui_core.app.AppSession[cards.canvas.CanvasMsg],
+    canvas: cards.canvas.Canvas,
+    text_font: u32,
+    now_ms: f64,
+    shown_cards: u64,
+    shown_fps: u64,
+    shown_shared: bool,
+    dirty: bool,
+}
+
+pub fn open(width: f32, height: f32, scale: f32) -> WebCards {
+    let host = ui_host_web.protocol.host_new(width, height, scale, "Card Field")
+    let mut sess: ui_core.app.AppSession[cards.canvas.CanvasMsg] = ui_core.app.session_new(
+        host.width, host.height, host.scale,
+    )
+    // Painter's-order GPU rendering (WebGPU/WebGL2) uses instance_index depth directly.
+    sess.root.scene.track_draw_order = false
+    let mut canvas = cards.canvas.canvas_new(host.width, host.height, host.scale, 0.0f64)
+    // The built-in face until the page's fonts arrive.
+    cards.canvas.use_digit_font(mut canvas, mut sess.root.fonts, 0)
+    WebCards(
+        host: take host,
+        sess: take sess,
+        canvas: take canvas,
+        text_font: 0u32,
+        now_ms: 0.0f64,
+        shown_cards: 0u64,
+        shown_fps: 0u64,
+        shown_shared: false,
+        dirty: true,
+    )
+}
+
+pub fn stage_font_chunk(mut app: WebCards, chunk: Bytes) -> u64 {
+    ui_host_web.protocol.stage_font_chunk(mut app.host, chunk)
+}
+
+// slot: 0 = the panel's text, 1 = the numbers on the cards.
+pub fn commit_font(mut app: WebCards, slot: u32) -> u32 {
+    let raw = ui_host_web.protocol.take_staged_font(mut app.host)
+    let id = match ui_text.text.register_ttf(mut app.sess.root.fonts, take raw) {
+        Ok(v) => v,
+        Error(_) => 0u32,
+    }
+    if id != 0 {
+        if slot == 0 {
+            app.text_font = id
+        } else {
+            cards.canvas.use_digit_font(mut app.canvas, mut app.sess.root.fonts, id)
+        }
+    }
+    app.dirty = true
+    id
+}
+
+// The page's WebSocket to the store opened.
+pub fn sync_opened(mut app: WebCards) {
+    cards.canvas.sync_opened(mut app.canvas)
+}
+
+// The page's WebSocket closed, or could not be opened.
+pub fn sync_closed(mut app: WebCards) {
+    cards.canvas.sync_closed(mut app.canvas, app.now_ms)
+}
+
+// One message from the store, which arrived at `now_ms` on the clock `step` is given.
+pub fn sync_in(mut app: WebCards, data: Bytes, now_ms: f64) {
+    let at = std.float.max(now_ms, app.now_ms)
+    cards.canvas.sync_in(mut app.canvas, data, at)
+}
+
+// The messages for the page to send to the store, oldest first. A message from the store
+// that could not be right closes the link here; the page sees `true` and opens a new
+// socket, which starts from the store's whole state.
+pub fn sync_out(mut app: WebCards) -> (bool, List[Bytes]) {
+    let broken = cards.canvas.sync_broken(app.canvas)
+    if broken {
+        cards.canvas.sync_closed(mut app.canvas, app.now_ms)
+    }
+    (broken, cards.canvas.sync_out(mut app.canvas))
+}
+
+pub fn step(
+    mut app: WebCards,
+    take events: List[ui_host_web.protocol.WebEvent],
+    now_ms: f64,
+) -> ui_host_web.protocol.WebFrame {
+    for take ev in take events {
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+    }
+    let mut rebuild = app.dirty || ui_core.app.take_meter_dirty(mut app.sess)
+    app.dirty = false
+
+    // dispatch_event has already applied a resize to the host and the root.
+    if float.to_bits32(app.host.width) != float.to_bits32(app.canvas.view_w) || float.to_bits32(app.host.height) != float.to_bits32(app.canvas.view_h) || float.to_bits32(app.host.scale) != float.to_bits32(app.canvas.scale) {
+        cards.canvas.resize(mut app.canvas, app.host.width, app.host.height, app.host.scale)
+        rebuild = true
+    }
+
+    // The page's clock never runs backwards here, whatever order its callbacks come in.
+    let at = std.float.max(now_ms, app.now_ms)
+    app.now_ms = at
+    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    for take s in take sigs {
+        match take s {
+            SigWheel(turn) => { cards.canvas.on_wheel(mut app.canvas, turn.x, turn.y, turn.dy, at) },
+            SigPointerDrag(d) => { cards.canvas.on_drag(mut app.canvas, d.x, d.y, d.dx, d.dy, at) },
+            SigPointerDragEnd(key: _, cancelled: gone) => { cards.canvas.on_drag_end(mut app.canvas, gone, at) },
+            SigKeyAction(aid) => {
+                if ui_core.app.handle_builtin_key_action(mut app.sess, aid) { rebuild = true }
+            },
+            take other => { ui_host_web.protocol.handle_host_signal(mut app.host, take other) },
+        }
+    }
+
+    cards.canvas.tick(mut app.canvas, at)
+    ui_core.root.set_card_field(mut app.sess.root, cards.canvas.field(app.canvas))
+
+    let n_cards = cards.canvas.cards_in_view(app.canvas)
+    let shared = cards.canvas.is_shared(app.canvas)
+    if n_cards != app.shown_cards || app.sess.meter.fps != app.shown_fps || shared != app.shown_shared { rebuild = true }
+    if rebuild {
+        app.shown_cards = n_cards
+        app.shown_fps = app.sess.meter.fps
+        app.shown_shared = shared
+        ui_core.app.set_view(mut app.sess, app.text_font, cards.canvas.overlay_view(app.canvas, app.text_font, app.shown_cards, app.shown_fps))
+    }
+
+    // Every card moves all the time: each step renders, and asks for the next frame.
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, ui_core.geom.hex(0x090B14), true, true)
+    let now_ns_res: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
+    let _ = ui_core.app.record_presented_frame(mut app.sess, match now_ns_res { Ok(v) => v, Error(_) => 0u64 })
+
+    let pending = ui_core.root.drain_signals(mut app.sess.root)
+    for take s in take pending {
+        ui_host_web.protocol.handle_host_signal(mut app.host, take s)
+    }
+    frame.cursor = app.host.cursor
+    frame.title = clone(app.host.title)
+    frame
+}
+
+@test
+fn card_field_web_steps_and_emits_the_field() -> Result[(), ()] {
+    let mut app = open(1280.0, 800.0, 2.0)
+    let mut evs: List[ui_host_web.protocol.WebEvent] = list.new()
+    let f = step(mut app, take evs, 5000.0)
+    assert(f.rendered && f.wants_frames)
+    assert(f.instance_count > 12)
+    assert(f.outlines_dirty)
+    let before = cards.canvas.cards_in_view(app.canvas)
+    assert(before == 10)
+
+    // A wheel turn over the cards zooms out over the frames that follow.
+    evs = list.new()
+    list.push(mut evs, EvPointerMove(x: 400.0, y: 300.0))
+    list.push(mut evs, EvWheel(x: 400.0, y: 300.0, dx: 0.0, dy: -30.0, mods: 0))
+    let _ = step(mut app, take evs, 5016.0)
+    for i in 0u64 .. 60 {
+        let none: List[ui_host_web.protocol.WebEvent] = list.new()
+        let t: f64 = float.from_int(i)
+        let _ = step(mut app, take none, 5032.0 + t * 16.0)
+    }
+    assert(cards.canvas.cards_in_view(app.canvas) > before)
+    // With no store there is nothing for the page to send.
+    let (broken, frames) = sync_out(mut app)
+    assert(!broken && list.len(frames) == 0)
+    Ok(())
+}
+
+@test
+fn the_page_carries_messages_between_the_module_and_the_store() -> Result[(), ()] {
+    let mut app = open(1280.0, 800.0, 2.0)
+    let none: List[ui_host_web.protocol.WebEvent] = list.new()
+    let _ = step(mut app, take none, 100.0)
+    let mut store = cards.sync.fresh(0u64)
+    sync_opened(mut app)
+    sync_in(mut app, cards.sync.encode_server(Welcome(you: 7, now_ms: 900000, state: clone(store))), 110.0)
+    assert(cards.canvas.is_shared(app.canvas))
+
+    // A wheel turn here becomes one operation for the store.
+    let mut evs: List[ui_host_web.protocol.WebEvent] = list.new()
+    list.push(mut evs, EvPointerMove(x: 400.0, y: 300.0))
+    list.push(mut evs, EvWheel(x: 400.0, y: 300.0, dx: 0.0, dy: -30.0, mods: 0))
+    let _ = step(mut app, take evs, 120.0)
+    let (broken, frames) = sync_out(mut app)
+    assert(!broken)
+    let mut ops: u64 = 0
+    for f in frames {
+        if let Some(Do(seq, op)) = cards.sync.decode_client(f) {
+            ops += 1
+            assert(cards.sync.apply(mut store, op, 900.0f64))
+            sync_in(mut app, cards.sync.encode_server(Applied(by: 7, seq: seq, revision: store.revision, op: op, now_s: 900.0f64)), 130.0)
+        }
+    }
+    assert(ops == 1)
+    assert(cards.sync.encode_state(app.canvas.link.truth) == cards.sync.encode_state(store))
+    assert(list.len(app.canvas.link.pending) == 0)
+
+    // A message that skips a revision is refused, and the page is told to reconnect.
+    sync_in(mut app, cards.sync.encode_server(Applied(by: 3, seq: 1, revision: store.revision + 5, op: Pan(dx: 1.0, dy: 0.0), now_s: 901.0f64)), 140.0)
+    let (broken_now, _) = sync_out(mut app)
+    assert(broken_now && !cards.canvas.is_shared(app.canvas))
+    Ok(())
+}

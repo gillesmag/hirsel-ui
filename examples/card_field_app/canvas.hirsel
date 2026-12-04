@@ -1,0 +1,498 @@
+// An endless canvas of control cards: one viewer's camera, input and the view laid over the
+// field. Host-independent. The cards themselves are one `ui_core.scene.CardField`, which the
+// GPU evaluates per pixel; this module only says where the camera is and what time it is.
+//
+// The wheel (or a pinch) zooms about the pointer, a drag pans, and a press let go where it
+// landed starts a wave there. None of that changes the canvas directly: each is an operation
+// on the state all viewers share (`sync`), which a store orders when there is one. The canvas
+// shows that state as its own `sync.Link` has it, so the viewer's own input shows at once,
+// and everyone else's glides in as it arrives.
+//
+// All times given to the canvas are `local_ms`: milliseconds on the host's own steady clock.
+
+// The view sends no messages of its own: the wheel and the drag arrive as root signals.
+pub type CanvasMsg = Unused(u32)
+
+// Cards in view when a canvas opens with no store to tell it the zoom.
+const OPENING_CARDS: f64 = 10.0
+// Seconds the shown view takes to close most of the gap to where the shared state puts it,
+// so a coarse wheel notch, or another viewer's move, is a glide and not a step.
+const EASE_S: f64 = 0.075
+// How far a press may move, in points, and still be a click.
+const CLICK_TRAVEL: f32 = 4.0
+// The field's clock at second 0 of the shared clock, so the cards are mid-motion from the
+// start.
+const CLOCK_START_S: f64 = 4096.0
+
+pub type Canvas {
+    view_w: f32,
+    view_h: f32,
+    scale: f32,
+    // This viewer's end of the shared state, and that state as the link shows it now.
+    link: sync.Link,
+    target: sync.Shared,
+    // Natural log of the cell size on screen, easing to `target.zoom`.
+    shown_zoom: f64,
+    // How far, in cells, the centre on screen is from where the target and the shown zoom
+    // put it. A change of target that is not this viewer's own drag lands here, and decays.
+    slip_x: f64,
+    slip_y: f64,
+    local_ms: f64,
+    dragging: bool,
+    travel: f32,
+    press_x: f32,
+    press_y: f32,
+    digits: List[ui_text.outline.GlyphRecord],
+    digit_advance: f32,
+}
+
+pub fn canvas_key() -> u64 noalloc {
+    ui_core.vnode.key_str("card_canvas")
+}
+
+// A canvas with no store, at `local_ms`. `sync_opened` and `sync_in` join it to one.
+pub fn canvas_new(view_w: f32, view_h: f32, scale: f32, local_ms: f64) -> Canvas {
+    let mut link = sync.link_new()
+    // By itself it opens on about ten cards, whatever the size of the view.
+    let area = float.widen(view_w) * float.widen(view_h)
+    link.truth.zoom = std.float.clamp(
+        std.float.ln(float.sqrt(std.float.max(area, 1.0f64) / OPENING_CARDS)),
+        sync.MIN_ZOOM,
+        sync.MAX_ZOOM,
+    )
+    sync.tick(mut link, local_ms)
+    let target = sync.shown(link, local_ms)
+    let zoom = target.zoom
+    let digits: List[ui_text.outline.GlyphRecord] = list.new()
+    Canvas(
+        view_w: view_w,
+        view_h: view_h,
+        scale: scale,
+        link: take link,
+        target: take target,
+        shown_zoom: zoom,
+        slip_x: 0.0f64,
+        slip_y: 0.0f64,
+        local_ms: local_ms,
+        dragging: false,
+        travel: 0.0f32,
+        press_x: 0.0f32,
+        press_y: 0.0f32,
+        digits: take digits,
+        digit_advance: 0.6f32,
+    )
+}
+
+// Takes the outlines of the digits from `font_id`, for the numbers on the cards.
+pub fn use_digit_font(mut c: Canvas, mut fonts: ui_text.text.FontRegistry, font_id: u32) {
+    list.clear(mut c.digits)
+    let mut advance = 0.0f32
+    for d in 0u32 .. 10 {
+        let (_, rec) = ui_text.text.ensure_glyph(mut fonts, font_id, 48u32 + d)
+        advance = std.float.max_f32(advance, rec.advance_em)
+        list.push(mut c.digits, rec)
+    }
+    c.digit_advance = if float.gt(advance, 0.0f32) { advance } else { 0.6f32 }
+}
+
+// The size of a cell on screen, in points.
+pub fn pitch(c: Canvas) -> f64 noalloc {
+    std.float.exp(c.shown_zoom)
+}
+
+fn cells_wide(c: Canvas) -> f64 noalloc {
+    float.widen(c.view_w) / pitch(c)
+}
+
+fn cells_high(c: Canvas) -> f64 noalloc {
+    float.widen(c.view_h) / pitch(c)
+}
+
+// How many cards are in view, counting part cards as parts.
+pub fn cards_in_view(c: Canvas) -> u64 noalloc {
+    let n: Result[u64, FloatError] = float.to_int(float.round(cells_wide(c) * cells_high(c)))
+    match n {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+}
+
+// Whether a store is keeping this canvas the same as everyone else's.
+pub fn is_shared(c: Canvas) -> bool noalloc {
+    c.link.online
+}
+
+// The cell position at the centre of the view as shown. While the shown zoom eases to the
+// target's, the cell the last zoom held still (the target's anchor) stays where it is on
+// screen; once it has arrived, the centre is the target's.
+fn centre(c: Canvas) -> (f64, f64) noalloc {
+    let k = std.float.exp(c.target.zoom - c.shown_zoom)
+    (
+        c.target.anchor_x - (c.target.anchor_x - c.target.cx) * k + c.slip_x,
+        c.target.anchor_y - (c.target.anchor_y - c.target.cy) * k + c.slip_y,
+    )
+}
+
+// The cell position under the view point (`x`, `y`).
+fn cell_at(c: Canvas, x: f64, y: f64) -> (f64, f64) noalloc {
+    let p = pitch(c)
+    let (cx, cy) = centre(c)
+    (cx + (x - float.widen(c.view_w) * 0.5) / p, cy + (y - float.widen(c.view_h) * 0.5) / p)
+}
+
+// Takes the shared state as the link shows it now. Whatever that moves the centre by goes
+// into the slip, so nothing on screen jumps: the view glides to the new state instead.
+fn retarget(mut c: Canvas) {
+    let (bx, by) = centre(c)
+    c.target = sync.shown(c.link, c.local_ms)
+    let (ax, ay) = centre(c)
+    c.slip_x += bx - ax
+    c.slip_y += by - ay
+}
+
+// Shows the shared state as it is, with no glide: for a state that replaces the viewer's own.
+fn snap(mut c: Canvas) {
+    c.target = sync.shown(c.link, c.local_ms)
+    c.shown_zoom = c.target.zoom
+    c.slip_x = 0.0f64
+    c.slip_y = 0.0f64
+}
+
+// The window changed size or moved to a display with another scale. The centre stays put.
+pub fn resize(mut c: Canvas, view_w: f32, view_h: f32, scale: f32) noalloc {
+    c.view_w = view_w
+    c.view_h = view_h
+    c.scale = scale
+}
+
+// The wheel turned at (`x`, `y`) of the view: zooms about that point. A wheel notch and a
+// pinch arrive alike; both are bounded so one event is never a jump.
+pub fn on_wheel(mut c: Canvas, x: f32, y: f32, dy: f32, local_ms: f64) {
+    if std.float.is_nan_f32(dy) { return }
+    c.local_ms = local_ms
+    let step = float.widen(std.float.clamp_f32(dy, -30.0f32, 30.0f32)) / 100.0
+    let (ax, ay) = cell_at(c, float.widen(x), float.widen(y))
+    sync.act(mut c.link, Zoom(step: step, ax: ax, ay: ay), local_ms)
+    retarget(mut c)
+}
+
+// A step of a drag on the canvas: the first is the press, the rest pan.
+pub fn on_drag(mut c: Canvas, x: f32, y: f32, dx: f32, dy: f32, local_ms: f64) {
+    c.local_ms = local_ms
+    if !c.dragging {
+        c.dragging = true
+        c.travel = 0.0f32
+        c.press_x = x
+        c.press_y = y
+        return
+    }
+    c.travel += float.abs(dx) + float.abs(dy)
+    let p = pitch(c)
+    let mx = -float.widen(dx) / p
+    let my = -float.widen(dy) / p
+    sync.act(mut c.link, Pan(dx: mx, dy: my), local_ms)
+    retarget(mut c)
+    // The viewer's own drag is not a glide: what is under the pointer stays under it.
+    c.slip_x += mx
+    c.slip_y += my
+}
+
+// The press is over. One that stayed where it landed was a click: a wave starts there.
+pub fn on_drag_end(mut c: Canvas, cancelled: bool, local_ms: f64) {
+    c.local_ms = local_ms
+    let was_click = c.dragging && !cancelled && float.lt(c.travel, CLICK_TRAVEL)
+    c.dragging = false
+    if was_click {
+        let (wx, wy) = cell_at(c, float.widen(c.press_x), float.widen(c.press_y))
+        let vw = cells_wide(c)
+        let vh = cells_high(c)
+        let span = float.sqrt(vw * vw + vh * vh)
+        let at = sync.clock_s(c.link, local_ms)
+        sync.act(mut c.link, Ripple(x: wx, y: wy, span: span, at_s: at), local_ms)
+        retarget(mut c)
+    }
+}
+
+// Moves the canvas on to `local_ms`: the link's upkeep, then the shown view eases towards
+// the shared state.
+pub fn tick(mut c: Canvas, local_ms: f64) {
+    let dt = std.float.clamp((local_ms - c.local_ms) / 1000.0, 0.0f64, 0.1f64)
+    c.local_ms = local_ms
+    sync.tick(mut c.link, local_ms)
+    retarget(mut c)
+
+    let closing = std.float.exp(-dt / EASE_S)
+    let gap = c.target.zoom - c.shown_zoom
+    c.shown_zoom = if float.gt(float.abs(gap), 0.00001f64) {
+        c.target.zoom - gap * closing
+    } else {
+        c.target.zoom
+    }
+    let small = 0.000001 / pitch(c)
+    c.slip_x = if float.gt(float.abs(c.slip_x), small) { c.slip_x * closing } else { 0.0f64 }
+    c.slip_y = if float.gt(float.abs(c.slip_y), small) { c.slip_y * closing } else { 0.0f64 }
+}
+
+// The connection to a store is up.
+pub fn sync_opened(mut c: Canvas) {
+    sync.opened(mut c.link)
+}
+
+// The connection to the store is gone: the canvas carries on by itself from here.
+pub fn sync_closed(mut c: Canvas, local_ms: f64) {
+    sync.closed(mut c.link, local_ms)
+}
+
+// A message from the store. The state of a store that has just welcomed this viewer
+// replaces what it was showing outright; everything after that glides in.
+pub fn sync_in(mut c: Canvas, data: Bytes, local_ms: f64) {
+    let was_shared = c.link.online
+    c.local_ms = local_ms
+    if sync.hear(mut c.link, data, local_ms) {
+        if c.link.online && !was_shared {
+            snap(mut c)
+        } else {
+            retarget(mut c)
+        }
+    }
+}
+
+// The messages to send to the store, oldest first.
+pub fn sync_out(mut c: Canvas) -> List[Bytes] {
+    sync.take_outbox(mut c.link)
+}
+
+// Whether the store sent something that cannot be right: the host drops the connection
+// and opens another, which starts from the store's whole state.
+pub fn sync_broken(c: Canvas) -> bool noalloc {
+    c.link.broken
+}
+
+fn smooth01(x: f64) -> f64 noalloc {
+    let t = std.float.clamp(x, 0.0f64, 1.0f64)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// The field to draw for the canvas as it is now.
+pub fn field(c: Canvas) -> ui_core.scene.CardField {
+    let p = pitch(c)
+    let (cx, cy) = centre(c)
+    let left = cx - float.widen(c.view_w) * 0.5 / p
+    let top = cy - float.widen(c.view_h) * 0.5 / p
+    let left_cell = float.floor(left)
+    let top_cell = float.floor(top)
+    let ox: Result[i64, FloatError] = float.to_int(left_cell)
+    let oy: Result[i64, FloatError] = float.to_int(top_cell)
+    let origin_x: u32 = int.truncate(match ox { Ok(v) => v, Error(_) => 0i64 })
+    let origin_y: u32 = int.truncate(match oy { Ok(v) => v, Error(_) => 0i64 })
+
+    let now = sync.clock_s(c.link, c.local_ms)
+    let clock = std.float.max(CLOCK_START_S + now, 0.0f64) * float.from_int(ui_core.scene.FIELD_TICKS_PER_S)
+    let whole = float.floor(clock)
+    let ticks64: Result[u64, FloatError] = float.to_int(whole)
+    let ticks: u32 = int.truncate(match ticks64 { Ok(v) => v, Error(_) => 0u64 })
+
+    let mut waves: List[ui_core.scene.FieldWave] = list.with_capacity(list.len(c.target.waves))
+    for w in c.target.waves {
+        let age = now - w.born_s
+        let life = sync.wave_life(w)
+        if float.gt(age, life) { continue }
+        list.push(mut waves, ui_core.scene.FieldWave(
+            x: float.narrow(w.x - left_cell),
+            y: float.narrow(w.y - top_cell),
+            age: float.narrow(age),
+            speed: float.narrow(w.speed),
+            reach: float.narrow(w.reach),
+            // Whatever is left of it goes in its last three seconds, so its end is not seen.
+            strength: float.narrow(1.0 - smooth01((age - (life - 3.0)) / 3.0)),
+            color: ui_core.geom.hex(w.color),
+        ))
+    }
+    let mut digits: List[ui_text.outline.GlyphRecord] = list.with_capacity(list.len(c.digits))
+    for g in c.digits {
+        list.push(mut digits, g)
+    }
+    ui_core.scene.CardField(
+        rect: ui_core.geom.rect(0.0, 0.0, c.view_w, c.view_h),
+        origin_x: origin_x,
+        origin_y: origin_y,
+        off_x: float.narrow(left - left_cell),
+        off_y: float.narrow(top - top_cell),
+        pitch: float.narrow(p),
+        ticks: ticks,
+        tick_frac: float.narrow(clock - whole),
+        opacity: 1.0f32,
+        waves: take waves,
+        digits: take digits,
+        digit_advance: c.digit_advance,
+    )
+}
+
+// "1,234,567"
+fn push_grouped(mut s: String, n: u64) {
+    if n >= 1000 {
+        push_grouped(mut s, n / 1000)
+        string.push(mut s, ",")
+        let rest = n % 1000
+        if rest < 100 { string.push(mut s, "0") }
+        if rest < 10 { string.push(mut s, "0") }
+        string.push_u64(mut s, rest)
+    } else {
+        string.push_u64(mut s, n)
+    }
+}
+
+// "342,118 cards · 60 fps · shared"
+pub fn status_label(cards: u64, fps: u64, shared: bool) -> String {
+    let mut s = string.new()
+    push_grouped(mut s, cards)
+    string.push(mut s, if cards == 1 { " card" } else { " cards" })
+    if fps > 0 {
+        string.push(mut s, " · ")
+        string.push_u64(mut s, fps)
+        string.push(mut s, " fps")
+    }
+    string.push(mut s, if shared { " · shared" } else { " · on its own" })
+    s
+}
+
+// What lies over the field: a surface the size of the view that takes the wheel and the
+// drag, and a small panel with the count of cards in view and how to move about.
+pub fn overlay_view(c: Canvas, font_id: u32, cards: u64, fps: u64) -> ui_core.vnode.View[CanvasMsg] {
+    let mut lines: List[ui_core.vnode.View[CanvasMsg]] = [ui_core.vnode.text_v(
+        status_label(cards, fps, is_shared(c)),
+        [FontSize(14.0), FontId(font_id), TextColor(ui_core.geom.hex(0xD5DDF6))],
+    ), ui_core.vnode.text_v(
+        "Scroll to zoom. Drag to pan. Click to start a wave.",
+        [FontSize(11.0), FontId(font_id), TextColor(ui_core.geom.hex(0x8A92B2))],
+    )]
+    let panel = ui_core.vnode.overlay(
+        ui_core.vnode.key_str("card_canvas_status"),
+        ui_core.vnode.spec_top(AnchorBottomLeft, AnchorBottomLeft, 14.0, -14.0, 10),
+        [
+            Col,
+            Gap(3.0),
+            PadXY(x: 12.0, y: 9.0),
+            Radius(10.0),
+            Bg(ui_core.geom.rgba_u8(13, 15, 26, 225)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x343A55)),
+        ],
+        ui_core.vnode.col([Gap(3.0)], take lines),
+    )
+    ui_core.vnode.keyed_box(
+        canvas_key(),
+        [W(c.view_w), H(c.view_h), Draggable, TakesWheel, Cursor(CursorGrab)],
+        [take panel],
+    )
+}
+
+@test
+fn zoom_holds_the_cell_under_the_pointer() -> Result[(), ()] {
+    let mut c = canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    let (bx, by) = cell_at(c, 300.0f64, 200.0f64)
+    on_wheel(mut c, 300.0, 200.0, -30.0, 0.0f64)
+    on_wheel(mut c, 300.0, 200.0, -30.0, 0.0f64)
+    let mut t = 0.0f64
+    for _ in 0u64 .. 120 {
+        t += 16.0
+        tick(mut c, t)
+        // Not only at the end: the cell stays under the pointer all the way.
+        let (mx, my) = cell_at(c, 300.0f64, 200.0f64)
+        assert(float.lt(float.abs(mx - bx), 0.000001f64) && float.lt(float.abs(my - by), 0.000001f64))
+    }
+    assert(float.eq(c.shown_zoom, c.target.zoom))
+    Ok(())
+}
+
+@test
+fn zooming_all_the_way_out_shows_hundreds_of_thousands() -> Result[(), ()] {
+    let mut c = canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    assert(cards_in_view(c) == 10)
+    let mut t = 0.0f64
+    for _ in 0u64 .. 400 {
+        on_wheel(mut c, 640.0, 400.0, -30.0, t)
+        t += 16.0
+        tick(mut c, t)
+    }
+    assert(cards_in_view(c) > 200000)
+    // A cell is never smaller than a physical pixel on any display.
+    assert(float.ge(pitch(c), 1.999f64))
+    Ok(())
+}
+
+@test
+fn a_click_starts_a_wave_and_a_drag_pans() -> Result[(), ()] {
+    let mut c = canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    let before = list.len(c.target.waves)
+    on_drag(mut c, 100.0, 100.0, 0.0, 0.0, 10.0f64)
+    on_drag_end(mut c, false, 20.0f64)
+    assert(list.len(c.target.waves) == before + 1)
+
+    let (cx0, _) = centre(c)
+    let (gx, gy) = cell_at(c, 100.0f64, 100.0f64)
+    on_drag(mut c, 100.0, 100.0, 0.0, 0.0, 30.0f64)
+    on_drag(mut c, 164.0, 100.0, 64.0, 0.0, 40.0f64)
+    // What was under the pointer at the press is under it after the move, at once.
+    let (hx, hy) = cell_at(c, 164.0f64, 100.0f64)
+    assert(float.lt(float.abs(hx - gx), 0.000001f64) && float.lt(float.abs(hy - gy), 0.000001f64))
+    on_drag_end(mut c, false, 50.0f64)
+    assert(list.len(c.target.waves) == before + 1)
+    let (cx1, _) = centre(c)
+    assert(float.lt(cx1, cx0))
+    Ok(())
+}
+
+@test
+fn waves_fade_out_and_new_ones_keep_coming() -> Result[(), ()] {
+    let mut c = canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    let mut t = 0.0f64
+    for _ in 0u64 .. 6000 {
+        t += 16.0
+        tick(mut c, t)
+        assert(list.len(c.target.waves) <= ui_core.scene.FIELD_MAX_WAVES)
+    }
+    let f = field(c)
+    assert(list.len(f.waves) >= 1)
+    for w in f.waves {
+        assert(float.lt(w.age, 30.0f32))
+    }
+    Ok(())
+}
+
+@test
+fn another_viewers_move_glides_in_and_lands_exactly() -> Result[(), ()] {
+    let mut c = canvas_new(1280.0, 800.0, 2.0, 0.0f64)
+    let mut store = sync.fresh(0u64)
+    sync_opened(mut c)
+    sync_in(mut c, sync.encode_server(Welcome(you: 1, now_ms: 1000, state: clone(store))), 1000.0f64)
+    assert(is_shared(c))
+    // The store's state replaced the canvas's own outright.
+    assert(float.eq(c.shown_zoom, sync.OPENING_ZOOM))
+
+    // Someone else zooms out and pans.
+    let ops: List[sync.Op] = [Zoom(step: -0.3, ax: 4.0, ay: 2.0), Pan(dx: 3.0, dy: -1.0)]
+    for op in ops {
+        assert(sync.apply(mut store, op, 0.1f64))
+        sync_in(mut c, sync.encode_server(Applied(by: 2, seq: 1, revision: store.revision, op: op, now_s: 0.1f64)), 1010.0f64)
+    }
+    // Nothing has moved on screen yet.
+    let (sx, sy) = centre(c)
+    assert(float.lt(float.abs(sx - 0.5), 0.000001f64) && float.lt(float.abs(sy - 0.5), 0.000001f64))
+    let mut t = 1010.0f64
+    for _ in 0u64 .. 200 {
+        t += 16.0
+        tick(mut c, t)
+    }
+    let (ex, ey) = centre(c)
+    assert(float.eq(ex, store.cx) && float.eq(ey, store.cy) && float.eq(c.shown_zoom, store.zoom))
+    assert(!sync_broken(c))
+    Ok(())
+}
+
+@test
+fn status_label_groups_thousands() -> Result[(), ()] {
+    assert(status_label(1234567, 60, true) == "1,234,567 cards · 60 fps · shared")
+    assert(status_label(1005, 0, false) == "1,005 cards · on its own")
+    assert(status_label(1, 0, false) == "1 card · on its own")
+    Ok(())
+}

@@ -13,6 +13,8 @@ const KIND_LAYER: u32         = 8u;
 const KIND_LAYER_END: u32     = 9u;
 const KIND_DASHED: u32        = 10u;
 const KIND_BACKDROP_BLUR: u32 = 11u;
+const KIND_CARD_FIELD: u32    = 12u;
+const KIND_FIELD_DATA: u32    = 13u;
 
 struct Globals {
     viewport_size: vec2<f32>,
@@ -194,6 +196,236 @@ fn sample_image_bilinear(base: u32, w: u32, h: u32, uv: vec2<f32>) -> vec4<f32> 
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
+// ============================================================================
+// KIND_CARD_FIELD: an endless grid of control cards, evaluated per pixel
+// ============================================================================
+//
+// Mirrors shaders/uber.metal, which documents the layout of the field instance and of the
+// KIND_FIELD_DATA records (waves, then digit outlines) that follow it.
+
+const FIELD_TICK_S: f32 = 0.25;   // one tick of the field's clock, in seconds
+const FIELD_MARGIN: f32 = 0.07;   // gap around a card, as a fraction of its cell
+const FIELD_RADIUS: f32 = 0.11;   // card corner radius, in cells
+
+fn field_hash(x_in: u32) -> u32 {
+    var x = x_in;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+fn field_unit(h: u32) -> f32 {
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// How far a spring released `t` seconds ago has come towards its target.
+fn field_spring(t: f32, decay: f32, freq: f32, ratio: f32) -> f32 {
+    return 1.0 - exp(-decay * t) * (cos(freq * t) + ratio * sin(freq * t));
+}
+
+// x: which of the control's moves this is; y: seconds since it began.
+struct FieldEpoch {
+    index: u32,
+    since: f32,
+}
+
+fn field_epoch(ticks: u32, frac: f32, h: u32, n_min: u32, n_span: u32) -> FieldEpoch {
+    let n = n_min + (h & 0xffffu) % n_span;
+    let s = frac + field_unit(field_hash(h ^ 0x68bc21ebu));
+    let whole = u32(s);
+    let i = ticks + (h >> 16u) % n + n + whole;
+    var e: FieldEpoch;
+    e.index = i / n;
+    e.since = (f32(i % n) + (s - f32(whole))) * FIELD_TICK_S;
+    return e;
+}
+
+fn field_box_sdf(p: vec2<f32>, half_sz: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_sz + r;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn field_cover(d: f32, px: f32) -> f32 {
+    return clamp(0.5 - d / px, 0.0, 1.0);
+}
+
+fn field_card(
+    field_id: u32,
+    time_uv: vec4<f32>,
+    counts: u32,
+    cell: vec2<i32>,
+    origin: vec2<i32>,
+    local: vec2<f32>,
+    px: f32,
+) -> vec4<f32> {
+    let m = FIELD_MARGIN;
+    let hw = 0.5 * px;
+    let ov = clamp((min(local + hw, vec2<f32>(1.0 - m)) - max(local - hw, vec2<f32>(m))) / px, vec2<f32>(0.0), vec2<f32>(1.0));
+    var cov = ov.x * ov.y;
+    if (cov <= 0.0) { return vec4<f32>(0.0); }
+    let card_d = field_box_sdf(local - 0.5, vec2<f32>(0.5 - m), FIELD_RADIUS);
+    let cq = abs(local - 0.5) - (0.5 - m) + FIELD_RADIUS;
+    if (cq.x > 0.0 && cq.y > 0.0) {
+        let corner_w = 1.0 - smoothstep(0.4 * FIELD_RADIUS, 0.9 * FIELD_RADIUS, px);
+        cov = mix(cov, field_cover(card_d, px), corner_w);
+        if (cov <= 0.0) { return vec4<f32>(0.0); }
+    }
+
+    let ticks = u32(time_uv.x) * 4096u + u32(time_uv.y);
+    let frac = time_uv.z;
+    let gc = bitcast<vec2<u32>>(cell + origin);
+    let h = field_hash(gc.x + field_hash(gc.y + 0x9e3779b9u));
+
+    let hs = field_hash(h + 1u);
+    let es = field_epoch(ticks, frac, hs, 8u, 13u);
+    let v_to = 0.06 + 0.9 * field_unit(field_hash(hs ^ (es.index * 0x9e3779b9u)));
+    let v_from = 0.06 + 0.9 * field_unit(field_hash(hs ^ ((es.index - 1u) * 0x9e3779b9u)));
+    var value = v_from + (v_to - v_from) * field_spring(es.since, 3.8, 9.25, 0.4108);
+
+    let hsw = field_hash(h + 2u);
+    let ew = field_epoch(ticks, frac, hsw, 10u, 27u);
+    let on_to = f32(field_hash(hsw ^ (ew.index * 0x9e3779b9u)) >> 31u);
+    let on_from = f32(field_hash(hsw ^ ((ew.index - 1u) * 0x9e3779b9u)) >> 31u);
+    var sw = on_to;
+    if (on_to != on_from) {
+        sw = on_from + (on_to - on_from) * field_spring(ew.since, 7.14, 15.43, 0.4628);
+    }
+    let sw_on = clamp(sw, 0.0, 1.0);
+
+    var glow = 0.0;
+    var stain = 0.0;
+    var tint = vec3<f32>(0.0);
+    var kick = 0.0;
+    let n_waves = counts & 0xffu;
+    let centre = vec2<f32>(cell) + 0.5;
+    for (var i: u32 = 0u; i < n_waves; i = i + 1u) {
+        let wi = field_id + 1u + i;
+        let w = insts[wi].radii;
+        let lim = insts[wi].border.xy;
+        let d = distance(centre, w.xy);
+        let since = w.z - d / w.w;
+        if (since <= 0.0 || d >= lim.x) { continue; }
+        let fall = 1.0 - (d / lim.x) * (d / lim.x);
+        let amp = fall * fall * lim.y * (1.0 - exp(-16.0 * since));
+        glow = glow + amp * exp(-2.6 * since);
+        let st = amp * exp(-0.45 * since);
+        stain = stain + st;
+        tint = tint + insts[wi].fill.rgb * st;
+        kick = kick + amp * exp(-3.5 * since) * sin(12.0 * since);
+    }
+    glow = clamp(glow, 0.0, 1.0);
+    value = clamp(value + 0.22 * kick, 0.0, 1.0);
+
+    let surface = vec3<f32>(0.110, 0.118, 0.180);
+    let raised = vec3<f32>(0.200, 0.212, 0.300);
+    let ink = vec3<f32>(0.835, 0.867, 0.965);
+    let ink_dim = vec3<f32>(0.470, 0.498, 0.620);
+    var accent = mix(vec3<f32>(0.380, 0.520, 1.000), vec3<f32>(0.300, 0.760, 0.900), 0.6 * field_unit(field_hash(h + 3u)));
+    accent = mix(accent, tint / max(stain, 1e-4), clamp(stain, 0.0, 1.0));
+    let tile = mix(surface, accent, 0.09 + 0.17 * sw_on + 0.5 * glow);
+    var fill_col = mix(mix(raised, accent, 0.35), accent, sw_on);
+    fill_col = mix(fill_col, vec3<f32>(1.0), 0.3 * glow);
+    let groove = mix(tile, vec3<f32>(0.035, 0.039, 0.070), 0.55);
+    let sw_track = mix(vec3<f32>(0.275, 0.290, 0.380), accent, sw_on);
+    let knob = vec3<f32>(0.965, 0.970, 0.985);
+    let digit_col = mix(ink_dim, ink, sw_on);
+
+    let span = 1.0 - 2.0 * m;
+    let u = (local - m) / span;
+    let upx = px / span;
+    let card_px = span / px;
+    let f_slider = smoothstep(5.0, 14.0, card_px);
+    let f_switch = smoothstep(16.0, 40.0, card_px);
+    let f_digits = smoothstep(26.0, 64.0, card_px);
+    let f_edge = smoothstep(24.0, 60.0, card_px);
+
+    var col = tile;
+
+    let s_c = vec2<f32>(0.80, 0.50);
+    let s_half = vec2<f32>(0.065, 0.39);
+    let fill_h = 0.13 + 0.65 * value;
+    let fill_part = fill_h / 0.78;
+    col = mix(col, mix(groove, fill_col, fill_part), (1.0 - f_slider) * 0.098);
+    if (f_slider > 0.0) {
+        col = mix(col, groove, field_cover(field_box_sdf(u - s_c, s_half, s_half.x), upx) * f_slider);
+        let bottom = s_c.y + s_half.y;
+        let f_c = vec2<f32>(s_c.x, bottom - 0.5 * fill_h);
+        let fd = field_box_sdf(u - f_c, vec2<f32>(s_half.x, 0.5 * fill_h), s_half.x);
+        col = mix(col, fill_col, field_cover(fd, upx) * f_slider);
+        let thumb_c = vec2<f32>(s_c.x, bottom - fill_h + s_half.x);
+        col = mix(col, knob, field_cover(length(u - thumb_c) - 0.036, upx) * f_slider * f_switch);
+    }
+
+    let w_c = vec2<f32>(0.30, 0.235);
+    let w_half = vec2<f32>(0.17, 0.095);
+    col = mix(col, sw_track, (1.0 - f_switch) * 0.057);
+    col = mix(col, knob, (1.0 - f_switch) * 0.0154);
+    if (f_switch > 0.0) {
+        col = mix(col, sw_track, field_cover(field_box_sdf(u - w_c, w_half, w_half.y), upx) * f_switch);
+        let k_c = vec2<f32>(w_c.x - 0.075 + 0.15 * sw, w_c.y);
+        col = mix(col, knob, field_cover(length(u - k_c) - 0.07, upx) * f_switch);
+    }
+
+    let n_digits = (counts >> 8u) & 0xffu;
+    col = mix(col, digit_col, (1.0 - f_digits) * 0.035);
+    if (f_digits > 0.0 && n_digits >= 10u) {
+        let size = 0.30;
+        let base = vec2<f32>(0.125, 0.865);
+        let adv = time_uv.w;
+        let em = vec2<f32>((u.x - base.x) / size, (base.y - u.y) / size);
+        let em_px = upx / size;
+        if (em.x > -em_px && em.x < 3.0 * adv + em_px && em.y > -0.3 && em.y < 1.1) {
+            let number = u32(round(value * 999.0));
+            let slot = min(u32(max(em.x, 0.0) / adv), 2u);
+            var digit = number % 10u;
+            if (slot == 0u) {
+                digit = number / 100u;
+            } else if (slot == 1u) {
+                digit = (number / 10u) % 10u;
+            }
+            let gi = field_id + 1u + n_waves + digit;
+            let gb = insts[gi].radii;
+            let g_adv = insts[gi].border.x;
+            let gp = vec2<f32>(em.x - f32(slot) * adv - 0.5 * (adv - g_adv), em.y);
+            if (gp.x > gb.x - em_px && gp.x < gb.z + em_px && gp.y > gb.y - em_px && gp.y < gb.w + em_px) {
+                let g_cov = eval_windfoil_coverage(insts[gi].aux.x, insts[gi].aux.y, gb.y, gb.w, gp, em_px);
+                col = mix(col, digit_col, g_cov * f_digits);
+            }
+        }
+    }
+
+    if (f_edge > 0.0) {
+        let ring = field_cover(card_d, px) - field_cover(card_d + 0.012, px);
+        col = mix(col, tile + 0.07, max(ring, 0.0) * f_edge);
+    }
+
+    return vec4<f32>(col * cov, cov);
+}
+
+fn eval_card_field(field_id: u32, p: vec2<f32>) -> vec4<f32> {
+    let inst = insts[field_id];
+    let pitch = max(inst.radii.z, 1e-3);
+    // A pixel is `px` cells wide: it lies across at most two cells on each axis.
+    let px = min(1.0 / (pitch * max(g.scale_factor, 0.25)), 1.0);
+    let pc = (p - inst.rect.xy) / pitch + inst.radii.xy;
+    let lo = floor(pc - 0.5 * px);
+    let hi = floor(pc + 0.5 * px);
+    let origin = vec2<i32>(bitcast<i32>(inst.aux.x), bitcast<i32>(inst.aux.y));
+    var acc = vec4<f32>(0.0);
+    for (var j: i32 = 0; j < 2; j = j + 1) {
+        if (j == 1 && hi.y == lo.y) { break; }
+        for (var i: i32 = 0; i < 2; i = i + 1) {
+            if (i == 1 && hi.x == lo.x) { break; }
+            let c = lo + vec2<f32>(f32(i), f32(j));
+            acc = acc + field_card(field_id, inst.uv, inst.aux.w, vec2<i32>(c), origin, pc - c, px);
+        }
+    }
+    return acc * inst.fill.a;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let inst = insts[in.inst_id];
@@ -286,8 +518,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         let frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
         return vec4<f32>(vec3<f32>(0.85, 0.90, 1.0) * frost, frost);
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
         discard;
+    } else if (kind == KIND_CARD_FIELD) {
+        return eval_card_field(in.inst_id, p);
     } else if (kind == KIND_GLYPH) {
         let t = (p - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-5));
         let em_pt = vec2<f32>(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
