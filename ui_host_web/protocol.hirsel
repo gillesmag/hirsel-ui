@@ -14,6 +14,31 @@ pub type WebEvent: codec =
     | EvPaste(text: String)
     | EvImePreedit(text: String, cursor_start: u32, cursor_end: u32)
     | EvImeCommit(text: String)
+    // A system notification the page showed was clicked: its id, the button's id (empty for
+    // the notification itself) and the info it was posted with.
+    | EvNotifyClick(id: String, action: String, info: List[WebPair])
+    // The answer to the frame's `notify_permission`: a `ui_core.notify.permission_of` code.
+    | EvNotifyPermission(code: u32)
+
+pub type WebPair: codec {
+    key: String,
+    value: String,
+}
+
+// A system notification for the page to show. The browser's `Notification` has no buttons
+// or reply box outside a service worker, so a notification's actions are not carried.
+pub type WebNotification: codec {
+    id: String,
+    title: String,
+    body: String,
+    sound: bool,
+    info: List[WebPair],
+}
+
+// `WebFrame.notify_permission`: nothing asked, report the permission, or ask the user first.
+pub const PERMISSION_NONE: u32 = 0
+pub const PERMISSION_REPORT: u32 = 1
+pub const PERMISSION_ASK: u32 = 2
 
 pub type WebFrame: codec {
     rendered: bool,
@@ -45,6 +70,13 @@ pub type WebFrame: codec {
     ime_y: f32,
     ime_w: f32,
     ime_h: f32,
+    // What the app asked of the system since the last frame, each handed over once:
+    // notifications to show, ids to take back, the permission question (PERMISSION_*) and
+    // whether to bring the page's window forward.
+    notify_posts: List[WebNotification],
+    notify_removes: List[String],
+    notify_permission: u32,
+    window_activate: bool,
 }
 
 pub type WebHostState {
@@ -63,6 +95,10 @@ pub type WebHostState {
     ime_y: f32,
     ime_w: f32,
     ime_h: f32,
+    notify_posts: List[WebNotification],
+    notify_removes: List[String],
+    notify_permission: u32,
+    window_activate: bool,
     font_staging: Bytes,
 }
 
@@ -86,6 +122,10 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         ime_y: 0.0f32,
         ime_w: 0.0f32,
         ime_h: 0.0f32,
+        notify_posts: list.new(),
+        notify_removes: list.new(),
+        notify_permission: PERMISSION_NONE,
+        window_activate: false,
         font_staging: list.new(),
     )
 }
@@ -178,6 +218,21 @@ pub fn dispatch_event[Msg: plain](
             ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take t))
             true
         },
+        EvNotifyClick(id: take id, action: take action, info: take pairs) => {
+            let mut info: List[ui_core.notify.Pair] = list.with_capacity(list.len(pairs))
+            for p in pairs {
+                list.push(mut info, ui_core.notify.Pair(key: string.from(p.key), value: string.from(p.value)))
+            }
+            ui_core.root.handle_notify_click(
+                mut rr,
+                ui_core.notify.Click(id: take id, action: take action, input: string.new(), token: string.new(), info: take info),
+            )
+            true
+        },
+        EvNotifyPermission(code: code) => {
+            ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(code))
+            true
+        },
     }
 }
 
@@ -194,6 +249,31 @@ pub fn handle_host_signal[Msg](mut host: WebHostState, take sig: ui_core.root.Re
             host.ime_w = r.w
             host.ime_h = r.h
         },
+        SigNotifyPost(take n) => {
+            let mut info: List[WebPair] = list.with_capacity(list.len(n.info))
+            for p in n.info {
+                list.push(mut info, WebPair(key: string.from(p.key), value: string.from(p.value)))
+            }
+            list.push(mut host.notify_posts, WebNotification(
+                id: string.from(n.id),
+                title: string.from(n.title),
+                body: string.from(n.body),
+                sound: n.sound,
+                info: take info,
+            ))
+        },
+        SigNotifyRemove(take ids) => {
+            for take id in take ids { list.push(mut host.notify_removes, take id) }
+        },
+        SigNotifyPermission(ask: ask) => {
+            // A question that asks the user stays one until it is handed over.
+            if ask {
+                host.notify_permission = PERMISSION_ASK
+            } else if host.notify_permission == PERMISSION_NONE {
+                host.notify_permission = PERMISSION_REPORT
+            }
+        },
+        SigWindowActivate(token: _) => { host.window_activate = true },
         _ => {},
     }
 }
@@ -266,6 +346,14 @@ pub fn build_frame[Msg](
     }
 
     let clip = replace(mut host.clipboard_write, None)
+    let no_posts: List[WebNotification] = list.new()
+    let posts = replace(mut host.notify_posts, take no_posts)
+    let no_removes: List[String] = list.new()
+    let removes = replace(mut host.notify_removes, take no_removes)
+    let permission = host.notify_permission
+    host.notify_permission = PERMISSION_NONE
+    let activate = host.window_activate
+    host.window_activate = false
 
     WebFrame(
         rendered: rendered,
@@ -297,5 +385,9 @@ pub fn build_frame[Msg](
         ime_y: host.ime_y,
         ime_w: host.ime_w,
         ime_h: host.ime_h,
+        notify_posts: take posts,
+        notify_removes: take removes,
+        notify_permission: permission,
+        window_activate: activate,
     )
 }

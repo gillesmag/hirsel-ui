@@ -1,10 +1,12 @@
 // Reusable browser host shell for Hirsel UI WASM (Compute ABI v2) apps.
 // Connects a Hirsel WASM machine to WebGPU (with WebGL2 fallback), DOM input/IME/clipboard,
-// ResizeObserver HiDPI scaling, on-demand requestAnimationFrame, and the accessibility DOM mirror (a11y_dom.js).
+// ResizeObserver HiDPI scaling, on-demand requestAnimationFrame, the accessibility DOM mirror (a11y_dom.js)
+// and system notifications (notify.js).
 
 import { createWebGpuRenderer } from './renderer_webgpu.js';
 import { createWebGl2Renderer } from './renderer_webgl2.js';
 import { syncA11yDom } from './a11y_dom.js';
+import { createNotifier } from './notify.js';
 
 const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
 const FONT_CHUNK_BYTES = 262_144;
@@ -168,6 +170,12 @@ export async function mountHirselApp({
     schedule();
   }
 
+  const notifier = createNotifier({
+    api: window.Notification,
+    pushEvent,
+    focus: () => window.focus(),
+  });
+
   function tick(nowMs) {
     rafId = 0;
     const batch = queue.splice(0, queue.length);
@@ -200,6 +208,7 @@ export async function mountHirselApp({
     if (frame.clipboard_write && frame.clipboard_write.tag === 'Some' && navigator.clipboard) {
       navigator.clipboard.writeText(frame.clipboard_write.value).catch(() => {});
     }
+    notifier.apply(frame);
     if (imeInput) {
       if (frame.ime_active) {
         imeInput.style.left = `${frame.ime_x}px`;

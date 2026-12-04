@@ -51,3 +51,76 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     assert(f4.images_dirty && f4.images_offset_words == 2 && list.len(f4.images_le) == 4)
     Ok(())
 }
+
+@test
+fn web_protocol_hands_notification_requests_over_once_and_takes_clicks_in() -> Result[(), ()] {
+    let mut host = protocol.host_new(800.0, 600.0, 1.0, "Test")
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(800.0f32, 600.0f32, 1.0f32)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], []))
+    let bg = ui_core.geom.hex(0x0D0F16)
+
+    // What the app asks of the root goes to the host as signals and out in the next frame.
+    let n = ui_core.notify.with_sound(
+        ui_core.notify.with_info(
+            ui_core.notify.with_action(
+                ui_core.notify.with_body(ui_core.notify.new("n-1", "Response ready"), "Fix the build"),
+                "open",
+                "Open",
+            ),
+            "session",
+            "ses_1",
+        ),
+        true,
+    )
+    ui_core.root.notify_post(mut rr, take n)
+    ui_core.root.notify_remove(mut rr, ["n-0", "n-9"])
+    ui_core.root.notify_permission(mut rr, true)
+    ui_core.root.notify_permission(mut rr, false)
+    ui_core.root.window_activate(mut rr, "token")
+    for take s in ui_core.root.drain_signals(mut rr) {
+        protocol.handle_host_signal(mut host, take s)
+    }
+    let f1 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    assert(list.len(f1.notify_posts) == 1)
+    let p = f1.notify_posts[0]
+    assert(p.id == "n-1" && p.title == "Response ready" && p.body == "Fix the build" && p.sound)
+    assert(list.len(p.info) == 1 && p.info[0].key == "session" && p.info[0].value == "ses_1")
+    assert(list.len(f1.notify_removes) == 2 && f1.notify_removes[0] == "n-0" && f1.notify_removes[1] == "n-9")
+    // The question that asks the user is not weakened by a plain one after it.
+    assert(f1.notify_permission == protocol.PERMISSION_ASK)
+    assert(f1.window_activate)
+
+    // Each is handed over once.
+    let f2 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    assert(list.len(f2.notify_posts) == 0 && list.len(f2.notify_removes) == 0)
+    assert(f2.notify_permission == protocol.PERMISSION_NONE && !f2.window_activate)
+    ui_core.root.notify_permission(mut rr, false)
+    for take s in ui_core.root.drain_signals(mut rr) {
+        protocol.handle_host_signal(mut host, take s)
+    }
+    let f3 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    assert(f3.notify_permission == protocol.PERMISSION_REPORT)
+
+    // A click and the permission come back as the root's signals.
+    let info: List[protocol.WebPair] = [protocol.WebPair(key: "session", value: "ses_1")]
+    assert(protocol.dispatch_event(mut host, mut rr, EvNotifyClick(id: "n-1", action: "", info: take info)))
+    assert(protocol.dispatch_event(mut host, mut rr, EvNotifyPermission(code: 3u32)))
+    let mut clicks: u32 = 0
+    let mut denied: u32 = 0
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigNotifyClick(c) => {
+                assert(c.id == "n-1" && string.byte_len(c.action) == 0)
+                assert(ui_core.notify.click_get(c, "session") == Some("ses_1"))
+                assert(ui_core.notify.click_get(c, "absent") == None)
+                clicks += 1
+            },
+            SigNotifyPermissionIs(perm) => {
+                if ui_core.notify.permission_code(perm) == 3 { denied += 1 }
+            },
+            _ => {},
+        }
+    }
+    assert(clicks == 1 && denied == 1)
+    Ok(())
+}
