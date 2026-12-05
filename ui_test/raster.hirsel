@@ -76,6 +76,25 @@ fn blend_premul(dst_r: u8, dst_g: u8, dst_b: u8, dst_a: u8, sr: f32, sg: f32, sb
 
 // Signed distance to a rounded box centered at origin with half-extents (hx, hy) and per-corner radii.
 // Negative radius encodes a superellipse / continuous squircle exponent p=3.0 (Rune pattern).
+// Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
+// from `from` through `sweep` turns clockwise from 12 o'clock (y down), as the shaders draw it.
+fn arc_sdf(px: f32, py: f32, ra: f32, from: f32, sweep: f32, hw: f32) -> f32 noalloc {
+    if float.ge(sweep, 1.0f32) { return float.abs(float.sqrt(px * px + py * py) - ra) - hw }
+    let (ms, mc) = std.float.sin_cos_f32((from + sweep * 0.5) * 6.2831853)
+    let dx = ms
+    let dy = 0.0 - mc
+    let qx = float.abs(dy * px - dx * py)
+    let qy = px * dx + py * dy
+    let (ss, sc) = std.float.sin_cos_f32(sweep * 3.14159265)
+    if float.gt(sc * qx, ss * qy) {
+        let ex = qx - ss * ra
+        let ey = qy - sc * ra
+        float.sqrt(ex * ex + ey * ey) - hw
+    } else {
+        float.abs(float.sqrt(qx * qx + qy * qy) - ra) - hw
+    }
+}
+
 fn rounded_box_sdf(px: f32, py: f32, hx: f32, hy: f32, rtl: f32, rtr: f32, rbr: f32, rbl: f32) -> f32 noalloc {
     let raw_r = if float.lt(px, 0.0f32) {
         if float.lt(py, 0.0f32) { rtl } else { rbl }
@@ -553,6 +572,13 @@ pub fn render_scene_with_images(
                     let dx = pax - bax * h
                     let dy = pay - bay * h
                     let d = float.sqrt(dx * dx + dy * dy) - border_w
+                    let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
+                    sr = fr * cov
+                    sg = fg * cov
+                    sb = fbl * cov
+                    sa = fa * cov
+                } else if kind == ui_core.scene.KIND_ARC {
+                    let d = arc_sdf(lx - mid_x, ly - mid_y, u0, v0, u1, border_w)
                     let cov = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
                     sr = fr * cov
                     sg = fg * cov

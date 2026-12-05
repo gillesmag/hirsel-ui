@@ -10,7 +10,7 @@
 // Each is a progress bar to a screen reader, named by the caller; the circle also says its
 // value.
 //
-// The arcs are short straight pieces drawn with the `Stroke` style.
+// The rings are drawn with the `Arc` style, over a dim track of the same size.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/feedback.rs (Spinner, Loader, ProgressCircle) and feedback/radar.rs.
@@ -128,78 +128,55 @@ fn blank[Msg](ops: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.box_v(ops, take none)
 }
 
+// `v` rounded to a whole number of pixels, at least `least`.
+fn whole_px(v: f32, least: f32) -> f32 noalloc {
+    std.float.max_f32(float.round(v), least)
+}
+
 // The dot-grid spinner, `size` pixels square (18 is its usual size), at `phase` of its loop.
 pub fn spinner[Msg](th: theme.Theme, size: f32, phase: f32, take name: String) -> ui_core.vnode.View[Msg] {
-    // Dots two units a side on a pitch of three, in a box of sixteen.
+    // Dots two units a side on a pitch of three, in a box of sixteen. The dots and the gaps
+    // between them are whole pixels, so every dot lands on the pixel grid the same way and
+    // all come out the same size and evenly spaced; the grid is centred in the box.
     let u = size / 16.0
+    let dot = whole_px(2.0 * u, 1.0f32)
+    let gap = whole_px(u, 1.0f32)
     let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
     for gy in -2i32 .. 3 {
         let mut dots: List[ui_core.vnode.View[Msg]] = list.new()
         for gx in -2i32 .. 3 {
             list.push(mut dots, blank([
-                W(2.0 * u), H(2.0 * u), Radius(0.48 * u),
+                W(dot), H(dot), Radius(0.24 * dot),
                 Bg(ui_core.geom.color_scale_alpha(th.text, spinner_level(gx, gy, phase))),
             ]))
         }
-        list.push(mut rows, ui_core.vnode.row([Gap(u)], take dots))
+        list.push(mut rows, ui_core.vnode.row([Gap(gap)], take dots))
     }
+    let grid = ui_core.vnode.col([Gap(gap)], take rows)
     ui_core.vnode.named(
-        ui_core.vnode.col([W(size), H(size), Pad(u), Gap(u), SemRole(RoleProgressBar)], take rows),
+        ui_core.vnode.col([W(size), H(size), AlignItems(AlignCenter), JustifyContent(JustifyCenter), SemRole(RoleProgressBar)], [grid]),
         take name,
     )
 }
 
-// A straight piece from (x0, y0) to (x1, y1) inside the box it is put in.
-fn piece[Msg](key: u64, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
-    let forward = float.le(x0, x1)
-    let left = if forward { x0 } else { x1 }
-    let ya = if forward { y0 } else { y1 }
-    let yb = if forward { y1 } else { y0 }
-    ui_core.vnode.overlay(
-        key,
-        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, left, 0.0),
-        [SemHidden, NoPointer],
-        blank([W(float.abs(x1 - x0)), H(1.0), Stroke(y0: ya, y1: yb, width: width, color: color)]),
-    )
-}
-
-// A ring of 12 units across and 2 thick in a box of 16, dim, with an arc over it from `from`
-// through `sweep` (both in turns, clockwise from 12 o'clock) in pieces of at most `step`.
-fn ring[Msg](th: theme.Theme, key: u64, size: f32, from: f32, sweep: f32, step: f32, color: ui_core.geom.Color) -> List[ui_core.vnode.View[Msg]] {
+// A ring 12 units across and 2 thick in a box of 16, dim, with an arc over it from `from`
+// through `sweep` (both in turns, clockwise from 12 o'clock) in `color`.
+fn ring[Msg](th: theme.Theme, size: f32, from: f32, sweep: f32, color: ui_core.geom.Color, sem: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
     let u = size / 16.0
-    let c = size / 2.0
-    let r = 6.0 * u
-    let mut out: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.overlay(
-        ui_core.vnode.key_indexed("ring_base", key),
-        ui_core.vnode.spec_inline(AnchorCenter, AnchorCenter, 0.0, 0.0),
-        [SemHidden, NoPointer],
-        blank([W(14.0 * u), H(14.0 * u), Radius(7.0 * u), Border(width: 2.0 * u, color: ui_core.geom.color_scale_alpha(th.text, DIM))]),
-    )]
-    if !float.gt(sweep, 0.0f32) { return out }
-    let res: Result[u32, FloatError] = float.to_int(float.ceil(sweep / step - 0.001))
-    let count: u32 = match res {
-        Ok(n) => if n < 1 { 1 } else { n },
-        Error(_) => 1,
-    }
-    let cf: f32 = float.from_int(count)
-    for i in 0 .. count {
-        let fi: f32 = float.from_int(i)
-        let (s0, c0) = std.float.sin_cos_f32((from + sweep * fi / cf) * TAU)
-        let (s1, c1) = std.float.sin_cos_f32((from + sweep * (fi + 1.0) / cf) * TAU)
-        list.push(mut out, piece(
-            ui_core.vnode.key_indexed("ring_arc", int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), int.widen(i))),
-            c + r * s0, c - r * c0, c + r * s1, c - r * c1, 2.0 * u, color,
-        ))
-    }
-    out
+    let mut ops: List[ui_core.style.StyleOp] = [W(size), H(size), Pad(u)]
+    for op in sem { list.push(mut ops, op) }
+    // The arc lies exactly over the track: both are drawn in the same box.
+    let arc: ui_core.vnode.View[Msg] = blank([W(14.0 * u), H(14.0 * u), Arc(from: from, sweep: sweep, width: 2.0 * u, color: color)])
+    let track: ui_core.vnode.View[Msg] = ui_core.vnode.box_v(
+        [W(14.0 * u), H(14.0 * u), Arc(from: 0.0, sweep: 1.0, width: 2.0 * u, color: ui_core.geom.color_scale_alpha(th.text, DIM))],
+        [arc],
+    )
+    ui_core.vnode.box_v(ops, [track])
 }
 
 // The loader ring, `size` pixels square (16 is its usual size), at `phase` of its turn.
-pub fn loader[Msg](th: theme.Theme, key: u64, size: f32, phase: f32, take name: String) -> ui_core.vnode.View[Msg] {
-    ui_core.vnode.named(
-        ui_core.vnode.box_v([W(size), H(size), SemRole(RoleProgressBar)], ring(th, key, size, frac(phase), 1.0f32 / 3.0, 1.0f32 / 36.0, th.text)),
-        take name,
-    )
+pub fn loader[Msg](th: theme.Theme, size: f32, phase: f32, take name: String) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.named(ring(th, size, frac(phase), 1.0f32 / 3.0, th.text, [SemRole(RoleProgressBar)]), take name)
 }
 
 // `value` (0 to 1) as the percent the circle shows: a whole number of 2% steps.
@@ -214,17 +191,14 @@ pub fn circle_percent(value: f32) -> u32 noalloc {
 
 // A ring filled clockwise from 12 o'clock as far as `value`, 0 to 1; `size` pixels square (16
 // is its usual size).
-pub fn progress_circle[Msg](th: theme.Theme, key: u64, size: f32, value: f32, take name: String) -> ui_core.vnode.View[Msg] {
+pub fn progress_circle[Msg](th: theme.Theme, size: f32, value: f32, take name: String) -> ui_core.vnode.View[Msg] {
     let pct = circle_percent(value)
     let pf: f32 = float.from_int(pct)
     let mut said = string.new()
     string.push_u64(mut said, int.widen(pct))
     string.push(mut said, "%")
     ui_core.vnode.described(
-        ui_core.vnode.box_v(
-            [W(size), H(size), SemRole(RoleProgressBar), SemRange(now: pf, min: 0.0, max: 100.0)],
-            ring(th, key, size, 0.0, pf / 100.0, 0.02, th.accent),
-        ),
+        ring(th, size, 0.0, pf / 100.0, th.accent, [SemRole(RoleProgressBar), SemRange(now: pf, min: 0.0, max: 100.0)]),
         take name,
         take said,
     )

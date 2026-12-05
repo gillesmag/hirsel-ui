@@ -477,51 +477,139 @@ fn push_grid_stroke(mut out: List[QuadCurve], x0: f32, y0: f32, x1: f32, y1: f32
     push_stroke_segment(mut out, (x0 - ex) / GRID, 1.0 - (y0 - ey) / GRID, (x1 + ex) / GRID, 1.0 - (y1 + ey) / GRID, w / GRID)
 }
 
-// A stroked polyline through the grid points `pts` (x, y, x, y, ...).
-fn push_grid_path(mut out: List[QuadCurve], pts: List[f32]) {
-    let n = list.len(pts) / 2
-    let mut i: u64 = 1
-    while i < n {
-        push_grid_stroke(mut out, pts[2 * i - 2], pts[2 * i - 1], pts[2 * i], pts[2 * i + 1], LINE_W, LINE_W * 0.45)
-        i += 1
+// A closed contour of grid curves (y down), turned to the winding of a filled shape, or of a
+// hole in one when `hole`, and put on the unit square (y up). Every filled piece of an icon
+// winds the same way as `push_stroke_segment`, so overlapping pieces join and holes cut.
+fn push_grid_contour(mut out: List[QuadCurve], grid: List[QuadCurve], hole: bool) {
+    let mut area: f32 = 0.0
+    for q in grid {
+        area += q.p0x * q.p1y - q.p1x * q.p0y + q.p1x * q.p2y - q.p2x * q.p1y
+    }
+    // Flipping y for the unit square turns the winding over: a filled shape's grid area is
+    // positive there.
+    let keep = if hole { float.lt(area, 0.0f32) } else { float.gt(area, 0.0f32) }
+    let n = list.len(grid)
+    for i in 0u64 .. n {
+        let q = if keep { grid[i] } else { grid[n - 1 - i] }
+        let (ax, ay, bx, by) = if keep { (q.p0x, q.p0y, q.p2x, q.p2y) } else { (q.p2x, q.p2y, q.p0x, q.p0y) }
+        list.push(mut out, QuadCurve(
+            p0x: ax / GRID, p0y: 1.0 - ay / GRID,
+            p1x: q.p1x / GRID, p1y: 1.0 - q.p1y / GRID,
+            p2x: bx / GRID, p2y: 1.0 - by / GRID,
+        ))
     }
 }
 
-// A stroked arc of the circle at (cx, cy) with radius `r`, from `from_deg` to `to_deg`
-// (0 points right, 90 down, as on screen), in steps of at most 30 degrees.
-fn push_grid_arc(mut out: List[QuadCurve], cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32, w: f32) {
+// A straight grid curve from (x0, y0) to (x1, y1).
+fn grid_line(mut out: List[QuadCurve], x0: f32, y0: f32, x1: f32, y1: f32) {
+    if float.le(float.abs(x1 - x0) + float.abs(y1 - y0), 1.0e-5f32) { return }
+    list.push(mut out, QuadCurve(p0x: x0, p0y: y0, p1x: (x0 + x1) * 0.5, p1y: (y0 + y1) * 0.5, p2x: x1, p2y: y1))
+}
+
+// The arc of the circle at (cx, cy) with radius `r` from `from_deg` to `to_deg` (0 points
+// right, 90 down), as quadratic curves of at most 45 degrees each.
+fn grid_arc(mut out: List[QuadCurve], cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) {
     let span = to_deg - from_deg
-    let steps_f = std.float.max_f32(float.ceil(float.abs(span) / 30.0), 1.0f32)
+    if float.le(r, 1.0e-5f32) || float.le(float.abs(span), 1.0e-4f32) { return }
+    let steps_f = std.float.max_f32(float.ceil(float.abs(span) / 45.0 - 1.0e-3), 1.0f32)
     let steps_res: Result[u64, FloatError] = float.to_int(steps_f)
     let steps: u64 = match steps_res {
         Ok(v) => v,
         Error(_) => 1,
     }
-    let (s0, c0) = std.float.sin_cos_f32(std.float.to_radians_f32(from_deg))
-    let mut px = cx + r * c0
-    let mut py = cy + r * s0
-    for i in 1 .. steps + 1 {
+    // Each piece's control point is where the tangents at its two ends meet.
+    let half = std.float.to_radians_f32(span / steps_f * 0.5)
+    let reach = r / std.float.cos_f32(half)
+    for i in 0u64 .. steps {
         let t: f32 = float.from_int(i)
-        let (s, c) = std.float.sin_cos_f32(std.float.to_radians_f32(from_deg + span * t / steps_f))
-        let nx = cx + r * c
-        let ny = cy + r * s
-        push_grid_stroke(mut out, px, py, nx, ny, w, w * 0.2)
-        px = nx
-        py = ny
+        let a0 = std.float.to_radians_f32(from_deg + span * t / steps_f)
+        let a1 = std.float.to_radians_f32(from_deg + span * (t + 1.0) / steps_f)
+        let (s0, c0) = std.float.sin_cos_f32(a0)
+        let (s1, c1) = std.float.sin_cos_f32(a1)
+        let (sm, cm) = std.float.sin_cos_f32((a0 + a1) * 0.5)
+        list.push(mut out, QuadCurve(
+            p0x: cx + r * c0, p0y: cy + r * s0,
+            p1x: cx + reach * cm, p1y: cy + reach * sm,
+            p2x: cx + r * c1, p2y: cy + r * s1,
+        ))
     }
 }
 
-// A stroked rectangle with its corners cut by `r`.
+// A filled disk at (cx, cy) on the grid: a round cap or join.
+fn push_grid_dot(mut out: List[QuadCurve], cx: f32, cy: f32, r: f32) {
+    let mut g: List[QuadCurve] = list.new()
+    grid_arc(mut g, cx, cy, r, 0.0, 360.0)
+    push_grid_contour(mut out, g, false)
+}
+
+// A stroked polyline through the grid points `pts` (x, y, x, y, ...), with round caps and
+// joins as Lucide draws them.
+fn push_grid_path(mut out: List[QuadCurve], pts: List[f32]) {
+    let n = list.len(pts) / 2
+    let mut i: u64 = 1
+    while i < n {
+        push_grid_stroke(mut out, pts[2 * i - 2], pts[2 * i - 1], pts[2 * i], pts[2 * i + 1], LINE_W, 0.0)
+        i += 1
+    }
+    for j in 0u64 .. n {
+        push_grid_dot(mut out, pts[2 * j], pts[2 * j + 1], LINE_W * 0.5)
+    }
+}
+
+// A stroked arc of the circle at (cx, cy) with radius `r`, from `from_deg` to `to_deg`
+// (0 points right, 90 down, as on screen), `w` wide with round ends; a whole turn is a ring.
+fn push_grid_arc(mut out: List[QuadCurve], cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32, w: f32) {
+    let lo = std.float.min_f32(from_deg, to_deg)
+    let hi = std.float.max_f32(from_deg, to_deg)
+    let hw = w * 0.5
+    if float.ge(hi - lo, 360.0f32) {
+        let mut rim: List[QuadCurve] = list.new()
+        grid_arc(mut rim, cx, cy, r + hw, 0.0, 360.0)
+        push_grid_contour(mut out, rim, false)
+        let mut bore: List[QuadCurve] = list.new()
+        grid_arc(mut bore, cx, cy, r - hw, 0.0, 360.0)
+        push_grid_contour(mut out, bore, true)
+        return
+    }
+    let mut g: List[QuadCurve] = list.new()
+    let (s1, c1) = std.float.sin_cos_f32(std.float.to_radians_f32(hi))
+    let (s0, c0) = std.float.sin_cos_f32(std.float.to_radians_f32(lo))
+    grid_arc(mut g, cx, cy, r + hw, lo, hi)
+    grid_arc(mut g, cx + r * c1, cy + r * s1, hw, hi, hi + 180.0)
+    grid_arc(mut g, cx, cy, r - hw, hi, lo)
+    grid_arc(mut g, cx + r * c0, cy + r * s0, hw, lo + 180.0, lo + 360.0)
+    push_grid_contour(mut out, g, false)
+}
+
+// A rounded rectangle outlined by a stroke of `LINE_W` centred on its edge, `r` the radius of
+// its corners at the middle of the stroke, as Lucide's `rect` with `rx`.
 fn push_grid_rect(mut out: List[QuadCurve], x: f32, y: f32, w: f32, h: f32, r: f32) {
-    push_grid_path(mut out, [
-        x + r, y, x + w - r, y, x + w, y + r, x + w, y + h - r, x + w - r, y + h,
-        x + r, y + h, x, y + h - r, x, y + r, x + r, y,
-    ])
+    let hw = LINE_W * 0.5
+    let mut outer: List[QuadCurve] = list.new()
+    grid_round_rect(mut outer, x - hw, y - hw, w + LINE_W, h + LINE_W, r + hw)
+    push_grid_contour(mut out, outer, false)
+    let mut inner: List[QuadCurve] = list.new()
+    grid_round_rect(mut inner, x + hw, y + hw, w - LINE_W, h - LINE_W, std.float.max_f32(r - hw, 0.0f32))
+    push_grid_contour(mut out, inner, true)
+}
+
+// The edge of a rectangle with corners rounded by `r`, clockwise on screen from the top left.
+fn grid_round_rect(mut out: List[QuadCurve], x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let x1 = x + w
+    let y1 = y + h
+    grid_line(mut out, x + r, y, x1 - r, y)
+    grid_arc(mut out, x1 - r, y + r, r, 270.0, 360.0)
+    grid_line(mut out, x1, y + r, x1, y1 - r)
+    grid_arc(mut out, x1 - r, y1 - r, r, 0.0, 90.0)
+    grid_line(mut out, x1 - r, y1, x + r, y1)
+    grid_arc(mut out, x + r, y1 - r, r, 90.0, 180.0)
+    grid_line(mut out, x, y1 - r, x, y + r)
+    grid_arc(mut out, x + r, y + r, r, 180.0, 270.0)
 }
 
 fn push_line_icon(mut c: List[QuadCurve], icon_id: u32) {
     if icon_id == ICON_PANEL_LEFT || icon_id == ICON_PANEL_RIGHT {
-        push_grid_rect(mut c, 3.0, 3.0, 18.0, 18.0, 2.5)
+        push_grid_rect(mut c, 3.0, 3.0, 18.0, 18.0, 2.0)
         let x: f32 = if icon_id == ICON_PANEL_LEFT { 9.0 } else { 15.0 }
         push_grid_path(mut c, [x, 3.0, x, 21.0])
     } else if icon_id == ICON_ARROW_LEFT {
