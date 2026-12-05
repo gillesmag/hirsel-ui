@@ -18,6 +18,7 @@ constant uint KIND_LAYER_END     = 9u;
 constant uint KIND_DASHED        = 10u;
 constant uint KIND_CARD_FIELD    = 12u; // ui_core.scene.KIND_CARD_FIELD
 constant uint KIND_FIELD_DATA    = 13u; // ui_core.scene.KIND_FIELD_DATA
+constant uint KIND_ARC           = 14u; // ui_core.scene.KIND_ARC
 constant uint FLAG_OPAQUE       = 1u;
 
 struct Globals {
@@ -58,7 +59,19 @@ static float rounded_box_sdf(float2 p, float2 half_sz, float4 radii) {
     return outside + inside - r;
 }
 
-static float approx_erf(float x) {
+static // Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
+// from `from` through `sweep` turns clockwise from 12 o'clock on a y-down screen.
+static float arc_sdf(float2 lp, float ra, float from, float sweep, float hw) {
+    if (sweep >= 1.0f) return abs(length(lp) - ra) - hw;
+    float mid = (from + sweep * 0.5f) * 6.2831853f;
+    float2 dir = float2(sin(mid), -cos(mid));
+    float2 q = float2(abs(dir.y * lp.x - dir.x * lp.y), dot(lp, dir));
+    float ha = sweep * 3.14159265f;
+    float2 sc = float2(sin(ha), cos(ha));
+    return ((sc.y * q.x > sc.x * q.y) ? length(q - sc * ra) : abs(length(q) - ra)) - hw;
+}
+
+float approx_erf(float x) {
     float s = sign(x);
     float ax = abs(x);
     float t = 1.0f / (1.0f + 0.3275911f * ax);
@@ -550,6 +563,9 @@ fragment float4 fs_main(
         float d = length(pa - ba * h) - border_w;
         float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
         return inst.fill * cov;
+    } else if (kind == KIND_ARC) {
+        float d = arc_sdf(p - center, inst.uv.x, inst.uv.y, inst.uv.z, border_w);
+        return inst.fill * clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
     } else if (kind == KIND_IMAGE) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
