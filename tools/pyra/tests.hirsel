@@ -1,0 +1,139 @@
+fn words(take a: String, take b: String, take c: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    if string.byte_len(a) > 0 { list.push(mut out, take a) }
+    if string.byte_len(b) > 0 { list.push(mut out, take b) }
+    if string.byte_len(c) > 0 { list.push(mut out, take c) }
+    out
+}
+
+fn args_error(take ws: List[String]) -> String {
+    match main.parse_args(ws) {
+        Ok(_) => string.new(),
+        Error(take e) => take e,
+    }
+}
+
+fn manifest_error(text: String, hcfg: String) -> String {
+    match manifest.parse(text, "d", hcfg) {
+        Ok(_) => string.new(),
+        Error(take e) => take e,
+    }
+}
+
+fn full_manifest() -> String {
+    #|[app]
+    #|name = "Demo"
+    #|identifier = "dev.example.demo"
+    #|version = "2.0.0"
+    #|binary = "demo"
+    #|release = true
+    #|
+    #|[macos]
+    #|minimum_system_version = "13.0"
+    #|icon = "art/demo.icns"
+    #|signing_identity = "Developer ID Application: Example"
+    #|resources = ["fonts", "about.txt"]
+    #|
+    #|[macos.info]
+    #|NSHumanReadableCopyright = "(c) Example & Co"
+    #|LSUIElement = true
+    #|CFBundleVersion = "77"
+    #|
+}
+
+const HCFG: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: \"0.3.1\",\n)"
+
+@test
+fn args_build_with_dir_and_flags() -> Result[(), String] {
+    let req = main.parse_args(words("build", "./examples/demo/", "--release"))?
+    assert(req.command == Build)
+    assert(req.dir == "examples/demo")
+    assert(req.release)
+    assert(req.sign)
+    Ok(())
+}
+
+@test
+fn args_default_to_help_and_refuse_the_unknown() -> Result[(), String] {
+    let req = main.parse_args(words("", "", ""))?
+    assert(req.command == Help)
+    assert(args_error(words("bundle", "", "")) == "unknown command `bundle`")
+    assert(args_error(words("run", "--fast", "")) == "unknown option `--fast`")
+    let unsigned = main.parse_args(words("run", ".", "--no-sign"))?
+    assert(unsigned.command == Run)
+    assert(unsigned.dir == "")
+    assert(!unsigned.sign)
+    Ok(())
+}
+
+@test
+fn manifest_defaults_come_from_the_package() -> Result[(), String] {
+    let app = manifest.parse("[app]\nname = \"Demo App\"\nidentifier = \"dev.example.demo\"\n", "demo_darwin", HCFG)?
+    assert(app.name == "Demo App")
+    assert(app.version == "0.3.1")
+    assert(app.binary == "demo_darwin")
+    assert(app.identity == "-")
+    assert(app.min_system == "11.0")
+    assert(!app.release)
+    assert(list.len(app.resources) == 0)
+    Ok(())
+}
+
+@test
+fn manifest_reads_the_macos_table() -> Result[(), String] {
+    let app = manifest.parse(full_manifest(), "ignored", HCFG)?
+    assert(app.version == "2.0.0")
+    assert(app.binary == "demo")
+    assert(app.release)
+    assert(app.min_system == "13.0")
+    assert(app.identity == "Developer ID Application: Example")
+    assert(list.len(app.resources) == 2)
+    let info = manifest.info_plist(app, "demo.icns")
+    assert(std.string.contains(info, "<key>CFBundleIdentifier</key>\n    <string>dev.example.demo</string>"))
+    assert(std.string.contains(info, "<key>CFBundleIconFile</key>\n    <string>demo.icns</string>"))
+    assert(std.string.contains(info, "<key>LSMinimumSystemVersion</key>\n    <string>13.0</string>"))
+    // [macos.info] wins over the generated value and is escaped.
+    assert(std.string.contains(info, "<key>CFBundleVersion</key>\n    <string>77</string>"))
+    assert(!std.string.contains(info, "<key>CFBundleVersion</key>\n    <string>2.0.0</string>"))
+    assert(std.string.contains(info, "<string>(c) Example &amp; Co</string>"))
+    assert(std.string.contains(info, "<key>LSUIElement</key>\n    <true/>"))
+    Ok(())
+}
+
+@test
+fn manifest_refuses_what_it_cannot_bundle() -> Result[(), String] {
+    assert(manifest_error("name = \"x\"\n", HCFG) == "pyra.toml: no [app] table")
+    assert(manifest_error("[app]\nname = \"Demo\"\n", HCFG) == "pyra.toml: [app] needs `identifier`")
+    assert(std.string.contains(manifest_error("[app]\nname = \"../Demo\"\nidentifier = \"a.b\"\n", HCFG), "name may hold"))
+    assert(std.string.contains(manifest_error("[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n", "pkg_v1.Package()"), "needs `version`"))
+    Ok(())
+}
+
+@test
+fn plist_set_replaces_in_place() -> Result[(), String] {
+    let mut entries: List[plist.Entry] = list.new()
+    plist.set_text(mut entries, "A", "1")
+    plist.set_text(mut entries, "B", "<2>")
+    plist.set(mut entries, "A", Int(3))
+    assert(list.len(entries) == 2)
+    let xml = plist.render(entries)
+    assert(std.string.contains(xml, "<key>A</key>\n    <integer>3</integer>\n    <key>B</key>\n    <string>&lt;2&gt;</string>"))
+    Ok(())
+}
+
+@test
+fn dirs_are_made_with_their_parents(work: Dir) -> Result[(), String] waits {
+    macos.make_dirs(work, "target/bundle/macos/Demo App.app/Contents/MacOS")?
+    macos.make_dirs(work, "target/bundle/macos/Demo App.app/Contents/Resources")?
+    match host.stat(work, "target/bundle/macos/Demo App.app/Contents/Resources") {
+        Ok(s) => match s.kind {
+            Directory => (),
+            _ => fail("not a directory"),
+        },
+        Error(_) => fail("the directory is missing"),
+    }
+    assert(macos.join("/a", "") == "/a")
+    assert(macos.join("", "b") == "b")
+    assert(macos.join("/a", "b/c") == "/a/b/c")
+    Ok(())
+}

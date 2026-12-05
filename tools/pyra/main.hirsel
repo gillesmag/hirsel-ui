@@ -1,0 +1,177 @@
+// pyra: builds an app of this UI framework and packages it for the system it runs on.
+//
+//     pyra build [DIR] [--release] [--no-sign]    compile DIR and bundle it
+//     pyra run   [DIR] [--release] [--no-sign]    build, then open the bundle
+//
+// DIR is a package with a hirsel.hcfg and a pyra.toml (see manifest.hirsel), relative to the
+// directory pyra runs in; the output goes to `target/` there. On macOS the bundle is
+// `target/bundle/macos/<Name>.app`.
+
+fn usage() -> String {
+    #|pyra: build and package apps of the Hirsel UI framework
+    #|
+    #|Usage:
+    #|  pyra build [DIR] [--release] [--no-sign]   Compile the package in DIR and bundle it
+    #|  pyra run   [DIR] [--release] [--no-sign]   Build, then open the bundle
+    #|  pyra help                                  Show this text
+    #|  pyra version                               Show pyra's version
+    #|
+    #|DIR defaults to the current directory. It holds a hirsel.hcfg and a pyra.toml.
+    #|
+}
+
+const VERSION: String = "pyra 0.1.0\n"
+
+pub type Command: key = Build | Run | Help | Version
+
+pub type Request {
+    command: Command,
+    dir: String,
+    release: bool,
+    sign: bool,
+}
+
+// `words` are the arguments after `pyra`.
+pub fn parse_args(words: List[String]) -> Result[Request, String] {
+    let mut req = Request(command: Help, dir: string.new(), release: false, sign: true)
+    let mut have_command = false
+    let mut have_dir = false
+    for w in words {
+        if w == "--release" {
+            req.release = true
+        } else if w == "--no-sign" {
+            req.sign = false
+        } else if w == "--help" || w == "-h" {
+            req.command = Help
+            return Ok(take req)
+        } else if w == "--version" {
+            req.command = Version
+            return Ok(take req)
+        } else if std.string.starts_with(w, "-") {
+            return Error("unknown option `\(w)`")
+        } else if !have_command {
+            have_command = true
+            if w == "build" {
+                req.command = Build
+            } else if w == "run" {
+                req.command = Run
+            } else if w == "help" {
+                req.command = Help
+            } else if w == "version" {
+                req.command = Version
+            } else {
+                return Error("unknown command `\(w)`")
+            }
+        } else if !have_dir {
+            have_dir = true
+            req.dir = clean_dir(w)
+        } else {
+            return Error("unexpected argument `\(w)`")
+        }
+    }
+    Ok(take req)
+}
+
+// `dir` without `./` in front or `/` behind; the current directory is empty.
+pub fn clean_dir(dir: String) -> String {
+    let mut lo: u64 = 0
+    let mut hi = string.byte_len(dir)
+    while std.string.starts_with(string.slice(dir, lo, hi), "./") { lo += 2 }
+    while hi > lo && std.string.ends_with(string.slice(dir, lo, hi), "/") { hi -= 1 }
+    if string.slice(dir, lo, hi) == "." { return string.new() }
+    string.from(string.slice(dir, lo, hi))
+}
+
+fn read_text(work: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    match std.file.read_string(work, mut text, path) {
+        Ok(()) => Ok(take text),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
+fn say(t: tool.Tools, line: String) waits {
+    let _ = stdout.write(t.out, line)
+}
+
+fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, String] waits {
+    if std.string.starts_with(req.dir, "/") || std.string.contains(req.dir, "..") {
+        return Error("DIR must be below the current directory")
+    }
+    let toml_text = match read_text(work, macos.join(req.dir, "pyra.toml")) {
+        Ok(take s) => take s,
+        Error(take e) => return Error("\(e): a package needs a pyra.toml with an [app] table to be bundled"),
+    }
+    let hcfg = read_text(work, macos.join(req.dir, "hirsel.hcfg"))?
+    let dir_name = if string.byte_len(req.dir) > 0 { string.from(std.path.name(req.dir)) } else { string.from(std.path.name(cwd)) }
+    let app = manifest.parse(toml_text, dir_name, hcfg)?
+    let release = req.release || app.release
+
+    let binary = "target/\(app.binary)"
+    macos.make_dirs(work, "target")?
+    say(t, "Compiling \(macos.join(cwd, req.dir))\(if release { " (release)" } else { "" })\n")
+    let mut args: List[Bytes] = list.new()
+    tool.arg(mut args, "build")
+    tool.arg(mut args, macos.join(cwd, req.dir))
+    if release { tool.arg(mut args, "--release") }
+    tool.arg(mut args, "-o")
+    tool.arg(mut args, macos.join(cwd, binary))
+    tool.run(t, "hirsel", take args, true)?
+
+    if target.os != Macos {
+        say(t, "Built \(binary)\n")
+        return Ok(take binary)
+    }
+    say(t, "Bundling \(app.name).app (\(app.identifier) \(app.version))\n")
+    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign)?
+    say(t, "Built \(bundle)\n")
+    Ok(take bundle)
+}
+
+fn open(t: tool.Tools, cwd: String, bundle: String) -> Result[(), String] waits {
+    if target.os != Macos { return Error("`pyra run` opens a macOS bundle; start \(bundle) yourself here") }
+    let mut args: List[Bytes] = list.new()
+    tool.arg(mut args, macos.join(cwd, bundle))
+    tool.run(t, "open", take args, false)
+}
+
+fn go(t: tool.Tools, work: Dir, vars: Env, req: Request) -> Result[(), String] waits {
+    match req.command {
+        Help => { say(t, usage()); return Ok(()) },
+        Version => { say(t, VERSION); return Ok(()) },
+        _ => (),
+    }
+    let cwd = match env.get(vars, "PWD") {
+        Ok(Some(p)) => string.from(p),
+        _ => return Error("PWD is not set: pyra needs the absolute path of the directory it runs in"),
+    }
+    let bundle = build(t, work, cwd, req)?
+    match req.command {
+        Run => open(t, cwd, bundle),
+        _ => Ok(()),
+    }
+}
+
+pub fn main(argv: Args, work: Dir, out: Stdout, err: Stderr, e: Exec, tasks: Tasks, vars: Env) -> Result[(), Exit] waits {
+    let t = tool.Tools(exec: e, tasks: tasks, out: out, err: err)
+    let mut words: List[String] = list.new()
+    let mut i: u64 = 0
+    while let Some(w) = args.get(argv, i) {
+        list.push(mut words, string.from(w))
+        i += 1
+    }
+    let req = match parse_args(words) {
+        Ok(take r) => take r,
+        Error(take message) => {
+            let _ = stderr.write(err, "pyra: \(message)\n\n\(usage())")
+            return Error(Exit(status: 2))
+        },
+    }
+    match go(t, work, vars, req) {
+        Ok(()) => Ok(()),
+        Error(take message) => {
+            let _ = stderr.write(err, "pyra: \(message)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

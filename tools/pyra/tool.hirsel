@@ -1,0 +1,62 @@
+// The programs pyra starts. Each is a launch profile of the Exec grant that install.sh
+// writes: the compiler (`hirsel`), `cp`, `codesign`, `lsregister` and `open`. A child gets
+// absolute paths as arguments and starts in the profile's `root` directory.
+
+pub type Tools {
+    exec: Exec,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+}
+
+// What a child may print before pyra stops keeping it.
+const KEEP: u64 = 4194304
+
+pub fn arg(mut args: List[Bytes], s: String) {
+    let mut b: Bytes = list.with_capacity(string.byte_len(s))
+    list.append(mut b, string.as_bytes(s))
+    list.push(mut args, take b)
+}
+
+fn show_stream(t: Tools, data: Bytes) waits {
+    if list.len(data) > 0 {
+        let _ = stderr.write_bytes(t.err, data)
+    }
+}
+
+// Runs `program` to its end. With `show` its output is passed on as it was written; without,
+// only when it fails. An error names the program and how it ended.
+pub fn run(t: Tools, program: String, take args: List[Bytes], show: bool) -> Result[(), String] waits {
+    let launch = Launch(
+        program: string.from(program),
+        args: take args,
+        env: list.new(),
+        dir: "root",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let o = match std.exec.output(t.tasks, t.exec, launch, bytes KEEP, bytes KEEP, Never) {
+        Ok(take done) => take done,
+        Error(Process(Denied)) => return Error("the Exec grant does not allow this `\(program)` call; run tools/pyra/install.sh again"),
+        Error(_) => return Error("could not start `\(program)`; run tools/pyra/install.sh again if the program changed"),
+    }
+    match o.termination {
+        Exited(0) => {
+            if show {
+                show_stream(t, o.stdout.data)
+                show_stream(t, o.stderr.data)
+            }
+            Ok(())
+        },
+        Exited(code) => {
+            show_stream(t, o.stdout.data)
+            show_stream(t, o.stderr.data)
+            Error("`\(program)` exited with status \(code)")
+        },
+        Signalled(n) => {
+            show_stream(t, o.stdout.data)
+            show_stream(t, o.stderr.data)
+            Error("`\(program)` was ended by signal \(n)")
+        },
+    }
+}

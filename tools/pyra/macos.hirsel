@@ -1,0 +1,102 @@
+// A macOS application bundle, staged the way Tauri's bundler does it: a fresh
+// `<Name>.app/Contents` with a generated Info.plist, the executable in MacOS, the icon and
+// resources in Resources, then one signature over the whole bundle and a word to Launch
+// Services. macOS gives system notifications, among other things, only to such a bundle:
+// one with a bundle identifier that is signed and that Launch Services knows.
+
+const LSREGISTER: String = "lsregister"
+
+fn io_text(e: IoError) -> String {
+    match e {
+        NotFound => "not found",
+        Denied => "denied",
+        Exists => "exists already",
+        Closed => "closed",
+        Other(n) => "error \(n)",
+    }
+}
+
+// Creates `path` and every directory above it, below `work`.
+pub fn make_dirs(work: Dir, path: String) -> Result[(), String] waits {
+    let mut so_far = string.new()
+    let mut at: u64 = 0
+    while let Some((part, next)) = std.string.next_split(path, at, "/") {
+        at = next
+        if string.byte_len(part) == 0 { continue }
+        if string.byte_len(so_far) > 0 { string.push(mut so_far, "/") }
+        string.push(mut so_far, part)
+        match host.mkdir(work, so_far) {
+            Ok(()) => (),
+            Error(Exists) => (),
+            Error(e) => return Error("cannot create \(so_far): \(io_text(e))"),
+        }
+    }
+    Ok(())
+}
+
+pub fn join(base: String, rel: String) -> String {
+    if string.byte_len(rel) == 0 { return string.from(base) }
+    if string.byte_len(base) == 0 { return string.from(rel) }
+    "\(base)/\(rel)"
+}
+
+// Where the bundle of `app` goes, relative to the directory pyra runs in.
+pub fn bundle_path(app: manifest.App) -> String {
+    "target/bundle/macos/\(app.name).app"
+}
+
+fn copy_into(t: tool.Tools, from: String, to: String) -> Result[(), String] waits {
+    let mut args: List[Bytes] = list.new()
+    tool.arg(mut args, "-R")
+    tool.arg(mut args, from)
+    tool.arg(mut args, to)
+    tool.run(t, "cp", take args, false)
+}
+
+// Stages, signs and registers the bundle of `app`, whose executable is at `binary` and whose
+// package is at `pkg`; both are relative to `cwd`, the absolute path of `work`. Returns the
+// bundle's path relative to `cwd`.
+pub fn bundle(t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App, sign: bool) -> Result[String, String] waits {
+    let bundle_rel = bundle_path(app)
+    let contents = "\(bundle_rel)/Contents"
+    match host.remove_tree(work, bundle_rel) {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(e) => return Error("cannot remove the old \(bundle_rel): \(io_text(e))"),
+    }
+    make_dirs(work, "\(contents)/MacOS")?
+    make_dirs(work, "\(contents)/Resources")?
+
+    let mut icon_file = string.new()
+    if string.byte_len(app.icon) > 0 {
+        string.push(mut icon_file, std.path.name(app.icon))
+        copy_into(t, join(cwd, join(pkg, app.icon)), join(cwd, "\(contents)/Resources/\(icon_file)"))?
+    }
+    for r in app.resources {
+        copy_into(t, join(cwd, join(pkg, r)), join(cwd, "\(contents)/Resources/\(std.path.name(r))"))?
+    }
+    copy_into(t, join(cwd, binary), join(cwd, "\(contents)/MacOS/\(app.binary)"))?
+
+    let info = manifest.info_plist(app, icon_file)
+    match std.file.write(work, "\(contents)/Info.plist", string.as_bytes(info)) {
+        Ok(()) => (),
+        Error(e) => return Error("cannot write Info.plist: \(io_text(e))"),
+    }
+
+    let bundle_abs = join(cwd, bundle_rel)
+    if sign {
+        // The signature binds Info.plist, and with it the identifier, to the executable.
+        let mut sign_args: List[Bytes] = list.new()
+        tool.arg(mut sign_args, "--force")
+        tool.arg(mut sign_args, "--sign")
+        tool.arg(mut sign_args, app.identity)
+        tool.arg(mut sign_args, bundle_abs)
+        tool.run(t, "codesign", take sign_args, false)?
+    }
+    // Launch Services learns of the bundle now, not at its first `open`.
+    let mut register_args: List[Bytes] = list.new()
+    tool.arg(mut register_args, "-f")
+    tool.arg(mut register_args, bundle_abs)
+    tool.run(t, LSREGISTER, take register_args, false)?
+    Ok(take bundle_rel)
+}

@@ -1,0 +1,209 @@
+// pyra.toml: what pyra needs to know about an app beyond its hirsel.hcfg.
+//
+//     [app]
+//     name = "Hirsel Studio"                  # the bundle's name; required
+//     identifier = "dev.hirsel.workbench"     # reverse-DNS; required
+//     version = "0.1.0"                       # default: the version in hirsel.hcfg
+//     binary = "workbench_darwin"             # default: the package directory's name
+//     release = false                         # default: a development build
+//
+//     [macos]
+//     minimum_system_version = "11.0"
+//     category = "public.app-category.developer-tools"
+//     icon = "icon.icns"                      # relative to the package directory
+//     signing_identity = "-"                  # default: ad hoc
+//     resources = ["fonts", "about.txt"]      # copied into Contents/Resources
+//
+//     [macos.info]                            # more Info.plist keys; these win
+//     NSHumanReadableCopyright = "..."
+
+pub type App {
+    name: String,
+    identifier: String,
+    version: String,
+    binary: String,
+    release: bool,
+    min_system: String,
+    category: String,
+    icon: String,
+    identity: String,
+    resources: List[String],
+    info: List[plist.Entry],
+}
+
+fn text_at(doc: toml.Document, table: u64, key: String) -> Result[Option[String], String] {
+    match toml.child(doc, table, key) {
+        None => Ok(None),
+        Some(i) => match toml.value(doc, i) {
+            Some(Text(s)) => Ok(Some(string.from(s))),
+            _ => Error("pyra.toml: `\(key)` must be a string"),
+        },
+    }
+}
+
+fn text_or(doc: toml.Document, table: Option[u64], key: String, fallback: String) -> Result[String, String] {
+    match table {
+        None => Ok(string.from(fallback)),
+        Some(t) => match text_at(doc, t, key)? {
+            Some(take s) => Ok(take s),
+            None => Ok(string.from(fallback)),
+        },
+    }
+}
+
+fn required(doc: toml.Document, table: u64, key: String) -> Result[String, String] {
+    match text_at(doc, table, key)? {
+        Some(take s) => {
+            if string.byte_len(s) == 0 { return Error("pyra.toml: [app] `\(key)` is empty") }
+            Ok(take s)
+        },
+        None => Error("pyra.toml: [app] needs `\(key)`"),
+    }
+}
+
+// The first `version: "..."` of a hirsel.hcfg.
+pub fn hcfg_version(hcfg: String) -> Option[String] {
+    let marker = "version: \""
+    let at = std.string.find(hcfg, 0, marker)?
+    let start = at + string.byte_len(marker)
+    let end = std.string.find(hcfg, start, "\"")?
+    Some(string.from(string.slice(hcfg, start, end)))
+}
+
+// Letters, digits, `.`, `-` and `_`, and no slash: safe as a file name and in a bundle id.
+fn plain_name(s: String, spaces: bool) -> bool {
+    if string.byte_len(s) == 0 { return false }
+    for c in string.as_bytes(s) {
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = c >= 48 && c <= 57
+        let mark = c == 46 || c == 45 || c == 95
+        if !(letter || digit || mark || (spaces && c == 32)) { return false }
+    }
+    !std.string.starts_with(s, ".")
+}
+
+fn extra_info(doc: toml.Document, table: u64) -> Result[List[plist.Entry], String] {
+    let mut out: List[plist.Entry] = list.new()
+    match toml.value(doc, table) {
+        Some(Table(entries)) => {
+            for e in entries {
+                match toml.value(doc, e.child) {
+                    Some(Text(s)) => plist.set(mut out, e.key, Str(string.from(s))),
+                    Some(Boolean(b)) => plist.set(mut out, e.key, Bool(b)),
+                    Some(Integer(n)) => plist.set(mut out, e.key, Int(n)),
+                    _ => return Error("pyra.toml: [macos.info] `\(e.key)` must be a string, a boolean or an integer"),
+                }
+            }
+        },
+        _ => return Error("pyra.toml: [macos.info] must be a table"),
+    }
+    Ok(take out)
+}
+
+fn text_list(doc: toml.Document, table: u64, key: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    let Some(at) = toml.child(doc, table, key) else { return Ok(take out) }
+    match toml.value(doc, at) {
+        Some(Array(items)) => {
+            for i in items {
+                match toml.value(doc, i) {
+                    Some(Text(s)) => list.push(mut out, string.from(s)),
+                    _ => return Error("pyra.toml: `\(key)` must hold strings"),
+                }
+            }
+        },
+        _ => return Error("pyra.toml: `\(key)` must be an array of strings"),
+    }
+    Ok(take out)
+}
+
+// `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hcfg.
+pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String] {
+    let doc = match toml.parse(string.as_bytes(text), toml.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("pyra.toml is not valid TOML"),
+    }
+    let Some(app) = toml.child(doc, 0, "app") else { return Error("pyra.toml: no [app] table") }
+    let name = required(doc, app, "name")?
+    let identifier = required(doc, app, "identifier")?
+    if !plain_name(name, true) {
+        return Error("pyra.toml: [app] name may hold letters, digits, spaces, `.`, `-` and `_`")
+    }
+    if !plain_name(identifier, false) {
+        return Error("pyra.toml: [app] identifier may hold letters, digits, `.`, `-` and `_`")
+    }
+    let version = match text_at(doc, app, "version")? {
+        Some(take v) => take v,
+        None => match hcfg_version(hcfg) {
+            Some(take v) => take v,
+            None => return Error("pyra.toml: [app] needs `version`: hirsel.hcfg gives none"),
+        },
+    }
+    let binary = text_or(doc, Some(app), "binary", dir_name)?
+    if !plain_name(binary, false) {
+        return Error("pyra.toml: [app] binary may hold letters, digits, `.`, `-` and `_`")
+    }
+    let release = match toml.child(doc, app, "release") {
+        None => false,
+        Some(i) => match toml.value(doc, i) {
+            Some(Boolean(b)) => b,
+            _ => return Error("pyra.toml: [app] `release` must be true or false"),
+        },
+    }
+    let macos = toml.child(doc, 0, "macos")
+    let min_system = text_or(doc, macos, "minimum_system_version", "11.0")?
+    let category = text_or(doc, macos, "category", "")?
+    let icon = text_or(doc, macos, "icon", "")?
+    let identity = text_or(doc, macos, "signing_identity", "-")?
+    let mut resources: List[String] = list.new()
+    let mut info: List[plist.Entry] = list.new()
+    if let Some(m) = macos {
+        resources = text_list(doc, m, "resources")?
+        if let Some(t) = toml.child(doc, m, "info") {
+            info = extra_info(doc, t)?
+        }
+    }
+    Ok(App(
+        name: take name,
+        identifier: take identifier,
+        version: take version,
+        binary: take binary,
+        release: release,
+        min_system: take min_system,
+        category: take category,
+        icon: take icon,
+        identity: take identity,
+        resources: take resources,
+        info: take info,
+    ))
+}
+
+// The Info.plist of the app's bundle. `icon_file` is the icon's name in Resources, or empty.
+pub fn info_plist(app: App, icon_file: String) -> String {
+    let mut entries: List[plist.Entry] = list.new()
+    plist.set_text(mut entries, "CFBundleDevelopmentRegion", "en")
+    plist.set_text(mut entries, "CFBundleDisplayName", app.name)
+    plist.set_text(mut entries, "CFBundleExecutable", app.binary)
+    plist.set_text(mut entries, "CFBundleIdentifier", app.identifier)
+    plist.set_text(mut entries, "CFBundleInfoDictionaryVersion", "6.0")
+    plist.set_text(mut entries, "CFBundleName", app.name)
+    plist.set_text(mut entries, "CFBundlePackageType", "APPL")
+    plist.set_text(mut entries, "CFBundleShortVersionString", app.version)
+    plist.set_text(mut entries, "CFBundleVersion", app.version)
+    plist.set_text(mut entries, "LSMinimumSystemVersion", app.min_system)
+    plist.set(mut entries, "NSHighResolutionCapable", Bool(true))
+    if string.byte_len(app.category) > 0 {
+        plist.set_text(mut entries, "LSApplicationCategoryType", app.category)
+    }
+    if string.byte_len(icon_file) > 0 {
+        plist.set_text(mut entries, "CFBundleIconFile", icon_file)
+    }
+    for e in app.info {
+        match e.item {
+            Str(s) => plist.set(mut entries, e.key, Str(string.from(s))),
+            Bool(b) => plist.set(mut entries, e.key, Bool(b)),
+            Int(n) => plist.set(mut entries, e.key, Int(n)),
+        }
+    }
+    plist.render(entries)
+}
