@@ -565,9 +565,22 @@ fn dim(c: ui_core.geom.Color, on: bool) -> ui_core.geom.Color noalloc {
     if on { ui_core.geom.color_scale_alpha(c, DIMMED) } else { c }
 }
 
+// The corners of a bar: rounded at its value end only (`end_up` for the top, else the bottom),
+// or nowhere for a piece inside a stack. The end on the zero line stays square, so bars next
+// to each other or on top of each other meet it, and each other, without notches.
+fn bar_radii(len: f32, round: bool, end_up: bool) -> ui_core.style.StyleOp noalloc {
+    let r = if round { std.float.min_f32(2.0f32, len) } else { 0.0f32 }
+    if end_up {
+        Radii(ui_core.geom.Corners(tl: r, tr: r, br: 0.0f32, bl: 0.0f32))
+    } else {
+        Radii(ui_core.geom.Corners(tl: 0.0f32, tr: 0.0f32, br: r, bl: r))
+    }
+}
+
 // A bar from `from` to `to` on the value axis in a column `w` wide: a spacer down to its top
-// edge, then the bar. A value that is not zero is at least a pixel tall.
-fn bar_piece[Msg](g: Geo, sc: Scale, w: f32, from: f64, to: f64, color: ui_core.geom.Color, take into: List[ui_core.vnode.View[Msg]], below: f32) -> (List[ui_core.vnode.View[Msg]], f32) {
+// edge, then the bar, its `to` end rounded when `round`. A value that is not zero is at least a
+// pixel tall.
+fn bar_piece[Msg](g: Geo, sc: Scale, w: f32, from: f64, to: f64, round: bool, color: ui_core.geom.Color, take into: List[ui_core.vnode.View[Msg]], below: f32) -> (List[ui_core.vnode.View[Msg]], f32) {
     let mut out = take into
     let ya = y_of(g, sc, from)
     let yb = y_of(g, sc, to)
@@ -575,7 +588,7 @@ fn bar_piece[Msg](g: Geo, sc: Scale, w: f32, from: f64, to: f64, color: ui_core.
     let mut len = float.abs(ya - yb)
     if !float.eq(from, to) && float.lt(len, 1.0f32) { len = 1.0 }
     if float.gt(top - below, 0.0f32) { list.push(mut out, blank([W(w), H(top - below)])) }
-    list.push(mut out, blank([W(w), H(len), Radius(std.float.min_f32(2.0f32, len / 2.0)), Bg(color)]))
+    list.push(mut out, blank([W(w), H(len), bar_radii(len, round, float.ge(to, from)), Bg(color)]))
     (out, top + len)
 }
 
@@ -639,23 +652,31 @@ pub fn bar_chart[Msg](
                 if finite(v) && float.gt(v, 0.0f64) { up += v }
                 list.push(mut tops, up)
             }
+            // Only the outermost piece of each pile is rounded, at its far end.
             let mut pieces: List[ui_core.vnode.View[Msg]] = list.new()
             let mut below = 0.0f32
+            let mut outer = true
             let mut si = list.len(data)
             while si > 0 {
                 si -= 1
                 let v = value_at(data[si], i)
                 if finite(v) && float.gt(v, 0.0f64) {
-                    let (next, edge) = bar_piece(g, sc, bar_w, tops[si] - v, tops[si], dim(color_of(th, data[si], si), faded), take pieces, below)
+                    let (next, edge) = bar_piece(g, sc, bar_w, tops[si] - v, tops[si], outer, dim(color_of(th, data[si], si), faded), take pieces, below)
                     pieces = take next
                     below = edge
+                    outer = false
                 }
+            }
+            let mut last_down = list.len(data)
+            for sk in 0u64 .. list.len(data) {
+                let v = value_at(data[sk], i)
+                if finite(v) && float.lt(v, 0.0f64) { last_down = sk }
             }
             let mut down = 0.0f64
             for sj in 0u64 .. list.len(data) {
                 let v = value_at(data[sj], i)
                 if finite(v) && float.lt(v, 0.0f64) {
-                    let (next, edge) = bar_piece(g, sc, bar_w, down, down + v, dim(color_of(th, data[sj], sj), faded), take pieces, below)
+                    let (next, edge) = bar_piece(g, sc, bar_w, down, down + v, sj == last_down, dim(color_of(th, data[sj], sj), faded), take pieces, below)
                     pieces = take next
                     below = edge
                     down += v
@@ -667,7 +688,7 @@ pub fn bar_chart[Msg](
                 let v = value_at(data[si], i)
                 let mut pieces: List[ui_core.vnode.View[Msg]] = list.new()
                 if finite(v) {
-                    let (next, _) = bar_piece(g, sc, bar_w, 0.0, v, dim(color_of(th, data[si], si), faded), take pieces, 0.0)
+                    let (next, _) = bar_piece(g, sc, bar_w, 0.0, v, true, dim(color_of(th, data[si], si), faded), take pieces, 0.0)
                     pieces = take next
                 }
                 list.push(mut cols, ui_core.vnode.col([W(bar_w), H(g.plot_h)], take pieces))
@@ -730,7 +751,14 @@ pub fn bar_chart_horizontal[Msg](
             let mut len = float.abs(x - zero_x)
             if !float.eq(v, 0.0f64) && float.lt(len, 1.0f32) { len = 1.0 }
             if float.gt(left, 0.0f32) { list.push(mut rail, blank([W(left), H(1.0)])) }
-            list.push(mut rail, blank([W(len), H(ROW_H * 0.7), Radius(std.float.min_f32(2.0f32, len / 2.0)), Bg(dim(fill, faded))]))
+            // Rounded at the value end only; the end on zero stays square.
+            let r = std.float.min_f32(2.0f32, len)
+            let corners = if float.lt(v, 0.0f64) {
+                ui_core.geom.Corners(tl: r, tr: 0.0f32, br: 0.0f32, bl: r)
+            } else {
+                ui_core.geom.Corners(tl: 0.0f32, tr: r, br: r, bl: 0.0f32)
+            }
+            list.push(mut rail, blank([W(len), H(ROW_H * 0.7), Radii(corners), Bg(dim(fill, faded))]))
         }
         if float.lt(sc.lo, 0.0f64) {
             list.push(mut rail, at(sub(key, "chart_zero", i), AnchorTopLeft, AnchorTopCenter, zero_x, 0.0, blank([W(1.0), H(ROW_H), Bg(th.text_muted)])))
