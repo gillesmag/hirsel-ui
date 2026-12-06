@@ -371,6 +371,23 @@ pub fn shown_digit(r: Rolling, i: u64) -> Option[u32] {
     Some(int.narrow(d))
 }
 
+// The most a character of `text` can be wide, in parts of the font size: a separator or a
+// space is narrow, and no other character is wider than the size itself.
+fn widest(text: String) -> f32 noalloc {
+    if text == "," || text == "." || text == " " || text == ":" || text == "'" { 0.35 } else { 1.0 }
+}
+
+// One glyph of the text in face `font`. The span of the other face adds no glyph, but the
+// line takes the taller ascent and line height of the two, so the digits and the characters
+// around them, each laid out on its own, all stand on one baseline.
+fn glyph[Msg](th: theme.Theme, take text: String, font: u32, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    let other = if font == th.font_mono { th.font_ui } else { th.font_mono }
+    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(2)
+    list.push(mut spans, ui_core.vnode.span(take text, font, size, color, false))
+    list.push(mut spans, ui_core.vnode.span(string.new(), other, size, color, false))
+    ui_core.vnode.rich_text(take spans, [NoWrap])
+}
+
 // The text, `size` high in `color`, digits in the theme's monospaced face so that a number
 // keeps its width as it rolls.
 pub fn rolling_view[Msg](th: theme.Theme, r: Rolling, size: f32, color: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
@@ -386,7 +403,7 @@ pub fn rolling_view[Msg](th: theme.Theme, r: Rolling, size: f32, color: ui_core.
             let mut faces: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
             for step in 0i64 .. 2 {
                 let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
-                list.push(mut one, ui_core.vnode.text_v(face_of(at + step), [FontSize(size), FontId(th.font_mono), TextColor(color)]))
+                list.push(mut one, glyph(th, face_of(at + step), th.font_mono, size, color))
                 list.push(mut faces, ui_core.vnode.box_v([Row, W(digit_w), H(line), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take one))
             }
             let mut strip: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
@@ -395,8 +412,16 @@ pub fn rolling_view[Msg](th: theme.Theme, r: Rolling, size: f32, color: ui_core.
             list.push(mut kids, ui_core.vnode.box_v([Col, W(digit_w * alpha), H(line), Clip, Opacity(alpha)], take strip))
         } else {
             let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
-            list.push(mut one, ui_core.vnode.text_v(string.from(c.text), [FontSize(size), FontId(th.font_ui), TextColor(color), NoWrap]))
-            list.push(mut kids, ui_core.vnode.box_v([Row, H(line), AlignItems(AlignCenter), Opacity(alpha)], take one))
+            list.push(mut one, glyph(th, string.from(c.text), th.font_ui, size, color))
+            let mut ops: List[ui_core.style.StyleOp] = [Row, H(line), AlignItems(AlignCenter), Opacity(alpha)]
+            if float.lt(alpha, 1.0f32) {
+                // A character coming or going opens or closes too. Its width is not known
+                // here, so it is bounded by a width it never exceeds: the bound bites once the
+                // character has faded below its own width, and it never jumps.
+                list.push(mut ops, MaxW(widest(c.text) * size * alpha))
+                list.push(mut ops, Clip)
+            }
+            list.push(mut kids, ui_core.vnode.box_v(ops, take one))
         }
     }
     let mut inner: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
