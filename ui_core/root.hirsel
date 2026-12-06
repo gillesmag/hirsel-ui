@@ -177,6 +177,10 @@ pub type RenderRoot[Msg] {
     scene: scene.Scene,
     // Drawn under the whole view when set (`set_card_field`).
     card_field: Option[scene.CardField],
+    // The colours of focus and of text editing, from the app's theme (`set_focus_look`).
+    focus_look: FocusLook,
+    // The keyboard focus ring, waiting to be painted over the rest of what its clip holds.
+    pending_ring: Option[PendingRing],
     viewport: geom.Size,
     scale_factor: f32,
     mouse_pos: geom.Point,
@@ -228,6 +232,35 @@ pub type RenderRoot[Msg] {
     stats: PassStats,
 }
 
+// The colours of the keyboard focus ring and of a text input's caret, selection and
+// placeholder. They belong to the app's theme; the default suits a dark one.
+pub type FocusLook {
+    ring: geom.Color,
+    caret: geom.Color,
+    selection: geom.Color,
+    placeholder: geom.Color,
+}
+
+pub fn focus_look_default() -> FocusLook noalloc {
+    FocusLook(
+        ring: geom.hex(0x89B4FA),
+        caret: geom.hex(0x89B4FA),
+        selection: geom.rgba_u8(137, 180, 250, 88),
+        placeholder: geom.rgba_u8(108, 112, 134, 215),
+    )
+}
+
+// A focus ring is painted once everything else inside its clip is: a later sibling (the
+// next header of an accordion, a rule) must not paint over it. `depth` is how many clips
+// were pushed when it was made; it goes out as that many are about to be popped.
+type PendingRing {
+    rect: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    depth: u64,
+    id: u32,
+}
+
 pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
     let hitboxes: List[Hitbox] = list.new()
     let signals: List[RenderRootSignal[Msg]] = list.new()
@@ -240,6 +273,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         springs: take springs,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
         card_field: None,
+        focus_look: focus_look_default(),
+        pending_ring: None,
         viewport: geom.size(width, height),
         scale_factor: scale_factor,
         mouse_pos: geom.pt(-1.0, -1.0),
@@ -374,6 +409,27 @@ pub fn reset_stats[Msg](mut rr: RenderRoot[Msg]) noalloc {
 pub fn set_card_field[Msg](mut rr: RenderRoot[Msg], take field: scene.CardField) {
     rr.card_field = Some(take field)
     rr.needs_redraw = true
+}
+
+// Takes the focus ring, caret, selection and placeholder colours from the app's theme. Call
+// it whenever the theme may have changed; the same look again costs nothing. True when the
+// look changed, so the view needs drawing again.
+pub fn set_focus_look[Msg](mut rr: RenderRoot[Msg], look: FocusLook) -> bool {
+    let cur = rr.focus_look
+    if arena.color_eq(cur.ring, look.ring) && arena.color_eq(cur.caret, look.caret)
+        && arena.color_eq(cur.selection, look.selection) && arena.color_eq(cur.placeholder, look.placeholder)
+    {
+        return false
+    }
+    rr.focus_look = look
+    // Text inputs keep their caret, selection and placeholder in their cached paint.
+    for i in 0 .. list.len(rr.tree.links) {
+        if rr.tree.links[i].alive && rr.tree.links[i].kind == KindTextInput {
+            rr.tree.frag_ranges[i].valid = false
+        }
+    }
+    rr.needs_redraw = true
+    true
 }
 
 pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale_factor: f32) {
@@ -2270,6 +2326,7 @@ fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
+    look: FocusLook,
     id: u32,
 ) {
     let idx: u64 = int.widen(id)
@@ -2566,21 +2623,9 @@ fn paint_node_into_fragment[Msg](
         if let Some(lay) = t.text_layouts[idx] {
             // 1. Selection highlight behind glyphs when focused.
             if focused && !is_empty && sel_lo < sel_hi {
-                let sel_col = geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), eff_opacity)
+                let sel_col = geom.color_scale_alpha(look.selection, eff_opacity)
                 if st.multiline {
-                    let srects = ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi)
-                    for sr in srects {
-                        scene.scene_push_rect(
-                            mut scratch,
-                            geom.rect(ox + sr.x, oy + sr.y, sr.w, sr.h),
-                            geom.corners_all(3.0),
-                            false,
-                            sel_col,
-                            geom.transparent(),
-                            0.0,
-                            id,
-                        )
-                    }
+                    paint_sel_rows(mut scratch, ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi), ox, oy, sel_col, id)
                 } else {
                     let sx0 = ui_text.text.caret_x_for_byte(lay, sel_lo)
                     let sx1 = ui_text.text.caret_x_for_byte(lay, sel_hi)
@@ -2601,7 +2646,7 @@ fn paint_node_into_fragment[Msg](
 
             // 2. Shaped glyphs (muted color for placeholder, full text_color for active text).
             let col = if is_empty {
-                geom.color_scale_alpha(geom.rgba_u8(108, 112, 134, 215), eff_opacity)
+                geom.color_scale_alpha(look.placeholder, eff_opacity)
             } else {
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
@@ -2626,7 +2671,7 @@ fn paint_node_into_fragment[Msg](
                     geom.rect(ox + cx, oy + cy + 1.0, 1.5, std.float.max_f32(ch - 2.0, 10.0f32)),
                     geom.corners_all(0.75),
                     false,
-                    geom.color_scale_alpha(geom.hex(0x89B4FA), eff_opacity),
+                    geom.color_scale_alpha(look.caret, eff_opacity),
                     geom.transparent(),
                     0.0,
                     id,
@@ -2689,7 +2734,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
-        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, id)
+        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, rr.focus_look, id)
         rr.stats.painted_nodes += 1
     } else {
         rr.stats.reused_fragments += 1
@@ -2739,6 +2784,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
 
     if clips {
+        flush_focus_ring(mut rr)
         scene.scene_pop_clip(mut rr.scene)
     }
 
@@ -2748,23 +2794,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     // one an app draws and steps alike.
     let edits_text = rr.tree.links[idx].kind == KindTextInput || (rr.tree.sems[idx].has_role && rr.tree.sems[idx].role == RoleTextInput)
     if rr.focused_via_keyboard && id == rr.focused_node && !edits_text {
-        let ring_r = geom.rect(wr.x - 2.0, wr.y - 2.0, wr.w + 4.0, wr.h + 4.0)
-        let ring_rad = geom.Corners(
-            tl: vis.radii.tl + 2.0,
-            tr: vis.radii.tr + 2.0,
-            br: vis.radii.br + 2.0,
-            bl: vis.radii.bl + 2.0,
-        )
-        scene.scene_push_rect(
-            mut rr.scene,
-            ring_r,
-            ring_rad,
-            vis.squircle,
-            geom.transparent(),
-            geom.hex(0x89B4FA),
-            2.0,
-            id,
-        )
+        rr.pending_ring = Some(focus_ring_of(rr, idx, id))
     }
 
     if is_group_layer {
@@ -2775,6 +2805,51 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     if st.compositor_layer {
         let layer_id: u64 = int.widen(id)
         list.push(mut rr.signals, SigSyncCompositorLayer(layer_id: layer_id, bounds: wr, opacity: rr.tree.visuals[idx].opacity))
+    }
+}
+
+// The keyboard focus ring of the focused node `idx`, under the clip its ancestors set. A
+// `focusable` wrapper has no look of its own, so the ring follows the control it wraps: its
+// rect, its corners and its ring ops. The ring goes around the control unless the control
+// asks for it inside (`FocusRingInset`) or the clip would cut it off where the control
+// itself shows whole: a tab in a strip just its height, the first row of a list.
+fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32) -> PendingRing {
+    let mut src = idx
+    if rr.tree.links[idx].kind == KindFocusable {
+        let ch = rr.tree.links[idx].first_child
+        if ch != arena.NONE_NODE && rr.tree.links[int.widen(ch)].next_sibling == arena.NONE_NODE {
+            src = int.widen(ch)
+        }
+    }
+    let r = rr.tree.window_rects[src]
+    let vis = effective_visual(rr.tree, src)
+    let clip = rr.scene.current_clip
+    let out = vis.focus_ring_gap + 2.0
+    let outer = geom.rect(r.x - out, r.y - out, r.w + out * 2.0, r.h + out * 2.0)
+    let inset = vis.focus_ring_inset || (rect_within(r, clip) && !rect_within(outer, clip))
+    let depth = list.len(rr.scene.clip_stack)
+    if inset {
+        PendingRing(rect: r, radii: vis.radii, squircle: vis.squircle, depth: depth, id: id)
+    } else {
+        let radii = geom.Corners(tl: vis.radii.tl + out, tr: vis.radii.tr + out, br: vis.radii.br + out, bl: vis.radii.bl + out)
+        PendingRing(rect: outer, radii: radii, squircle: vis.squircle, depth: depth, id: id)
+    }
+}
+
+fn rect_within(r: geom.Rect, outer: geom.Rect) -> bool noalloc {
+    let e: f32 = 0.01
+    float.ge(r.x, outer.x - e) && float.ge(r.y, outer.y - e)
+        && float.le(r.x + r.w, outer.x + outer.w + e) && float.le(r.y + r.h, outer.y + outer.h + e)
+}
+
+// Paints the pending focus ring once the clip it was made under is about to close (or the
+// pass is over), above everything else that clip holds.
+fn flush_focus_ring[Msg](mut rr: RenderRoot[Msg]) {
+    if let Some(ring) = rr.pending_ring {
+        if ring.depth == list.len(rr.scene.clip_stack) {
+            rr.pending_ring = None
+            scene.scene_push_rect(mut rr.scene, ring.rect, ring.radii, ring.squircle, geom.transparent(), rr.focus_look.ring, 2.0, ring.id)
+        }
     }
 }
 
@@ -2820,16 +2895,19 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
         compact_fragments(mut rr.tree)
     }
     scene.scene_reset(mut rr.scene, vp)
+    rr.pending_ring = None
     if let Some(field) = rr.card_field {
         scene.scene_push_card_field(mut rr.scene, field)
     }
     if rr.tree.root != arena.NONE_NODE {
         stitch_paint_tree(mut rr, rr.tree.root)
+        flush_focus_ring(mut rr)
         let n_top = list.len(rr.top_layers)
         for i in 0 .. n_top {
             let top_id = rr.top_layers[i].node_id
             if node_is_live(rr, top_id) {
                 stitch_paint_tree(mut rr, top_id)
+                flush_focus_ring(mut rr)
             }
         }
     }
