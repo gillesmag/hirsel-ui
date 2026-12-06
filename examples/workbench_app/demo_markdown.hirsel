@@ -51,6 +51,13 @@ pub type Demo {
     // The bold and italic faces of the interface font; 0 until the app has loaded them.
     bold_font: u32,
     italic_font: u32,
+    // The document's scroll bar, and the offset, viewport and content heights `sync` reads
+    // back from the scroll node; a drag on the bar asks for `doc_scroll_want`.
+    doc_bar: ui_widgets.scrollbar.Bar,
+    doc_scroll: f32,
+    doc_h: f32,
+    doc_content_h: f32,
+    doc_scroll_want: Option[f32],
 }
 
 const GAP: f32 = 12.0
@@ -154,6 +161,11 @@ pub fn demo_new() -> Demo {
         image_id: None,
         bold_font: 0u32,
         italic_font: 0u32,
+        doc_bar: ui_widgets.scrollbar.bar_new(false, 22.0f32),
+        doc_scroll: 0.0f32,
+        doc_h: 0.0f32,
+        doc_content_h: 0.0f32,
+        doc_scroll_want: None,
     )
 }
 
@@ -199,6 +211,7 @@ pub fn copy_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_copy") }
 pub fn copy_markdown_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_copy_md") }
 pub fn page_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_page") }
 pub fn missing_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_missing") }
+pub fn track_key() -> u64 noalloc { ui_core.vnode.key_str("markdown_track") }
 
 // ============================================================================
 // View
@@ -225,6 +238,29 @@ fn pill(th: ui_widgets.theme.Theme, key: u64, take s: String, toggle: bool, on: 
         list.push(mut ops, SemPressed(on))
     }
     ui_core.vnode.button(key, take s, ops, [Bg(if on { th.accent_hover } else { th.surface_raised })], msg)
+}
+
+// A pill that cannot be pressed now: dimmed, out of the pointer's way, and said to be
+// unavailable. It keeps its place, so the row around it does not move.
+fn pill_off(th: ui_widgets.theme.Theme, key: u64, take s: String) -> ui_core.vnode.View[DemoMsg] {
+    let ops: List[ui_core.style.StyleOp] = [
+        PadXY(x: 9.0, y: 4.0),
+        Radius(th.radius_sm),
+        Bg(th.surface_alt),
+        Border(width: 1.0, color: th.border),
+        Opacity(0.5),
+        SemRole(RoleButton),
+        SemDisabled,
+    ]
+    let name = string.from(s)
+    ui_core.vnode.named(
+        ui_core.vnode.keyed_box(key, ops, [ui_core.vnode.text_v(take s, [FontSize(11.5), FontId(th.font_ui), TextColor(th.text), SemHidden])]),
+        take name,
+    )
+}
+
+fn doc_pos(d: Demo) -> ui_widgets.scrollbar.ScrollPos {
+    ui_widgets.scrollbar.scroll_pos(d.doc_h, d.doc_content_h, d.doc_scroll)
 }
 
 fn card(
@@ -288,7 +324,8 @@ fn document_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
     let no_match = ui_widgets.md_find.count(d.find) == 0
     // A status with nothing to say would be a control without a name.
     let said = find_status(d)
-    let mut status_ops: List[ui_core.style.StyleOp] = [FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted), MinW(70.0)]
+    // The status keeps one width whatever it says, so the field does not change size.
+    let mut status_ops: List[ui_core.style.StyleOp] = [W(70.0), Shrink(0.0), FontSize(11.5), FontId(th.font_ui), TextColor(th.text_muted)]
     if string.byte_len(said) > 0 { list.push(mut status_ops, SemRole(RoleStatus)) }
     let status: ui_core.vnode.View[DemoMsg] = ui_core.vnode.text_v(take said, status_ops)
     let find_row = ui_core.vnode.row([W(inner), AlignItems(AlignCenter), Gap(6.0)], [
@@ -304,19 +341,31 @@ fn document_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core
             "Find in the document",
         ),
         take status,
-        if no_match { ui_core.vnode.box_v([], []) } else { pill(th, previous_key(), "Previous", false, false, FindPrevious) },
-        if no_match { ui_core.vnode.box_v([], []) } else { pill(th, next_key(), "Next", false, false, FindNext) },
+        if no_match { pill_off(th, previous_key(), "Previous") } else { pill(th, previous_key(), "Previous", false, false, FindPrevious) },
+        if no_match { pill_off(th, next_key(), "Next") } else { pill(th, next_key(), "Next", false, false, FindNext) },
     ])
+    // The bar stands in the gutter beside the text, over the scrolled area's right edge.
+    let track = std.float.max_f32(d.doc_h, 1.0f32)
+    let thumb: ui_core.vnode.View[DemoMsg] = ui_widgets.scrollbar.scrollbar_v(th, track_key(), d.doc_bar, doc_pos(d), track)
+    let bar = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("scrollbar", track_key()),
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
+        [SemHidden],
+        take thumb,
+    )
     card(th, w, h, "Document", [
         pill(th, stream_key(), if d.streaming { "Show it whole" } else { "Stream it" }, true, d.streaming, StreamIt),
         pill(th, page_key(), "Page sizes", true, d.page, PageSizes(!d.page)),
         pill(th, missing_key(), missing_name(d.missing), false, false, MissingStep),
     ], [
         take find_row,
-        ui_core.vnode.named(
-            ui_core.vnode.scroll_free(scroll_key(), [W(inner), HGrow(1.0)], ui_core.vnode.col([W(doc_w), AlignItems(AlignStretch), PadEdges(ui_core.geom.Edges(top: 2.0, right: 0.0, bottom: 12.0, left: 0.0))], [take doc])),
-            "Document",
-        ),
+        ui_core.vnode.col([W(inner), HGrow(1.0), MinH(0.0)], [
+            ui_core.vnode.named(
+                ui_core.vnode.scroll_free(scroll_key(), [W(inner), HGrow(1.0), MinH(0.0)], ui_core.vnode.col([W(doc_w), AlignItems(AlignStretch), PadEdges(ui_core.geom.Edges(top: 2.0, right: 0.0, bottom: 12.0, left: 0.0))], [take doc])),
+                "Document",
+            ),
+            take bar,
+        ]),
     ])
 }
 
@@ -466,12 +515,34 @@ pub fn on_key(mut d: Demo, focus_key: u64, codepoint: u32, key_code: u32, mods: 
 // A step of a drag on the document. Where in the text it is can only be told from the laid
 // out tree, so the step is kept for `sync`.
 pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    if drag.key == track_key() {
+        let at = doc_pos(d)
+        // Alt or Option held at the press jumps the thumb to the pointer instead of paging.
+        let jump = (drag.mods & ui_core.root.MOD_ALT) != 0
+        return match ui_widgets.scrollbar.dragged(mut d.doc_bar, at, d.doc_h, drag.rel_y * d.doc_h, jump, now) {
+            Some(to) => {
+                if float.gt(float.abs(to - at.offset), 0.01f32) {
+                    // `sync` moves the retained scroll node to match.
+                    d.doc_scroll_want = Some(to)
+                    d.doc_scroll = to
+                    true
+                } else {
+                    false
+                }
+            },
+            None => false,
+        }
+    }
     if drag.key != doc_key() { return false }
     list.push(mut d.drags, drag)
     true
 }
 
 pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
+    if key == track_key() {
+        ui_widgets.scrollbar.released(mut d.doc_bar)
+        return true
+    }
     if key != doc_key() { return false }
     d.released = true
     true
@@ -547,14 +618,44 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         }
     }
 
-    // A document that is arriving is followed to its end.
-    if d.streaming {
-        let node = ui_core.root.node_of_key(rr, scroll_key())
-        if node != ui_core.arena.NONE_NODE {
+    // A document that is arriving is followed to its end. Then the bar is brought up to
+    // date with where the document is scrolled, and what a drag or a held press on it asks
+    // for is applied.
+    let node = ui_core.root.node_of_key(rr, scroll_key())
+    if node != ui_core.arena.NONE_NODE {
+        if d.streaming {
             ui_core.root.set_scroll(mut rr, node, 0.0f32, 1.0e9f32)
+        } else if let Some(to) = d.doc_scroll_want {
+            ui_core.root.set_scroll(mut rr, node, 0.0f32, to)
+        }
+        let idx: u64 = int.widen(node)
+        let off = rr.tree.scrolls[idx].offset_y
+        let h = rr.tree.local_rects[idx].h
+        let content = rr.tree.scrolls[idx].content_h
+        // The bar's track is as tall as the viewport the view was last built with.
+        let built = float.gt(h, 0.0f32) && !differs(h, d.doc_h)
+        if differs(off, d.doc_scroll) { d.doc_scroll = off; changed = true }
+        if differs(h, d.doc_h) { d.doc_h = h; changed = true }
+        if differs(content, d.doc_content_h) { d.doc_content_h = content; changed = true }
+        // Not before the view has a track of that height: the bar's first look would be of
+        // a track too short for a thumb, and it would then fade in rather than simply be there.
+        if built {
+            let at = doc_pos(d)
+            let synced = ui_widgets.scrollbar.sync(mut d.doc_bar, rr, track_key(), at, now)
+            if synced.changed { changed = true }
+            if let Some(to) = synced.scroll_to {
+                ui_core.root.set_scroll(mut rr, node, 0.0f32, to)
+                d.doc_scroll = to
+                changed = true
+            }
         }
     }
+    d.doc_scroll_want = None
     changed
+}
+
+fn differs(a: f32, b: f32) -> bool noalloc {
+    float.gt(float.abs(a - b), 0.01f32)
 }
 
 // The byte of `s` at or after `at` where a character begins.
@@ -589,7 +690,7 @@ pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
 }
 
 pub fn wants_frames(d: Demo, now: f64) -> bool {
-    d.streaming
+    d.streaming || ui_widgets.scrollbar.animating(d.doc_bar, now)
 }
 
 // ============================================================================
@@ -819,11 +920,14 @@ fn the_find_field_counts_matches_and_steps_through_them() -> Result[(), ()] {
     assert(float.gt(rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, scroll_key()))].offset_y, 10.0f32))
     assert(audit_clean(mut rr))
 
-    // Nothing found: the count says so and the buttons go.
+    // Nothing found: the count says so, and the buttons keep their place but do nothing.
+    let field_w = rect_of(rr, find_key()).w
     let _ = click_key(mut rr, mut d, find_key(), 0.0)
     type_text(mut rr, mut d, "zzz")
     assert(find_status(d) == "No matches")
-    assert(ui_core.root.node_of_key(rr, next_key()) == ui_core.arena.NONE_NODE)
+    assert(float.eq(rect_of(rr, find_key()).w, field_w))
+    let _ = click_key(mut rr, mut d, next_key(), 0.0)
+    assert(find_status(d) == "No matches")
     assert(audit_clean(mut rr))
     Ok(())
 }
