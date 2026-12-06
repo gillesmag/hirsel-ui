@@ -10,9 +10,10 @@
 //     old choice.
 // The view sends `on_toggle` for a press on the trigger (`trigger_pressed`), `on_pick(i)` for a press
 // on an option (`pick`) and `on_dismiss` for Escape or a press outside (`close_select`).
-// `sync` runs after layout: it bounds the list to the room the window leaves, scrolls the
-// highlighted option into view, reads back the list's scroll offset and steps the list's
-// fade in and out (`moving` while that runs).
+// `sync` runs after layout: it bounds the list to the room the window leaves, moves the
+// highlight to the option under a moving pointer, scrolls the highlighted option into view,
+// reads back the list's scroll offset and steps the list's fade in and out (`moving` while
+// that runs).
 //
 // The open and closed key rules follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/overlays/select.rs and overlays/popup_list.rs.
@@ -20,7 +21,7 @@
 pub const ROW_H: f32 = 28.0
 // The tallest the list gets, whatever room there is.
 pub const MAX_LIST_H: f32 = 240.0
-const PANEL_PAD: f32 = 4.0
+pub const PANEL_PAD: f32 = 4.0
 const GAP: f32 = 4.0
 
 pub type SelectState {
@@ -34,10 +35,15 @@ pub type SelectState {
     // Height the window leaves the list on the roomier side of the trigger; 0 until measured.
     room: f32,
     fade: fade.Fade,
+    // Which options are disabled, one entry per option, as the list last opened with them:
+    // `sync` needs them to tell which row under the pointer can take the highlight.
+    off: List[bool],
+    // Where the pointer was at the last `sync` while open (`pointer_moved`).
+    seen: Option[ui_core.geom.Point],
 }
 
 pub fn select_new() -> SelectState {
-    SelectState(open: false, at: None, typed: list_nav.type_ahead_new(), reveal: false, scroll: 0.0f32, room: 0.0f32, fade: fade.fade_new())
+    SelectState(open: false, at: None, typed: list_nav.type_ahead_new(), reveal: false, scroll: 0.0f32, room: 0.0f32, fade: fade.fade_new(), off: list.new(), seen: None)
 }
 
 fn off(disabled: List[bool], i: u64) -> bool noalloc {
@@ -53,6 +59,9 @@ pub fn open_select(mut st: SelectState, selected: Option[u64], len: u64, disable
     }
     st.reveal = true
     list_nav.type_ahead_reset(mut st.typed)
+    st.off = list.new()
+    for i in 0 .. len { list.push(mut st.off, off(disabled, i)) }
+    st.seen = None
 }
 
 pub fn close_select(mut st: SelectState) {
@@ -60,6 +69,7 @@ pub fn close_select(mut st: SelectState) {
     st.at = None
     st.reveal = false
     list_nav.type_ahead_reset(mut st.typed)
+    st.seen = None
 }
 
 // The trigger's `on_toggle`. Closed, it opens the list. Open, it is Enter or Space on a
@@ -159,12 +169,15 @@ pub fn option_key(key: u64, i: u64) -> u64 noalloc {
 }
 
 // Height of a dropped list of `rows` options: all of them when they fit in `room` and
-// MAX_LIST_H, else what fits (and the list scrolls). `room` 0 means not yet measured.
+// MAX_LIST_H, else as many whole rows as fit and half of the next, so the cut-off row at the
+// edge shows that the list scrolls. `room` 0 means not yet measured.
 pub fn list_height(rows: u64, room: f32) -> f32 noalloc {
     let n: f32 = float.from_int(rows)
     let want = n * ROW_H + 2.0 * PANEL_PAD
     let cap = if float.gt(room, 0.0f32) { std.float.min_f32(MAX_LIST_H, room) } else { MAX_LIST_H }
-    std.float.min_f32(want, std.float.max_f32(cap, ROW_H + 2.0 * PANEL_PAD))
+    if float.le(want, cap) { return want }
+    let whole = std.float.max_f32(float.floor((cap - 2.0 * PANEL_PAD) / ROW_H - 0.5), 0.0f32)
+    (whole + 0.5) * ROW_H + 2.0 * PANEL_PAD
 }
 
 // Height the window leaves a list dropped from the node with `key`, on the side with more.
@@ -206,15 +219,55 @@ pub fn sync_list[Msg](
     changed
 }
 
+// The pointer has moved since the last call, which records where it is now in `seen`. A list
+// takes the highlight from the pointer only then, as a menu does, so options scrolling under
+// a pointer at rest leave the keyboard's highlight alone. `seen` is None until the list
+// first looks after opening: a list opened from the keyboard under the pointer keeps its
+// highlight until the pointer moves.
+pub fn pointer_moved[Msg](rr: ui_core.root.RenderRoot[Msg], mut seen: Option[ui_core.geom.Point]) -> bool noalloc {
+    let p = rr.mouse_pos
+    let moved = match seen {
+        Some(q) => !float.eq(p.x, q.x) || !float.eq(p.y, q.y),
+        None => false,
+    }
+    seen = Some(p)
+    moved && rr.mouse_inside
+}
+
+// The highlight the pointer gives the row it moved onto: the row itself, or None when the
+// row is disabled, as in a menu.
+pub fn pointed_row(row: u64, row_off: bool) -> Option[u64] noalloc {
+    if row_off { None } else { Some(row) }
+}
+
+pub fn same_row(a: Option[u64], b: Option[u64]) -> bool noalloc {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 // Call once per frame after layout.
 pub fn sync[Msg](mut st: SelectState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+    let mut lit = false
+    if st.open && pointer_moved(rr, mut st.seen) {
+        for i in 0 .. list.len(st.off) {
+            let next = pointed_row(i, st.off[i])
+            if ui_core.root.hover_within(rr, option_key(key, i)) && !same_row(st.at, next) {
+                st.at = next
+                lit = true
+                list_nav.type_ahead_reset(mut st.typed)
+            }
+        }
+    }
     let item = match st.at {
         Some(i) => Some(option_key(key, i)),
         None => None,
     }
     let a = sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
     let b = fade.fade_step(mut st.fade, st.open, now)
-    a || b
+    lit || a || b
 }
 
 // The list is fading in or out: keep frames coming.
@@ -222,8 +275,9 @@ pub fn moving(st: SelectState) -> bool noalloc {
     fade.fade_moving(st.fade, st.open)
 }
 
-// One row of a dropped list. `lit`: the keyboard highlight is on it; `ticked`: it is the
-// current choice. Row `pos` (from 1) of `count`.
+// One row of a dropped list. `lit`: the highlight is on it (the pointer moves it too, in
+// `sync`, so a row has no separate hover fill); `ticked`: it is the current choice. Row
+// `pos` (from 1) of `count`.
 pub fn option_row[Msg](
     th: theme.Theme,
     key: u64,
@@ -263,11 +317,14 @@ pub fn option_row[Msg](
         list.push(mut base, SemDisabled)
         return ui_core.vnode.keyed_box(key, base, take kids)
     }
-    ui_core.vnode.clickable(key, base, [Bg(th.surface_alt)], take on_pick, take kids)
+    ui_core.vnode.clickable(key, base, [], take on_pick, take kids)
 }
 
 // The panel a dropped list sits in: `rows` scroll inside a box `height` tall. `f` is the
-// list's fade; `name` says what the list is a list of.
+// list's fade; `name` says what the list is a list of. When the rows overflow, a thumb on the
+// right edge, shaped as the scroll bar's, shows how much more there is and where the list
+// is. It only shows: it lets the pointer through to the rows, and the wheel and the keys
+// scroll the list.
 pub fn list_panel[Msg](
     th: theme.Theme,
     scroll_key: u64,
@@ -278,11 +335,23 @@ pub fn list_panel[Msg](
     take name: String,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
+    let n: f32 = float.from_int(list.len(rows))
+    let view_h = height - 2.0 * PANEL_PAD
+    let at = scrollbar.scroll_pos(view_h, n * ROW_H, scroll)
     let body = ui_core.vnode.col([W(width - 2.0 * PANEL_PAD)], take rows)
     let inner = ui_core.vnode.named(
-        ui_core.vnode.scroll(scroll_key, [W(width - 2.0 * PANEL_PAD), H(height - 2.0 * PANEL_PAD), SemRole(RoleListBox)], 0.0f32, scroll, take body),
+        ui_core.vnode.scroll(scroll_key, [W(width - 2.0 * PANEL_PAD), H(view_h), SemRole(RoleListBox)], 0.0f32, scroll, take body),
         take name,
     )
+    let mut kids: List[ui_core.vnode.View[Msg]] = [take inner]
+    if scrollbar.shows(at, view_h) {
+        let t = scrollbar.thumb(at, view_h, scrollbar.MIN_THUMB)
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        let thumb = ui_core.vnode.box_v([W(scrollbar.THUMB), H(t.len), Radius(scrollbar.THUMB / 2.0), Bg(th.text_muted), Opacity(0.6)], take none)
+        // Inside the rows' right padding, clear of a ticked row's check mark.
+        let spec = ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0 - PANEL_PAD - 2.0, PANEL_PAD + t.top)
+        list.push(mut kids, ui_core.vnode.overlay(ui_core.vnode.key_indexed("list_thumb", scroll_key), spec, [NoPointer, SemHidden], take thumb))
+    }
     let mut ops: List[ui_core.style.StyleOp] = [
         Col,
         W(width),
@@ -295,7 +364,7 @@ pub fn list_panel[Msg](
         BlockMouse,
     ]
     for op in fade.fade_ops(f) { list.push(mut ops, op) }
-    ui_core.vnode.box_v(take ops, [take inner])
+    ui_core.vnode.box_v(take ops, take kids)
 }
 
 // Adds the layer a dropped list is on to `kids`: a popup that takes presses outside it while
