@@ -1,8 +1,15 @@
 // WebGL2 GPU fallback renderer for Hirsel UI (GLSL ES 3.00).
 // Stores 128 B Instances and Windfoil outlines in RGBA32UI 2D data textures (texelFetch)
-// so browsers without WebGPU enabled still run on the GPU with identical visual fidelity.
+// so browsers without WebGPU enabled still run on the GPU. Like renderer_webgpu.js it draws
+// into an offscreen target, composites KIND_LAYER groups from offscreen layers at their
+// opacity, and blurs the backdrop for KIND_BACKDROP_BLUR in two separable passes.
 
 const TEX_W = 1024;
+const KIND_LAYER = 8;
+const KIND_LAYER_END = 9;
+const KIND_BACKDROP_BLUR = 11;
+const INSTANCE_WORDS = 32;
+const MAX_LAYERS = 4;
 
 const VS_SRC = `#version 300 es
 precision highp float;
@@ -12,6 +19,7 @@ precision highp usampler2D;
 uniform vec2 u_viewport;
 uniform float u_depth_scale;
 uniform int u_opaque_pass;
+uniform uint u_inst_base;
 uniform usampler2D u_instances;
 
 out vec2 v_local_pos;
@@ -23,7 +31,8 @@ uvec4 load_inst_vec(uint iid, uint slot) {
 }
 
 void main() {
-  uint iid = uint(gl_InstanceID);
+  // WebGL2 has no base instance: a range of instances starts at u_inst_base.
+  uint iid = uint(gl_InstanceID) + u_inst_base;
   uvec4 rect_u = load_inst_vec(iid, 0u);
   uvec4 aux_u = load_inst_vec(iid, 7u);
   bool is_opaque = (aux_u.z & 1u) != 0u;
@@ -499,11 +508,6 @@ vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params
     vec4 tex = sample_image_bilinear(aux.x, img_w, img_h, suv);
     // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
     return tex * fill * cov;
-  } else if (kind == KIND_BACKDROP_BLUR) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
-    return vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
   } else if (kind == KIND_CARD_FIELD) {
     return eval_card_field(iid, rect, radii, fill, uv, aux, p);
   } else if (kind == KIND_GLYPH) {
@@ -548,8 +552,78 @@ void main() {
     return;
   }
   uint kind = params.y;
-  if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) discard;
+  // Layers and backdrop blur are the post passes' work (POST_FS_SRC); field data is never drawn.
+  if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_BACKDROP_BLUR || kind == KIND_FIELD_DATA) discard;
   out_color = shade(iid, rect, radii, fill, border, params, uv, aux, p) * clip_coverage(clip, aux.z, p);
+}
+`;
+
+// Full-screen post passes, matching ui_host_web/web/shaders/post.wgsl: mode 0 blurs across,
+// mode 1 blurs down inside the rounded rect, mode 2 composites a layer at its opacity.
+const POST_VS_SRC = `#version 300 es
+precision highp float;
+
+void main() {
+  vec2 xy = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
+const POST_FS_SRC = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_src;
+uniform vec4 u_rect;
+uniform vec4 u_radii;
+uniform vec2 u_viewport;
+uniform float u_scale;
+uniform float u_sigma;
+uniform int u_mode;
+
+out vec4 out_color;
+
+float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
+  float raw_r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w)
+                            : ((p.y < 0.0) ? radii.y : radii.z);
+  bool squircle = raw_r < 0.0;
+  float r = min(abs(raw_r), min(half_sz.x, half_sz.y));
+  vec2 q = abs(p) - half_sz + r;
+  vec2 o = max(q, vec2(0.0));
+  float outside = (squircle && r > 0.0)
+    ? pow(o.x * o.x * o.x + o.y * o.y * o.y, 1.0 / 3.0)
+    : length(o);
+  float inside = min(max(q.x, q.y), 0.0);
+  return outside + inside - r;
+}
+
+void main() {
+  vec2 tex_sz = vec2(textureSize(u_src, 0));
+  vec2 uv = gl_FragCoord.xy / tex_sz;
+  if (u_mode == 2) {
+    out_color = texture(u_src, uv) * clamp(u_sigma, 0.0, 1.0);
+    return;
+  }
+  vec2 inv_tex = 1.0 / max(tex_sz, vec2(1.0));
+  int rad = clamp(int(round(u_sigma * max(u_scale, 0.25))), 1, 16);
+  if (u_mode == 0) {
+    vec3 acc = vec3(0.0);
+    for (int i = -rad; i <= rad; ++i) {
+      acc += texture(u_src, clamp(uv + vec2(float(i) * inv_tex.x, 0.0), vec2(0.0), vec2(1.0))).rgb;
+    }
+    out_color = vec4(acc / float(2 * rad + 1), 1.0);
+    return;
+  }
+  // GL rows run bottom up; the scene's points run top down.
+  vec2 logical_pos = vec2(uv.x, 1.0 - uv.y) * u_viewport;
+  vec2 half_sz = u_rect.zw * 0.5;
+  float d = rounded_box_sdf(logical_pos - u_rect.xy - half_sz, half_sz, u_radii);
+  float cov = clamp(0.5 - d * max(u_scale, 0.25), 0.0, 1.0);
+  if (cov <= 1e-4) discard;
+  vec3 acc = vec3(0.0);
+  for (int i = -rad; i <= rad; ++i) {
+    acc += texture(u_src, clamp(uv + vec2(0.0, float(i) * inv_tex.y), vec2(0.0), vec2(1.0))).rgb;
+  }
+  out_color = vec4(acc / float(2 * rad + 1) * cov, cov);
 }
 `;
 
@@ -595,18 +669,24 @@ function uploadR32ui(gl, tex, unit, bytes) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32UI, TEX_W, h, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, padded);
 }
 
-export function createWebGl2Renderer(canvas) {
-  const gl = canvas.getContext('webgl2', { alpha: false, depth: true, antialias: false, preserveDrawingBuffer: false });
-  if (!gl) {
-    throw new Error('WebGL2 is not available');
-  }
+function link(gl, vsSrc, fsSrc) {
   const prog = gl.createProgram();
-  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS_SRC));
-  gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS_SRC));
+  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, fsSrc));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(prog) || 'program link failed');
   }
+  return prog;
+}
+
+export function createWebGl2Renderer(canvas) {
+  const gl = canvas.getContext('webgl2', { alpha: false, depth: false, antialias: false, preserveDrawingBuffer: false });
+  if (!gl) {
+    throw new Error('WebGL2 is not available');
+  }
+  const prog = link(gl, VS_SRC, FS_SRC);
+  const postProg = link(gl, POST_VS_SRC, POST_FS_SRC);
 
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
@@ -620,6 +700,7 @@ export function createWebGl2Renderer(canvas) {
 
   const uViewport = gl.getUniformLocation(prog, 'u_viewport');
   const uDepthScale = gl.getUniformLocation(prog, 'u_depth_scale');
+  const uInstBase = gl.getUniformLocation(prog, 'u_inst_base');
   const uOpaquePass = gl.getUniformLocation(prog, 'u_opaque_pass');
   const uScale = gl.getUniformLocation(prog, 'u_scale');
   const uInstances = gl.getUniformLocation(prog, 'u_instances');
@@ -630,6 +711,69 @@ export function createWebGl2Renderer(canvas) {
   gl.uniform1i(uInstances, 0);
   gl.uniform1i(uOutlines, 1);
   gl.uniform1i(uImages, 2);
+
+  const post = {
+    src: gl.getUniformLocation(postProg, 'u_src'),
+    rect: gl.getUniformLocation(postProg, 'u_rect'),
+    radii: gl.getUniformLocation(postProg, 'u_radii'),
+    viewport: gl.getUniformLocation(postProg, 'u_viewport'),
+    scale: gl.getUniformLocation(postProg, 'u_scale'),
+    sigma: gl.getUniformLocation(postProg, 'u_sigma'),
+    mode: gl.getUniformLocation(postProg, 'u_mode'),
+  };
+  gl.useProgram(postProg);
+  gl.uniform1i(post.src, 3);
+
+  // Offscreen colour targets (the frame, the blur scratch and nested layers) share one depth
+  // buffer, which each range of instances clears, as in renderer_webgpu.js.
+  let texW = 0;
+  let texH = 0;
+  let depthRb = null;
+  let mainTarget = null;
+  let blurTarget = null;
+  let layerTargets = [];
+
+  function createTarget() {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, texW, texH);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+    return { tex, fbo };
+  }
+
+  function destroyTarget(t) {
+    gl.deleteFramebuffer(t.fbo);
+    gl.deleteTexture(t.tex);
+  }
+
+  function ensureTargets(pw, ph) {
+    const w = Math.max(1, pw | 0);
+    const h = Math.max(1, ph | 0);
+    if (w === texW && h === texH && mainTarget) return;
+    if (mainTarget) {
+      destroyTarget(mainTarget);
+      destroyTarget(blurTarget);
+      for (const t of layerTargets) destroyTarget(t);
+      gl.deleteRenderbuffer(depthRb);
+    }
+    texW = w;
+    texH = h;
+    depthRb = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, texW, texH);
+    mainTarget = createTarget();
+    blurTarget = createTarget();
+    layerTargets = [];
+    for (let i = 0; i < MAX_LAYERS; i++) layerTargets.push(createTarget());
+  }
 
   let outlineWords = new Uint32Array(0);
   let imageWords = new Uint32Array(0);
@@ -665,37 +809,112 @@ export function createWebGl2Renderer(canvas) {
     },
 
     render(frame, physW, physH) {
-      gl.viewport(0, 0, physW, physH);
+      ensureTargets(physW, physH);
+      gl.viewport(0, 0, texW, texH);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.fbo);
       gl.clearColor(frame.bg_r, frame.bg_g, frame.bg_b, 1.0);
-      gl.clearDepth(1.0);
-      gl.depthMask(true);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
       const count = frame.instance_count >>> 0;
-      if (count === 0) return;
+      if (count > 0) {
+        uploadRgba32ui(gl, instTex, 0, frame.instances_le);
+        const bytes = frame.instances_le;
+        const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+        const fwords = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+        const depthScale = 0.9 / Math.max(count + 2, 16);
 
-      uploadRgba32ui(gl, instTex, 0, frame.instances_le);
-      gl.useProgram(prog);
-      gl.bindVertexArray(vao);
-      gl.uniform2f(uViewport, frame.width, frame.height);
-      gl.uniform1f(uScale, frame.scale);
-      gl.uniform1f(uDepthScale, 0.9 / Math.max(count + 2, 16));
+        // The target being drawn into is the top of the stack; a layer begins cleared.
+        const stack = [{ target: mainTarget, opacity: 1.0 }];
+        // Layers nested deeper than MAX_LAYERS draw straight into their parent.
+        let flattened = 0;
 
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LEQUAL);
+        const drawRange = (start, end) => {
+          if (end <= start) return;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, stack[stack.length - 1].target.fbo);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          gl.useProgram(prog);
+          gl.bindVertexArray(vao);
+          gl.uniform2f(uViewport, frame.width, frame.height);
+          gl.uniform1f(uScale, frame.scale);
+          gl.uniform1f(uDepthScale, depthScale);
+          gl.uniform1ui(uInstBase, start);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
 
-      // Early-Z opaque pre-pass
-      gl.disable(gl.BLEND);
-      gl.depthMask(true);
-      gl.uniform1i(uOpaquePass, 1);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+          // Early-Z opaque pre-pass
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+          gl.uniform1i(uOpaquePass, 1);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, end - start);
 
-      // Translucent painter's pass (premultiplied alpha)
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      gl.uniform1i(uOpaquePass, 0);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+          // Translucent painter's pass (premultiplied alpha)
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(false);
+          gl.uniform1i(uOpaquePass, 0);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, end - start);
+          gl.disable(gl.DEPTH_TEST);
+        };
+
+        const postPass = (src, dst, mode, sigma, rect, radii, blend) => {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+          gl.useProgram(postProg);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, src.tex);
+          gl.uniform4f(post.rect, rect[0], rect[1], rect[2], rect[3]);
+          gl.uniform4f(post.radii, radii[0], radii[1], radii[2], radii[3]);
+          gl.uniform2f(post.viewport, frame.width, frame.height);
+          gl.uniform1f(post.scale, frame.scale);
+          gl.uniform1f(post.sigma, sigma);
+          gl.uniform1i(post.mode, mode);
+          gl.disable(gl.DEPTH_TEST);
+          if (blend) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          } else {
+            gl.disable(gl.BLEND);
+          }
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        };
+
+        let batchStart = 0;
+        for (let i = 0; i < count; i++) {
+          const base = i * INSTANCE_WORDS;
+          const kind = words[base + 17];
+          if (kind !== KIND_BACKDROP_BLUR && kind !== KIND_LAYER && kind !== KIND_LAYER_END) continue;
+          drawRange(batchStart, i);
+          batchStart = i + 1;
+          const active = stack[stack.length - 1].target;
+          if (kind === KIND_BACKDROP_BLUR) {
+            const rect = [fwords[base], fwords[base + 1], fwords[base + 2], fwords[base + 3]];
+            const radii = [fwords[base + 4], fwords[base + 5], fwords[base + 6], fwords[base + 7]];
+            const sigma = fwords[base + 18];
+            postPass(active, blurTarget, 0, sigma, rect, radii, false);
+            postPass(blurTarget, active, 1, sigma, rect, radii, true);
+          } else if (kind === KIND_LAYER) {
+            if (stack.length <= MAX_LAYERS) {
+              const target = layerTargets[stack.length - 1];
+              stack.push({ target, opacity: fwords[base + 18] });
+              gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+            } else {
+              flattened += 1;
+            }
+          } else if (flattened > 0) {
+            flattened -= 1;
+          } else if (stack.length > 1) {
+            const done = stack.pop();
+            postPass(done.target, stack[stack.length - 1].target, 2, done.opacity, [0, 0, 0, 0], [0, 0, 0, 0], true);
+          }
+        }
+        drawRange(batchStart, count);
+      }
+
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.fbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      gl.blitFramebuffer(0, 0, texW, texH, 0, 0, texW, texH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     },
   };
 }
