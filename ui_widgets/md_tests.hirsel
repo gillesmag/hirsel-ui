@@ -12,7 +12,7 @@ fn sample() -> markdown.Doc {
 }
 
 fn page(d: markdown.Doc, draw: md_view.Draw) -> ui_core.vnode.View[MMsg] {
-    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let look = md_view.look_for(theme.theme_dark(), 0, 0)
     let none: List[MMsg] = list.new()
     ui_core.vnode.col([AlignItems(AlignStart)], [
         ui_core.vnode.scroll_free(ui_core.vnode.key_str("mt_scroll"), [W(520.0), H(300.0)], ui_core.vnode.col([W(500.0), AlignItems(AlignStretch)], [
@@ -180,14 +180,16 @@ fn matches_are_painted_in_text_and_code_and_the_active_one_can_be_scrolled_to() 
     // One fill behind each match that is on screen: two in the paragraph, one in the code.
     assert(rects(rr) >= bare + 3)
     // The node of the paragraph is cut into spans at the matches; the active one differs.
-    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let look = md_view.look_for(theme.theme_dark(), 0, 0)
     let para: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 1)))
     assert(span_count(rr, para) == 5 && span_text(rr, para, 1) == "words" && span_text(rr, para, 3) == "words")
-    assert(float.eq(span_bg(rr, para, 1).r, look.found_active.r) && float.eq(span_bg(rr, para, 3).r, look.found.r) && float.eq(span_bg(rr, para, 0).a, 0.0f32))
+    // The two tints share a hue and differ in strength; a match keeps its text's colour.
+    assert(float.eq(span_bg(rr, para, 1).a, look.found_active.a) && float.eq(span_bg(rr, para, 3).a, look.found.a) && float.eq(span_bg(rr, para, 0).a, 0.0f32))
+    assert(float.gt(look.found_active.a, look.found.a) && float.eq(rr.tree.rich_spans[para][1].color.r, look.text.r))
     let code_node: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 2)))
     let mut painted: u64 = 0
     for i in 0 .. span_count(rr, code_node) {
-        if span_text(rr, code_node, i) == "words" && float.eq(span_bg(rr, code_node, i).r, look.found.r) { painted += 1 }
+        if span_text(rr, code_node, i) == "words" && float.eq(span_bg(rr, code_node, i).a, look.found.a) { painted += 1 }
     }
     assert(painted == 1)
     // The last match is below the fold; stepping back to it and asking brings it in.
@@ -406,7 +408,7 @@ fn a_growing_document_keeps_the_nodes_and_layouts_of_its_settled_blocks() -> Res
 fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[MMsg] = ui_core.root.root_new(600.0f32, 900.0f32, 1.0f32)
     let d = markdown.parse("Intro\n\n![A chart](chart.png)\n\n- [~] begun\n- [x] done\n\n---\n\n## Next\n\n```diff\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n```")
-    let look = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let look = md_view.look_for(theme.theme_dark(), 0, 0)
     let none: List[MMsg] = list.new()
     let mut draw = md_view.draw_plain()
 
@@ -458,11 +460,23 @@ fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
     assert(float.lt(float.abs(card_h - 150.0 + 22.0 - guess), 30.0f32))
 
     // The page sizes stand headings and rules off from their neighbours.
-    let mut roomy = md_view.look_dark(theme.theme_dark(), 0, 0)
+    let mut roomy = md_view.look_for(theme.theme_dark(), 0, 0)
     roomy.sizes = md_view.sizes_page()
     ui_core.root.set_view(mut rr, ui_core.vnode.col([W(400.0), AlignItems(AlignStretch)], [md_view.doc_view_with(roomy, mkey(), d, draw, none)]))
     ui_core.root.redraw(mut rr)
     let roomy_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
     assert(float.lt(float.abs(roomy_h - card_h - 10.0 - 36.0 - 4.0), 0.6f32))
+    Ok(())
+}
+
+@test
+fn the_look_follows_a_light_theme() -> Result[(), ()] {
+    let dark = md_view.look_for(theme.theme_dark(), 0, 0)
+    let light = md_view.look_for(theme.theme_light(), 0, 0)
+    // Code takes the light code colours, and inline code reads on its chip.
+    assert(float.eq(light.code.keyword.r, code.look_light(theme.theme_light()).keyword.r))
+    assert(float.eq(dark.code.keyword.r, code.look_dark(theme.theme_dark()).keyword.r))
+    assert(float.ge(palette.contrast(light.code_text, light.raised), 4.5f32))
+    assert(float.ge(palette.contrast(dark.code_text, dark.raised), 4.5f32))
     Ok(())
 }
