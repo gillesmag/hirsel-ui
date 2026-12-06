@@ -14,6 +14,7 @@ const KIND_DASHED: u32        = 10u;
 const KIND_BACKDROP_BLUR: u32 = 11u;
 const KIND_CARD_FIELD: u32    = 12u;
 const KIND_FIELD_DATA: u32    = 13u;
+const KIND_ARC: u32           = 14u;
 
 struct Globals {
     viewport_size: vec2<f32>,
@@ -94,6 +95,20 @@ fn rounded_box_sdf(p: vec2<f32>, half_sz: vec2<f32>, radii: vec4<f32>) -> f32 {
     }
     let inside = min(max(q.x, q.y), 0.0);
     return outside + inside - r;
+}
+
+// Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
+// from `from` through `sweep` turns clockwise from 12 o'clock on a y-down screen.
+fn arc_sdf(lp: vec2<f32>, ra: f32, from_t: f32, sweep: f32, hw: f32) -> f32 {
+    if (sweep >= 1.0) { return abs(length(lp) - ra) - hw; }
+    let mid = (from_t + sweep * 0.5) * 6.2831853;
+    let dir = vec2<f32>(sin(mid), -cos(mid));
+    let q = vec2<f32>(abs(dir.y * lp.x - dir.x * lp.y), dot(lp, dir));
+    let ha = sweep * 3.14159265;
+    let sc = vec2<f32>(sin(ha), cos(ha));
+    var d: f32;
+    if (sc.y * q.x > sc.x * q.y) { d = length(q - sc * ra); } else { d = abs(length(q) - ra); }
+    return d - hw;
 }
 
 fn approx_erf(x: f32) -> f32 {
@@ -502,6 +517,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d = length(pa - ba * h) - border_w;
         let cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         return inst.fill * cov;
+    } else if (kind == KIND_ARC) {
+        let d = arc_sdf(p - center, inst.uv.x, inst.uv.y, inst.uv.z, border_w);
+        return inst.fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
     } else if (kind == KIND_IMAGE) {
         let d = rounded_box_sdf(p - center, half_sz, inst.radii);
         let cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);

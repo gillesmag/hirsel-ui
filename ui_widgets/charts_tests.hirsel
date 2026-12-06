@@ -72,6 +72,16 @@ fn segments(rr: ui_core.root.RenderRoot[TMsg]) -> u64 {
     found
 }
 
+// The sweep of each arc drawn, in drawing order.
+fn arc_sweeps(rr: ui_core.root.RenderRoot[TMsg]) -> List[f32] {
+    let mut out: List[f32] = list.new()
+    for i in 0u64 .. int.widen(ui_core.scene.scene_instance_count(rr.scene)) {
+        let base = i * ui_core.scene.INSTANCE_WORDS
+        if rr.scene.words[base + 17] == ui_core.scene.KIND_ARC { list.push(mut out, float.from_bits32(rr.scene.words[base + 22])) }
+    }
+    out
+}
+
 // ============================================================================
 // Charts
 // ============================================================================
@@ -774,8 +784,8 @@ fn indicators_are_progress_bars_with_names_and_the_circle_says_its_value() -> Re
     let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(W_PAGE, H_PAGE, 1.0f32)
     let th = ui_widgets_theme()
     let spin: ui_core.vnode.View[TMsg] = indicators.spinner(th, 18.0, 0.3, "Loading")
-    let ring: ui_core.vnode.View[TMsg] = indicators.loader(th, ui_core.vnode.key_str("t_loader"), 16.0, 0.3, "Working")
-    let circle: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 0.427, "Upload")
+    let ring: ui_core.vnode.View[TMsg] = indicators.loader(th, 16.0, 0.3, "Working")
+    let circle: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, 16.0, 0.427, "Upload")
     show(mut rr, ui_core.vnode.col([Gap(8.0)], [take spin, take ring, take circle]))
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
     assert(listed(rr, RoleProgressBar, "Loading") && listed(rr, RoleProgressBar, "Working"))
@@ -784,17 +794,21 @@ fn indicators_are_progress_bars_with_names_and_the_circle_says_its_value() -> Re
         if n.label == "Upload" { assert(near32(n.sem.val_now, 42.0) && near32(n.sem.val_max, 100.0)) }
         if n.role == RoleProgressBar { assert(float.ge(n.bounds.w, 16.0f32) && float.ge(n.bounds.h, 16.0f32)) }
     }
-    // The loader's third of a ring is 12 pieces; 42% of the circle is 21 pieces of 2%.
-    assert(segments(rr) == 12 + 21)
+    // Each ring is a whole track under its arc: the loader's third of a ring and the circle's
+    // 42%, with no straight pieces.
+    assert(segments(rr) == 0)
+    let sweeps = arc_sweeps(rr)
+    assert(list.len(sweeps) == 4 && near32(sweeps[0], 1.0) && near32(sweeps[1], 1.0f32 / 3.0) && near32(sweeps[2], 1.0) && near32(sweeps[3], 0.42))
 
     assert(indicators.circle_percent(0.0) == 0 && indicators.circle_percent(1.0) == 100 && indicators.circle_percent(0.505) == 50)
     assert(indicators.circle_percent(-1.0) == 0 && indicators.circle_percent(7.0) == 100 && indicators.circle_percent(0.0f32 / 0.0) == 0)
     // Nothing done draws the bare ring; all done closes it.
-    let none_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 0.0, "Upload")
+    let none_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, 16.0, 0.0, "Upload")
     show(mut rr, take none_done)
-    assert(segments(rr) == 0 && value_of(rr, RoleProgressBar, "Upload") == "0%")
-    let all_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, ui_core.vnode.key_str("t_circle"), 16.0, 1.0, "Upload")
+    assert(list.len(arc_sweeps(rr)) == 1 && value_of(rr, RoleProgressBar, "Upload") == "0%")
+    let all_done: ui_core.vnode.View[TMsg] = indicators.progress_circle(th, 16.0, 1.0, "Upload")
     show(mut rr, take all_done)
-    assert(segments(rr) == 50)
+    let full = arc_sweeps(rr)
+    assert(list.len(full) == 2 && near32(full[0], 1.0) && near32(full[1], 1.0))
     Ok(())
 }

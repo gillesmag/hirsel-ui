@@ -14,6 +14,7 @@ const uint KIND_LAYER        = 8u;
 const uint KIND_LAYER_END    = 9u;
 const uint KIND_DASHED       = 10u;
 const uint KIND_BACKDROP_BLUR = 11u;
+const uint KIND_ARC          = 14u;
 
 layout(push_constant) uniform Globals {
     vec2  viewport_size;
@@ -61,6 +62,18 @@ float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
         : length(o);
     float inside = min(max(q.x, q.y), 0.0);
     return outside + inside - r;
+}
+
+// Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
+// from `from` through `sweep` turns clockwise from 12 o'clock on a y-down screen.
+float arc_sdf(vec2 lp, float ra, float from, float sweep, float hw) {
+    if (sweep >= 1.0) return abs(length(lp) - ra) - hw;
+    float mid = (from + sweep * 0.5) * 6.2831853;
+    vec2 dir = vec2(sin(mid), -cos(mid));
+    vec2 q = vec2(abs(dir.y * lp.x - dir.x * lp.y), dot(lp, dir));
+    float ha = sweep * 3.14159265;
+    vec2 sc = vec2(sin(ha), cos(ha));
+    return ((sc.y * q.x > sc.x * q.y) ? length(q - sc * ra) : abs(length(q) - ra)) - hw;
 }
 
 float approx_erf(float x) {
@@ -218,6 +231,10 @@ void main() {
         float d = length(pa - ba * h) - border_w;
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         out_color = inst.fill * cov;
+        return;
+    } else if (kind == KIND_ARC) {
+        float d = arc_sdf(p - center, inst.uv.x, inst.uv.y, inst.uv.z, border_w);
+        out_color = inst.fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         return;
     } else if (kind == KIND_IMAGE) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
