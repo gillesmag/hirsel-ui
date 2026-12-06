@@ -40,6 +40,22 @@ pub const ICON_THUMBS_UP: u32 = 39
 pub const ICON_THUMBS_DOWN: u32 = 40
 pub const ICON_SHARE: u32 = 41
 pub const ICON_ELLIPSIS: u32 = 42
+pub const ICON_CHEVRON_LEFT: u32 = 43
+pub const ICON_PLUS: u32 = 44
+pub const ICON_HASH: u32 = 45
+pub const ICON_AT_SIGN: u32 = 46
+pub const ICON_HOUSE: u32 = 47
+pub const ICON_MIC: u32 = 48
+pub const ICON_FILE_TEXT: u32 = 49
+pub const ICON_REPLY: u32 = 50
+pub const ICON_CIRCLE_CHECK: u32 = 51
+pub const ICON_MESSAGE_QUESTION: u32 = 52
+pub const ICON_GLOBE: u32 = 53
+pub const ICON_BOT: u32 = 54
+pub const ICON_FLAME: u32 = 55
+pub const ICON_FROWN: u32 = 56
+// The last of the line icons.
+const ICON_LINE_LAST: u32 = 56
 
 pub type QuadCurve {
     p0x: f32,
@@ -607,6 +623,155 @@ fn grid_round_rect(mut out: List[QuadCurve], x: f32, y: f32, w: f32, h: f32, r: 
     grid_arc(mut out, x + r, y + r, r, 180.0, 270.0)
 }
 
+// A rounded corner: where it leaves each of its two legs, and the circle it follows between
+// them. A radius of 0 is a corner left sharp, with both points on the corner itself.
+type Fillet {
+    t1x: f32,
+    t1y: f32,
+    t2x: f32,
+    t2y: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+}
+
+// The corner at (px, py) between the legs to (ax, ay) and (bx, by), rounded by `r`. It takes
+// at most `la` of the first leg and `lb` of the second, and a smaller radius where that is
+// not enough. Legs that run straight on or fold back leave the corner sharp.
+fn fillet(ax: f32, ay: f32, px: f32, py: f32, bx: f32, by: f32, r: f32, la: f32, lb: f32) -> Fillet {
+    let sharp = Fillet(t1x: px, t1y: py, t2x: px, t2y: py, cx: px, cy: py, r: 0.0)
+    let lu = float.sqrt((ax - px) * (ax - px) + (ay - py) * (ay - py))
+    let lv = float.sqrt((bx - px) * (bx - px) + (by - py) * (by - py))
+    if float.le(lu, 1.0e-4f32) || float.le(lv, 1.0e-4f32) || float.le(r, 1.0e-4f32) { return sharp }
+    let ux = (ax - px) / lu
+    let uy = (ay - py) / lu
+    let vx = (bx - px) / lv
+    let vy = (by - py) / lv
+    let cosine = std.float.max_f32(std.float.min_f32(ux * vx + uy * vy, 1.0f32), -1.0f32)
+    // Half the angle the legs enclose.
+    let half = std.float.acos_f32(cosine) * 0.5
+    let (sn, cs) = std.float.sin_cos_f32(half)
+    if float.le(sn, 0.02f32) || float.le(cs, 0.02f32) { return sharp }
+    let tangent = sn / cs
+    let d = std.float.min_f32(std.float.min_f32(r / tangent, la), lb)
+    let mx = ux + vx
+    let my = uy + vy
+    let lm = float.sqrt(mx * mx + my * my)
+    if float.le(lm, 1.0e-4f32) || float.le(d, 1.0e-4f32) { return sharp }
+    let reach = d / cs
+    Fillet(
+        t1x: px + ux * d, t1y: py + uy * d,
+        t2x: px + vx * d, t2y: py + vy * d,
+        cx: px + mx / lm * reach, cy: py + my / lm * reach,
+        r: d * tangent,
+    )
+}
+
+// The angles, in degrees, at which a fillet's arc starts and ends, the end taken so that the
+// arc is the short way round.
+fn fillet_angles(f: Fillet) -> (f32, f32) {
+    let from = std.float.to_degrees_f32(std.float.atan2_f32(f.t1y - f.cy, f.t1x - f.cx))
+    let mut to = std.float.to_degrees_f32(std.float.atan2_f32(f.t2y - f.cy, f.t2x - f.cx))
+    while float.gt(to - from, 180.0f32) { to -= 360.0 }
+    while float.lt(to - from, -180.0f32) { to += 360.0 }
+    (from, to)
+}
+
+fn leg(pts: List[f32], i: u64, j: u64) -> f32 {
+    let dx = pts[2 * j] - pts[2 * i]
+    let dy = pts[2 * j + 1] - pts[2 * i + 1]
+    float.sqrt(dx * dx + dy * dy)
+}
+
+// A stroked polyline through the grid points `pts` (x, y, x, y, ...) whose corners are
+// rounded by `r`, as Lucide rounds a sheet or a tray, with round caps. When the last point is
+// the first the path is closed, and that corner is rounded too. A corner next to an open end
+// may take the whole of that leg; one between two corners takes at most half of it.
+fn push_grid_round_path(mut out: List[QuadCurve], pts: List[f32], r: f32) {
+    let n = list.len(pts) / 2
+    if n < 2 { return }
+    let closed = n > 3 && float.eq(pts[0], pts[2 * n - 2]) && float.eq(pts[1], pts[2 * n - 1])
+    // The corners, each once.
+    let m = if closed { n - 1 } else { n }
+    let mut corners: List[Fillet] = list.with_capacity(m)
+    for i in 0u64 .. m {
+        let x = pts[2 * i]
+        let y = pts[2 * i + 1]
+        if !closed && (i == 0 || i + 1 == m) {
+            list.push(mut corners, Fillet(t1x: x, t1y: y, t2x: x, t2y: y, cx: x, cy: y, r: 0.0))
+            continue
+        }
+        let before = if i == 0 { m - 1 } else { i - 1 }
+        let after = if i + 1 == m { 0u64 } else { i + 1 }
+        let la = leg(pts, before, i) * (if !closed && before == 0 { 1.0f32 } else { 0.5f32 })
+        let lb = leg(pts, i, after) * (if !closed && after + 1 == m { 1.0f32 } else { 0.5f32 })
+        let f = fillet(pts[2 * before], pts[2 * before + 1], x, y, pts[2 * after], pts[2 * after + 1], r, la, lb)
+        // A corner tighter than the stroke is wide has no inner edge to round: a round join.
+        if float.le(f.r, LINE_W * 0.5 + 0.1) {
+            list.push(mut corners, Fillet(t1x: x, t1y: y, t2x: x, t2y: y, cx: x, cy: y, r: 0.0))
+        } else {
+            list.push(mut corners, f)
+        }
+    }
+    let legs = if closed { m } else { m - 1 }
+    for i in 0u64 .. legs {
+        let j = if i + 1 == m { 0u64 } else { i + 1 }
+        push_grid_stroke(mut out, corners[i].t2x, corners[i].t2y, corners[j].t1x, corners[j].t1y, LINE_W, 0.0)
+    }
+    for f in corners {
+        if float.gt(f.r, 0.0f32) {
+            let (from, to) = fillet_angles(f)
+            push_grid_arc(mut out, f.cx, f.cy, f.r, from, to, LINE_W)
+        } else {
+            push_grid_dot(mut out, f.t1x, f.t1y, LINE_W * 0.5)
+        }
+    }
+}
+
+// The filled shape whose outline runs through the grid points `pts` and closes, its corners
+// rounded by `r`.
+fn push_grid_round_fill(mut out: List[QuadCurve], pts: List[f32], r: f32) {
+    let m = list.len(pts) / 2
+    if m < 3 { return }
+    let mut corners: List[Fillet] = list.with_capacity(m)
+    for i in 0u64 .. m {
+        let before = if i == 0 { m - 1 } else { i - 1 }
+        let after = if i + 1 == m { 0u64 } else { i + 1 }
+        list.push(mut corners, fillet(
+            pts[2 * before], pts[2 * before + 1], pts[2 * i], pts[2 * i + 1], pts[2 * after], pts[2 * after + 1],
+            r, leg(pts, before, i) * 0.5, leg(pts, i, after) * 0.5,
+        ))
+    }
+    let mut g: List[QuadCurve] = list.new()
+    for i in 0u64 .. m {
+        let before = if i == 0 { m - 1 } else { i - 1 }
+        grid_line(mut g, corners[before].t2x, corners[before].t2y, corners[i].t1x, corners[i].t1y)
+        if float.gt(corners[i].r, 0.0f32) {
+            let (from, to) = fillet_angles(corners[i])
+            grid_arc(mut g, corners[i].cx, corners[i].cy, corners[i].r, from, to)
+        }
+    }
+    push_grid_contour(mut out, g, false)
+}
+
+// A stroked polyline through points of the unit square (x, y, x, y, ..., y up), `w` wide,
+// with round caps and joins: the older icons, drawn where and as heavy as they always were.
+fn push_unit_path(mut out: List[QuadCurve], pts: List[f32], w: f32) {
+    let n = list.len(pts) / 2
+    let mut i: u64 = 1
+    while i < n {
+        push_grid_stroke(
+            mut out,
+            pts[2 * i - 2] * GRID, (1.0 - pts[2 * i - 1]) * GRID, pts[2 * i] * GRID, (1.0 - pts[2 * i + 1]) * GRID,
+            w * GRID, 0.0,
+        )
+        i += 1
+    }
+    for j in 0u64 .. n {
+        push_grid_dot(mut out, pts[2 * j] * GRID, (1.0 - pts[2 * j + 1]) * GRID, w * GRID * 0.5)
+    }
+}
+
 fn push_line_icon(mut c: List[QuadCurve], icon_id: u32) {
     if icon_id == ICON_PANEL_LEFT || icon_id == ICON_PANEL_RIGHT {
         push_grid_rect(mut c, 3.0, 3.0, 18.0, 18.0, 2.0)
@@ -623,7 +788,7 @@ fn push_line_icon(mut c: List[QuadCurve], icon_id: u32) {
         push_grid_path(mut c, [5.0, 12.0, 12.0, 5.0, 19.0, 12.0])
     } else if icon_id == ICON_COMPOSE {
         // A sheet with its top right corner left open for the pen.
-        push_grid_path(mut c, [12.0, 3.0, 5.0, 3.0, 3.0, 5.0, 3.0, 19.0, 5.0, 21.0, 19.0, 21.0, 21.0, 19.0, 21.0, 12.0])
+        push_grid_round_path(mut c, [12.0, 3.0, 3.0, 3.0, 3.0, 21.0, 21.0, 21.0, 21.0, 12.0], 2.0)
         push_grid_path(mut c, [18.4, 2.6, 21.4, 5.6, 12.2, 14.8, 8.6, 15.5, 9.3, 11.8, 18.4, 2.6])
     } else if icon_id == ICON_SETTINGS {
         // A cog: a hub, a rim and eight teeth.
@@ -671,10 +836,11 @@ fn push_line_icon(mut c: List[QuadCurve], icon_id: u32) {
     } else if icon_id == ICON_WRENCH {
         // An open jaw facing up and right, on a handle running down and left.
         push_grid_arc(mut c, 16.0, 8.0, 5.0, -10.0, 280.0, LINE_W)
-        push_grid_stroke(mut c, 12.6, 11.4, 4.6, 19.4, 3.4, 1.2)
+        push_grid_stroke(mut c, 12.6, 11.4, 4.6, 19.4, 3.4, 0.0)
+        push_grid_dot(mut c, 4.6, 19.4, 1.7)
     } else if icon_id == ICON_COPY {
         push_grid_rect(mut c, 8.0, 8.0, 14.0, 14.0, 2.0)
-        push_grid_path(mut c, [4.0, 16.0, 2.0, 14.0, 2.0, 4.0, 4.0, 2.0, 14.0, 2.0, 16.0, 4.0])
+        push_grid_round_path(mut c, [4.0, 16.0, 2.0, 16.0, 2.0, 2.0, 16.0, 2.0, 16.0, 4.0], 2.0)
     } else if icon_id == ICON_RETRY {
         // Three quarters of a turn, anticlockwise, ending in an arrow head at the top left.
         push_grid_arc(mut c, 12.0, 12.0, 9.0, 180.0, -135.0, LINE_W)
@@ -682,23 +848,102 @@ fn push_line_icon(mut c: List[QuadCurve], icon_id: u32) {
         push_grid_path(mut c, [3.0, 3.0, 3.0, 8.0, 8.0, 8.0])
     } else if icon_id == ICON_THUMBS_UP || icon_id == ICON_THUMBS_DOWN {
         // The hand is drawn thumb up; thumb down is the same turned half way round.
-        let hand: List[f32] = [7.0, 10.0, 11.6, 2.4, 14.6, 3.6, 14.0, 10.0, 20.0, 10.0, 21.7, 12.4, 19.4, 20.6, 17.6, 22.0, 3.6, 22.0, 2.0, 20.4, 2.0, 11.6, 3.6, 10.0, 7.0, 10.0, 7.0, 22.0]
+        // The outline closes where the cuff meets the thumb; the cuff's line is drawn apart.
+        let hand: List[f32] = [7.0, 10.0, 11.6, 2.4, 14.6, 3.6, 14.0, 10.0, 20.0, 10.0, 22.0, 12.4, 19.6, 22.0, 2.0, 22.0, 2.0, 10.0, 7.0, 10.0]
         if icon_id == ICON_THUMBS_UP {
-            push_grid_path(mut c, hand)
+            push_grid_round_path(mut c, hand, 1.8)
+            push_grid_path(mut c, [7.0, 10.0, 7.0, 22.0])
         } else {
             let mut turned: List[f32] = list.with_capacity(list.len(hand))
             for v in hand { list.push(mut turned, 24.0 - v) }
-            push_grid_path(mut c, turned)
+            push_grid_round_path(mut c, turned, 1.8)
+            push_grid_path(mut c, [17.0, 14.0, 17.0, 2.0])
         }
     } else if icon_id == ICON_SHARE {
         push_grid_path(mut c, [12.0, 2.0, 12.0, 15.0])
         push_grid_path(mut c, [16.0, 6.0, 12.0, 2.0, 8.0, 6.0])
-        push_grid_path(mut c, [4.0, 12.0, 4.0, 20.0, 6.0, 22.0, 18.0, 22.0, 20.0, 20.0, 20.0, 12.0])
-    } else {
-        // ICON_ELLIPSIS: three dots.
+        push_grid_round_path(mut c, [4.0, 12.0, 4.0, 22.0, 20.0, 22.0, 20.0, 12.0], 2.0)
+    } else if icon_id == ICON_CHEVRON_LEFT {
+        push_grid_path(mut c, [15.0, 18.0, 9.0, 12.0, 15.0, 6.0])
+    } else if icon_id == ICON_PLUS {
+        push_grid_path(mut c, [5.0, 12.0, 19.0, 12.0])
+        push_grid_path(mut c, [12.0, 5.0, 12.0, 19.0])
+    } else if icon_id == ICON_HASH {
+        push_grid_path(mut c, [4.0, 9.0, 20.0, 9.0])
+        push_grid_path(mut c, [4.0, 15.0, 20.0, 15.0])
+        push_grid_path(mut c, [10.0, 3.0, 8.0, 21.0])
+        push_grid_path(mut c, [16.0, 3.0, 14.0, 21.0])
+    } else if icon_id == ICON_AT_SIGN {
+        // A ring, its stem hooking under into a tail, inside most of a larger ring.
+        push_grid_arc(mut c, 12.0, 12.0, 4.0, 0.0, 360.0, LINE_W)
+        push_grid_path(mut c, [16.0, 8.0, 16.0, 13.0])
+        push_grid_arc(mut c, 19.0, 13.0, 3.0, 0.0, 180.0, LINE_W)
+        push_grid_path(mut c, [22.0, 13.0, 22.0, 12.0])
+        push_grid_arc(mut c, 12.0, 12.0, 10.0, 53.0, 360.0, LINE_W)
+    } else if icon_id == ICON_HOUSE {
+        push_grid_round_path(mut c, [3.0, 10.0, 12.0, 2.6, 21.0, 10.0, 21.0, 21.0, 3.0, 21.0, 3.0, 10.0], 2.0)
+        push_grid_round_path(mut c, [9.0, 21.0, 9.0, 12.0, 15.0, 12.0, 15.0, 21.0], 1.0)
+    } else if icon_id == ICON_MIC {
+        push_grid_rect(mut c, 9.0, 2.0, 6.0, 13.0, 3.0)
+        push_grid_path(mut c, [19.0, 10.0, 19.0, 12.0])
+        push_grid_arc(mut c, 12.0, 12.0, 7.0, 0.0, 180.0, LINE_W)
+        push_grid_path(mut c, [5.0, 10.0, 5.0, 12.0])
+        push_grid_path(mut c, [12.0, 19.0, 12.0, 22.0])
+    } else if icon_id == ICON_FILE_TEXT {
+        // A sheet with its top right corner folded, and three lines of text.
+        push_grid_round_path(mut c, [15.0, 2.0, 4.0, 2.0, 4.0, 22.0, 20.0, 22.0, 20.0, 7.0], 2.0)
+        push_grid_path(mut c, [20.0, 7.0, 15.0, 2.0])
+        push_grid_round_path(mut c, [14.0, 2.0, 14.0, 8.0, 20.0, 8.0], 2.0)
+        push_grid_path(mut c, [8.0, 9.0, 10.0, 9.0])
+        push_grid_path(mut c, [8.0, 13.0, 16.0, 13.0])
+        push_grid_path(mut c, [8.0, 17.0, 16.0, 17.0])
+    } else if icon_id == ICON_REPLY {
+        // An arrow that comes up from the bottom right and turns to point left.
+        push_grid_path(mut c, [9.0, 14.0, 4.0, 9.0, 9.0, 4.0])
+        push_grid_path(mut c, [4.0, 9.0, 16.0, 9.0])
+        push_grid_arc(mut c, 16.0, 13.0, 4.0, 270.0, 360.0, LINE_W)
+        push_grid_path(mut c, [20.0, 13.0, 20.0, 20.0])
+    } else if icon_id == ICON_CIRCLE_CHECK {
+        push_grid_arc(mut c, 12.0, 12.0, 10.0, 0.0, 360.0, LINE_W)
+        push_grid_path(mut c, [9.0, 12.0, 11.0, 14.0, 15.0, 10.0])
+    } else if icon_id == ICON_MESSAGE_QUESTION {
+        // A round speech bubble with its tail at the bottom left, and a question mark in it.
+        push_grid_arc(mut c, 12.0, 12.0, 9.0, 153.0, 477.0, LINE_W)
+        push_grid_path(mut c, [4.0, 16.1, 2.0, 22.0, 7.9, 20.0])
+        push_grid_arc(mut c, 12.0, 10.0, 2.6, 190.0, 400.0, LINE_W)
+        push_grid_path(mut c, [14.0, 11.7, 12.0, 13.4])
+        push_grid_path(mut c, [12.0, 16.9, 12.0, 17.1])
+    } else if icon_id == ICON_GLOBE {
+        push_grid_arc(mut c, 12.0, 12.0, 10.0, 0.0, 360.0, LINE_W)
+        push_grid_path(mut c, [2.0, 12.0, 22.0, 12.0])
+        // The two meridians: arcs of wide circles through the poles.
+        push_grid_arc(mut c, 22.5, 12.0, 14.5, 136.4, 223.6, LINE_W)
+        push_grid_arc(mut c, 1.5, 12.0, 14.5, -43.6, 43.6, LINE_W)
+    } else if icon_id == ICON_BOT {
+        // A head with an aerial, two eyes and two ears.
+        push_grid_rect(mut c, 4.0, 8.0, 16.0, 12.0, 2.0)
+        push_grid_path(mut c, [12.0, 8.0, 12.0, 4.0, 8.0, 4.0])
+        push_grid_path(mut c, [2.0, 14.0, 4.0, 14.0])
+        push_grid_path(mut c, [20.0, 14.0, 22.0, 14.0])
+        push_grid_path(mut c, [9.0, 13.0, 9.0, 15.0])
+        push_grid_path(mut c, [15.0, 13.0, 15.0, 15.0])
+    } else if icon_id == ICON_FLAME {
+        // A round belly under two sides that meet at the tip, the left one licking inwards.
+        push_grid_arc(mut c, 12.0, 15.0, 7.0, 0.0, 180.0, LINE_W)
+        push_grid_path(mut c, [19.0, 15.0, 18.2, 12.2, 16.0, 9.5, 13.6, 6.6, 12.0, 3.0])
+        push_grid_path(mut c, [12.0, 3.0, 10.2, 6.0, 10.0, 9.0, 11.0, 12.0])
+        push_grid_arc(mut c, 8.5, 12.0, 2.5, 0.0, 180.0, LINE_W)
+        push_grid_path(mut c, [5.0, 15.0, 5.3, 13.2, 6.0, 12.0])
+    } else if icon_id == ICON_FROWN {
+        push_grid_arc(mut c, 12.0, 12.0, 10.0, 0.0, 360.0, LINE_W)
+        push_grid_arc(mut c, 12.0, 18.5, 4.6, 215.0, 325.0, LINE_W)
+        push_grid_path(mut c, [9.0, 8.9, 9.0, 9.1])
+        push_grid_path(mut c, [15.0, 8.9, 15.0, 9.1])
+    } else if icon_id == ICON_ELLIPSIS {
+        // Three dots.
         for dot in 0u64 .. 3 {
             let t: f32 = float.from_int(dot)
-            push_grid_stroke(mut c, 4.9 + 7.0 * t, 12.0, 5.1 + 7.0 * t, 12.0, 3.0, 1.4)
+            push_grid_dot(mut c, 5.0 + 7.0 * t, 12.0, 1.6)
         }
     }
 }
@@ -712,49 +957,35 @@ pub fn ensure_builtin_icon(mut store: OutlineStore, icon_id: u32) -> GlyphRecord
         return cached
     }
     let mut c: List[QuadCurve] = list.new()
-    if icon_id >= ICON_PANEL_LEFT && icon_id <= ICON_ELLIPSIS {
+    if icon_id >= ICON_PANEL_LEFT && icon_id <= ICON_LINE_LAST {
         push_line_icon(mut c, icon_id)
         return store_register_icon(mut store, icon_id, c)
     }
     if icon_id == ICON_SEARCH {
         // Magnifying glass ring + diagonal handle.
-        push_circle_contour(mut c, 0.43, 0.58, 0.30, true)
-        push_circle_contour(mut c, 0.43, 0.58, 0.19, false)
-        push_stroke_segment(mut c, 0.63, 0.38, 0.88, 0.13, 0.11)
+        push_grid_arc(mut c, 10.32, 10.08, 5.88, 0.0, 360.0, 2.64)
+        push_unit_path(mut c, [0.63, 0.38, 0.88, 0.13], 0.11)
     } else if icon_id == ICON_CHECK {
-        push_stroke_segment(mut c, 0.16, 0.48, 0.41, 0.23, 0.12)
-        push_stroke_segment(mut c, 0.36, 0.23, 0.84, 0.75, 0.12)
+        push_unit_path(mut c, [0.16, 0.48, 0.39, 0.25, 0.84, 0.75], 0.12)
     } else if icon_id == ICON_PLAY {
         // Filled right-pointing play triangle.
-        push_line_curve(mut c, 0.24, 0.16, 0.84, 0.50)
-        push_line_curve(mut c, 0.84, 0.50, 0.24, 0.84)
-        push_line_curve(mut c, 0.24, 0.84, 0.24, 0.16)
+        push_grid_round_fill(mut c, [5.76, 20.16, 20.16, 12.0, 5.76, 3.84], 1.5)
     } else if icon_id == ICON_CHEVRON_RIGHT {
-        push_stroke_segment(mut c, 0.34, 0.80, 0.66, 0.50, 0.11)
-        push_stroke_segment(mut c, 0.66, 0.50, 0.34, 0.20, 0.11)
+        push_unit_path(mut c, [0.34, 0.80, 0.66, 0.50, 0.34, 0.20], 0.11)
     } else if icon_id == ICON_CHEVRON_DOWN {
-        push_stroke_segment(mut c, 0.20, 0.64, 0.50, 0.34, 0.11)
-        push_stroke_segment(mut c, 0.50, 0.34, 0.80, 0.64, 0.11)
+        push_unit_path(mut c, [0.20, 0.64, 0.50, 0.34, 0.80, 0.64], 0.11)
     } else if icon_id == ICON_CHEVRON_UP {
-        push_stroke_segment(mut c, 0.20, 0.36, 0.50, 0.66, 0.11)
-        push_stroke_segment(mut c, 0.50, 0.66, 0.80, 0.36, 0.11)
+        push_unit_path(mut c, [0.20, 0.36, 0.50, 0.66, 0.80, 0.36], 0.11)
     } else if icon_id == ICON_CLOSE {
-        push_stroke_segment(mut c, 0.22, 0.22, 0.78, 0.78, 0.11)
-        push_stroke_segment(mut c, 0.22, 0.78, 0.78, 0.22, 0.11)
+        push_unit_path(mut c, [0.22, 0.22, 0.78, 0.78], 0.11)
+        push_unit_path(mut c, [0.22, 0.78, 0.78, 0.22], 0.11)
     } else if icon_id == ICON_FOLDER {
-        // Crisp filled folder silhouette.
-        push_line_curve(mut c, 0.12, 0.20, 0.88, 0.20)
-        push_line_curve(mut c, 0.88, 0.20, 0.88, 0.72)
-        push_line_curve(mut c, 0.88, 0.72, 0.48, 0.72)
-        push_line_curve(mut c, 0.48, 0.72, 0.40, 0.82)
-        push_line_curve(mut c, 0.40, 0.82, 0.12, 0.82)
-        push_line_curve(mut c, 0.12, 0.82, 0.12, 0.20)
+        // Filled folder silhouette, its corners rounded.
+        push_grid_round_fill(mut c, [2.88, 19.2, 21.12, 19.2, 21.12, 6.72, 11.52, 6.72, 9.6, 4.32, 2.88, 4.32], 1.6)
     } else if icon_id == ICON_CODE {
         // `< >` code brackets.
-        push_stroke_segment(mut c, 0.38, 0.76, 0.14, 0.50, 0.10)
-        push_stroke_segment(mut c, 0.14, 0.50, 0.38, 0.24, 0.10)
-        push_stroke_segment(mut c, 0.62, 0.76, 0.86, 0.50, 0.10)
-        push_stroke_segment(mut c, 0.86, 0.50, 0.62, 0.24, 0.10)
+        push_unit_path(mut c, [0.38, 0.76, 0.14, 0.50, 0.38, 0.24], 0.10)
+        push_unit_path(mut c, [0.62, 0.76, 0.86, 0.50, 0.62, 0.24], 0.10)
     } else {
         // ICON_SPARKLE: 4-point star with smooth quadratic concave curves.
         list.push(mut c, QuadCurve(p0x: 0.50f32, p0y: 0.90f32, p1x: 0.50f32, p1y: 0.50f32, p2x: 0.90f32, p2y: 0.50f32))
