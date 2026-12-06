@@ -399,6 +399,8 @@ type Seg {
     b: u64,
     color: ui_core.geom.Color,
     bg: ui_core.geom.Color,
+    // The fill is a chip (inline code, a pill), not a selection or a decoration.
+    chip: bool,
     font: u32,
     size: f32,
     bold: bool,
@@ -464,7 +466,10 @@ fn paint(mut segs: List[Seg], a: u64, b: u64, what: Paint) {
             PaintStrike => { segs[i].strike = true },
             PaintCode(bg) => {
                 segs[i].mono = true
-                if has_alpha(bg) { segs[i].bg = bg }
+                if has_alpha(bg) {
+                    segs[i].bg = bg
+                    segs[i].chip = true
+                }
             },
             PaintColor(color) => {
                 segs[i].color = color
@@ -477,16 +482,23 @@ fn paint(mut segs: List[Seg], a: u64, b: u64, what: Paint) {
             },
             PaintPill(bg, color) => {
                 segs[i].bg = bg
+                segs[i].chip = true
                 segs[i].color = color
                 segs[i].tinted = true
             },
-            PaintBg(bg) => { segs[i].bg = bg },
+            PaintBg(bg) => {
+                segs[i].bg = bg
+                segs[i].chip = false
+            },
             PaintDeco(color, bg, underline) => {
                 if has_alpha(color) {
                     segs[i].color = color
                     segs[i].tinted = true
                 }
-                if has_alpha(bg) { segs[i].bg = bg }
+                if has_alpha(bg) {
+                    segs[i].bg = bg
+                    segs[i].chip = false
+                }
                 if underline { segs[i].underline = true }
             },
         }
@@ -535,6 +547,12 @@ fn block_scale(block: ui_edit.model.Block) -> f32 noalloc {
     }
 }
 
+// The height of a line of `block`, in whole points: a heading's scaled height would end its
+// row between pixels, and the selection of the row under it would then show a seam there.
+fn block_line_h(look: AreaLook, block: ui_edit.model.Block) -> f32 noalloc {
+    float.round(look.line_h * block_scale(block))
+}
+
 // The spans of line `line` and, when the caret is to be drawn on it, the byte of the
 // row's text it stands before.
 type LineSpans {
@@ -557,6 +575,7 @@ fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: Area
         a: 0, b: len,
         color: if block == ui_edit.model.quote_block() { look.muted } else { look.text },
         bg: ui_core.geom.transparent(),
+        chip: false,
         font: look.font, size: size,
         bold: heading, italic: false, mono: block == ui_edit.model.code_block(), underline: false, strike: false,
         fixed: false, tinted: false, composing: false,
@@ -574,6 +593,7 @@ fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: Area
                 seg.b = at + n
                 seg.color = sp.color
                 seg.bg = sp.bg
+                seg.chip = sp.chip
                 seg.font = sp.font_id
                 seg.size = sp.size_px
                 seg.underline = sp.underline
@@ -680,7 +700,7 @@ fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: Area
             s.color
         }
         let piece = if s.composing { string.from(comp_text) } else { ui_edit.model.sub(text, s.a, s.b) }
-        list.push(mut out, ui_core.vnode.RichSpan(text: take piece, font_id: font, size_px: s.size, color: color, underline: s.underline, strike: s.strike, bg: s.bg))
+        list.push(mut out, ui_core.vnode.RichSpan(text: take piece, font_id: font, size_px: s.size, color: color, underline: s.underline, strike: s.strike, bg: s.bg, chip: s.chip))
     }
     // An empty row still has a line's height and a place for the caret; a selected line
     // break shows as a sliver past the text. The placeholder stands in an empty document.
@@ -690,10 +710,10 @@ fn line_spans(ed: ui_edit.edit.TextEdit, line: u64, look: AreaLook, extras: Area
         if empty_doc {
             list.push(mut out, ui_core.vnode.span(string.from(extras.placeholder), look.font, size, look.muted, false))
         } else {
-            list.push(mut out, ui_core.vnode.span_boxed(" ", base_font(base, look), size, look.text, if break_selected { look.selection } else { ui_core.geom.transparent() }))
+            list.push(mut out, ui_core.vnode.span_on(" ", base_font(base, look), size, look.text, if break_selected { look.selection } else { ui_core.geom.transparent() }))
         }
     } else if break_selected {
-        list.push(mut out, ui_core.vnode.span_boxed(" ", base_font(base, look), size, look.text, look.selection))
+        list.push(mut out, ui_core.vnode.span_on(" ", base_font(base, look), size, look.text, look.selection))
     }
     LineSpans(spans: take out, caret: if caret_here { Some(caret_at) } else { None })
 }
@@ -793,7 +813,7 @@ fn fill_of(extras: AreaExtras, line: u64) -> ui_core.geom.Color noalloc {
 // The text of line `line` as one rich text node, with the selection and the caret on it
 // when the area is `focused`.
 fn line_text[Msg](st: TextAreaState, line: u64, focused: bool, look: AreaLook, extras: AreaExtras, hl: Option[TextAreaLook], hl_spans: fn(String, TextAreaLook) -> List[ui_core.vnode.RichSpan]) -> ui_core.vnode.View[Msg] {
-    let line_h = look.line_h * block_scale(ui_edit.edit.block_of(st.edit, line))
+    let line_h = block_line_h(look, ui_edit.edit.block_of(st.edit, line))
     let LineSpans(spans: take spans, caret) = line_spans(st.edit, line, look, extras, focused, hl, hl_spans)
     let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
     if !look.wrap { list.push(mut text_ops, NoWrap) }
@@ -833,7 +853,7 @@ fn row_view[Msg](
             [W(look.gutter), FontSize(look.font_size), FontId(look.mono), TextColor(if is_cur { look.accent } else { look.number })],
         ))
     }
-    let line_h = look.line_h * block_scale(block)
+    let line_h = block_line_h(look, block)
     if block == ui_edit.model.rule_block() {
         // A rule is a line across the row; the caret on it shows as the rule in the accent.
         let none: List[ui_core.vnode.View[Msg]] = list.new()

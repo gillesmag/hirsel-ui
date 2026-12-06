@@ -486,8 +486,12 @@ fn kpi_card(st: WorkbenchState, p: Pal, fonts: FontSet, take title: String, take
     let mut header: List[ui_core.vnode.View[WorkbenchMsg]] = [label(take title, 12.0, fonts.bold, p.th.text_muted),
         dot(8.0, accent)]
 
-    let f = std.float.clamp_f32(frac, 0.02f32, 1.0f32)
-    let mut bar: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.box_v([WGrow(f), H(5.0), Radius(3.0), Bg(accent)], no_kids())]
+    // Nothing at all is an empty track: even a sliver of fill would read as some.
+    let f = std.float.clamp_f32(frac, 0.0f32, 1.0f32)
+    let mut bar: List[ui_core.vnode.View[WorkbenchMsg]] = list.new()
+    if float.gt(f, 0.0f32) {
+        list.push(mut bar, ui_core.vnode.box_v([WGrow(std.float.max_f32(f, 0.02f32)), H(5.0), Radius(3.0), Bg(accent)], no_kids()))
+    }
     if float.lt(f, 0.999f32) {
         list.push(mut bar, ui_core.vnode.box_v([WGrow(1.0 - f), H(5.0)], no_kids()))
     }
@@ -605,6 +609,26 @@ fn editor_spans(text: String, look: ui_widgets.textarea.TextAreaLook) -> List[ui
     spans
 }
 
+// Advance of a character of the monospaced font, as a share of its size.
+const MONO_ADVANCE: f32 = 0.6
+
+// Width of `chars` characters of the monospaced font at `size`.
+fn mono_w(chars: u64, size: f32) -> f32 noalloc {
+    let c: f32 = float.from_int(chars)
+    c * MONO_ADVANCE * size
+}
+
+// `text` (ASCII) in the monospaced font at `size`, cut to fit `room` with an ellipsis.
+fn fit_mono(take text: String, room: f32, size: f32) -> String {
+    let n = string.byte_len(text)
+    if float.le(mono_w(n, size), room) { return text }
+    let fits: u64 = to_u64(float.floor(room / (MONO_ADVANCE * size)))
+    if fits <= 1 { return "\u{2026}" }
+    let mut out = bytes_to_string(string.as_bytes(text), 0, fits - 1)
+    string.push(mut out, "\u{2026}")
+    out
+}
+
 fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut fname = pkg_name(st.selected_pkg)
     if st.selected_pkg == 0 { string.push(mut fname, "/outline.hirsel") }
@@ -613,29 +637,39 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
     else if st.selected_pkg == 3 { string.push(mut fname, "/raster.hirsel") }
     else { string.push(mut fname, "/host.hirsel") }
 
+    let mode_text = if st.native_textarea_mode { "Native TextArea" } else { "Rich Syntax" }
+    let hint_text = if st.native_textarea_mode {
+        "2D select · Ctrl+Z/Y"
+    } else if st.editor_focused {
+        "editing · Ctrl+C/V/Z · Esc"
+    } else {
+        "click to edit"
+    }
+    // The file name gives way when the panel is narrow, so the buttons keep their gap and the
+    // panel's padding: it ends in an ellipsis where it would run into them. Everything in the
+    // header is monospaced, so the room is counted in characters. Should the count be out,
+    // the name is still cut at its own edge rather than pushing the buttons out.
+    let panel_w = std.float.max_f32(split_first_px(st) - 6.0, 0.0f32)
+    let buttons_w = mono_w(string.scalar_count(mode_text), 11.0) + 16.0 + 6.0 + mono_w(string.scalar_count(hint_text), 11.0) + 16.0
+    let name_room = panel_w - 32.0 - 14.0 - 8.0 - 8.0 - buttons_w
+    let shown_name = fit_mono(take fname, name_room, 12.5)
     let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_CODE, 14.0f32, p.th.accent),
-        label(take fname, 12.5, fonts.mono, p.th.text)]
+        ui_core.vnode.row([Shrink(1.0), MinW(0.0), Clip], [ui_core.vnode.text_v(take shown_name, [FontSize(12.5), FontId(fonts.mono), TextColor(p.th.text), NoWrap])])]
     let mode_btn = ui_core.vnode.button(
         ui_core.vnode.key_str("editor_mode_btn"),
-        if st.native_textarea_mode { "Native TextArea" } else { "Rich Syntax" },
+        take mode_text,
         [PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(p.th.surface_alt), TextColor(p.th.accent), FontSize(11.0), FontId(fonts.mono)],
         [Bg(p.th.surface_raised)],
         ToggleEditorMode,
     )
     let mut hdr_right: List[ui_core.vnode.View[WorkbenchMsg]] = [take mode_btn, chip(
-        if st.native_textarea_mode {
-            "2D select · Ctrl+Z/Y"
-        } else if st.editor_focused {
-            "editing · Ctrl+C/V/Z · Esc"
-        } else {
-            "click to edit"
-        },
+        take hint_text,
         if st.editor_focused || st.native_textarea_mode { p.th.success } else { p.th.text_muted },
         p.th.surface_alt,
         fonts.mono,
     )]
-    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left),
-        ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_right)]
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(8.0), Shrink(1.0), MinW(0.0), AlignItems(AlignCenter)], take hdr_left),
+        ui_core.vnode.row([Gap(6.0), Shrink(0.0), AlignItems(AlignCenter)], take hdr_right)]
 
     let well = if st.native_textarea_mode {
         ui_core.vnode.text_area(
@@ -668,10 +702,14 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
         )
     }
 
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr),
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), Gap(8.0), AlignItems(AlignCenter)], take hdr),
         take well]
     let mut ops = panel_ops(st, p)
     list.push(mut ops, W(std.float.max_f32(split_first_px(st) - 6.0, 0.0f32)))
+    // Inside its memo (a column) the panel would keep the height of all its lines and run
+    // past its pane, where the page's clip cuts its foot off square. It gives that up to the
+    // pane instead, and the well takes what is left.
+    list.push(mut ops, Shrink(1.0))
     ui_core.vnode.col(take ops, take kids)
 }
 
@@ -683,7 +721,9 @@ fn knob_row(key_name: String, take text: String, on: bool, knob: f32, take msg: 
     let mut track: List[ui_core.vnode.View[WorkbenchMsg]] = [spacer(std.float.clamp_f32(knob, 0.0f32, 1.0f32) * 16.0, 1.0),
         dot(12.0, thumb)]
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [label(take text, 12.5, fonts.regular, p.th.text),
-        ui_core.vnode.row([W(34.0), H(18.0), PadXY(x: 3.0, y: 3.0), AlignItems(AlignCenter), Radius(9.0), Bg(track_bg)], take track)]
+        // Off, the track is outlined as `controls.toggle_switch` is: its fill alone is too close
+        // to the panel and to the row's hover fill.
+        ui_core.vnode.row([W(34.0), H(18.0), PadXY(x: 3.0, y: 3.0), AlignItems(AlignCenter), Radius(9.0), Bg(track_bg), Border(width: 1.0, color: if lit { p.th.accent } else { p.th.border })], take track)]
     ui_core.vnode.clickable(
         ui_core.vnode.key_str(key_name),
         [Row, JustifyContent(JustifyBetween), AlignItems(AlignCenter), PadXY(x: 8.0, y: 5.0), Radius(7.0), SemRole(RoleSwitch), SemChecked(on)],
@@ -704,7 +744,8 @@ fn filter_chip(idx: u32, cur: u32, take text: String, p: Pal, fonts: FontSet) ->
             Bg(if on { p.th.accent } else { p.th.surface_alt }),
             TextColor(if on { p.th.text_inverse } else { p.th.text_muted }),
             FontSize(11.5),
-            FontId(if on { fonts.bold } else { fonts.regular }),
+            // One weight either way: a bold pick would be wider and shift the chips after it.
+            FontId(fonts.regular),
             SemRole(RoleRadio),
             SemChecked(on),
         ],
@@ -741,7 +782,7 @@ fn radius_slider(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Vi
     let mut text = "Corner radius "
     string.push_u64(mut text, to_u64(st.corner))
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.text_v(take text, [W(104.0), FontSize(12.5), FontId(fonts.regular), TextColor(p.th.text)]), ui_core.vnode.named(
-        ui_core.vnode.button(ui_core.vnode.key_str("radius_dec"), "-", btn_ops, [Bg(p.th.surface_raised)], RadiusDec),
+        ui_core.vnode.button(ui_core.vnode.key_str("radius_dec"), "\u{2212}", btn_ops, [Bg(p.th.surface_raised)], RadiusDec),
         "Smaller corner radius",
     ),
         take track_view, ui_core.vnode.named(
@@ -793,7 +834,7 @@ fn pipeline_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.v
     let count: u32 = int.narrow(list_total(st))
     ui_core.vnode.keyed_box(
         ui_core.vnode.key_indexed("pl_row", i),
-        [Col, H(rh), PadEdges(ui_core.geom.Edges(top: 0.0, right: 16.0, bottom: 6.0, left: 0.0)), SemRole(RoleListItem), SemPos(pos: pos, count: count)],
+        [Col, H(rh), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 6.0, left: 0.0)), SemRole(RoleListItem), SemPos(pos: pos, count: count)],
         one_kid(take inner),
     )
 }
@@ -802,11 +843,13 @@ fn pipeline_row(st: WorkbenchState, p: Pal, fonts: FontSet, i: u64) -> ui_core.v
 // an overlay, so the scroll node stays a main-axis child of a column and layout bounds its
 // height (in a row its cross size would be its whole content). `handle_drag` scrolls from it;
 // `sync_from_root` shows it on a scroll or with the pointer at its edge and fades it after.
-fn scrollbar(key_name: String, p: Pal, bar: ui_widgets.scrollbar.Bar, viewport_h: f32, total_h: f32, scroll: f32) -> ui_core.vnode.View[WorkbenchMsg] {
+// `out` moves it right past the wrapper's edge: into a panel's padding, so the rows need not
+// leave a gutter for it and end where the panel's other content does.
+fn scrollbar(key_name: String, p: Pal, bar: ui_widgets.scrollbar.Bar, viewport_h: f32, total_h: f32, scroll: f32, out: f32) -> ui_core.vnode.View[WorkbenchMsg] {
     let vh = std.float.max_f32(viewport_h, 1.0f32)
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
-        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, out, 0.0),
         // The lists scroll with the keys and the wheel; the bar is the pointer's way in.
         [SemHidden],
         ui_widgets.scrollbar.scrollbar_v(p.th, ui_core.vnode.key_str(key_name), bar, ui_widgets.scrollbar.scroll_pos(vh, total_h, scroll), vh),
@@ -871,7 +914,8 @@ fn pipeline_panel(st: WorkbenchState, p: Pal, fonts: FontSet, memos: MountedMemo
         "Pipeline",
     )
     let mut list_box: List[ui_core.vnode.View[WorkbenchMsg]] = [take list_scroll,
-        scrollbar("list_track", p, st.list_bar, st.list_h, vr.total_height, st.scroll_y)]
+        // The bar stands in the panel's right padding, beside the rows rather than over them.
+        scrollbar("list_track", p, st.list_bar, st.list_h, vr.total_height, st.scroll_y, ui_widgets.scrollbar.STRIP)]
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr),
         ui_core.vnode.col([Gap(2.0)], take toggles),
@@ -992,17 +1036,19 @@ fn kpi_row_memo_hash(st: WorkbenchState, fonts: FontSet, live: Live) -> u64 noal
 // The packages of the library: the one picked names the file the editor panel shows.
 fn package_chip(idx: u32, dot_color: ui_core.geom.Color, st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let is_sel = idx == st.selected_pkg
+    // One weight either way, so picking a chip does not widen it and shift the rest.
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [dot(7.0, dot_color),
-        label(pkg_name(idx), 11.5, if is_sel { fonts.bold } else { fonts.regular }, if is_sel { p.th.text } else { p.th.text_muted })]
+        label(pkg_name(idx), 11.5, fonts.regular, if is_sel { p.th.text } else { p.th.text_muted })]
     ui_core.vnode.clickable(
         ui_core.vnode.key_indexed("pkg", int.widen(idx)),
         [
             Row, H(24.0), Gap(6.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0), Radius(12.0),
-            Bg(if is_sel { ui_core.geom.color_scale_alpha(p.th.accent, 0.16) } else { p.well }),
+            Bg(if is_sel { p.th.selected } else { p.well }),
             Border(width: 1.0, color: if is_sel { p.th.accent } else { p.th.border }),
             SemRole(RoleOption), SemSelected(is_sel), SemPos(pos: idx + 1, count: 7u32),
         ],
-        [Bg(p.th.surface_alt)],
+        // The picked chip keeps its accent tint under the pointer.
+        [Bg(if is_sel { p.th.selected_hover } else { p.th.surface_alt })],
         SelectPackage(idx),
         take kids,
     )
@@ -1187,7 +1233,7 @@ fn tree_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_c
         "Retained tree",
     )
     let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = [take tree_scroll,
-        scrollbar("tree_track", p, st.tree_bar, st.tree_h, vr.total_height, st.tree_scroll)]
+        scrollbar("tree_track", p, st.tree_bar, st.tree_h, vr.total_height, st.tree_scroll, 0.0f32)]
 
     let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr), ui_core.vnode.col(
         [HGrow(1.0), Pad(8.0), Radius(10.0), Bg(p.well), Border(width: 1.0, color: p.th.border)],
@@ -1348,7 +1394,8 @@ fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[u
         [W(main_inner_w(st)), H(main_inner_h(st))],
         0.0f32,
         st.metrics_scroll,
-        ui_core.vnode.col([W(main_inner_w(st)), Gap(16.0)], take kids),
+        // The scroll view clips: room under the last panel keeps its shadow whole.
+        ui_core.vnode.col([W(main_inner_w(st)), Gap(16.0), PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: SHADOW_ROOM, left: 0.0))], take kids),
     ))
 }
 
@@ -1362,8 +1409,11 @@ fn frame_ms_text(v: f64) -> String {
 fn metrics_scroll_key() -> u64 noalloc { ui_core.vnode.key_str("metrics_scroll") }
 
 // Height of the Metrics page without its chart's plot: the two rows of tiles, the graph
-// panel's title and padding, the table panel and the gaps between them.
-const METRICS_FIXED_H: f32 = 480.0
+// panel's title and padding, the table panel, the gaps between them and the room left for the
+// table panel's shadow.
+const METRICS_FIXED_H: f32 = 496.0
+// How far a panel's shadow (`panel_ops`: blur 14, 6 down) reaches under it.
+const SHADOW_ROOM: f32 = 20.0
 const METRICS_GRAPH_MIN_H: f32 = 36.0
 
 fn make_sort_metrics(col: u32) -> WorkbenchMsg {
@@ -1465,7 +1515,10 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[W
             list.push(mut buttons, ui_core.vnode.button(ui_core.vnode.key_str("modal_close"), "Close", btn_ops, [Bg(p.th.accent_hover)], CloseModal))
         }
     }
-    list.push(mut body, ui_core.vnode.row([Gap(8.0), JustifyContent(JustifyEnd)], take buttons))
+    // While the suite runs there is nothing to press: no row, so no gap under the bar either.
+    if list.len(buttons) > 0 {
+        list.push(mut body, ui_core.vnode.row([Gap(8.0), JustifyContent(JustifyEnd)], take buttons))
+    }
     ui_widgets.controls.modal_dialog(
         p.th,
         ui_core.vnode.key_str("run_modal"),
@@ -2170,6 +2223,9 @@ pub fn sync_from_root(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: Wor
     // Which node has the keyboard: the divider shows it and takes the arrow keys.
     let focus_key = ui_core.root.focused_key(rr)
     if focus_key != st.focus_key { st.focus_key = focus_key; changed = true }
+    // The focus ring and the text inputs' caret, selection and placeholder follow the theme.
+    let th = if st.light { ui_widgets.theme.theme_light() } else { ui_widgets.theme.theme_dark() }
+    if ui_core.root.set_focus_look(mut rr, ui_widgets.theme.focus_look(th)) { changed = true }
     // The sidebar and the shell read their places back and do what waited for a layout.
     let side = ui_widgets.shell_sidebar.sync(mut st.side, mut rr)
     if side_done(mut st, take side) { changed = true }
@@ -3044,6 +3100,24 @@ fn popups_page_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
 }
 
 @test
+fn popups_page_dialog_closes_on_a_press_on_its_scrim() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32, italic: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    apply_msg(mut st, SelectPage(nav.page_of("dialogs_and_popups")))
+    apply_msg(mut st, PgFeedback(FbOpenModal))
+    settle(mut rr, mut st, fonts, live)
+    // The scrim covers the window but takes no pointer: a press on it is outside the dialog.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 1000.0, y: 600.0))
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: 1000.0, y: 600.0, button: 0u32, mods: 0u32, clicks: 1u32))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: 1000.0, y: 600.0, button: 0u32, mods: 0u32))
+    let _ = pump(mut rr, mut st)
+    assert(!st.pg_feedback.modal)
+    Ok(())
+}
+
+@test
 fn keyboard_list_page_list_follows_the_keys_and_scrolls_the_row_into_view() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32, italic: 0u32)
@@ -3772,9 +3846,11 @@ fn metrics_page_keeps_its_graph_inside_its_panel_and_scrolls_in_a_short_window()
     assert(float.gt(graph.h, METRICS_GRAPH_MIN_H))
     assert(float.ge(graph.y, panel.y) && float.le(rect_foot(graph), rect_foot(panel) - 15.0))
     assert(float.le(rect_foot(panel), table.y - 15.0))
-    assert(float.le(rect_foot(table), rect_foot(page) + 0.5) && float.le(rect_foot(page), 640.0f32))
+    // The table's foot leaves room for its shadow inside the page's clip: the reach that
+    // still shows, short of the faint last few points, whatever the fonts' heights.
+    assert(float.le(rect_foot(table), rect_foot(page) - (SHADOW_ROOM - 4.0) + 0.5) && float.le(rect_foot(page), 640.0f32))
     // The fit is not slack either: the page ends within a few points of the pane's foot.
-    assert(float.gt(rect_foot(table), rect_foot(page) - 16.0))
+    assert(float.gt(rect_foot(table), rect_foot(page) - SHADOW_ROOM - 16.0))
 
     // A shorter window: the graph is at its floor, still inside its panel, and the page
     // scrolls to the table's foot.

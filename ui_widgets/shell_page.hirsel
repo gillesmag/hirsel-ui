@@ -34,10 +34,11 @@ pub const GRIP: f32 = 6.0
 // The window's background showing around the main card where no pane borders it.
 pub const FRAME_INSET: f32 = 8.0
 // The toggle: its side, the space between it and the system's window buttons, and from the
-// window's edge where there are none.
-pub const TOGGLE_SIZE: f32 = 24.0
+// window's edge where there are none. It is as tall as the icon buttons and the window
+// buttons beside it, and stands where the card's edge and the sidebar's rows start.
+pub const TOGGLE_SIZE: f32 = 26.0
 pub const PAST_LIGHTS: f32 = 8.0
-pub const EDGE: f32 = 12.0
+pub const EDGE: f32 = FRAME_INSET
 
 // The strip at the window's edge that opens a peek, how long the pointer rests there or on
 // the toggle first, how far past the pane it may stray, and how long it may be away.
@@ -80,9 +81,16 @@ pub type Shell {
     flat: bool,
     // The closed sidebar holds something new: its toggle shows a dot.
     unread: bool,
+    // The window's corner radius, where the shell is drawn as a window inside a rounded
+    // frame; 0 where it fills a real one. A peeking sidebar is clipped to it too.
+    radius: f32,
     // The time of the last frame taken in: the panes are drawn where they are then.
     clock: f64,
     focused: GripFocus,
+    // The grip under the pointer, and whether the pointer is on the close button, as of the
+    // last frame: their lines and glyph are drawn from it.
+    hot: GripFocus,
+    close_hot: bool,
     // Since when the pointer has rested where a peek opens, and since when it has been away
     // from one that shows. Negative: it is not.
     rest_since: f64,
@@ -104,8 +112,11 @@ pub fn shell_new(key: u64, sidebar_width: f32) -> Shell noalloc {
         peek: false,
         flat: false,
         unread: false,
+        radius: 0.0f32,
         clock: 0.0f64,
         focused: FocusNeither,
+        hot: FocusNeither,
+        close_hot: false,
         rest_since: -1.0f64,
         away_since: -1.0f64,
         toggle_node: ui_core.arena.NONE_NODE,
@@ -281,6 +292,22 @@ pub fn sync[Msg](mut sh: Shell, mut rr: ui_core.root.RenderRoot[Msg], now: f64) 
         sh.focused = focused
         changed = true
     }
+    let hot = if ui_core.root.hover_within(rr, sidebar_grip_key(sh.key)) {
+        FocusSidebar
+    } else if ui_core.root.hover_within(rr, inspector_grip_key(sh.key)) {
+        FocusInspector
+    } else {
+        FocusNeither
+    }
+    if hot != sh.hot {
+        sh.hot = hot
+        changed = true
+    }
+    let close_hot = shell_titlebar.close_hovered(rr)
+    if close_hot != sh.close_hot {
+        sh.close_hot = close_hot
+        changed = true
+    }
     if sh.has_sidebar && sh.peek && peek_step(mut sh, rr, now) { changed = true }
     if shell_pane.pane_step(mut sh.sidebar, now) { changed = true }
     if shell_pane.pane_step(mut sh.inspector, now) { changed = true }
@@ -385,13 +412,14 @@ fn toggle_view[Msg](th: theme.Theme, sh: Shell, wrap: fn(take ShellMsg) -> Msg) 
         list.push(mut kids, ui_core.vnode.box_v([W(6.0), H(6.0), Radius(3.0), Bg(th.accent), Offset(x: -3.0, y: -7.0), SemHidden, NoPointer], list.new()))
     }
     ui_core.vnode.named(
-        ui_core.vnode.clickable(
+        ui_core.vnode.clickable_states(
             toggle_key(sh.key),
             [
                 Row, W(TOGGLE_SIZE), H(TOGGLE_SIZE), Shrink(0.0), Radius(th.radius_sm), AlignItems(AlignCenter), JustifyContent(JustifyCenter),
                 SemExpanded(open),
             ],
-            [Bg(th.surface_alt)],
+            [Bg(th.hover)],
+            [Bg(th.pressed)],
             wrap(ShellToggle),
             take kids,
         ),
@@ -400,8 +428,9 @@ fn toggle_view[Msg](th: theme.Theme, sh: Shell, wrap: fn(take ShellMsg) -> Msg) 
 }
 
 // A pane's grip: `width` wide (nothing while the pane is closed), a line down it while it is
-// held or focused. A grip that has dragged its pane shut stays, with no width, so the drag
-// goes on.
+// under the pointer, held or focused: the same 2pt line a `ui_widgets.split` divider lights.
+// At rest the card's own border is the line. A grip that has dragged its pane shut stays, with
+// no width, so the drag goes on.
 fn grip_view[Msg](th: theme.Theme, p: shell_pane.Pane, key: u64, focus_key: u64, take name: String, width: f32, height: f32, lit: bool, leading: bool) -> ui_core.vnode.View[Msg] {
     if !float.gt(width, 0.0f32) && !shell_pane.is_resizing(p) {
         return ui_core.vnode.box_v([W(0.0), Shrink(0.0), SemHidden], list.new())
@@ -464,14 +493,24 @@ pub fn shell_view[Msg](
         )
         let under: ui_core.vnode.View[Msg] = ui_core.vnode.col([W(body_w), H(std.float.max_f32(h - band, 0.0f32)), Shrink(0.0), Clip, AlignItems(AlignStretch)], [take sidebar])
         let mut body_ops: List[ui_core.style.StyleOp] = [W(body_w), H(h), Shrink(0.0), Bg(th.bg)]
-        if pl.floating {
-            list.push(mut body_ops, Raise)
+        if !pl.floating {
+            list.push(mut slot_kids, ui_core.vnode.col(take body_ops, [take top, take under]))
+        } else {
+            // The panel lies on the window's edge, so only its far corners are rounded.
+            let far = th.radius_md
             list.push(mut body_ops, Offset(x: (pl.shown - 1.0) * (body_w + 24.0), y: 0.0))
+            list.push(mut body_ops, Radii(ui_core.geom.Corners(tl: 0.0f32, tr: far, br: far, bl: 0.0f32)))
             list.push(mut body_ops, Border(width: 1.0, color: th.border))
-            list.push(mut body_ops, Shadow(blur: 24.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.35)))
+            list.push(mut body_ops, Shadow(blur: 24.0, dy: 6.0, color: th.shadow))
             list.push(mut body_ops, BlockMouse)
+            let body = ui_core.vnode.col(take body_ops, [take top, take under])
+            // Raised to draw over the content, which also lifts it out of the root's clip:
+            // this box, the shell's own size and corners, clips it again so the panel never
+            // slides in over what lies outside the window.
+            let mut clip_ops: List[ui_core.style.StyleOp] = [Row, W(w), H(h), Shrink(0.0), Raise, Clip]
+            if float.gt(sh.radius, 0.0f32) { list.push(mut clip_ops, Radius(sh.radius)) }
+            list.push(mut slot_kids, ui_core.vnode.box_v(take clip_ops, [take body]))
         }
-        list.push(mut slot_kids, ui_core.vnode.col(take body_ops, [take top, take under]))
     }
     let mut slot_ops: List[ui_core.style.StyleOp] = [Row, W(pl.side), H(h), Shrink(0.0), JustifyContent(if pl.floating { JustifyStart } else { JustifyEnd }), SemRole(RoleGroup)]
     if !pl.floating { list.push(mut slot_ops, Clip) }
@@ -479,7 +518,7 @@ pub fn shell_view[Msg](
     list.push(mut root_kids, ui_core.vnode.named(ui_core.vnode.keyed_box(sidebar_key(sh.key), take slot_ops, take slot_kids), "Sidebar"))
     list.push(mut root_kids, grip_view(
         th, sh.sidebar, sidebar_grip_key(sh.key), sidebar_grip_focus_key(sh.key), "Resize sidebar", pl.side_grip, h,
-        sh.focused == FocusSidebar || shell_pane.is_resizing(sh.sidebar), true,
+        sh.focused == FocusSidebar || sh.hot == FocusSidebar || shell_pane.is_resizing(sh.sidebar), true,
     ))
 
     // The toolbar: the toggle leads it while the sidebar is away, and the app's window
@@ -489,7 +528,7 @@ pub fn shell_view[Msg](
     let mut tail: List[ui_core.vnode.View[Msg]] = take trailing
     if ui_core.window.app_draws_window_buttons(chrome) {
         list.push(mut tail, shell_titlebar.window_buttons(
-            th, chrome, wrap(ShellWindow(button: WinMinimize)), wrap(ShellWindow(button: WinToggleMaximize)), wrap(ShellWindow(button: WinClose)),
+            th, chrome, sh.close_hot, wrap(ShellWindow(button: WinMinimize)), wrap(ShellWindow(button: WinToggleMaximize)), wrap(ShellWindow(button: WinClose)),
         ))
     }
     let slot_w = pl.side + pl.side_grip
@@ -516,7 +555,7 @@ pub fn shell_view[Msg](
     if sh.has_inspector {
         list.push(mut below_kids, grip_view(
             th, sh.inspector, inspector_grip_key(sh.key), inspector_grip_focus_key(sh.key), "Resize inspector", pl.insp_grip, pl.card_h + pl.frame,
-            sh.focused == FocusInspector || shell_pane.is_resizing(sh.inspector), false,
+            sh.focused == FocusInspector || sh.hot == FocusInspector || shell_pane.is_resizing(sh.inspector), false,
         ))
         let insp_built = shell_pane.is_open(sh.inspector) || float.gt(pl.insp, 0.5f32)
         let mut insp_kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -536,7 +575,9 @@ pub fn shell_view[Msg](
     )
     let top_line: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(pl.main_w), H(hair), Shrink(0.0), Bg(th.border), SemHidden], list.new())
     list.push(mut root_kids, ui_core.vnode.col([W(pl.main_w), H(h), Shrink(0.0)], [take bar, take top_line, take below]))
-    ui_core.vnode.keyed_box(sh.key, [Row, W(w), H(h), Bg(th.bg), Clip], take root_kids)
+    let mut root_ops: List[ui_core.style.StyleOp] = [Row, W(w), H(h), Bg(th.bg), Clip]
+    if float.gt(sh.radius, 0.0f32) { list.push(mut root_ops, Radius(sh.radius)) }
+    ui_core.vnode.keyed_box(sh.key, take root_ops, take root_kids)
 }
 
 // A full window with no panes: the toolbar band and the main card exactly where

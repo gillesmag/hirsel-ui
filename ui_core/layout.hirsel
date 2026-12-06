@@ -146,10 +146,11 @@ fn measure_node_uncached[Msg](
     let pad_v = st.pad.top + st.pad.bottom
     // A node with a fixed size offers its children that size, whatever room it was offered
     // itself: text inside a 230-pixel card wraps at the card's width even when the card is
-    // measured from a narrower or wider place (an overlay hung off a small trigger).
+    // measured from a narrower or wider place (an overlay hung off a small trigger). A node
+    // with a maximum width offers its children no more than that, so its text wraps there.
     let own_w = match st.width {
         SizePx(px) => std.float.clamp_f32(px, st.min_w, st.max_w),
-        _ => avail_w,
+        _ => std.float.min_f32(avail_w, st.max_w),
     }
     let own_h = match st.height {
         SizePx(px) => std.float.clamp_f32(px, st.min_h, st.max_h),
@@ -726,10 +727,13 @@ pub fn layout_node[Msg](
 
     // Size overlays and place them against the parent box. A top-layer overlay is placed
     // again in the compose pass, where the window's edges are known; a limit from there
-    // bounds its size here.
+    // bounds its size here. It is measured against the window, not the parent: it is drawn
+    // over everything, so a tip hung off a small button must not wrap to the button's width.
+    let win = t.local_rects[int.widen(t.root)]
     for oid in overlays {
         let oidx: u64 = int.widen(oid)
-        let natural = measure_node(mut t, mut fonts, images, oid, snapped.w, snapped.h, verify_purity)
+        let (room_w, room_h) = if arena.in_top_layer(t, oid) { (win.w, win.h) } else { (snapped.w, snapped.h) }
+        let natural = measure_node(mut t, mut fonts, images, oid, room_w, room_h, verify_purity)
         t.overlay_naturals[oidx] = natural
         let lim = t.overlay_limits[oidx]
         let osz = geom.size(

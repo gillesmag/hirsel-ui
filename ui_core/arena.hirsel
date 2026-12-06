@@ -91,6 +91,8 @@ pub type RetainedTree[Msg] {
     styles: List[style.CompactStyle],
     visuals: List[style.VisualStyle],
     hover_visuals: List[Option[style.VisualStyle]],
+    // The look while the primary button is held down on the node (`flags.active`).
+    pressed_visuals: List[Option[style.VisualStyle]],
     focus_visuals: List[Option[style.VisualStyle]],
     texts: List[String],
     rich_spans: List[List[vnode.RichSpan]],
@@ -171,6 +173,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let styles: List[style.CompactStyle] = list.new()
     let visuals: List[style.VisualStyle] = list.new()
     let hover_visuals: List[Option[style.VisualStyle]] = list.new()
+    let pressed_visuals: List[Option[style.VisualStyle]] = list.new()
     let focus_visuals: List[Option[style.VisualStyle]] = list.new()
     let texts: List[String] = list.new()
     let rich_spans: List[List[vnode.RichSpan]] = list.new()
@@ -207,6 +210,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         styles: take styles,
         visuals: take visuals,
         hover_visuals: take hover_visuals,
+        pressed_visuals: take pressed_visuals,
         focus_visuals: take focus_visuals,
         texts: take texts,
         rich_spans: take rich_spans,
@@ -282,6 +286,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.styles[idx] = style.compact_default()
         t.visuals[idx] = style.visual_default()
         t.hover_visuals[idx] = None
+        t.pressed_visuals[idx] = None
         t.focus_visuals[idx] = None
         t.texts[idx] = string.new()
         let empty_spans: List[vnode.RichSpan] = list.new()
@@ -330,6 +335,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.styles, style.compact_default())
     list.push(mut t.visuals, style.visual_default())
     list.push(mut t.hover_visuals, None)
+    list.push(mut t.pressed_visuals, None)
     list.push(mut t.focus_visuals, None)
     list.push(mut t.texts, string.new())
     let empty_spans2: List[vnode.RichSpan] = list.new()
@@ -589,7 +595,7 @@ fn size_spec_eq(a: style.SizeSpec, b: style.SizeSpec) -> bool noalloc {
     }
 }
 
-fn color_eq(a: geom.Color, b: geom.Color) -> bool noalloc {
+pub fn color_eq(a: geom.Color, b: geom.Color) -> bool noalloc {
     float.to_bits32(a.r) == float.to_bits32(b.r)
         && float.to_bits32(a.g) == float.to_bits32(b.g)
         && float.to_bits32(a.b) == float.to_bits32(b.b)
@@ -639,6 +645,9 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && a.sel_lo == b.sel_lo
         && a.sel_hi == b.sel_hi
         && color_eq(a.sel_color, b.sel_color)
+        && a.focus_ring_inset == b.focus_ring_inset
+        && float.to_bits32(a.focus_ring_gap) == float.to_bits32(b.focus_ring_gap)
+        && color_eq(a.scrim, b.scrim)
 }
 
 fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
@@ -666,7 +675,7 @@ fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> boo
         return false
     }
     for i in 0 .. n {
-        if !color_eq(a[i].color, b[i].color) || !color_eq(a[i].bg, b[i].bg) {
+        if !color_eq(a[i].color, b[i].color) || !color_eq(a[i].bg, b[i].bg) || a[i].chip != b[i].chip {
             return false
         }
     }
@@ -753,7 +762,7 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
     let idx: u64 = int.widen(id)
     match take v {
         Empty => {},
-        BoxNode(key: _, style: rs, hover_style, on_click: take oc, label: take lb, value: take vl, children: take kids) => {
+        BoxNode(key: _, style: rs, hover_style, pressed_style, on_click: take oc, label: take lb, value: take vl, children: take kids) => {
             set_sem(mut t, id, rs.sem, take lb, take vl)
             if !compact_style_eq(t.styles[idx], rs.layout) {
                 t.styles[idx] = rs.layout
@@ -765,6 +774,10 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             }
             t.hover_visuals[idx] = match hover_style {
                 Some(hs) => Some(hs.visual),
+                None => None,
+            }
+            t.pressed_visuals[idx] = match pressed_style {
+                Some(ps) => Some(ps.visual),
                 None => None,
             }
             let is_clickable = match oc {

@@ -6,10 +6,11 @@
 // its own counts its time only while the stack is collapsed, no press is held in it and the
 // window shows.
 //
-// A toast that is dismissed or runs out of time does not vanish: it leaves, fading as it
-// slides down from where it was, while the others close the gap. A leaving toast has no
-// place in the stack and takes no input; `settle` removes it once it has faded. Showing its
-// key again brings it back from wherever it had got to.
+// A toast that is dismissed or runs out of time does not vanish: it leaves, fading and
+// narrowing by SHRINK where it was, while the others close the gap. It does not drop, since
+// the stack sits a few pixels above the window's edge and a drop would cross whatever frames
+// it there. A leaving toast has no place in the stack and takes no input; `settle` removes it
+// once it has faded. Showing its key again brings it back from wherever it had got to.
 //
 // The app keeps a `ToastStack` in its state, steps it with what happens (`step`, or
 // `sync_pointer` after each batch of input) and shows it with `toast_stack`.
@@ -58,8 +59,8 @@ pub type ToastTimer =
 
 pub type ToastPhase =
     ToastLive
-    // On its way out, toward `lift`; `content` when its contents showed as it left.
-    | ToastLeaving(lift: f32, content: bool)
+    // On its way out, toward `lift` and `scale`; `content` when its contents showed as it left.
+    | ToastLeaving(lift: f32, scale: f32, content: bool)
 
 pub type ToastEntry {
     id: u64,
@@ -134,7 +135,7 @@ pub type ToastEffects {
 pub fn is_leaving(e: ToastEntry) -> bool noalloc {
     match e.phase {
         ToastLive => false,
-        ToastLeaving(lift: _, content: _) => true,
+        ToastLeaving(lift: _, scale: _, content: _) => true,
     }
 }
 
@@ -161,7 +162,7 @@ fn front_at(st: ToastStack) -> Option[u64] noalloc {
 fn leave(mut st: ToastStack, at: u64) noalloc {
     if is_leaving(st.entries[at]) { return }
     let content = place(st, at).content
-    st.entries[at].phase = ToastLeaving(lift: st.entries[at].shown_lift - ENTER_DROP, content: content)
+    st.entries[at].phase = ToastLeaving(lift: st.entries[at].shown_lift, scale: st.entries[at].shown_scale - SHRINK, content: content)
     st.entries[at].timer = TimerForever
 }
 
@@ -350,8 +351,8 @@ pub fn place(st: ToastStack, at: u64) -> ToastPlacement noalloc {
     let n = list.len(st.entries)
     let own = height_of(st.entries[at])
     match st.entries[at].phase {
-        ToastLeaving(lift, content) => {
-            return ToastPlacement(lift: lift, scale: st.entries[at].shown_scale, height: own, content: content, visible: false, index: 0u64)
+        ToastLeaving(lift, scale, content) => {
+            return ToastPlacement(lift: lift, scale: scale, height: own, content: content, visible: false, index: 0u64)
         },
         ToastLive => {},
     }
@@ -502,8 +503,17 @@ pub fn toast_stack[Msg](
         return ui_core.vnode.empty()
     }
     let mut cards: List[ui_core.vnode.View[Msg]] = list.new()
-    // Oldest first, so the front toast is drawn last, over the ones behind it.
+    // Leaving toasts first, under the rest, so the toast that takes the front's place covers
+    // the one fading out there instead of showing through it. Then oldest first, so the front
+    // toast is drawn last, over the ones behind it.
+    let mut order: List[u64] = list.new()
     for at in 0 .. n {
+        if is_leaving(st.entries[at]) { list.push(mut order, at) }
+    }
+    for at in 0 .. n {
+        if !is_leaving(st.entries[at]) { list.push(mut order, at) }
+    }
+    for at in order {
         let p = place(st, at)
         let e = st.entries[at]
         let leaving = is_leaving(e)
@@ -550,10 +560,10 @@ pub fn toast_stack[Msg](
                 Opacity(e.shown_alpha),
                 PadXY(x: 12.0, y: 10.0),
                 Radius(th.radius_md),
-                Bg(ui_core.geom.color_scale_alpha(th.surface, 0.92)),
-                BackdropBlur(10.0),
+                // Opaque: the toasts peeking out behind the front one would show through it.
+                Bg(th.surface),
                 Border(width: 1.0, color: th.border),
-                Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
+                Shadow(blur: 14.0, dy: 6.0, color: th.shadow),
             ]
             if !leaving {
                 list.push(mut ops, BlockMouse)
