@@ -79,6 +79,39 @@ float approx_erf(float x) {
     return s * y;
 }
 
+// The blur (std dev sigma) of the box lo..hi at p, its corners rounded by radii. A square
+// box has the exact separable erf integral. A rounded one uses Evan Wallace's approximation:
+// the exact blur across x of each row of the rounded box, summed over four Gaussian-weighted
+// rows in y. Mirrors box_shadow in ui_test/raster.hirsel.
+static float box_shadow(float2 p, float2 lo, float2 hi, float sigma, float4 radii) {
+    float s = max(sigma, 0.5f);
+    float inv_s = 1.0f / (s * 1.41421356f);
+    float2 half_sz = (hi - lo) * 0.5f;
+    float2 q = p - (lo + half_sz);
+    float raw_r = (q.x < 0.0f) ? ((q.y < 0.0f) ? radii.x : radii.w)
+                               : ((q.y < 0.0f) ? radii.y : radii.z);
+    float corner = min(abs(raw_r), min(half_sz.x, half_sz.y));
+    if (corner <= 0.0f) {
+        float gx = 0.5f * (approx_erf((hi.x - p.x) * inv_s) - approx_erf((lo.x - p.x) * inv_s));
+        float gy = 0.5f * (approx_erf((hi.y - p.y) * inv_s) - approx_erf((lo.y - p.y) * inv_s));
+        return clamp(gx * gy, 0.0f, 1.0f);
+    }
+    float y0 = clamp(-3.0f * s, q.y - half_sz.y, q.y + half_sz.y);
+    float y1 = clamp(3.0f * s, q.y - half_sz.y, q.y + half_sz.y);
+    float step_y = (y1 - y0) * 0.25f;
+    float norm = step_y / (s * 2.50662827f);
+    float y = y0 + step_y * 0.5f;
+    float sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        float delta = min(half_sz.y - corner - abs(q.y - y), 0.0f);
+        float curved = half_sz.x - corner + sqrt(max(0.0f, corner * corner - delta * delta));
+        float across = 0.5f * (approx_erf((q.x + curved) * inv_s) - approx_erf((q.x - curved) * inv_s));
+        sum += across * exp(-(y * y) / (2.0f * s * s)) * norm;
+        y += step_y;
+    }
+    return clamp(sum, 0.0f, 1.0f);
+}
+
 static float eval_windfoil_coverage(
     device const uint4* outlines,
     uint band_base,
@@ -495,18 +528,16 @@ static float4 eval_card_field(
     return acc * inst.fill.a;
 }
 
-fragment float4 fs_main(
-    VertexOut in [[stage_in]],
-    constant Globals& g [[buffer(0)]],
-    device const Instance* insts [[buffer(1)]],
-    device const uint4* outlines [[buffer(2)]],
-    device const uint* image_pixels [[buffer(3)]]
+// The premultiplied colour of the instance at p, before its clip.
+static float4 shade(
+    Instance inst,
+    uint inst_id,
+    constant Globals& g,
+    device const Instance* insts,
+    device const uint4* outlines,
+    device const uint* image_pixels,
+    float2 p
 ) {
-    Instance inst = insts[in.inst_id];
-    float2 p = in.local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard_fragment();
-    }
     uint kind = inst.params.y;
     float border_w = as_type<float>(inst.params.x);
     float sigma = as_type<float>(inst.params.z);
@@ -528,17 +559,11 @@ fragment float4 fs_main(
         float t = clamp((p.y - inst.rect.y) / max(inst.rect.w, 1e-4f), 0.0f, 1.0f);
         return mix(inst.fill, inst.border, t) * cov;
     } else if (kind == KIND_SHADOW) {
-        float inv_s = 1.0f / (max(sigma, 0.5f) * 1.41421356f);
-        float gx = 0.5f * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
-        float gy = 0.5f * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        return inst.fill * clamp(gx * gy, 0.0f, 1.0f);
+        return inst.fill * box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii);
     } else if (kind == KIND_INSET_SHADOW) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float inside = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
-        float inv_s = 1.0f / (max(sigma, 0.5f) * 1.41421356f);
-        float gx = 0.5f * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
-        float gy = 0.5f * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        return inst.fill * (inside * (1.0f - clamp(gx * gy, 0.0f, 1.0f)));
+        return inst.fill * (inside * (1.0f - box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii)));
     } else if (kind == KIND_DASHED) {
         float2 lp = p - center;
         float d = rounded_box_sdf(lp, half_sz, inst.radii);
@@ -574,15 +599,10 @@ fragment float4 fs_main(
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
-        // ImageStore pixels are straight alpha; the pipeline blends premultiplied colour.
-        return float4(tex.rgb * tex.a, tex.a) * inst.fill * cov;
-    } else if (kind == KIND_BACKDROP_BLUR) {
-        // Drawn by the host's post passes (vs_post / fs_post), never as an uber quad.
-        discard_fragment();
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
-        discard_fragment();
+        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+        return tex * inst.fill * cov;
     } else if (kind == KIND_CARD_FIELD) {
-        return eval_card_field(inst, in.inst_id, insts, outlines, p, g.scale_factor);
+        return eval_card_field(inst, inst_id, insts, outlines, p, g.scale_factor);
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
@@ -592,6 +612,43 @@ fragment float4 fs_main(
         return inst.fill * cov;
     }
     return float4(0.0f);
+}
+
+// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
+// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+static float clip_coverage(Instance inst, float2 p, float scale) {
+    uint flags = inst.aux.z;
+    if ((flags & 0xFFFFFFF0u) == 0u) return 1.0f;
+    float4 radii = float4(
+        float((flags >> 4u) & 127u),
+        float((flags >> 11u) & 127u),
+        float((flags >> 18u) & 127u),
+        float((flags >> 25u) & 127u)
+    ) * 0.5f;
+    float2 half_sz = (inst.clip.zw - inst.clip.xy) * 0.5f;
+    float d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    return clamp(0.5f - d * scale, 0.0f, 1.0f);
+}
+
+fragment float4 fs_main(
+    VertexOut in [[stage_in]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]],
+    device const uint4* outlines [[buffer(2)]],
+    device const uint* image_pixels [[buffer(3)]]
+) {
+    Instance inst = insts[in.inst_id];
+    float2 p = in.local_pos;
+    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+        discard_fragment();
+    }
+    uint kind = inst.params.y;
+    // Backdrop blur is drawn by the host's post passes (vs_post / fs_post), never as an uber
+    // quad; layer marks and field data records are never drawn.
+    if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
+        discard_fragment();
+    }
+    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p) * clip_coverage(inst, p, g.scale_factor);
 }
 
 // ============================================================================

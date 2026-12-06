@@ -2219,7 +2219,8 @@ fn paint_node_into_fragment[Msg](
     let is_dashed = has_border && float.gt(vis.border_dash, 0.0f32)
     let has_inset_shadow = vis.shadow_inset && geom.color_is_visible(vis.shadow_color) && float.gt(vis.shadow_blur, 0.0f32)
 
-    // Pre-paint 2: background fill or gradient (and solid border when no inset shadow / gradient).
+    // Pre-paint 2: background fill or gradient. The border waits for the post-paint, over the
+    // children, so a child's fill cannot cover the frame.
     match vis.bg_bottom {
         Some(bot) => {
             scene.scene_push_gradient(
@@ -2244,91 +2245,30 @@ fn paint_node_into_fragment[Msg](
                     id,
                 )
             }
-            if is_dashed {
-                scene.scene_push_dashed_rect(
-                    mut scratch,
-                    wr,
-                    vis.radii,
-                    vis.squircle,
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
-                    vis.border_dash,
-                    vis.border_gap,
-                    id,
-                )
-            } else if has_border {
-                scene.scene_push_rect(
-                    mut scratch,
-                    wr,
-                    vis.radii,
-                    vis.squircle,
-                    geom.transparent(),
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
-                    id,
-                )
-            }
         },
         None => {
-            if is_dashed || has_inset_shadow {
-                if geom.color_is_visible(vis.bg) {
-                    scene.scene_push_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.color_scale_alpha(vis.bg, eff_opacity),
-                        geom.transparent(),
-                        0.0,
-                        id,
-                    )
-                }
-                if has_inset_shadow {
-                    scene.scene_push_shadow(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        geom.color_scale_alpha(vis.shadow_color, eff_opacity),
-                        vis.shadow_blur,
-                        vis.shadow_offset_x,
-                        vis.shadow_offset_y,
-                        true,
-                        id,
-                    )
-                }
-                if is_dashed {
-                    scene.scene_push_dashed_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.color_scale_alpha(vis.border_color, eff_opacity),
-                        vis.border_width,
-                        vis.border_dash,
-                        vis.border_gap,
-                        id,
-                    )
-                } else if has_border {
-                    scene.scene_push_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.transparent(),
-                        geom.color_scale_alpha(vis.border_color, eff_opacity),
-                        vis.border_width,
-                        id,
-                    )
-                }
-            } else if geom.color_is_visible(vis.bg) || has_border {
+            if geom.color_is_visible(vis.bg) {
                 scene.scene_push_rect(
                     mut scratch,
                     wr,
                     vis.radii,
                     vis.squircle,
                     geom.color_scale_alpha(vis.bg, eff_opacity),
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
+                    geom.transparent(),
+                    0.0,
+                    id,
+                )
+            }
+            if has_inset_shadow {
+                scene.scene_push_shadow(
+                    mut scratch,
+                    wr,
+                    vis.radii,
+                    geom.color_scale_alpha(vis.shadow_color, eff_opacity),
+                    vis.shadow_blur,
+                    vis.shadow_offset_x,
+                    vis.shadow_offset_y,
+                    true,
                     id,
                 )
             }
@@ -2597,6 +2537,33 @@ fn paint_node_into_fragment[Msg](
     let post_start = scene.scene_instance_count(scratch)
     let content_count = post_start - content_start
 
+    // Post-paint: the border, drawn after the children so it frames them.
+    if is_dashed {
+        scene.scene_push_dashed_rect(
+            mut scratch,
+            wr,
+            vis.radii,
+            vis.squircle,
+            geom.color_scale_alpha(vis.border_color, eff_opacity),
+            vis.border_width,
+            vis.border_dash,
+            vis.border_gap,
+            id,
+        )
+    } else if has_border {
+        scene.scene_push_rect(
+            mut scratch,
+            wr,
+            vis.radii,
+            vis.squircle,
+            geom.transparent(),
+            geom.color_scale_alpha(vis.border_color, eff_opacity),
+            vis.border_width,
+            id,
+        )
+    }
+    let post_count = scene.scene_instance_count(scratch) - post_start
+
     // Append fragment words to retained frag_words slab.
     let slab_base: u32 = int.narrow(list.len(t.frag_words) / scene.INSTANCE_WORDS)
     for w in scratch.words {
@@ -2608,7 +2575,7 @@ fn paint_node_into_fragment[Msg](
         content_start: slab_base + content_start,
         content_count: content_count,
         post_start: slab_base + post_start,
-        post_count: 0,
+        post_count: post_count,
         cached_origin_x: wr.x,
         cached_origin_y: wr.y,
         valid: true,
@@ -2646,24 +2613,40 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         scene.scene_push_layer_begin(mut rr.scene, layer_bounds, vis.opacity, id)
     }
 
-    // Pre-paint (unclipped: shadow, background, border).
+    // Pre-paint (unclipped: shadow, background).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.pre_start, fr.pre_count, dx, dy)
 
     let st = rr.tree.styles[idx]
     let is_ti = rr.tree.links[idx].kind == KindTextInput
     let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible || is_ti
     if clips {
-        let clip_r = if is_ti {
-            geom.rect(
+        if is_ti {
+            let clip_r = geom.rect(
                 wr.x + st.pad.left,
                 wr.y + st.pad.top,
                 std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
                 std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
             )
+            scene.scene_push_clip(mut rr.scene, clip_r)
         } else {
-            wr
+            // Children are clipped to the node's shape inside its border: the rect inset by
+            // the border width, with each corner radius less the border width.
+            let bw = if geom.color_is_visible(vis.border_color) { std.float.max_f32(vis.border_width, 0.0f32) } else { 0.0f32 }
+            let clip_r = geom.rect(
+                wr.x + bw,
+                wr.y + bw,
+                std.float.max_f32(0.0f32, wr.w - bw * 2.0),
+                std.float.max_f32(0.0f32, wr.h - bw * 2.0),
+            )
+            let max_r = std.float.min_f32(clip_r.w, clip_r.h) * 0.5
+            let inner = geom.Corners(
+                tl: std.float.clamp_f32(vis.radii.tl - bw, 0.0f32, max_r),
+                tr: std.float.clamp_f32(vis.radii.tr - bw, 0.0f32, max_r),
+                br: std.float.clamp_f32(vis.radii.br - bw, 0.0f32, max_r),
+                bl: std.float.clamp_f32(vis.radii.bl - bw, 0.0f32, max_r),
+            )
+            scene.scene_push_rounded_clip(mut rr.scene, clip_r, inner)
         }
-        scene.scene_push_clip(mut rr.scene, clip_r)
     }
 
     // Content paint + children (clipped).
@@ -2681,7 +2664,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         scene.scene_pop_clip(mut rr.scene)
     }
 
-    // Post-paint (unclipped overlays / keyboard-only focus rings).
+    // Post-paint (unclipped: the border over the children, then keyboard-only focus rings).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
     // A text input shows its focus itself (its caret, its border), the root's own node and
     // one an app draws and steps alike.
