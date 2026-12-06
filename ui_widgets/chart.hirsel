@@ -25,6 +25,9 @@ const MAX_X_LABELS: u64 = 12
 const AXIS_FONT: f32 = 10.5
 const HEAD_H: f32 = 16.0
 const X_LABELS_H: f32 = 18.0
+// Half the height of a tick label. A label is centred on its gridline, so the top one reaches
+// this far above the plot.
+const TICK_HALF: f32 = 7.0
 // Height of one row of a horizontal bar chart.
 pub const ROW_H: f32 = 22.0
 // Opacity of the bars that are not hovered while one is.
@@ -302,18 +305,34 @@ fn band_name(labels: List[String], data: List[Series], i: u64, format: fn(f64) -
     s
 }
 
-// The row over the plot: the hovered band's label and values, or else the legend.
+// The row over the plot: the hovered band's label and values, or else the legend. The band's
+// label has a slot of its own over the value axis, kept empty while nothing is hovered, so
+// the legend and the readout start at the same place and nothing jumps as the pointer moves.
 fn header[Msg](
     th: theme.Theme,
     labels: List[String],
     data: List[Series],
+    g: Geo,
     hovered: Option[u64],
     format: fn(f64) -> String,
 ) -> ui_core.vnode.View[Msg] {
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut chars: u64 = 1
+    for i in 0u64 .. g.n {
+        let c = string.scalar_count(label_at(labels, i))
+        if c > chars { chars = c }
+    }
+    let slot_w = std.float.max_f32(g.axis_w, text_w(chars))
+    let mut slot: List[ui_core.vnode.View[Msg]] = list.new()
+    if let Some(i) = hovered {
+        list.push(mut slot, small(th, label_at(labels, i), th.text_muted))
+    }
+    // The slot and the row's gap end at the plot's left edge, where the legend starts.
+    let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row(
+        [W(slot_w - 12.0), Shrink(0.0), AlignItems(AlignCenter), JustifyContent(JustifyEnd)],
+        take slot,
+    )]
     match hovered {
         Some(i) => {
-            list.push(mut kids, small(th, label_at(labels, i), th.text_muted))
             for si in 0u64 .. list.len(data) {
                 let mut s = string.new()
                 if string.byte_len(data[si].name) > 0 {
@@ -474,7 +493,9 @@ fn frame[Msg](
 // The chart's outer column: a group named `label` (left unnamed, and so out of the
 // accessibility tree, when the label is blank) holding the header and the frame.
 fn chart_root[Msg](label: String, width: f32, take kids: List[ui_core.vnode.View[Msg]]) -> ui_core.vnode.View[Msg] {
-    let v = ui_core.vnode.col([W(width), Gap(6.0), SemRole(RoleGroup)], take kids)
+    // The gap under the header leaves room for the top tick label, which stands half its
+    // height above the plot, so the label keeps clear of the legend.
+    let v = ui_core.vnode.col([W(width), Gap(6.0 + TICK_HALF), SemRole(RoleGroup)], take kids)
     if string.byte_len(label) > 0 { ui_core.vnode.named(take v, string.from(label)) } else { v }
 }
 
@@ -556,7 +577,7 @@ pub fn line_chart[Msg](
     }
 
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    if has_header(data, o, hovered) { list.push(mut kids, header(th, labels, data, hovered, format)) }
+    if has_header(data, o, hovered) { list.push(mut kids, header(th, labels, data, g, hovered, format)) }
     list.push(mut kids, frame(th, key, label, labels, g, sc, summary(data, n, sc, format), take names, take fills, take marks, format))
     chart_root(label, o.width, take kids)
 }
@@ -699,7 +720,7 @@ pub fn bar_chart[Msg](
 
     let marks: List[ui_core.vnode.View[Msg]] = list.new()
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    if has_header(data, o, hovered) { list.push(mut kids, header(th, labels, data, hovered, format)) }
+    if has_header(data, o, hovered) { list.push(mut kids, header(th, labels, data, g, hovered, format)) }
     list.push(mut kids, frame(th, key, label, labels, g, sc, summary(data, n, sc, format), take names, take fills, take marks, format))
     chart_root(label, o.width, take kids)
 }
