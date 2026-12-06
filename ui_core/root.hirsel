@@ -2185,9 +2185,85 @@ fn paint_text_sel(
     id: u32,
 ) {
     let fill = geom.color_scale_alpha(vis.sel_color, opacity)
-    for r in ui_text.text.range_rects(lay, total, vis.sel_lo, vis.sel_hi) {
-        scene.scene_push_rect(mut scratch, geom.rect(ox + r.x, oy + r.y, r.w, r.h), geom.corners_all(2.0), false, fill, geom.transparent(), 0.0, id)
+    paint_sel_rows(mut scratch, ui_text.text.range_rects(lay, total, vis.sel_lo, vis.sel_hi), ox, oy, fill, id)
+}
+
+// The rows of a selection, one per line, each the whole line box tall so that they meet.
+// Only the selection's own top and bottom corners are rounded: rounded corners where two
+// rows meet would leave notches between them.
+fn paint_sel_rows(mut scratch: scene.Scene, rows: List[ui_text.text.SelectionRect], ox: f32, oy: f32, fill: geom.Color, id: u32) {
+    let n = list.len(rows)
+    for i in 0 .. n {
+        let r = rows[i]
+        let top: f32 = if i == 0 { 2.0 } else { 0.0 }
+        let bottom: f32 = if i + 1 == n { 2.0 } else { 0.0 }
+        scene.scene_push_rect(
+            mut scratch,
+            geom.rect(ox + r.x, oy + r.y, r.w, r.h),
+            geom.Corners(tl: top, tr: top, br: bottom, bl: bottom),
+            false,
+            fill,
+            geom.transparent(),
+            0.0,
+            id,
+        )
     }
+}
+
+// The fills behind the spans of a rich text node, the chips or the others. Fills of one
+// colour that touch on a line are one rectangle: a tint across several spans must not
+// darken where its pieces would overlap. A chip stands a little past its text; any other
+// fill covers the text's own advance on the whole line box, so it reaches neither the next
+// glyph nor short of the line below.
+fn paint_span_fills(
+    mut scratch: scene.Scene,
+    lay: ui_text.text.TextLayout,
+    spans: List[vnode.RichSpan],
+    chips: bool,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    id: u32,
+) {
+    let span_n = list.len(spans)
+    let fill_n = list.len(lay.fills)
+    let mut fi: u64 = 0
+    while fi < fill_n {
+        let f = lay.fills[fi]
+        let bi: u64 = int.widen(f.brush_index)
+        let mut fj = fi + 1
+        if bi < span_n && spans[bi].chip == chips {
+            let mut x1 = f.x1
+            while fj < fill_n {
+                let g = lay.fills[fj]
+                let gi: u64 = int.widen(g.brush_index)
+                if gi >= span_n || spans[gi].chip != chips || !fill_joins(f, x1, spans[bi].bg, g, spans[gi].bg) { break }
+                x1 = g.x1
+                fj += 1
+            }
+            let w = std.float.max_f32(x1 - f.x0, 0.0f32)
+            let (r, radii) = if chips {
+                (geom.rect(ox + f.x0 - 3.0, oy + f.y0, w + 6.0, f.y1 - f.y0), geom.corners_all(4.0))
+            } else {
+                let (top, h) = line_box_at(lay, (f.y0 + f.y1) * 0.5)
+                (geom.rect(ox + f.x0, oy + top, w, h), geom.corners_zero())
+            }
+            scene.scene_push_rect(mut scratch, r, radii, false, geom.color_scale_alpha(spans[bi].bg, opacity), geom.transparent(), 0.0, id)
+        }
+        fi = fj
+    }
+}
+
+// The top and height of the line of `lay` that the point `y` below its top is on.
+fn line_box_at(lay: ui_text.text.TextLayout, y: f32) -> (f32, f32) noalloc {
+    let mut top: f32 = 0.0
+    let n = list.len(lay.lines)
+    for li in 0 .. n {
+        let h = lay.lines[li].height
+        if float.lt(y, top + h) || li + 1 == n { return (top, h) }
+        top += h
+    }
+    (0.0f32, 0.0f32)
 }
 
 fn paint_node_into_fragment[Msg](
@@ -2399,41 +2475,16 @@ fn paint_node_into_fragment[Msg](
         let oy = wr.y + st.pad.top
         let span_n = list.len(t.rich_spans[idx])
         if let Some(lay) = t.text_layouts[idx] {
+            // Chips (inline code, pills) go under the selection, which shows over them like
+            // over any text; search matches and other plain fills go over it, so a match
+            // still shows inside a selection. All of them are under the text.
+            paint_span_fills(mut scratch, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
             if vis.sel_hi > vis.sel_lo {
                 let mut total: u64 = 0
                 for sp in t.rich_spans[idx] { total += string.byte_len(sp.text) }
                 paint_text_sel(mut scratch, lay, total, vis, ox, oy, eff_opacity, id)
             }
-            // Fills of one colour that touch on a line are one rectangle: a selection or a
-            // tint across several spans must not darken where its pieces would overlap.
-            let fill_n = list.len(lay.fills)
-            let mut fi: u64 = 0
-            while fi < fill_n {
-                let f = lay.fills[fi]
-                let bi: u64 = int.widen(f.brush_index)
-                let mut x1 = f.x1
-                let mut fj = fi + 1
-                if bi < span_n {
-                    while fj < fill_n {
-                        let g = lay.fills[fj]
-                        let gi: u64 = int.widen(g.brush_index)
-                        if gi >= span_n || !fill_joins(f, x1, t.rich_spans[idx][bi].bg, g, t.rich_spans[idx][gi].bg) { break }
-                        x1 = g.x1
-                        fj += 1
-                    }
-                    scene.scene_push_rect(
-                        mut scratch,
-                        geom.rect(ox + f.x0 - 3.0, oy + f.y0, std.float.max_f32(x1 - f.x0, 0.0f32) + 6.0, f.y1 - f.y0),
-                        geom.corners_all(4.0),
-                        false,
-                        geom.color_scale_alpha(t.rich_spans[idx][bi].bg, eff_opacity),
-                        geom.transparent(),
-                        0.0,
-                        id,
-                    )
-                }
-                fi = fj
-            }
+            paint_span_fills(mut scratch, lay, t.rich_spans[idx], false, ox, oy, eff_opacity, id)
             for g in lay.glyphs {
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
