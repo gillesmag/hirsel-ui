@@ -186,6 +186,9 @@ pub type RenderRoot[Msg] {
     hovered_node: u32,
     // Nearest ancestor of `hovered_node` (inclusive) that declares hover visuals; it carries `flags.hovered`.
     hover_styled_node: u32,
+    // `hover_styled_node` while the primary button is held on it and it has a pressed look;
+    // it carries `flags.active`.
+    pressed_node: u32,
     captured_node: u32,
     drag_node: u32,
     // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
@@ -248,6 +251,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         focused_via_keyboard: false,
         hovered_node: arena.NONE_NODE,
         hover_styled_node: arena.NONE_NODE,
+        pressed_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
         drag_key: 0u64,
@@ -798,6 +802,35 @@ fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
     }
 }
 
+// Shows the pressed look on the hover-styled node while the pointer holds it, and takes it
+// off again on release, on a cancelled press, or when the hover moves to another node.
+fn sync_pressed[Msg](mut rr: RenderRoot[Msg]) {
+    let mut want = arena.NONE_NODE
+    if rr.captured_node != arena.NONE_NODE && rr.hover_styled_node != arena.NONE_NODE {
+        let idx: u64 = int.widen(rr.hover_styled_node)
+        if idx < list.len(rr.tree.pressed_visuals) {
+            match rr.tree.pressed_visuals[idx] {
+                Some(_) => { want = rr.hover_styled_node },
+                None => {},
+            }
+        }
+    }
+    if want == rr.pressed_node { return }
+    if rr.pressed_node != arena.NONE_NODE {
+        let old_idx: u64 = int.widen(rr.pressed_node)
+        if old_idx < list.len(rr.tree.flags) {
+            rr.tree.flags[old_idx].active = false
+            arena.mark_dirty_paint_only(mut rr.tree, rr.pressed_node)
+        }
+    }
+    rr.pressed_node = want
+    if want != arena.NONE_NODE {
+        let new_idx: u64 = int.widen(want)
+        rr.tree.flags[new_idx].active = true
+        arena.mark_dirty_paint_only(mut rr.tree, want)
+    }
+}
+
 // Two-tier back-to-front hit-test (GPUI BlockMouse vs BlockMouseExceptScroll + keyboard-suppresses-hover).
 fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     let mut new_hover = arena.NONE_NODE
@@ -864,6 +897,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
             arena.mark_dirty_paint_only(mut rr.tree, styled)
         }
     }
+    sync_pressed(mut rr)
 
     // Resolve effective cursor from active drag target or hovered ancestor chain.
     let mut want_cursor: u32 = 0
@@ -1566,7 +1600,10 @@ fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
         list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key, cancelled: cancelled))
     }
     rr.drag_node = arena.NONE_NODE
-    if cancelled { rr.captured_node = arena.NONE_NODE }
+    if cancelled {
+        rr.captured_node = arena.NONE_NODE
+        sync_pressed(mut rr)
+    }
     true
 }
 
@@ -1770,6 +1807,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 return
             }
             rr.captured_node = rr.hovered_node
+            sync_pressed(mut rr)
             rr.drag_node = arena.NONE_NODE
             let mut clicked_focus = arena.NONE_NODE
             let mut window_drag = false
@@ -1830,6 +1868,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             if window_drag {
                 // The host's move takes the pointer, so no release follows this press.
                 rr.captured_node = arena.NONE_NODE
+                sync_pressed(mut rr)
                 list.push(mut rr.signals, SigWindowDrag(double_click: clicks == 2))
             }
             if clicked_focus != arena.NONE_NODE {
@@ -2133,6 +2172,13 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 // ============================================================================
 
 fn effective_visual[Msg](t: arena.RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
+    // A press is the most immediate state, so its look wins over focus and hover.
+    if t.flags[idx].active {
+        match t.pressed_visuals[idx] {
+            Some(pv) => { return pv },
+            None => {},
+        }
+    }
     if t.flags[idx].focused {
         match t.focus_visuals[idx] {
             Some(fv) => fv,
