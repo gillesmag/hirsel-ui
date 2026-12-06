@@ -38,6 +38,11 @@ const CARD_HEAD: f32 = 30.0
 const GAP: f32 = 12.0
 // Height of a section header of the log.
 const HEADER_H: f32 = 28.0
+// A log row's number and level sit in boxes this wide, so its text starts at the same place
+// on every row however many digits the number has (up to six, at 11.5pt mono).
+const LOG_NO_W: f32 = 44.0
+const LOG_LEVEL_W: f32 = 40.0
+const LOG_GAP: f32 = 8.0
 
 // Commands of the palette.
 const CMD_JUMP: u32 = 1
@@ -190,28 +195,36 @@ fn stage_of(i: u64) -> String {
     else { "hit test" }
 }
 
-// A further line of a log row, indented under its text.
+// A further line of a log row, indented to line up with its text.
 fn detail_line[Msg](th: ui_widgets.theme.Theme, take s: String) -> ui_core.vnode.View[Msg] {
     let mut one: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(take s, [FontSize(11.5), FontId(th.font_mono), TextColor(th.text_muted)])]
-    ui_core.vnode.box_v([PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 28.0f32))], take one)
+    let indent = LOG_NO_W + LOG_LEVEL_W + LOG_GAP * 2.0
+    ui_core.vnode.box_v([PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: indent))], take one)
+}
+
+// `s` in mono `tint` in a box `w` wide, against its right edge when `end`.
+fn log_cell[Msg](th: ui_widgets.theme.Theme, take s: String, w: f32, end: bool, tint: ui_core.geom.Color) -> ui_core.vnode.View[Msg] {
+    let mut one: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(take s, [FontSize(11.5), FontId(th.font_mono), TextColor(tint)])]
+    ui_core.vnode.row([W(w), JustifyContent(if end { JustifyEnd } else { JustifyStart })], take one)
 }
 
 fn log_row[Msg](th: ui_widgets.theme.Theme, d: Demo, i: u64) -> ui_core.vnode.View[Msg] {
     if i % SECTION == 0 {
-        return log_header(th, i)
+        return log_header(th, i, 0.0f32)
     }
     let level = log_level(i)
     let tint = if level == 2 { th.danger } else if level == 1 { th.warning } else { th.text_muted }
-    let mut head = string.new()
-    string.push_u64(mut head, i)
-    string.push(mut head, if level == 2 { "  error  " } else if level == 1 { "  warn   " } else { "  info   " })
+    let mut no = string.new()
+    string.push_u64(mut no, i)
+    let word = if level == 2 { "error" } else if level == 1 { "warn" } else { "info" }
     let mut text = stage_of(i)
     string.push(mut text, " pass took ")
     string.push_u64(mut text, scramble(i + 3) % 900 + 40)
     string.push(mut text, " us")
-    let mut top: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(take head, [FontSize(11.5), FontId(th.font_mono), TextColor(tint)]),
+    let mut top: List[ui_core.vnode.View[Msg]] = [log_cell(th, take no, LOG_NO_W, true, tint),
+        log_cell(th, string.from(word), LOG_LEVEL_W, false, tint),
         ui_core.vnode.text_v(take text, [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)])]
-    let mut lines: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([AlignItems(AlignCenter)], take top)]
+    let mut lines: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.row([AlignItems(AlignCenter), Gap(LOG_GAP)], take top)]
     let n = log_lines(i)
     if n >= 2 {
         let mut more = string.new()
@@ -240,7 +253,10 @@ fn log_row[Msg](th: ui_widgets.theme.Theme, d: Demo, i: u64) -> ui_core.vnode.Vi
     )
 }
 
-fn log_header[Msg](th: ui_widgets.theme.Theme, i: u64) -> ui_core.vnode.View[Msg] {
+// The header of the section starting at row `i`, its top corners rounded by `top_r`: the
+// copy pinned over the top of the log takes the log's corners, or the rounded clip would cut
+// its border away there.
+fn log_header[Msg](th: ui_widgets.theme.Theme, i: u64, top_r: f32) -> ui_core.vnode.View[Msg] {
     let mut text = "Section "
     string.push_u64(mut text, i / SECTION + 1)
     let mut span = "rows "
@@ -250,7 +266,10 @@ fn log_header[Msg](th: ui_widgets.theme.Theme, i: u64) -> ui_core.vnode.View[Msg
     let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(take text, [FontSize(12.0), FontId(th.font_ui), TextColor(th.text)]),
         ui_core.vnode.text_v(take span, [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)])]
     ui_core.vnode.row(
-        [H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyBetween), PadXY(x: 10.0, y: 0.0), Bg(th.surface_raised), Border(width: 1.0, color: th.border)],
+        [
+            H(HEADER_H), AlignItems(AlignCenter), JustifyContent(JustifyBetween), PadXY(x: 10.0, y: 0.0), Bg(th.surface_raised),
+            Border(width: 1.0, color: th.border), Radii(ui_core.geom.Corners(tl: top_r, tr: top_r, br: 0.0f32, bl: 0.0f32)),
+        ],
         take kids,
     )
 }
@@ -657,7 +676,7 @@ fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
     let scroller = ui_widgets.vrows.rows_view(log_key(), [W(inner_w), H(inner_h)], win, "Log", take rows)
     let pin = ui_widgets.vrows.pinned_header(d.log, d.log_headers)
     let header: ui_core.vnode.View[DemoMsg] = match pin {
-        Some(p) => log_header(th, d.log_headers[p.section]),
+        Some(p) => log_header(th, d.log_headers[p.section], th.radius_sm),
         None => ui_core.vnode.empty(),
     }
     let body = ui_widgets.sticky.sticky_view(
