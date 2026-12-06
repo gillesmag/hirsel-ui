@@ -159,16 +159,8 @@ vec4 sample_image_bilinear(uint base, uint w, uint h, vec2 uv) {
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
-void main() {
-    Instance inst = insts[v_inst_id];
-    vec2 p = v_local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard;
-    }
-    if (g.opaque_pass != 0u) {
-        out_color = inst.fill;
-        return;
-    }
+// The premultiplied colour of the instance at p, before its clip.
+vec4 shade(Instance inst, vec2 p) {
     uint kind = inst.params.y;
     float border_w = uintBitsToFloat(inst.params.x);
     float sigma = uintBitsToFloat(inst.params.z);
@@ -181,31 +173,26 @@ void main() {
         if (border_w > 0.0 && inst.border.a > 0.0) {
             float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
             float ring = max(0.0, cov - inner);
-            out_color = inst.fill * inner + inst.border * ring;
-            return;
+            return inst.fill * inner + inst.border * ring;
         }
-        out_color = inst.fill * cov;
-        return;
+        return inst.fill * cov;
     } else if (kind == KIND_GRADIENT) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         float t = clamp((p.y - inst.rect.y) / max(inst.rect.w, 1e-4), 0.0, 1.0);
-        out_color = mix(inst.fill, inst.border, t) * cov;
-        return;
+        return mix(inst.fill, inst.border, t) * cov;
     } else if (kind == KIND_SHADOW) {
         float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
         float gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
         float gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        out_color = inst.fill * clamp(gx * gy, 0.0, 1.0);
-        return;
+        return inst.fill * clamp(gx * gy, 0.0, 1.0);
     } else if (kind == KIND_INSET_SHADOW) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float inside = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
         float gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
         float gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        out_color = inst.fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
-        return;
+        return inst.fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
     } else if (kind == KIND_DASHED) {
         vec2 lp = p - center;
         float d = rounded_box_sdf(lp, half_sz, inst.radii);
@@ -222,20 +209,17 @@ void main() {
         float period = dash + gap;
         float phase = arc - floor(arc / period) * period;
         float dash_cov = min(clamp(phase * g.scale_factor, 0.0, 1.0), clamp((dash - phase) * g.scale_factor, 0.0, 1.0));
-        out_color = inst.fill * (ring * dash_cov);
-        return;
+        return inst.fill * (ring * dash_cov);
     } else if (kind == KIND_SEGMENT) {
         vec2 pa = p - inst.uv.xy;
         vec2 ba = inst.uv.zw - inst.uv.xy;
         float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
         float d = length(pa - ba * h) - border_w;
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        out_color = inst.fill * cov;
-        return;
+        return inst.fill * cov;
     } else if (kind == KIND_ARC) {
         float d = arc_sdf(p - center, inst.uv.x, inst.uv.y, inst.uv.z, border_w);
-        out_color = inst.fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        return;
+        return inst.fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
     } else if (kind == KIND_IMAGE) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
@@ -245,25 +229,53 @@ void main() {
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
         vec4 premul = vec4(tex.rgb * tex.a, tex.a);
-        out_color = premul * inst.fill * cov;
-        return;
+        return premul * inst.fill * cov;
     } else if (kind == KIND_BACKDROP_BLUR) {
         // Frosted-glass single-pass fallback tint (multi-pass render targets handle full Gaussian blur).
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
-        out_color = vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
-        return;
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
-        discard;
+        return vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
     } else if (kind == KIND_GLYPH) {
         vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));
         vec2 em_pt = vec2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
         float cov = eval_windfoil_coverage(
             inst.aux.x, inst.aux.y, inst.border.x, inst.border.y, em_pt, sigma / max(g.scale_factor, 0.25)
         );
-        out_color = inst.fill * cov;
+        return inst.fill * cov;
+    }
+    return vec4(0.0);
+}
+
+// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
+// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+float clip_coverage(Instance inst, vec2 p) {
+    uint flags = inst.aux.z;
+    if ((flags & 0xFFFFFFF0u) == 0u) return 1.0;
+    vec4 radii = vec4(
+        float((flags >> 4u) & 127u),
+        float((flags >> 11u) & 127u),
+        float((flags >> 18u) & 127u),
+        float((flags >> 25u) & 127u)
+    ) * 0.5;
+    vec2 half_sz = (inst.clip.zw - inst.clip.xy) * 0.5;
+    float d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    return clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+}
+
+void main() {
+    Instance inst = insts[v_inst_id];
+    vec2 p = v_local_pos;
+    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+        discard;
+    }
+    if (g.opaque_pass != 0u) {
+        out_color = inst.fill;
         return;
     }
-    out_color = vec4(0.0);
+    uint kind = inst.params.y;
+    if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
+        discard;
+    }
+    out_color = shade(inst, p) * clip_coverage(inst, p);
 }

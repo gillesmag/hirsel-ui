@@ -401,6 +401,108 @@ vec4 eval_card_field(uint field_id, vec4 rect, vec4 radii, vec4 fill, vec4 uv, u
   return acc * fill.a;
 }
 
+// The premultiplied colour of instance iid at p, before its clip.
+vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params, vec4 uv, uvec4 aux, vec2 p) {
+  uint kind = params.y;
+  float border_w = uintBitsToFloat(params.x);
+  float sigma = uintBitsToFloat(params.z);
+  vec2 half_sz = rect.zw * 0.5;
+  vec2 center = rect.xy + half_sz;
+
+  if (kind == KIND_RECT) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    if (border_w > 0.0 && border.a > 0.0) {
+      float inner = clamp(0.5 - (d + border_w) * u_scale, 0.0, 1.0);
+      float ring = max(0.0, cov - inner);
+      return fill * inner + border * ring;
+    }
+    return fill * cov;
+  } else if (kind == KIND_GRADIENT) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    float t = clamp((p.y - rect.y) / max(rect.w, 1e-4), 0.0, 1.0);
+    return mix(fill, border, t) * cov;
+  } else if (kind == KIND_SHADOW) {
+    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
+    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
+    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
+    return fill * clamp(gx * gy, 0.0, 1.0);
+  } else if (kind == KIND_INSET_SHADOW) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float inside = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
+    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
+    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
+    return fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
+  } else if (kind == KIND_DASHED) {
+    vec2 lp = p - center;
+    float d = rounded_box_sdf(lp, half_sz, radii);
+    float outer = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    float inner = clamp(0.5 - (d + border_w) * u_scale, 0.0, 1.0);
+    float ring = max(0.0, outer - inner);
+    float dist_h = abs(half_sz.y - abs(lp.y));
+    float dist_v = abs(half_sz.x - abs(lp.x));
+    float arc = (dist_h <= dist_v)
+      ? ((lp.y < 0.0) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + rect.z + rect.w))
+      : ((lp.x >= 0.0) ? ((lp.y + half_sz.y) + rect.z) : ((half_sz.y - lp.y) + rect.z * 2.0 + rect.w));
+    float dash = max(sigma, 1.0);
+    float gap = max(uv.x, 1.0);
+    float period = dash + gap;
+    float phase = arc - floor(arc / period) * period;
+    float dash_cov = min(clamp(phase * u_scale, 0.0, 1.0), clamp((dash - phase) * u_scale, 0.0, 1.0));
+    return fill * (ring * dash_cov);
+  } else if (kind == KIND_SEGMENT) {
+    vec2 pa = p - uv.xy;
+    vec2 ba = uv.zw - uv.xy;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    float d = length(pa - ba * h) - border_w;
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    return fill * cov;
+  } else if (kind == KIND_ARC) {
+    float d = arc_sdf(p - center, uv.x, uv.y, uv.z, border_w);
+    return fill * clamp(0.5 - d * u_scale, 0.0, 1.0);
+  } else if (kind == KIND_IMAGE) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
+    vec2 suv = mix(uv.xy, uv.zw, t);
+    uint img_w = aux.y & 0xFFFFu;
+    uint img_h = (aux.y >> 16u) & 0xFFFFu;
+    vec4 tex = sample_image_bilinear(aux.x, img_w, img_h, suv);
+    vec4 premul = vec4(tex.rgb * tex.a, tex.a);
+    return premul * fill * cov;
+  } else if (kind == KIND_BACKDROP_BLUR) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
+    return vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
+  } else if (kind == KIND_CARD_FIELD) {
+    return eval_card_field(iid, rect, radii, fill, uv, aux, p);
+  } else if (kind == KIND_GLYPH) {
+    vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
+    vec2 em_pt = vec2(mix(uv.x, uv.z, t.x), mix(uv.w, uv.y, t.y));
+    float cov = eval_windfoil_coverage(aux.x, aux.y, border.x, border.y, em_pt, sigma / max(u_scale, 0.25));
+    return fill * cov;
+  }
+  return vec4(0.0);
+}
+
+// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
+// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+float clip_coverage(vec4 clip, uint flags, vec2 p) {
+  if ((flags & 0xFFFFFFF0u) == 0u) return 1.0;
+  vec4 radii = vec4(
+    float((flags >> 4u) & 127u),
+    float((flags >> 11u) & 127u),
+    float((flags >> 18u) & 127u),
+    float((flags >> 25u) & 127u)
+  ) * 0.5;
+  vec2 half_sz = (clip.zw - clip.xy) * 0.5;
+  float d = rounded_box_sdf(p - clip.xy - half_sz, half_sz, radii);
+  return clamp(0.5 - d * u_scale, 0.0, 1.0);
+}
+
 void main() {
   uint iid = v_inst_id;
   vec4 rect = uintBitsToFloat(load_inst_vec(iid, 0u));
@@ -419,102 +521,8 @@ void main() {
     return;
   }
   uint kind = params.y;
-  float border_w = uintBitsToFloat(params.x);
-  float sigma = uintBitsToFloat(params.z);
-  vec2 half_sz = rect.zw * 0.5;
-  vec2 center = rect.xy + half_sz;
-
-  if (kind == KIND_RECT) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    if (border_w > 0.0 && border.a > 0.0) {
-      float inner = clamp(0.5 - (d + border_w) * u_scale, 0.0, 1.0);
-      float ring = max(0.0, cov - inner);
-      out_color = fill * inner + border * ring;
-      return;
-    }
-    out_color = fill * cov;
-    return;
-  } else if (kind == KIND_GRADIENT) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float t = clamp((p.y - rect.y) / max(rect.w, 1e-4), 0.0, 1.0);
-    out_color = mix(fill, border, t) * cov;
-    return;
-  } else if (kind == KIND_SHADOW) {
-    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
-    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
-    out_color = fill * clamp(gx * gy, 0.0, 1.0);
-    return;
-  } else if (kind == KIND_INSET_SHADOW) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float inside = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
-    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
-    out_color = fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
-    return;
-  } else if (kind == KIND_DASHED) {
-    vec2 lp = p - center;
-    float d = rounded_box_sdf(lp, half_sz, radii);
-    float outer = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float inner = clamp(0.5 - (d + border_w) * u_scale, 0.0, 1.0);
-    float ring = max(0.0, outer - inner);
-    float dist_h = abs(half_sz.y - abs(lp.y));
-    float dist_v = abs(half_sz.x - abs(lp.x));
-    float arc = (dist_h <= dist_v)
-      ? ((lp.y < 0.0) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + rect.z + rect.w))
-      : ((lp.x >= 0.0) ? ((lp.y + half_sz.y) + rect.z) : ((half_sz.y - lp.y) + rect.z * 2.0 + rect.w));
-    float dash = max(sigma, 1.0);
-    float gap = max(uv.x, 1.0);
-    float period = dash + gap;
-    float phase = arc - floor(arc / period) * period;
-    float dash_cov = min(clamp(phase * u_scale, 0.0, 1.0), clamp((dash - phase) * u_scale, 0.0, 1.0));
-    out_color = fill * (ring * dash_cov);
-    return;
-  } else if (kind == KIND_SEGMENT) {
-    vec2 pa = p - uv.xy;
-    vec2 ba = uv.zw - uv.xy;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
-    float d = length(pa - ba * h) - border_w;
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    out_color = fill * cov;
-    return;
-  } else if (kind == KIND_ARC) {
-    float d = arc_sdf(p - center, uv.x, uv.y, uv.z, border_w);
-    out_color = fill * clamp(0.5 - d * u_scale, 0.0, 1.0);
-    return;
-  } else if (kind == KIND_IMAGE) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
-    vec2 suv = mix(uv.xy, uv.zw, t);
-    uint img_w = aux.y & 0xFFFFu;
-    uint img_h = (aux.y >> 16u) & 0xFFFFu;
-    vec4 tex = sample_image_bilinear(aux.x, img_w, img_h, suv);
-    vec4 premul = vec4(tex.rgb * tex.a, tex.a);
-    out_color = premul * fill * cov;
-    return;
-  } else if (kind == KIND_BACKDROP_BLUR) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
-    out_color = vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
-    return;
-  } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
-    discard;
-  } else if (kind == KIND_CARD_FIELD) {
-    out_color = eval_card_field(iid, rect, radii, fill, uv, aux, p);
-    return;
-  } else if (kind == KIND_GLYPH) {
-    vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
-    vec2 em_pt = vec2(mix(uv.x, uv.z, t.x), mix(uv.w, uv.y, t.y));
-    float cov = eval_windfoil_coverage(aux.x, aux.y, border.x, border.y, em_pt, sigma / max(u_scale, 0.25));
-    out_color = fill * cov;
-    return;
-  }
-  out_color = vec4(0.0);
+  if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) discard;
+  out_color = shade(iid, rect, radii, fill, border, params, uv, aux, p) * clip_coverage(clip, aux.z, p);
 }
 `;
 

@@ -495,18 +495,16 @@ static float4 eval_card_field(
     return acc * inst.fill.a;
 }
 
-fragment float4 fs_main(
-    VertexOut in [[stage_in]],
-    constant Globals& g [[buffer(0)]],
-    device const Instance* insts [[buffer(1)]],
-    device const uint4* outlines [[buffer(2)]],
-    device const uint* image_pixels [[buffer(3)]]
+// The premultiplied colour of the instance at p, before its clip.
+static float4 shade(
+    Instance inst,
+    uint inst_id,
+    constant Globals& g,
+    device const Instance* insts,
+    device const uint4* outlines,
+    device const uint* image_pixels,
+    float2 p
 ) {
-    Instance inst = insts[in.inst_id];
-    float2 p = in.local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard_fragment();
-    }
     uint kind = inst.params.y;
     float border_w = as_type<float>(inst.params.x);
     float sigma = as_type<float>(inst.params.z);
@@ -576,13 +574,8 @@ fragment float4 fs_main(
         float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
         // ImageStore pixels are straight alpha; the pipeline blends premultiplied colour.
         return float4(tex.rgb * tex.a, tex.a) * inst.fill * cov;
-    } else if (kind == KIND_BACKDROP_BLUR) {
-        // Drawn by the host's post passes (vs_post / fs_post), never as an uber quad.
-        discard_fragment();
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
-        discard_fragment();
     } else if (kind == KIND_CARD_FIELD) {
-        return eval_card_field(inst, in.inst_id, insts, outlines, p, g.scale_factor);
+        return eval_card_field(inst, inst_id, insts, outlines, p, g.scale_factor);
     } else if (kind == KIND_GLYPH) {
         float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
         float2 em_pt = float2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
@@ -592,6 +585,43 @@ fragment float4 fs_main(
         return inst.fill * cov;
     }
     return float4(0.0f);
+}
+
+// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
+// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+static float clip_coverage(Instance inst, float2 p, float scale) {
+    uint flags = inst.aux.z;
+    if ((flags & 0xFFFFFFF0u) == 0u) return 1.0f;
+    float4 radii = float4(
+        float((flags >> 4u) & 127u),
+        float((flags >> 11u) & 127u),
+        float((flags >> 18u) & 127u),
+        float((flags >> 25u) & 127u)
+    ) * 0.5f;
+    float2 half_sz = (inst.clip.zw - inst.clip.xy) * 0.5f;
+    float d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    return clamp(0.5f - d * scale, 0.0f, 1.0f);
+}
+
+fragment float4 fs_main(
+    VertexOut in [[stage_in]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]],
+    device const uint4* outlines [[buffer(2)]],
+    device const uint* image_pixels [[buffer(3)]]
+) {
+    Instance inst = insts[in.inst_id];
+    float2 p = in.local_pos;
+    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+        discard_fragment();
+    }
+    uint kind = inst.params.y;
+    // Backdrop blur is drawn by the host's post passes (vs_post / fs_post), never as an uber
+    // quad; layer marks and field data records are never drawn.
+    if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
+        discard_fragment();
+    }
+    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p) * clip_coverage(inst, p, g.scale_factor);
 }
 
 // ============================================================================

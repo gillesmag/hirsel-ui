@@ -428,6 +428,7 @@ pub fn render_scene_with_images(
         let cy1 = float.from_bits32(sc.words[base + 27])
         let aux0 = sc.words[base + 28]
         let aux1 = sc.words[base + 29]
+        let flags = sc.words[base + 30]
         let node_id = sc.words[base + 31]
 
         if kind == ui_core.scene.KIND_LAYER {
@@ -461,6 +462,13 @@ pub fn render_scene_with_images(
         let hy = rh * 0.5
         let mid_x = rx + hx
         let mid_y = ry + hy
+        // A rounded clip trims coverage at its corners, the same SDF the shaders use.
+        let rounded_clip = (flags & ui_core.scene.CLIP_RADII_MASK) != 0
+        let clip_r = ui_core.scene.clip_radii_unpack(flags)
+        let chx = (cx1 - cx0) * 0.5
+        let chy = (cy1 - cy0) * 0.5
+        let cmx = cx0 + chx
+        let cmy = cy0 + chy
 
         if kind == ui_core.scene.KIND_BACKDROP_BLUR {
             apply_backdrop_blur(
@@ -613,6 +621,15 @@ pub fn render_scene_with_images(
                     sg = fg * cov
                     sb = fbl * cov
                     sa = fa * cov
+                }
+
+                if rounded_clip && float.gt(sa, 0.0f32) {
+                    let cd = rounded_box_sdf(lx - cmx, ly - cmy, chx, chy, clip_r.tl, clip_r.tr, clip_r.br, clip_r.bl)
+                    let ccov = std.float.clamp_f32(0.5f32 - cd * scale, 0.0f32, 1.0f32)
+                    sr = sr * ccov
+                    sg = sg * ccov
+                    sb = sb * ccov
+                    sa = sa * ccov
                 }
 
                 if float.gt(sa, 1.0e-4f32) {
