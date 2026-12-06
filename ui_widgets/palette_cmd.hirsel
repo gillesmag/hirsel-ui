@@ -11,7 +11,8 @@
 //
 // The app keeps a `Palette` and its `Command`s, shows `palette_view` while it is open, and
 // hands it its keys (`key_pressed`), the field's text (`text_changed`), a press on a row
-// (`picked`) and, after each layout, `sync`.
+// (`picked`), drags (`on_drag`) and, after each layout and on each frame while `animating`,
+// `sync`.
 //
 // Matching is by character, compared in Unicode case-folded form: "É" finds "é". A
 // character whose fold is several characters ("ß") is compared by the first of them.
@@ -264,10 +265,14 @@ pub type Palette {
     pointer_seen: bool,
     pointer_x: f32,
     pointer_y: f32,
+    // The list's scroll bar, and whether the next `sync` shows it for a moment: a list
+    // that opens longer than it shows says so.
+    bar: scrollbar.Bar,
+    bar_reveal: bool,
 }
 
 pub fn palette_new() -> Palette {
-    Palette(open: false, query: string.new(), rows: list.new(), at: None, recent: list.new(), scroll_y: 0.0f32, seen_y: 0.0f32, focus_wanted: false, opened: 0u64, pointer_seen: false, pointer_x: 0.0f32, pointer_y: 0.0f32)
+    Palette(open: false, query: string.new(), rows: list.new(), at: None, recent: list.new(), scroll_y: 0.0f32, seen_y: 0.0f32, focus_wanted: false, opened: 0u64, pointer_seen: false, pointer_x: 0.0f32, pointer_y: 0.0f32, bar: scrollbar.bar_new(true, ROW_H), bar_reveal: false)
 }
 
 fn filtering(p: Palette) -> bool noalloc {
@@ -388,6 +393,8 @@ pub fn open(mut p: Palette, cmds: List[Command]) {
     p.focus_wanted = true
     p.opened += 1
     p.pointer_seen = false
+    p.bar = scrollbar.bar_new(true, ROW_H)
+    p.bar_reveal = true
     refill(mut p, cmds)
 }
 
@@ -483,6 +490,34 @@ pub fn list_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("palette_list", key)
 }
 
+// Key of the list's scroll bar, which takes its drags (`on_drag`).
+pub fn bar_key(key: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("palette_bar", key)
+}
+
+fn list_pos(p: Palette) -> scrollbar.ScrollPos noalloc {
+    let all: f32 = float.from_int(list.len(p.rows))
+    scrollbar.scroll_pos(list_height(p), all * ROW_H, p.scroll_y)
+}
+
+// The scroll bar is fading or paging: keep drawing frames and calling `sync`.
+pub fn animating(p: Palette, now: f64) -> bool noalloc {
+    p.open && scrollbar.animating(p.bar, now)
+}
+
+// A drag step on the palette with `key`. True when it was on its scroll bar.
+pub fn on_drag(mut p: Palette, key: u64, d: ui_core.root.PointerDrag, now: f64) -> bool {
+    if !p.open || d.key != bar_key(key) { return false }
+    let track = list_height(p)
+    let jump = (d.mods & ui_core.root.MOD_ALT) != 0
+    let at = list_pos(p)
+    match scrollbar.dragged(mut p.bar, at, track, d.rel_y * track, jump, now) {
+        Some(y) => { p.scroll_y = y },
+        None => {},
+    }
+    true
+}
+
 // Key of the row of the command at index `cmd`.
 pub fn row_key(key: u64, cmd: u64, recent: bool) -> u64 noalloc {
     ui_core.vnode.key_indexed(if recent { "palette_recent" } else { "palette_row" }, mix(key, cmd))
@@ -496,9 +531,10 @@ pub fn text_changed(mut p: Palette, cmds: List[Command], key: u64, text_key: u64
 }
 
 // After each layout: gives the search field the keyboard when the palette has just opened,
-// takes in a scroll of the list, and puts the highlight on the command the pointer has moved
-// onto. True when the view must be rebuilt.
-pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
+// takes in a scroll of the list, puts the highlight on the command the pointer has moved
+// onto, and moves the scroll bar on. `now` is the app's clock in seconds. True when the view
+// must be rebuilt.
+pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
     if !p.open { return false }
     let mut changed = false
     if p.focus_wanted && ui_core.root.focus_key(mut rr, input_key(key, p)) {
@@ -532,7 +568,18 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64)
             }
         }
     }
-    changed
+    let track = list_height(p)
+    let pos = list_pos(p)
+    if p.bar_reveal {
+        p.bar_reveal = false
+        scrollbar.reveal(mut p.bar, pos, track, now)
+    }
+    let bs = scrollbar.sync(mut p.bar, rr, bar_key(key), pos, now)
+    match bs.scroll_to {
+        Some(y) => { p.scroll_y = y; changed = true },
+        None => {},
+    }
+    changed || bs.changed
 }
 
 fn piece(text: String, lo: u64, hi: u64) -> String {
@@ -629,6 +676,7 @@ pub fn palette_view[Msg](
         take no_submit,
     ), "Command")
     let n = list.len(p.rows)
+    let all: f32 = float.from_int(n)
     let list_h = list_height(p)
     let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
     let mut shown_scroll: f32 = 0.0
@@ -667,7 +715,15 @@ pub fn palette_view[Msg](
         shown_scroll,
         ui_core.vnode.col([AlignItems(AlignStretch)], take rows),
     ), "Commands")
-    let mut kids: List[ui_core.vnode.View[Msg]] = [take field, take scroller]
+    // The bar sits in the card's right padding, clear of the rows' highlight.
+    let bar: ui_core.vnode.View[Msg] = ui_core.vnode.overlay(
+        ui_core.vnode.key_indexed("palette_bar_at", key),
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 9.0, 0.0),
+        [SemHidden],
+        scrollbar.scrollbar_v(th, bar_key(key), p.bar, scrollbar.scroll_pos(list_h, all * ROW_H, shown_scroll), list_h),
+    )
+    let scrolled = ui_core.vnode.box_v([Col, H(list_h), AlignItems(AlignStretch)], [take scroller, take bar])
+    let mut kids: List[ui_core.vnode.View[Msg]] = [take field, take scrolled]
     let card = ui_core.vnode.col(
         [
             W(width),
@@ -684,5 +740,7 @@ pub fn palette_view[Msg](
         take kids,
     )
     let spec = ui_core.vnode.spec_popup(AnchorTopCenter, AnchorTopCenter, 0.0, 72.0, 120, DismissModal)
-    ui_core.vnode.named(ui_core.vnode.popup(key, spec, [SemRole(RoleDialog), SemModal], take on_dismiss, take card), "Command palette")
+    // The page behind is inert while the palette is open, so it is dimmed to show that.
+    let ops: List[ui_core.style.StyleOp] = [SemRole(RoleDialog), SemModal, Scrim(th.scrim)]
+    ui_core.vnode.named(ui_core.vnode.popup(key, spec, take ops, take on_dismiss, take card), "Command palette")
 }
