@@ -257,6 +257,10 @@ pub type Table {
     anchor_col: u64,
     // The table holds the keyboard focus (`sync`).
     focused: bool,
+    // The row and the column handle under the pointer (`sync`). A row is drawn in pieces,
+    // the frozen block over the rest, so no one node's hover look can tint all of it.
+    hover_row: Option[u64],
+    hover_handle: Option[u64],
     // A drag across the rows is under way.
     sweeping: bool,
     // The row last pressed and when, while that press can still become a double press.
@@ -295,7 +299,7 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         shown: list.new(), xs: list.new(), frozen: 0u64, virtual_cols: false, reorderable: false, auto_fit: false,
         stick: false, lift: HeadIdle, shifts: take shifts, moving: false, motion_at: 0.0f64,
         mode: PickOff, sel: list.new(), cursor: None, anchor: 0u64, cur_col: 0u64, anchor_col: 0u64,
-        focused: false, sweeping: false, pressed_row: None, row_pressed_at: 0.0f64, event: TableNone,
+        focused: false, hover_row: None, hover_handle: None, sweeping: false, pressed_row: None, row_pressed_at: 0.0f64, event: TableNone,
     )
     refresh(mut t)
     t
@@ -1472,6 +1476,22 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
         t.focused = focused
         changed = true
     }
+    let mut hover_row: Option[u64] = None
+    if ui_core.root.hover_within(rr, body_key(key)) {
+        let built = visible_rows(t)
+        for i in built.start .. built.end {
+            if hover_row == None && ui_core.root.hover_within(rr, grid_row_key(key, i)) { hover_row = Some(i) }
+        }
+    }
+    let mut hover_handle: Option[u64] = None
+    for c in t.shown {
+        if hover_handle == None && ui_core.root.hover_within(rr, handle_key(key, c)) { hover_handle = Some(c) }
+    }
+    if hover_row != t.hover_row || hover_handle != t.hover_handle {
+        t.hover_row = hover_row
+        t.hover_handle = hover_handle
+        changed = true
+    }
     let dt: f32 = float.narrow(now - t.motion_at)
     t.motion_at = now
     if t.moving {
@@ -1526,6 +1546,12 @@ fn narrow_u32(v: u64) -> u32 noalloc {
     if v > 0xFFFFFFFF { 0xFFFFFFFF } else { int.narrow(v) }
 }
 
+// Width of a row: the columns', or the view's where the columns end short of its right
+// edge, so stripes, the selection and the cursor run on to the frame as the header does.
+fn row_width(t: Table) -> f32 noalloc {
+    std.float.max_f32(total_width(t), t.view_w)
+}
+
 // Where the columns are scrolled to, as the scroll view is given it.
 fn side(t: Table) -> f32 noalloc {
     std.float.clamp_f32(t.scroll_x, 0.0f32, max_scroll_x(t))
@@ -1536,9 +1562,11 @@ pub fn text_cell[Msg](th: theme.Theme, take text: String, strong: bool) -> ui_co
     ui_core.vnode.text_v(take text, [FontSize(12.5), FontId(th.font_ui), TextColor(if strong { th.text } else { th.text_muted })])
 }
 
-fn row_tint(th: theme.Theme, selected: bool, striped: bool) -> ui_core.geom.Color noalloc {
+fn row_tint(th: theme.Theme, selected: bool, hovered: bool, striped: bool) -> ui_core.geom.Color noalloc {
     if selected {
         th.surface_raised
+    } else if hovered {
+        th.hover
     } else if striped {
         ui_core.geom.color_scale_alpha(th.surface_alt, 0.45)
     } else {
@@ -1671,12 +1699,12 @@ pub fn table_row[Msg](
     take on_click: Msg,
     take cells: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
-    let bg = row_tint(th, selected, striped)
+    let bg = row_tint(th, selected, false, striped)
     let kids = row_kids(th, t, index, false, bg, by_place(t, take cells))
     ui_core.vnode.clickable(
         row_key,
         [
-            Row, W(total_width(t)), H(t.row_h), AlignItems(AlignCenter), Bg(bg), Cursor(CursorPointer),
+            Row, W(row_width(t)), H(t.row_h), AlignItems(AlignCenter), Bg(bg), Cursor(CursorPointer),
             SemRole(RoleRow), SemSelected(selected), SemPos(pos: narrow_u32(index + 1), count: narrow_u32(t.total)),
         ],
         [Bg(th.surface_alt)],
@@ -1697,12 +1725,12 @@ pub fn table_row_var[Msg](
     take on_click: Msg,
     take cells: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
-    let bg = row_tint(th, selected, striped)
+    let bg = row_tint(th, selected, false, striped)
     let kids = row_kids(th, t, index, false, bg, by_place(t, take cells))
     let row = ui_core.vnode.clickable(
         ui_core.vnode.key_indexed("table_row_var", mix(key, index)),
         [
-            Row, W(total_width(t)), MinH(t.row_h), AlignItems(AlignStretch), Bg(bg), Cursor(CursorPointer),
+            Row, W(row_width(t)), MinH(t.row_h), AlignItems(AlignStretch), Bg(bg), Cursor(CursorPointer),
             SemRole(RoleRow), SemSelected(selected), SemPos(pos: narrow_u32(index + 1), count: narrow_u32(t.total)),
         ],
         [Bg(th.surface_alt)],
@@ -1712,7 +1740,7 @@ pub fn table_row_var[Msg](
     let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
     list.push(mut one, take row)
     // The node `vrows` measures.
-    ui_core.vnode.keyed_box(vrows.row_key(body_key(key), index), [W(total_width(t))], take one)
+    ui_core.vnode.keyed_box(vrows.row_key(body_key(key), index), [W(row_width(t))], take one)
 }
 
 // One row of a table that keeps its own selection (`set_select`), or of one whose columns
@@ -1729,11 +1757,11 @@ pub fn grid_row[Msg](
     let by_row = t.mode == PickRow || t.mode == PickRows
     let selected = by_row && row_selected(t, index)
     let at_cursor = by_row && t.focused && t.cursor == Some(index)
-    let bg = row_tint(th, selected, striped)
+    let bg = row_tint(th, selected, t.hover_row == Some(index), striped)
     let kids = row_kids(th, t, index, true, bg, take cells)
     let mut ops: List[ui_core.style.StyleOp] = list.with_capacity(10)
     list.push(mut ops, Row)
-    list.push(mut ops, W(total_width(t)))
+    list.push(mut ops, W(row_width(t)))
     if t.variable {
         list.push(mut ops, MinH(t.row_h))
         list.push(mut ops, AlignItems(AlignStretch))
@@ -1753,7 +1781,7 @@ pub fn grid_row[Msg](
     if !t.variable { return row }
     let mut one: List[ui_core.vnode.View[Msg]] = list.with_capacity(1)
     list.push(mut one, take row)
-    ui_core.vnode.keyed_box(vrows.row_key(body_key(key), index), [W(total_width(t))], take one)
+    ui_core.vnode.keyed_box(vrows.row_key(body_key(key), index), [W(row_width(t))], take one)
 }
 
 // The header of the column in place `slot`: its title and, on its right edge, its handle.
@@ -1790,28 +1818,45 @@ fn header_cell[Msg](th: theme.Theme, key: u64, t: Table, slot: u64, focus_key: u
     let name = if string.byte_len(c.label) > 0 { string.from(c.label) } else { string.from(c.title) }
     let mut group: List[ui_core.vnode.View[Msg]] = list.with_capacity(2)
     if t.reorderable {
-        // A press sorts when it is let go where it began; a drag carries the column.
+        // A press sorts when it is let go where it began; a drag carries the column. The
+        // table takes the press, so the header only lights up under the pointer.
         list.push(mut cell_ops, Draggable)
-        list.push(mut group, ui_core.vnode.described(ui_core.vnode.keyed_box(head_key(key, i), cell_ops, take cell), take name, string.from(order)))
+        let base = ui_core.style.resolve_ops(cell_ops)
+        let head: ui_core.vnode.View[Msg] = BoxNode(
+            key: head_key(key, i),
+            style: base,
+            hover_style: Some(ui_core.style.resolve_ops_base(base, [Bg(th.hover)])),
+            pressed_style: None,
+            on_click: None,
+            label: string.new(),
+            value: string.new(),
+            children: take cell,
+        )
+        list.push(mut group, ui_core.vnode.described(take head, take name, string.from(order)))
     } else if c.sortable {
         let col_idx: u32 = int.narrow(i)
         list.push(mut group, ui_core.vnode.described(
-            ui_core.vnode.clickable(head_key(key, i), cell_ops, [Bg(th.surface_raised)], on_sort(col_idx), take cell),
+            ui_core.vnode.clickable(head_key(key, i), cell_ops, [Bg(th.hover)], on_sort(col_idx), take cell),
             take name,
             string.from(order),
         ))
     } else {
         list.push(mut group, ui_core.vnode.described(ui_core.vnode.keyed_box(head_key(key, i), cell_ops, take cell), take name, string.from(order)))
     }
-    // The handle: a hairline that thickens when it is focused or held.
+    // The handle: a hairline that thickens under the pointer, and more when it is focused
+    // or held. The last frozen column has none at rest, since the frozen block's divider
+    // already marks that edge and the two side by side would read as one thick line.
     let held = resizing_col(t) == Some(i)
     let focused = focus_key != 0 && focus_key == handle_focus_key(key, i)
+    let hovered = c.resizable && t.hover_handle == Some(i)
+    let lit = held || focused || hovered
+    let edge = slot + 1 == frozen_count(t)
     let none: List[ui_core.vnode.View[Msg]] = list.new()
     let line = ui_core.vnode.box_v(
         [
-            W(if held || focused { 3.0 } else { 1.0 }),
-            H(if held || focused { HEADER_H } else { HEADER_H - 12.0 }),
-            Bg(if held || focused { th.border_focus } else { th.border }),
+            W(if held || focused { 3.0 } else if hovered { 2.0 } else { 1.0 }),
+            H(if lit { HEADER_H } else { HEADER_H - 12.0 }),
+            Bg(if lit { th.border_focus } else if edge { ui_core.geom.transparent() } else { th.border }),
         ],
         take none,
     )
@@ -1901,7 +1946,7 @@ pub fn table_view[Msg](
     on_sort: fn(u32) -> Msg,
     take rows: List[ui_core.vnode.View[Msg]],
 ) -> ui_core.vnode.View[Msg] {
-    let total_w = total_width(t)
+    let total_w = row_width(t)
     let mut body: List[ui_core.vnode.View[Msg]] = list.with_capacity(list.len(rows) + 2)
     if float.gt(range.top_spacer, 0.0f32) {
         let none: List[ui_core.vnode.View[Msg]] = list.new()
@@ -1951,10 +1996,20 @@ pub fn table_view[Msg](
     list.push(mut area_ops, AlignItems(AlignStretch))
     if t.mode != PickOff { list.push(mut area_ops, Draggable) }
     list.push(mut kids, ui_core.vnode.keyed_box(cells_key(key), area_ops, take area))
-    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 5)
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 6)
     list.push(mut all, Col)
     list.push(mut all, AlignItems(AlignStretch))
     list.push(mut all, Clip)
+    // The children clip to inside the frame, so they start inside it too: else its border
+    // covers the cursor row's ends and the first and last pixel of every column.
+    let mut frame: f32 = 0.0
+    for op in ops {
+        match op {
+            Border(width, color: _) => { frame = width },
+            _ => {},
+        }
+    }
+    if float.gt(frame, 0.0f32) { list.push(mut all, Pad(frame)) }
     for op in ops { list.push(mut all, op) }
     // Rows are built only where they show, so the table says how many there are.
     list.push(mut all, SemRole(RoleTable))
