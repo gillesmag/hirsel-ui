@@ -36,13 +36,15 @@ pub type ComboState {
     // The input had the keyboard at the last `sync`.
     focused: bool,
     fade: fade.Fade,
+    // Where the pointer was at the last `sync` while open (`select.pointer_moved`).
+    seen: Option[ui_core.geom.Point],
 }
 
 pub fn combo_new(free_text: bool) -> ComboState {
     ComboState(
         query: string.new(), open: false, shown: list.new(), at: None, picked: None,
         free_text: free_text, reveal: false, scroll: 0.0f32, room: 0.0f32,
-        open_on_focus: false, focused: false, fade: fade.fade_new(),
+        open_on_focus: false, focused: false, fade: fade.fade_new(), seen: None,
     )
 }
 
@@ -103,6 +105,7 @@ pub fn close_combo(mut st: ComboState) {
     st.open = false
     st.at = None
     st.reveal = false
+    st.seen = None
 }
 
 // The input's text changed to `value`.
@@ -113,6 +116,7 @@ pub fn text_changed(mut st: ComboState, labels: List[String], disabled: List[boo
     st.open = true
     st.at = first_row(st, disabled)
     st.reveal = true
+    st.seen = None
 }
 
 // Opens the list from the keyboard. Text that stands for a picked option does not filter:
@@ -131,6 +135,7 @@ fn open_list(mut st: ComboState, labels: List[String], disabled: List[bool]) {
     }
     st.open = true
     st.reveal = true
+    st.seen = None
 }
 
 fn take_option(mut st: ComboState, labels: List[String], option: u64) {
@@ -229,16 +234,27 @@ pub fn focus_changed(mut st: ComboState, labels: List[String], disabled: List[bo
     false
 }
 
-// Call once per frame after layout.
+// Call once per frame after layout. As in a select, a moving pointer takes the highlight to
+// the row under it.
 pub fn sync[Msg](mut st: ComboState, mut rr: ui_core.root.RenderRoot[Msg], key: u64, labels: List[String], disabled: List[bool], now: f64) -> bool {
     let opened = focus_changed(mut st, labels, disabled, ui_core.root.focus_within(rr, key))
+    let mut lit = false
+    if st.open && select.pointer_moved(rr, mut st.seen) {
+        for r in 0 .. list.len(st.shown) {
+            let next = select.pointed_row(r, off(disabled, st.shown[r]))
+            if ui_core.root.hover_within(rr, option_key(key, st.shown[r])) && !select.same_row(st.at, next) {
+                st.at = next
+                lit = true
+            }
+        }
+    }
     let item = match st.at {
         Some(r) => if r < list.len(st.shown) { Some(option_key(key, st.shown[r])) } else { None },
         None => None,
     }
     let a = select.sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
     let b = fade.fade_step(mut st.fade, st.open, now)
-    opened || a || b
+    opened || lit || a || b
 }
 
 // The list is fading in or out: keep frames coming.
@@ -270,11 +286,11 @@ pub fn combo_view[Msg](
             SemPopup,
             SemExpanded(st.open),
             W(width),
-            PadXY(x: 10.0, y: 7.0),
+            PadXY(x: select.FIELD_PAD_X, y: 7.0),
             Radius(th.radius_sm),
             Bg(th.surface_alt),
             Border(width: 1.0, color: if st.open { th.border_focus } else { th.border }),
-            FontSize(13.0),
+            FontSize(select.FONT_SIZE),
             FontId(th.font_ui),
             TextColor(th.text),
         ],
@@ -295,14 +311,14 @@ pub fn combo_view[Msg](
                 Some(p) => p == option,
                 None => false,
             }
-            list.push(mut rows, select.option_row(th, option_key(key, option), string.from(labels[option]), width - 8.0, lit, ticked, off(disabled, option), r + 1, n, on_pick(option)))
+            list.push(mut rows, select.option_row(th, option_key(key, option), string.from(labels[option]), width - 2.0 * select.PANEL_PAD, lit, ticked, off(disabled, option), r + 1, n, on_pick(option)))
         }
         if n == 0 {
             let note = if st.free_text { "No matches. Enter keeps the text." } else { "No matches" }
             list.push(mut rows, ui_core.vnode.keyed_box(
                 ui_core.vnode.key_indexed("combo_empty", key),
-                [Row, AlignItems(AlignCenter), W(width - 8.0), H(select.ROW_H), PadXY(x: 8.0, y: 4.0), SemRole(RoleStatus)],
-                [ui_core.vnode.text_v(string.from(note), [FontSize(12.5), FontId(th.font_ui), TextColor(th.text_muted)])],
+                [Row, AlignItems(AlignCenter), W(width - 2.0 * select.PANEL_PAD), H(select.ROW_H), PadXY(x: 8.0, y: 4.0), SemRole(RoleStatus)],
+                [ui_core.vnode.text_v(string.from(note), [FontSize(select.FONT_SIZE), FontId(th.font_ui), TextColor(th.text_muted)])],
             ))
         }
         let height = select.list_height(if n == 0 { 1 } else { n }, st.room)
