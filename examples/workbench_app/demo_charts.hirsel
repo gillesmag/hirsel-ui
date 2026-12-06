@@ -45,6 +45,8 @@ pub type Demo {
 const GAP: f32 = 12.0
 const CARD_PAD: f32 = 12.0
 const HEAD_H: f32 = 24.0
+// The progress bars on the progress indicators card.
+const PROGRESS_BAR_W: f32 = 160.0
 // Samples the live chart keeps, and the seconds between two.
 const LIVE_POINTS: u64 = 60
 const LIVE_EVERY_S: f64 = 0.1
@@ -175,10 +177,11 @@ fn pill(th: ui_widgets.theme.Theme, key: u64, take s: String, on: bool, msg: Dem
     )
 }
 
+// A framed card `w` wide and `h` tall, or as tall as what it holds when `h` is None.
 fn card(
     th: ui_widgets.theme.Theme,
     w: f32,
-    h: f32,
+    h: Option[f32],
     take title: String,
     take tools: List[ui_core.vnode.View[DemoMsg]],
     take body: List[ui_core.vnode.View[DemoMsg]],
@@ -189,10 +192,9 @@ fn card(
     ]
     let mut kids: List[ui_core.vnode.View[DemoMsg]] = [ui_core.vnode.row([W(w - 2.0 * CARD_PAD), H(HEAD_H), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take head)]
     for take v in take body { list.push(mut kids, take v) }
-    ui_core.vnode.col(
-        [W(w), H(h), Pad(CARD_PAD), Gap(8.0), Clip, Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)],
-        take kids,
-    )
+    let mut ops: List[ui_core.style.StyleOp] = [W(w), Pad(CARD_PAD), Gap(8.0), Clip, Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border)]
+    if let Some(fixed) = h { list.push(mut ops, H(fixed)) }
+    ui_core.vnode.col(take ops, take kids)
 }
 
 // The plot height that fits a framed chart with a readout row and x labels in a card `h` tall.
@@ -205,7 +207,7 @@ fn line_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     let mut o = ui_widgets.chart.opts(w - 2.0 * CARD_PAD)
     o.height = plot_h(h, true)
     o.range = Some(ui_widgets.chart.ValueRange(lo: 0.0f64, hi: 60.0f64))
-    card(th, w, h, "Load by day", list.new(), [
+    card(th, w, Some(h), "Load by day", list.new(), [
         ui_widgets.chart.line_chart(th, line_key(), "Load by day", days(), load_data(), o, d.line_hover, percent),
     ])
 }
@@ -224,7 +226,7 @@ fn live_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     }
     let mut values: List[f64] = list.new()
     for v in d.live { list.push(mut values, v) }
-    card(th, w, h, "Frame time, live", take latest, [
+    card(th, w, Some(h), "Frame time, live", take latest, [
         ui_widgets.chart.line_chart(th, live_key(), "Frame time", no_labels, [ui_widgets.chart.series("", take values)], o, none, millis),
     ])
 }
@@ -238,7 +240,7 @@ fn bars_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vno
     ro.readout = false
     let none: Option[ui_core.geom.Color] = None
     card(
-        th, w, h, "Sales by quarter",
+        th, w, Some(h), "Sales by quarter",
         [
             pill(th, mode_key(false), "Grouped", !d.stacked, BarsStacked(false)),
             pill(th, mode_key(true), "Stacked", d.stacked, BarsStacked(true)),
@@ -274,7 +276,8 @@ fn range_views(th: ui_widgets.theme.Theme, d: Demo) -> List[ui_core.vnode.View[D
     [take slider, take recorder]
 }
 
-// The spinner, the loader and the progress circle, one under the other.
+// The spinner, the loader and the progress circle, one under the other, then progress bars
+// empty, part way and done, and a row of badges.
 fn progress_views(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.View[DemoMsg] {
     let spin = ui_widgets.indicators.loop_phase(d.now, ui_widgets.indicators.SPINNER_LOOP_S)
     let turn = ui_widgets.indicators.loop_phase(d.now, ui_widgets.indicators.LOADER_LOOP_S)
@@ -283,23 +286,37 @@ fn progress_views(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.View[Dem
     let spinner: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.spinner(th, 18.0, spin, "Loading")
     let loader: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.loader(th, 18.0, turn, "Working")
     let circle: ui_core.vnode.View[DemoMsg] = ui_widgets.indicators.progress_circle(th, 18.0, done, "Upload")
+    let queued: ui_core.vnode.View[DemoMsg] = ui_widgets.controls.progress_bar(th, "Queued", PROGRESS_BAR_W, 6.0f32, 0.0f32, th.accent)
+    let copying: ui_core.vnode.View[DemoMsg] = ui_widgets.controls.progress_bar(th, "Copying", PROGRESS_BAR_W, 6.0f32, 0.62f32, th.accent)
+    // A finished bar turns the success colour, as the Run Suite dialog's does.
+    let copied: ui_core.vnode.View[DemoMsg] = ui_widgets.controls.progress_bar(th, "Copied", PROGRESS_BAR_W, 6.0f32, 1.0f32, th.success)
     ui_core.vnode.col([Gap(10.0)], [
         ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take spinner, text(th, "Spinner", 11.5, th.text_muted)]),
         ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take loader, text(th, "Loader", 11.5, th.text_muted)]),
         ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take circle, text(th, "Progress circle", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take queued, text(th, "Queued, 0%", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take copying, text(th, "Copying, 62%", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], [take copied, text(th, "Copied", 11.5, th.text_muted)]),
+        ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter), Wrap], [
+            ui_widgets.controls.badge(th, "Live", th.success),
+            ui_widgets.controls.badge(th, "Beta", th.accent),
+            ui_widgets.controls.badge(th, "Deprecated", th.warning),
+            ui_widgets.controls.badge(th, "Failed", th.danger),
+        ]),
     ])
 }
 
 fn controls_card(th: ui_widgets.theme.Theme, d: Demo, part: u32, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
     if part == PART_RANGE {
-        return card(th, w, h, "Range slider and shortcut recorder", list.new(), [ui_core.vnode.row([Gap(28.0), Wrap], range_views(th, d))])
+        return card(th, w, Some(h), "Range slider and shortcut recorder", list.new(), [ui_core.vnode.row([Gap(28.0), Wrap], range_views(th, d))])
     }
     if part == PART_PROGRESS {
-        return card(th, w, h, "Progress indicators", list.new(), [progress_views(th, d)])
+        // As tall as its rows: a fixed height left a band of empty card under them.
+        return card(th, w, None, "Progress indicators", list.new(), [progress_views(th, d)])
     }
     let mut kids = range_views(th, d)
     list.push(mut kids, progress_views(th, d))
-    card(th, w, h, "Range, shortcut and progress", list.new(), [ui_core.vnode.row([Gap(28.0), Wrap], take kids)])
+    card(th, w, Some(h), "Range, shortcut and progress", list.new(), [ui_core.vnode.row([Gap(28.0), Wrap], take kids)])
 }
 
 pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, part: u32, w: f32, h: f32) -> ui_core.vnode.View[DemoMsg] {
@@ -307,7 +324,7 @@ pub fn demo_view(th: ui_widgets.theme.Theme, d: Demo, part: u32, w: f32, h: f32)
     if part == PART_BARS { return bars_card(th, d, w, std.float.min_f32(h, 460.0f32)) }
     if part == PART_LIVE { return live_card(th, d, w, std.float.min_f32(h, 380.0f32)) }
     if part == PART_RANGE { return controls_card(th, d, part, std.float.min_f32(w, 560.0f32), std.float.min_f32(h, 250.0f32)) }
-    if part == PART_PROGRESS { return controls_card(th, d, part, std.float.min_f32(w, 360.0f32), std.float.min_f32(h, 180.0f32)) }
+    if part == PART_PROGRESS { return controls_card(th, d, part, std.float.min_f32(w, 360.0f32), h) }
     let left_w = std.float.max_f32((w - GAP) * 0.46, 200.0f32)
     let right_w = std.float.max_f32(w - left_w - GAP, 200.0f32)
     let top_h = std.float.max_f32((h - GAP) * 0.56, 150.0f32)
