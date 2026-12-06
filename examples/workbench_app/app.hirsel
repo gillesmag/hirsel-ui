@@ -605,6 +605,26 @@ fn editor_spans(text: String, look: ui_widgets.textarea.TextAreaLook) -> List[ui
     spans
 }
 
+// Advance of a character of the monospaced font, as a share of its size.
+const MONO_ADVANCE: f32 = 0.6
+
+// Width of `chars` characters of the monospaced font at `size`.
+fn mono_w(chars: u64, size: f32) -> f32 noalloc {
+    let c: f32 = float.from_int(chars)
+    c * MONO_ADVANCE * size
+}
+
+// `text` (ASCII) in the monospaced font at `size`, cut to fit `room` with an ellipsis.
+fn fit_mono(take text: String, room: f32, size: f32) -> String {
+    let n = string.byte_len(text)
+    if float.le(mono_w(n, size), room) { return text }
+    let fits: u64 = to_u64(float.floor(room / (MONO_ADVANCE * size)))
+    if fits <= 1 { return "\u{2026}" }
+    let mut out = bytes_to_string(string.as_bytes(text), 0, fits - 1)
+    string.push(mut out, "\u{2026}")
+    out
+}
+
 fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[WorkbenchMsg] {
     let mut fname = pkg_name(st.selected_pkg)
     if st.selected_pkg == 0 { string.push(mut fname, "/outline.hirsel") }
@@ -613,29 +633,39 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
     else if st.selected_pkg == 3 { string.push(mut fname, "/raster.hirsel") }
     else { string.push(mut fname, "/host.hirsel") }
 
+    let mode_text = if st.native_textarea_mode { "Native TextArea" } else { "Rich Syntax" }
+    let hint_text = if st.native_textarea_mode {
+        "2D select · Ctrl+Z/Y"
+    } else if st.editor_focused {
+        "editing · Ctrl+C/V/Z · Esc"
+    } else {
+        "click to edit"
+    }
+    // The file name gives way when the panel is narrow, so the buttons keep their gap and the
+    // panel's padding: it ends in an ellipsis where it would run into them. Everything in the
+    // header is monospaced, so the room is counted in characters. Should the count be out,
+    // the name is still cut at its own edge rather than pushing the buttons out.
+    let panel_w = std.float.max_f32(split_first_px(st) - 6.0, 0.0f32)
+    let buttons_w = mono_w(string.scalar_count(mode_text), 11.0) + 16.0 + 6.0 + mono_w(string.scalar_count(hint_text), 11.0) + 16.0
+    let name_room = panel_w - 32.0 - 14.0 - 8.0 - 8.0 - buttons_w
+    let shown_name = fit_mono(take fname, name_room, 12.5)
     let mut hdr_left: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.icon(ui_text.outline.ICON_CODE, 14.0f32, p.th.accent),
-        label(take fname, 12.5, fonts.mono, p.th.text)]
+        ui_core.vnode.row([Shrink(1.0), MinW(0.0), Clip], [ui_core.vnode.text_v(take shown_name, [FontSize(12.5), FontId(fonts.mono), TextColor(p.th.text), NoWrap])])]
     let mode_btn = ui_core.vnode.button(
         ui_core.vnode.key_str("editor_mode_btn"),
-        if st.native_textarea_mode { "Native TextArea" } else { "Rich Syntax" },
+        take mode_text,
         [PadXY(x: 8.0, y: 3.0), Radius(6.0), Bg(p.th.surface_alt), TextColor(p.th.accent), FontSize(11.0), FontId(fonts.mono)],
         [Bg(p.th.surface_raised)],
         ToggleEditorMode,
     )
     let mut hdr_right: List[ui_core.vnode.View[WorkbenchMsg]] = [take mode_btn, chip(
-        if st.native_textarea_mode {
-            "2D select · Ctrl+Z/Y"
-        } else if st.editor_focused {
-            "editing · Ctrl+C/V/Z · Esc"
-        } else {
-            "click to edit"
-        },
+        take hint_text,
         if st.editor_focused || st.native_textarea_mode { p.th.success } else { p.th.text_muted },
         p.th.surface_alt,
         fonts.mono,
     )]
-    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left),
-        ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take hdr_right)]
+    let mut hdr: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([Gap(8.0), Shrink(1.0), MinW(0.0), AlignItems(AlignCenter)], take hdr_left),
+        ui_core.vnode.row([Gap(6.0), Shrink(0.0), AlignItems(AlignCenter)], take hdr_right)]
 
     let well = if st.native_textarea_mode {
         ui_core.vnode.text_area(
@@ -668,10 +698,14 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.View[
         )
     }
 
-    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), AlignItems(AlignCenter)], take hdr),
+    let mut kids: List[ui_core.vnode.View[WorkbenchMsg]] = [ui_core.vnode.row([JustifyContent(JustifyBetween), Gap(8.0), AlignItems(AlignCenter)], take hdr),
         take well]
     let mut ops = panel_ops(st, p)
     list.push(mut ops, W(std.float.max_f32(split_first_px(st) - 6.0, 0.0f32)))
+    // Inside its memo (a column) the panel would keep the height of all its lines and run
+    // past its pane, where the page's clip cuts its foot off square. It gives that up to the
+    // pane instead, and the well takes what is left.
+    list.push(mut ops, Shrink(1.0))
     ui_core.vnode.col(take ops, take kids)
 }
 
