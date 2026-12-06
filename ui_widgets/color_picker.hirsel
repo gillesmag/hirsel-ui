@@ -470,28 +470,69 @@ pub fn square_width(width: f32) -> f32 noalloc {
 
 const STRIP_W: f32 = 16.0
 
+// The thumbs are white with a thin dark outline round them, so they show on any colour under
+// them and on a pale card where they hang past the edge.
+fn thumb_outline() -> ui_core.geom.Color noalloc { ui_core.geom.rgba(0.0, 0.0, 0.0, 0.5) }
+
 fn ring[Msg](x: f32, y: f32, key: u64) -> ui_core.vnode.View[Msg] {
     let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let white = ui_core.vnode.box_v(
+        [W(12.0), H(12.0), Radius(6.0), Border(width: 2.0, color: ui_core.geom.hex(0xFFFFFF))],
+        take none,
+    )
     let dot = ui_core.vnode.box_v(
         [
-            W(12.0), H(12.0), Radius(6.0), Border(width: 2.0, color: ui_core.geom.hex(0xFFFFFF)),
-            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.6)),
+            W(14.0), H(14.0), Radius(7.0), Pad(1.0), Border(width: 1.0, color: thumb_outline()),
+            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)),
         ],
-        take none,
+        [take white],
     )
     ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopLeft, AnchorCenter, x, y), [SemHidden], take dot)
 }
 
 fn bar[Msg](y: f32, key: u64) -> ui_core.vnode.View[Msg] {
     let none: List[ui_core.vnode.View[Msg]] = list.new()
-    let line = ui_core.vnode.box_v(
-        [
-            W(STRIP_W + 4.0), H(5.0), Radius(2.5), Border(width: 1.5, color: ui_core.geom.hex(0xFFFFFF)),
-            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.6)),
-        ],
+    let white = ui_core.vnode.box_v(
+        [W(STRIP_W + 4.0), H(5.0), Radius(2.5), Border(width: 1.5, color: ui_core.geom.hex(0xFFFFFF))],
         take none,
     )
+    let line = ui_core.vnode.box_v(
+        [
+            W(STRIP_W + 6.0), H(7.0), Radius(3.5), Pad(1.0), Border(width: 1.0, color: thumb_outline()),
+            Shadow(blur: 3.0, dy: 0.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)),
+        ],
+        [take white],
+    )
     ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopCenter, AnchorCenter, 0.0, y), [SemHidden], take line)
+}
+
+// A checkerboard `w` by `h` in squares of `cell`, shown through translucent colours. The
+// parent clips the squares that run past its edges.
+fn checker[Msg](w: f32, h: f32, cell: f32) -> ui_core.vnode.View[Msg] {
+    let light = ui_core.geom.hex(0xFFFFFF)
+    let dark = ui_core.geom.hex(0xCCCCCC)
+    let res_c: Result[u32, FloatError] = float.to_int(float.ceil(w / cell))
+    let res_r: Result[u32, FloatError] = float.to_int(float.ceil(h / cell))
+    let n_cols: u32 = match res_c { Ok(v) => v, Error(_) => 1u32 }
+    let n_rows: u32 = match res_r { Ok(v) => v, Error(_) => 1u32 }
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+    for r in 0u32 .. n_rows {
+        let mut cells: List[ui_core.vnode.View[Msg]] = list.new()
+        for c in 0u32 .. n_cols {
+            let none: List[ui_core.vnode.View[Msg]] = list.new()
+            list.push(mut cells, ui_core.vnode.box_v([W(cell), H(cell), Bg(if (r + c) % 2 == 0 { light } else { dark })], take none))
+        }
+        list.push(mut rows, ui_core.vnode.row([], take cells))
+    }
+    ui_core.vnode.col([W(w), H(h), Clip, SemHidden], take rows)
+}
+
+// A plain box filling its parent from the top left, drawn over the checkerboard before it.
+fn cover[Msg](w: f32, h: f32, ops: List[ui_core.style.StyleOp], key: u64) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut all: List[ui_core.style.StyleOp] = [W(w), H(h)]
+    for op in ops { list.push(mut all, op) }
+    ui_core.vnode.overlay(key, ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 0.0, 0.0), [SemHidden], ui_core.vnode.box_v(take all, take none))
 }
 
 fn push_percent(mut s: String, x: f32) {
@@ -557,17 +598,19 @@ pub fn color_picker_view[Msg: plain](
             take none,
         ))
     }
-    list.push(mut columns, ring(p.hsv.s * sq_w, (1.0 - p.hsv.v) * height, ui_core.vnode.key_indexed("color_thumb", key)))
+    // The frame is drawn over the gradients, and the thumb is a sibling after the framed box so
+    // the frame does not cross it.
+    let mut sq_kids: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.box_v([W(sq_w), H(height), Row, Border(width: 1.0, color: focus_ring(th, on_square))], take columns),
+        ring(p.hsv.s * sq_w, (1.0 - p.hsv.v) * height, ui_core.vnode.key_indexed("color_thumb", key)),
+    ]
     let square = ui_core.vnode.focusable(
         part_focus_key(key, PartSquare), 0, 0u64,
         ui_core.vnode.described(
             ui_core.vnode.keyed_box(
                 part_key(key, PartSquare),
-                [
-                    W(sq_w), H(height), Row, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_square)),
-                    SemRole(RoleSlider),
-                ],
-                take columns,
+                [W(sq_w), H(height), Draggable, Cursor(CursorPointer), SemRole(RoleSlider)],
+                take sq_kids,
             ),
             "Saturation and brightness",
             square_text(p.hsv),
@@ -590,19 +633,22 @@ pub fn color_picker_view[Msg: plain](
             take none,
         ))
     }
-    list.push(mut bands, bar(p.hsv.h / 360.0 * height, ui_core.vnode.key_indexed("color_hue_thumb", key)))
+    let mut hue_kids: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.box_v([W(STRIP_W), H(height), Col, Border(width: 1.0, color: focus_ring(th, on_hue))], take bands),
+        bar(p.hsv.h / 360.0 * height, ui_core.vnode.key_indexed("color_hue_thumb", key)),
+    ]
     let hue = ui_core.vnode.focusable(
         part_focus_key(key, PartHue), 0, 0u64,
         ui_core.vnode.named(
             ui_core.vnode.keyed_box(
                 part_key(key, PartHue),
                 [
-                    W(STRIP_W), H(height), Col, Draggable, Cursor(CursorPointer), Border(width: 1.0, color: focus_ring(th, on_hue)),
-                    // The thumb reaches 2pt past the strip: the keyboard ring goes around it.
-                    FocusRingGap(2.0),
+                    W(STRIP_W), H(height), Draggable, Cursor(CursorPointer),
+                    // The thumb reaches 3pt past the strip: the keyboard ring goes around it.
+                    FocusRingGap(3.0),
                     SemRole(RoleSlider), SemVertical, SemRange(now: p.hsv.h, min: 0.0, max: 360.0),
                 ],
-                take bands,
+                take hue_kids,
             ),
             "Hue",
         ),
@@ -610,7 +656,15 @@ pub fn color_picker_view[Msg: plain](
 
     let mut top: List[ui_core.vnode.View[Msg]] = [take square, take hue]
     if p.with_alpha {
-        let mut fill: List[ui_core.vnode.View[Msg]] = [bar((1.0 - p.alpha) * height, ui_core.vnode.key_indexed("color_alpha_thumb", key))]
+        // The fade runs over a checkerboard, so the strip shows how see-through each step is.
+        let mut strip: List[ui_core.vnode.View[Msg]] = [
+            checker(STRIP_W, height, STRIP_W / 2.0),
+            cover(STRIP_W, height, [BgGradient(top: to_color(p.hsv, 1.0), bottom: to_color(p.hsv, 0.0))], ui_core.vnode.key_indexed("color_alpha_fade", key)),
+        ]
+        let mut fill: List[ui_core.vnode.View[Msg]] = [
+            ui_core.vnode.box_v([W(STRIP_W), H(height), Clip, Border(width: 1.0, color: focus_ring(th, on_alpha))], take strip),
+            bar((1.0 - p.alpha) * height, ui_core.vnode.key_indexed("color_alpha_thumb", key)),
+        ]
         list.push(mut top, ui_core.vnode.focusable(
             part_focus_key(key, PartAlpha), 0, 0u64,
             ui_core.vnode.described(
@@ -618,9 +672,7 @@ pub fn color_picker_view[Msg: plain](
                     part_key(key, PartAlpha),
                     [
                         W(STRIP_W), H(height), Draggable, Cursor(CursorPointer),
-                        BgGradient(top: to_color(p.hsv, 1.0), bottom: to_color(p.hsv, 0.0)),
-                        Border(width: 1.0, color: focus_ring(th, on_alpha)),
-                        FocusRingGap(2.0),
+                        FocusRingGap(3.0),
                         SemRole(RoleSlider), SemVertical, SemRange(now: p.alpha, min: 0.0, max: 1.0),
                     ],
                     take fill,
@@ -632,11 +684,15 @@ pub fn color_picker_view[Msg: plain](
     }
 
     // The colour as it is, and its code.
-    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    // The preview shows the colour over a checkerboard, so a translucent one reads as such.
+    let mut swatch: List[ui_core.vnode.View[Msg]] = [
+        checker(28.0f32, 28.0f32, 7.0f32),
+        cover(28.0f32, 28.0f32, [Bg(to_color(p.hsv, p.alpha))], ui_core.vnode.key_indexed("color_preview_fill", key)),
+    ]
     let mut code: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.keyed_box(
         ui_core.vnode.key_indexed("color_preview", key),
-        [W(28.0), H(28.0), Radius(th.radius_sm), Bg(to_color(p.hsv, p.alpha)), Border(width: 1.0, color: th.border)],
-        take none,
+        [W(28.0), H(28.0), Radius(th.radius_sm), Clip, Border(width: 1.0, color: th.border)],
+        take swatch,
     ), ui_core.vnode.named(
         ui_core.vnode.text_input(
             hex_key(key),
@@ -672,7 +728,8 @@ pub fn color_picker_view[Msg: plain](
                         Border(width: 2.0, color: if chosen { th.border_focus } else { th.border }),
                         SemPressed(chosen),
                     ],
-                    [Border(width: 2.0, color: th.text)],
+                    // The chosen swatch keeps its accent ring under the pointer.
+                    [Border(width: 2.0, color: if chosen { th.border_focus } else { th.text })],
                     on_swatch(index),
                     take empty,
                 ),
