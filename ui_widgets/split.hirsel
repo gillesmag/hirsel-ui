@@ -19,8 +19,11 @@
 // Keyboard steps, as shares of the space.
 pub const FINE_STEP: f32 = 0.02
 pub const COARSE_STEP: f32 = 0.10
-// Thickness of the divider's strip.
+// Thickness of the divider's strip: the room it takes from the panes and where it can be
+// caught. Only a hairline down its middle is drawn, 2pt and the accent while it is lit.
 pub const HANDLE: f32 = 5.0
+const LINE: f32 = 1.0
+const LINE_LIT: f32 = 2.0
 
 pub type RatioBounds {
     lo: f32,
@@ -184,9 +187,16 @@ pub fn focus_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("split_focus", key)
 }
 
+// The divider with `key` has the keyboard or the pointer, or is held: what `split_view`'s
+// `lit` wants. Read it after each layout.
+pub fn is_lit[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool noalloc {
+    ui_core.root.focused_key(rr) == focus_key(key) || ui_core.root.hover_within(rr, key) || ui_core.root.press_within(rr, key)
+}
+
 // The two panes with their divider, in `available` pixels along the split. The node with
 // `key` is the divider: it is `Draggable` and can take focus. `name` says what the divider
 // resizes ("Sidebar width"); a screen reader reads it with the first pane's share in percent.
+// `lit`: the divider has the keyboard or the pointer (`is_lit`); a drag lights it too.
 pub fn split_view[Msg](
     th: theme.Theme,
     key: u64,
@@ -194,32 +204,37 @@ pub fn split_view[Msg](
     sp: Split,
     horizontal: bool,
     available: f32,
-    focused: bool,
+    lit: bool,
     take first: ui_core.vnode.View[Msg],
     take second: ui_core.vnode.View[Msg],
 ) -> ui_core.vnode.View[Msg] {
     let shared = std.float.max_f32(available - HANDLE, 0.0f32)
     let first_px = first_size(sp, shared)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    let line = if focused || is_dragging(sp) { th.border_focus } else { th.border }
-    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let on = lit || is_dragging(sp)
+    let line_color = if on { th.border_focus } else { th.border }
+    let thick = if on { LINE_LIT } else { LINE }
     let share = if float.gt(shared, 0.0f32) { first_px / shared * 100.0 } else { 0.0f32 }
     let handle_ops: List[ui_core.style.StyleOp] = if horizontal {
         [
-            W(HANDLE), HGrow(1.0), Bg(line), Cursor(CursorColResize), Draggable,
+            Row, W(HANDLE), HGrow(1.0), JustifyContent(JustifyCenter), AlignItems(AlignStretch), Cursor(CursorColResize), Draggable,
             SemRole(RoleSeparator), SemVertical, SemRange(now: share, min: 0.0, max: 100.0),
         ]
     } else {
         [
-            H(HANDLE), WGrow(1.0), Bg(line), Cursor(CursorRowResize), Draggable,
+            Col, H(HANDLE), WGrow(1.0), JustifyContent(JustifyCenter), AlignItems(AlignStretch), Cursor(CursorRowResize), Draggable,
             SemRole(RoleSeparator), SemRange(now: share, min: 0.0, max: 100.0),
         ]
     }
+    let line: ui_core.vnode.View[Msg] = ui_core.vnode.box_v(
+        if horizontal { [W(thick), Shrink(0.0), Bg(line_color), SemHidden] } else { [H(thick), Shrink(0.0), Bg(line_color), SemHidden] },
+        list.new(),
+    )
     let handle = ui_core.vnode.focusable(
         focus_key(key),
         0,
         0u64,
-        ui_core.vnode.named(ui_core.vnode.keyed_box(key, handle_ops, take none), take name),
+        ui_core.vnode.named(ui_core.vnode.keyed_box(key, handle_ops, [take line]), take name),
     )
     if horizontal {
         list.push(mut kids, ui_core.vnode.col([W(first_px), Clip, AlignItems(AlignStretch)], [take first]))

@@ -184,6 +184,10 @@ pub type Sidebar {
     // the list, `sections` holds only the rows it leaves.
     filter: String,
     unfiltered: List[SideSection],
+    // The list's overlay scroll bar, and the seconds `tick` has counted: the bar's fades are
+    // timed on that clock.
+    bar: scrollbar.Bar,
+    clock: f64,
 }
 
 pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
@@ -212,6 +216,8 @@ pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
         drag_at: 0.0f64,
         filter: string.new(),
         unfiltered: list.new(),
+        bar: scrollbar.bar_new(true, 0.0f32),
+        clock: 0.0f64,
     )
 }
 
@@ -221,6 +227,8 @@ pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
 
 // The scroll node the rows are in.
 pub fn list_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_list", key) }
+// The list's scroll bar: the node that takes its presses.
+pub fn bar_key(key: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_bar", key) }
 pub fn row_key(key: u64, id: u64) -> u64 noalloc { ui_core.vnode.key_indexed("side_row", key ^ ui_core.vnode.key_indexed("side_id", id)) }
 // The node that holds the keyboard for the row with `id`: what `ui_core.root.focused_key`
 // reports while the row is focused.
@@ -689,6 +697,18 @@ pub fn is_moving(sb: Sidebar) -> bool noalloc {
 // it, or a move of the pointer with it held. `handled` false means the drag is not on one of
 // the sidebar's rows.
 pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> SideResult {
+    if drag.key == bar_key(sb.key) {
+        // Alt or Option held at the press jumps the thumb to the pointer instead of paging.
+        let jump = (drag.mods & ui_core.root.MOD_ALT) != 0
+        let pos = bar_pos(sb)
+        let track = sb.view_h
+        let clock = sb.clock
+        match scrollbar.dragged(mut sb.bar, pos, track, drag.rel_y * track, jump, clock) {
+            Some(y) => { sb.scroll_want = Some(y) },
+            None => {},
+        }
+        return did(SideNothing)
+    }
     let held = sb.drag_key != 0 && drag.key == sb.drag_key
     if !held {
         let id = id_of_key(sb, drag.key)
@@ -722,6 +742,10 @@ pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> Sid
 
 // The drag on the node with `drag_key` ended (`SigPointerDragEnd`).
 pub fn drag_ended(mut sb: Sidebar, drag_key: u64, cancelled: bool) -> SideResult {
+    if drag_key != 0 && drag_key == bar_key(sb.key) {
+        scrollbar.released(mut sb.bar)
+        return did(SideNothing)
+    }
     if drag_key == 0 || drag_key != sb.drag_key { return none() }
     sb.drag_key = 0
     let slot = match replace(mut sb.drag_slot, None) {
@@ -933,6 +957,13 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
             retarget(mut sb)
         }
     }
+    // The bar shows on a scroll and with the pointer at its edge, and pages while its track is
+    // held.
+    let pos = bar_pos(sb)
+    let clock = sb.clock
+    let synced = scrollbar.sync(mut sb.bar, rr, bar_key(sb.key), pos, clock)
+    if synced.changed { changed = true }
+    if let Some(y) = synced.scroll_to { sb.scroll_want = Some(y) }
     let mut event: SideEvent = SideNothing
     let field = rename_key(sb.key)
     let was = replace(mut sb.rename, None)
@@ -992,6 +1023,20 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
 // edge of the list goes on scrolling it. True when the view must be rebuilt.
 pub fn tick(mut sb: Sidebar, dt: f32) -> bool {
     let mut changed = springs.step(mut sb.shifts, dt)
+    sb.clock += float.widen(dt)
+    if scrollbar.animating(sb.bar, sb.clock) {
+        // The pointer is where the last `sync` saw it.
+        let near = sb.bar.reach != ReachAway
+        let on_thumb = sb.bar.reach == ReachThumb
+        let pos = bar_pos(sb)
+        let track = sb.view_h
+        let clock = sb.clock
+        if let Some(y) = scrollbar.page_tick(mut sb.bar, pos, track, clock) {
+            sb.scroll_want = Some(y)
+            changed = true
+        }
+        if scrollbar.follow(mut sb.bar, pos, track, near, on_thumb, clock) { changed = true }
+    }
     if sortable.wants_ticks(sb.sort) {
         refresh_layout(mut sb)
         let fx = sortable.tick(mut sb.sort, dt)
@@ -1002,7 +1047,12 @@ pub fn tick(mut sb: Sidebar, dt: f32) -> bool {
 }
 
 pub fn wants_frames(sb: Sidebar) -> bool noalloc {
-    springs.moving(sb.shifts) || sortable.wants_ticks(sb.sort)
+    springs.moving(sb.shifts) || sortable.wants_ticks(sb.sort) || scrollbar.animating(sb.bar, sb.clock)
+}
+
+// The list's place for its scroll bar, as of the last `sync`.
+fn bar_pos(sb: Sidebar) -> scrollbar.ScrollPos noalloc {
+    scrollbar.scroll_pos(sb.view_h, sb.view_h + sb.max_scroll, sb.scroll)
 }
 
 // ============================================================================
@@ -1101,7 +1151,9 @@ fn row_view[Msg](
         list.push(mut kids, status_slot(th, row.status))
     }
     let depth: f32 = float.from_int(row.depth)
-    let fill = if up { th.surface_raised } else if on { th.surface_alt } else { ui_core.geom.transparent() }
+    // The selected row takes the accent-tinted fill and a hovered one a fainter plain step, so
+    // the row under the pointer never reads as a second selection.
+    let fill = if up { th.surface_raised } else if on { th.selected } else { ui_core.geom.transparent() }
     let mut ops: List[ui_core.style.StyleOp] = [
         Row, AlignItems(AlignCenter), Gap(8.0), H(height), Shrink(0.0), Radius(6.0), Bg(fill),
         PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 6.0f32, bottom: 0.0f32, left: INSET + depth * INDENT)),
@@ -1125,11 +1177,12 @@ fn row_view[Msg](
         string.push(mut name, row.subtitle)
     }
     let base = ui_core.style.resolve_ops(ops)
-    let hover: List[ui_core.style.StyleOp] = if on || up || editing { [] } else { [Bg(th.surface_alt)] }
+    let hover: List[ui_core.style.StyleOp] = if up || editing { [] } else if on { [Bg(th.selected_hover)] } else { [Bg(th.surface_alt)] }
     let body: ui_core.vnode.View[Msg] = BoxNode(
         key: key,
         style: base,
         hover_style: Some(ui_core.style.resolve_ops_base(base, hover)),
+        pressed_style: None,
         on_click: None,
         label: take name,
         value: row_value(row),
@@ -1258,7 +1311,7 @@ pub fn filter_field_view[Msg: plain](th: theme.Theme, sb: Sidebar, take hint: St
         Some(on_submit),
     ), take hint)
     ui_core.vnode.row(
-        [Shrink(0.0), AlignItems(AlignCenter), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: INSET + 2.0, bottom: 6.0f32, left: INSET + 2.0))],
+        [Shrink(0.0), AlignItems(AlignCenter), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: INSET, bottom: 6.0f32, left: INSET))],
         [take field],
     )
 }
@@ -1291,6 +1344,15 @@ pub fn sidebar_view[Msg](
         ui_core.vnode.scroll_free(list_key(sb.key), [WPct(1.0), HGrow(1.0), MinH(0.0), SemRole(RoleList)], take content),
         take name,
     )
+    // The bar hangs over the list's right edge, out of the column's flow, so the scroll node
+    // keeps its height from the column.
+    let bar: ui_core.vnode.View[Msg] = ui_core.vnode.overlay(
+        bar_key(sb.key) ^ 1u64,
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
+        [SemHidden],
+        scrollbar.scrollbar_v(th, bar_key(sb.key), sb.bar, bar_pos(sb), sb.view_h),
+    )
+    let scrolled = ui_core.vnode.col([WPct(1.0), HGrow(1.0), MinH(0.0), AlignItems(AlignStretch)], [take list_node, take bar])
     // As wide as the pane, however wide a row's text or the footer would like to be.
-    ui_core.vnode.col([WPct(1.0), HGrow(1.0), MinH(0.0), Clip, AlignItems(AlignStretch)], [take header, take list_node, take footer])
+    ui_core.vnode.col([WPct(1.0), HGrow(1.0), MinH(0.0), Clip, AlignItems(AlignStretch)], [take header, take scrolled, take footer])
 }

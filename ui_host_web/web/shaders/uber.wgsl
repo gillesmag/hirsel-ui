@@ -119,6 +119,43 @@ fn approx_erf(x: f32) -> f32 {
     return s * y;
 }
 
+// The blur (std dev sigma) of the box lo..hi at p, its corners rounded by radii. A square
+// box has the exact separable erf integral. A rounded one uses Evan Wallace's approximation:
+// the exact blur across x of each row of the rounded box, summed over four Gaussian-weighted
+// rows in y. Mirrors box_shadow in ui_test/raster.hirsel.
+fn box_shadow(p: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
+    let s = max(sigma, 0.5);
+    let inv_s = 1.0 / (s * 1.41421356);
+    let half_sz = (hi - lo) * 0.5;
+    let q = p - (lo + half_sz);
+    var raw_r: f32;
+    if (q.x < 0.0) {
+        if (q.y < 0.0) { raw_r = radii.x; } else { raw_r = radii.w; }
+    } else {
+        if (q.y < 0.0) { raw_r = radii.y; } else { raw_r = radii.z; }
+    }
+    let corner = min(abs(raw_r), min(half_sz.x, half_sz.y));
+    if (corner <= 0.0) {
+        let gx = 0.5 * (approx_erf((hi.x - p.x) * inv_s) - approx_erf((lo.x - p.x) * inv_s));
+        let gy = 0.5 * (approx_erf((hi.y - p.y) * inv_s) - approx_erf((lo.y - p.y) * inv_s));
+        return clamp(gx * gy, 0.0, 1.0);
+    }
+    let y0 = clamp(-3.0 * s, q.y - half_sz.y, q.y + half_sz.y);
+    let y1 = clamp(3.0 * s, q.y - half_sz.y, q.y + half_sz.y);
+    let step_y = (y1 - y0) * 0.25;
+    let norm = step_y / (s * 2.50662827);
+    var y = y0 + step_y * 0.5;
+    var sum = 0.0;
+    for (var i: i32 = 0; i < 4; i = i + 1) {
+        let delta = min(half_sz.y - corner - abs(q.y - y), 0.0);
+        let curved = half_sz.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+        let across = 0.5 * (approx_erf((q.x + curved) * inv_s) - approx_erf((q.x - curved) * inv_s));
+        sum = sum + across * exp(-(y * y) / (2.0 * s * s)) * norm;
+        y = y + step_y;
+    }
+    return clamp(sum, 0.0, 1.0);
+}
+
 fn eval_windfoil_coverage(
     band_base: u32,
     band_count: u32,
@@ -440,16 +477,8 @@ fn eval_card_field(field_id: u32, p: vec2<f32>) -> vec4<f32> {
     return acc * inst.fill.a;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let inst = insts[in.inst_id];
-    let p = in.local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard;
-    }
-    if (g.opaque_pass != 0u) {
-        return inst.fill;
-    }
+// The premultiplied colour of the instance at p, before its clip.
+fn shade(inst: Instance, inst_id: u32, p: vec2<f32>) -> vec4<f32> {
     let kind = inst.params.y;
     let border_w = bitcast<f32>(inst.params.x);
     let sigma = bitcast<f32>(inst.params.z);
@@ -471,17 +500,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let t = clamp((p.y - inst.rect.y) / max(inst.rect.w, 1e-4), 0.0, 1.0);
         return mix(inst.fill, inst.border, t) * cov;
     } else if (kind == KIND_SHADOW) {
-        let inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-        let gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
-        let gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        return inst.fill * clamp(gx * gy, 0.0, 1.0);
+        return inst.fill * box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii);
     } else if (kind == KIND_INSET_SHADOW) {
         let d = rounded_box_sdf(p - center, half_sz, inst.radii);
         let inside = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        let inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-        let gx = 0.5 * (approx_erf((inst.uv.z - p.x) * inv_s) - approx_erf((inst.uv.x - p.x) * inv_s));
-        let gy = 0.5 * (approx_erf((inst.uv.w - p.y) * inv_s) - approx_erf((inst.uv.y - p.y) * inv_s));
-        return inst.fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
+        return inst.fill * (inside * (1.0 - box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii)));
     } else if (kind == KIND_DASHED) {
         let lp = p - center;
         let d = rounded_box_sdf(lp, half_sz, inst.radii);
@@ -528,17 +551,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let img_w = inst.aux.y & 0xFFFFu;
         let img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         let tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
-        let premul = vec4<f32>(tex.rgb * tex.a, tex.a);
-        return premul * inst.fill * cov;
+        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+        return tex * inst.fill * cov;
     } else if (kind == KIND_BACKDROP_BLUR) {
         let d = rounded_box_sdf(p - center, half_sz, inst.radii);
         let cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
         let frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
         return vec4<f32>(vec3<f32>(0.85, 0.90, 1.0) * frost, frost);
-    } else if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
-        discard;
     } else if (kind == KIND_CARD_FIELD) {
-        return eval_card_field(in.inst_id, p);
+        return eval_card_field(inst_id, p);
     } else if (kind == KIND_GLYPH) {
         let t = (p - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-5));
         let em_pt = vec2<f32>(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
@@ -553,4 +574,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return inst.fill * cov;
     }
     return vec4<f32>(0.0);
+}
+
+// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
+// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+fn clip_coverage(inst: Instance, p: vec2<f32>) -> f32 {
+    let flags = inst.aux.z;
+    if ((flags & 0xFFFFFFF0u) == 0u) { return 1.0; }
+    let radii = vec4<f32>(
+        f32((flags >> 4u) & 127u),
+        f32((flags >> 11u) & 127u),
+        f32((flags >> 18u) & 127u),
+        f32((flags >> 25u) & 127u),
+    ) * 0.5;
+    let half_sz = (inst.clip.zw - inst.clip.xy) * 0.5;
+    let d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    return clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let inst = insts[in.inst_id];
+    let p = in.local_pos;
+    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+        discard;
+    }
+    if (g.opaque_pass != 0u) {
+        return inst.fill;
+    }
+    let kind = inst.params.y;
+    if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
+        discard;
+    }
+    return shade(inst, in.inst_id, p) * clip_coverage(inst, p);
 }

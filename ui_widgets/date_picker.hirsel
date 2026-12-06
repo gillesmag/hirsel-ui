@@ -760,6 +760,10 @@ pub type DayLook {
     selected: bool,
     // Between the ends of the range, or of the one being chosen (up to the focused day).
     in_range: bool,
+    // The first and the last day of a range that spans more than one day: the band behind
+    // the range is rounded off there.
+    range_first: bool,
+    range_last: bool,
     today: bool,
     disabled: bool,
 }
@@ -821,6 +825,8 @@ pub fn day_look(c: Calendar, l: Limits, d: Date) -> DayLook noalloc {
         None => false,
     }
     let mut in_range = false
+    let mut range_first = false
+    let mut range_last = false
     if c.ranged {
         if let Some(a) = c.selected {
             let other = match c.range_end {
@@ -829,13 +835,25 @@ pub fn day_look(c: Calendar, l: Limits, d: Date) -> DayLook noalloc {
             }
             let r = range_of(a, other)
             in_range = !before(d, r.from) && !before(r.to, d)
+            if r.from != r.to {
+                range_first = d == r.from
+                range_last = d == r.to
+            }
         }
     }
     let today = match c.today {
         Some(t) => t == d,
         None => false,
     }
-    DayLook(focused: c.focused == d, selected: is_start || is_end, in_range: in_range, today: today, disabled: is_disabled(l, d))
+    DayLook(
+        focused: c.focused == d,
+        selected: is_start || is_end,
+        in_range: in_range,
+        range_first: range_first,
+        range_last: range_last,
+        today: today,
+        disabled: is_disabled(l, d),
+    )
 }
 
 // The messages a calendar's buttons and days send. `day` is given the day as `pack` makes it.
@@ -859,7 +877,10 @@ pub fn nav_key(key: u64, which: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("calendar_nav", int.wrapping_add(int.wrapping_mul(key, 8u64), which))
 }
 
+// A day's cell. The days of a week touch, so a range reads as one band along the week;
+// the weeks keep `CELL_GAP` between them.
 const CELL: f32 = 30.0
+const CELL_W: f32 = 32.0
 const CELL_GAP: f32 = 2.0
 
 fn nav_button[Msg](th: theme.Theme, key: u64, sign: String, name: String, enabled: bool, take msg: Msg) -> ui_core.vnode.View[Msg] {
@@ -869,13 +890,16 @@ fn nav_button[Msg](th: theme.Theme, key: u64, sign: String, name: String, enable
     )]
     let mut ops: List[ui_core.style.StyleOp] = [
         W(26.0), H(24.0), Radius(th.radius_sm), AlignItems(AlignCenter), JustifyContent(JustifyCenter),
-        Cursor(CursorPointer), Opacity(if enabled { 1.0 } else { 0.45 }),
+        Cursor(if enabled { CursorPointer } else { CursorDefault }), Opacity(if enabled { 1.0 } else { 0.45 }),
     ]
     if !enabled {
         list.push(mut ops, SemDisabled)
     }
+    // A button that cannot go further neither lights up nor presses in.
+    let hover: List[ui_core.style.StyleOp] = if enabled { [Bg(th.hover)] } else { list.new() }
+    let pressed: List[ui_core.style.StyleOp] = if enabled { [Bg(th.pressed)] } else { list.new() }
     ui_core.vnode.named(
-        ui_core.vnode.clickable(key, ops, [Bg(th.surface_raised)], take msg, take kids),
+        ui_core.vnode.clickable_states(key, ops, hover, pressed, take msg, take kids),
         string.from(name),
     )
 }
@@ -891,7 +915,7 @@ pub fn calendar_view[Msg: plain](
     msgs: CalendarMsgs[Msg],
     on_day: fn(u32) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
-    let width = CELL * 7.0 + CELL_GAP * 6.0
+    let width = CELL_W * 7.0
     let mut head: List[ui_core.vnode.View[Msg]] = [nav_button(th, nav_key(key, 0), "<<", "Previous year", can_go_prev_year(l, c.shown), msgs.prev_year),
         nav_button(th, nav_key(key, 1), "<", "Previous month", can_go_prev_month(l, c.shown), msgs.prev_month)]
     let mut title_kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.text_v(month_title(c.shown), [FontSize(13.0), FontId(th.font_ui), TextColor(th.text), SemRole(RoleHeading), SemLevel(2u32)])]
@@ -905,7 +929,7 @@ pub fn calendar_view[Msg: plain](
             weekday_short(c.week_start + i),
             [FontSize(11.0), FontId(th.font_ui), TextColor(th.text_muted)],
         )]
-        list.push(mut names, ui_core.vnode.box_v([W(CELL), H(20.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take one))
+        list.push(mut names, ui_core.vnode.box_v([W(CELL_W), H(20.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take one))
     }
 
     let cells = month_grid(c.shown, c.week_start)
@@ -917,7 +941,7 @@ pub fn calendar_view[Msg: plain](
             match cells[w * 7 + i] {
                 None => {
                     let none: List[ui_core.vnode.View[Msg]] = list.new()
-                    list.push(mut days, ui_core.vnode.box_v([W(CELL), H(CELL)], take none))
+                    list.push(mut days, ui_core.vnode.box_v([W(CELL_W), H(CELL)], take none))
                 },
                 Some(cell) => {
                     let look = day_look(c, l, cell.date)
@@ -928,16 +952,14 @@ pub fn calendar_view[Msg: plain](
                     } else {
                         th.text
                     }
-                    let bg = if look.selected {
-                        th.accent
-                    } else if look.in_range {
-                        th.surface_raised
-                    } else {
-                        ui_core.geom.transparent()
-                    }
-                    let ring = if look.focused && focused {
-                        th.border_focus
-                    } else if look.today {
+                    let bg = if look.selected { th.accent } else { ui_core.geom.transparent() }
+                    // The keyboard's day. On a picked day an accent ring would vanish into the
+                    // accent fill, so it is drawn in the text colour, which stands off both the
+                    // fill and the page.
+                    let keyed = look.focused && focused
+                    let ring = if keyed {
+                        if look.selected { th.text } else { th.border_focus }
+                    } else if look.today && !look.selected {
                         th.text_muted
                     } else {
                         ui_core.geom.transparent()
@@ -950,7 +972,7 @@ pub fn calendar_view[Msg: plain](
                     // A grid cell read as the whole date; the focused day is the grid's
                     // active item while the grid has the keyboard.
                     let mut ops: List[ui_core.style.StyleOp] = [
-                        W(CELL), H(CELL), Radius(th.radius_sm), Bg(bg), Border(width: 1.0, color: ring),
+                        W(CELL_W), H(CELL), Radius(th.radius_sm), Bg(bg), Border(width: if keyed && look.selected { 1.5 } else { 1.0 }, color: ring),
                         AlignItems(AlignCenter), JustifyContent(JustifyCenter), Opacity(dim),
                         Cursor(if look.disabled { CursorDefault } else { CursorPointer }),
                         SemRole(RoleCell), SemSelected(look.selected),
@@ -958,23 +980,51 @@ pub fn calendar_view[Msg: plain](
                     if look.disabled {
                         list.push(mut ops, SemDisabled)
                     }
-                    if look.focused && focused {
+                    if keyed {
                         list.push(mut ops, SemActive)
                     }
-                    list.push(mut days, ui_core.vnode.named(
-                        ui_core.vnode.clickable(
+                    // A day that cannot be picked does not answer the pointer. Inside the
+                    // range the hover is a step up from the band, not down to the surface.
+                    let hover: List[ui_core.style.StyleOp] = if look.disabled {
+                        list.new()
+                    } else if look.selected {
+                        [Bg(th.accent_hover)]
+                    } else if look.in_range {
+                        [Bg(th.selected_hover)]
+                    } else {
+                        [Bg(th.hover)]
+                    }
+                    let pressed: List[ui_core.style.StyleOp] = if look.disabled || look.selected { list.new() } else { [Bg(th.pressed)] }
+                    let day = ui_core.vnode.named(
+                        ui_core.vnode.clickable_states(
                             day_key(key, cell.date),
                             ops,
-                            [Bg(if look.selected { th.accent_hover } else { th.surface_alt })],
+                            hover,
+                            pressed,
                             on_day(pack(cell.date)),
                             take one,
                         ),
                         spoken_date(cell.date, c.week_start + column),
+                    )
+                    // The range is one band behind its days, rounded where it starts and
+                    // ends and where it meets the edge of the week. The picked ends sit on it
+                    // with their own rounded fill, so the band runs into them.
+                    let band = if look.in_range && (look.range_first || look.range_last || !look.selected) {
+                        th.selected
+                    } else {
+                        ui_core.geom.transparent()
+                    }
+                    let left: f32 = if look.range_first || column == 0u32 { th.radius_sm } else { 0.0 }
+                    let right: f32 = if look.range_last || column == 6u32 { th.radius_sm } else { 0.0 }
+                    let mut slot: List[ui_core.vnode.View[Msg]] = [day]
+                    list.push(mut days, ui_core.vnode.box_v(
+                        [W(CELL_W), H(CELL), Bg(band), Radii(ui_core.geom.Corners(tl: left, tr: right, br: right, bl: left))],
+                        take slot,
                     ))
                 },
             }
         }
-        list.push(mut weeks, ui_core.vnode.row([Gap(CELL_GAP), SemRole(RoleRow)], take days))
+        list.push(mut weeks, ui_core.vnode.row([SemRole(RoleRow)], take days))
     }
     let grid = ui_core.vnode.focusable(
         grid_key(key),
@@ -986,7 +1036,7 @@ pub fn calendar_view[Msg: plain](
     let kids: List[ui_core.vnode.View[Msg]] = [
         ui_core.vnode.row([W(width), AlignItems(AlignCenter), Gap(2.0)], take head),
         // The two-letter weekday names are for the eye: each day is read with its weekday.
-        ui_core.vnode.row([Gap(CELL_GAP), SemHidden], take names),
+        ui_core.vnode.row([SemHidden], take names),
         take grid,
     ]
     ui_core.vnode.keyed_box(key, [Col, Gap(6.0), W(width)], take kids)
@@ -1235,7 +1285,7 @@ pub fn date_field_view[Msg: plain](
     )]
     let mut button_kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted)]
     list.push(mut line, ui_core.vnode.named(
-        ui_core.vnode.clickable(
+        ui_core.vnode.clickable_states(
             toggle_key(key),
             [
                 W(28.0), H(28.0), Radius(th.radius_sm), Bg(th.surface_alt),
@@ -1243,7 +1293,8 @@ pub fn date_field_view[Msg: plain](
                 AlignItems(AlignCenter), JustifyContent(JustifyCenter), Cursor(CursorPointer),
                 SemPopup, SemExpanded(f.open),
             ],
-            [Bg(th.surface_raised), Border(width: 1.0, color: th.border_focus)],
+            [Bg(th.hover)],
+            [Bg(th.pressed)],
             on_toggle,
             take button_kids,
         ),
@@ -1255,7 +1306,7 @@ pub fn date_field_view[Msg: plain](
         let card = ui_core.vnode.col(
             [
                 Pad(10.0), Radius(th.radius_md), Bg(th.surface), Border(width: 1.0, color: th.border),
-                Shadow(blur: 14.0, dy: 6.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)), BlockMouse,
+                Shadow(blur: 14.0, dy: 6.0, color: th.shadow), BlockMouse,
             ],
             take card_kids,
         )

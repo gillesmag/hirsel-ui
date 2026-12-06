@@ -5,7 +5,8 @@
 // list move it to the next enabled tab, going round at the ends, and Home and End go to the
 // first and last. Moving focus selects the tab, unless the list is `manual`: then Enter or
 // Space selects the focused one. Delete closes a closable tab. A list longer than its strip
-// scrolls, and the selected or focused tab is brought into view.
+// scrolls, and the selected or focused tab is brought into view. The strip fades out at an
+// end that has more tabs past it, into `surface`, the fill the list is meant to sit on.
 //
 // The app keeps a `Tabs`, sends its tabs' clicks to `tabs_select` and closes to
 // `tabs_closed`, hands key presses to `tabs_key_pressed` with the root's focused key, calls
@@ -40,12 +41,26 @@ pub type Tabs {
     reveal_want: Option[u64],
     // The selection bar: offset along the strip and length.
     bar: slide.Slide,
+    // More tabs lie before the start and past the end of the strip: those ends fade out.
+    more_before: bool,
+    more_after: bool,
 }
+
+// How far the fade at a scrolled end of the strip reaches, and the room a tab brought into
+// view keeps from that end so the fade does not cover it. Across a horizontal strip it is
+// drawn as FADE_STEPS columns of 1pt.
+const FADE_STEPS: u64 = 24
+const FADE_LEN: f32 = 24.0
+
+// The room under a horizontal list's tabs: the 2pt selection bar and a gap above it, so a
+// tab's focus ring stays clear of the bar.
+const BAR_ROOM: f32 = 4.0
 
 pub fn tabs_new(selected: u64, vertical: bool, manual: bool) -> Tabs noalloc {
     Tabs(
         selected: selected, vertical: vertical, manual: manual, wrap: true, scroll: 0.0f32,
         focus_want: None, reveal_want: Some(selected), bar: slide.slide_new(),
+        more_before: false, more_after: false,
     )
 }
 
@@ -211,11 +226,13 @@ pub fn tabs_sync[Msg](mut t: Tabs, mut rr: ui_core.root.RenderRoot[Msg], key: u6
             let lo = if t.vertical { r.y - v.y } else { r.x - v.x }
             let len = if t.vertical { r.h } else { r.w }
             let room = if t.vertical { v.h } else { v.w }
+            // Keep clear of the fades, as far as the strip has room for.
+            let keep = std.float.clamp_f32((room - len) * 0.5f32, 0.0f32, FADE_LEN)
             let mut by: f32 = 0.0
-            if float.lt(lo, 0.0f32) {
-                by = lo
-            } else if float.gt(lo + len, room) {
-                by = std.float.min_f32(lo + len - room, lo)
+            if float.lt(lo, keep) {
+                by = lo - keep
+            } else if float.gt(lo + len, room - keep) {
+                by = std.float.min_f32(lo + len - room + keep, lo - keep)
             }
             if float.gt(float.abs(by), 0.01f32) {
                 if t.vertical {
@@ -230,6 +247,18 @@ pub fn tabs_sync[Msg](mut t: Tabs, mut rr: ui_core.root.RenderRoot[Msg], key: u6
         }
     }
     let row = ui_core.root.rect_of_key(rr, row_key(key))
+    if let Some(rw) = row {
+        let v = rr.tree.window_rects[sidx]
+        let content = if t.vertical { rw.h } else { rw.w }
+        let room = if t.vertical { v.h } else { v.w }
+        let before = float.gt(t.scroll, 0.5f32)
+        let after = float.gt(content - t.scroll - room, 0.5f32)
+        if before != t.more_before || after != t.more_after {
+            t.more_before = before
+            t.more_after = after
+            changed = true
+        }
+    }
     let tab = ui_core.root.rect_of_key(rr, tab_key(key, t.selected))
     match (row, tab) {
         (Some(rw), Some(tb)) => {
@@ -268,15 +297,20 @@ fn tab_view[Msg](
             [ui_core.vnode.icon(ui_text.outline.ICON_CLOSE, 8.0f32, th.text_muted)],
         ), take close_name))
     }
+    // The close button's hit box has room around its glyph, so the tab's own padding on that
+    // side is smaller: the glyph then sits as far from the edge as the label does on the other.
+    let closes = item.closable && !item.disabled
     let mut ops: List[ui_core.style.StyleOp] = [
         SemRole(RoleTab),
         SemSelected(on),
         Row,
         AlignItems(AlignCenter),
-        Gap(6.0),
-        PadXY(x: 12.0, y: 6.0),
+        Gap(if closes { 4.0f32 } else { 6.0f32 }),
+        PadEdges(ui_core.geom.Edges(top: 6.0f32, right: if closes { 8.0f32 } else { 12.0f32 }, bottom: 6.0f32, left: 12.0f32)),
         Radius(th.radius_sm),
         Shrink(0.0),
+        // Inside the tab, so the ring never reaches the selection bar or the strip's clip.
+        FocusRingInset,
     ]
     // Named by its label alone: its close button is inside it and has its own name.
     let title = string.from(item.label)
@@ -331,18 +365,59 @@ pub fn tabs_view[Msg](
             ))
         }
     }
-    if t.vertical {
+    let strip: ui_core.vnode.View[Msg] = if t.vertical {
         let column = ui_core.vnode.keyed_box(row_key(key), [Col, AlignItems(AlignStretch), Gap(2.0), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 4.0f32))], take kids)
         let mut st = ui_core.style.resolve_ops([W(thickness), H(length), SemRole(RoleTabList), SemVertical])
         st.layout.overflow_x = OverflowClip
         st.layout.overflow_y = OverflowScroll
         ScrollNode(key: strip_key(key), style: st, scroll_x: 0.0f32, scroll_y: t.scroll, label: take name, child: box.new(take column))
     } else {
-        let line = ui_core.vnode.keyed_box(row_key(key), [Row, AlignItems(AlignCenter), Gap(2.0), H(thickness)], take kids)
+        let line = ui_core.vnode.keyed_box(row_key(key), [Row, AlignItems(AlignCenter), Gap(2.0), H(thickness), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 0.0f32, bottom: BAR_ROOM, left: 0.0f32))], take kids)
         // A row, so that its one child keeps its full width and the strip scrolls along it.
         let mut st = ui_core.style.resolve_ops([Row, W(length), H(thickness), SemRole(RoleTabList)])
         st.layout.overflow_x = OverflowScroll
         st.layout.overflow_y = OverflowClip
         ScrollNode(key: strip_key(key), style: st, scroll_x: t.scroll, scroll_y: 0.0f32, label: take name, child: box.new(take line))
     }
+    // The fades stay put over the strip while it scrolls, so they sit beside it, not in it.
+    // The box is there with or without them, so the strip keeps its place in the tree.
+    let mut parts: List[ui_core.vnode.View[Msg]] = [strip]
+    if t.more_before { list.push(mut parts, edge_fade(th, key, t.vertical, false, thickness)) }
+    if t.more_after { list.push(mut parts, edge_fade(th, key, t.vertical, true, thickness)) }
+    let size: List[ui_core.style.StyleOp] = if t.vertical { [W(thickness), H(length)] } else { [W(length), H(thickness)] }
+    ui_core.vnode.box_v(size, take parts)
+}
+
+// The fade over the start (`at_end` false) or the end of the strip: `surface` from clear at
+// the inner side to solid at the strip's edge. Styles have only a top-to-bottom gradient, so
+// across a horizontal strip the fade is a run of 1pt columns.
+fn edge_fade[Msg](th: theme.Theme, key: u64, vertical: bool, at_end: bool, thickness: f32) -> ui_core.vnode.View[Msg] {
+    let clear = ui_core.geom.color_scale_alpha(th.surface, 0.0)
+    let anchor: ui_core.vnode.OverlayAnchor = if at_end { if vertical { AnchorBottomLeft } else { AnchorTopRight } } else { AnchorTopLeft }
+    let fade_key = ui_core.vnode.key_indexed(if at_end { "tabs_fade_end" } else { "tabs_fade_start" }, key)
+    if vertical {
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        let (top, bottom) = if at_end { (clear, th.surface) } else { (th.surface, clear) }
+        return ui_core.vnode.overlay(
+            fade_key,
+            ui_core.vnode.spec_inline(anchor, anchor, 0.0, 0.0),
+            [W(thickness), H(FADE_LEN), BgGradient(top: top, bottom: bottom), NoPointer, SemHidden],
+            ui_core.vnode.box_v([], take none),
+        )
+    }
+    let mut cols: List[ui_core.vnode.View[Msg]] = list.with_capacity(FADE_STEPS)
+    for i in 0 .. FADE_STEPS {
+        // Column `i` from the left; the solid side is the strip's edge.
+        let from_edge = if at_end { FADE_STEPS - 1 - i } else { i }
+        let step: f32 = float.from_int(from_edge)
+        let a = 1.0f32 - (step + 0.5f32) / FADE_LEN
+        let none: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut cols, ui_core.vnode.box_v([W(1.0), H(thickness), Shrink(0.0), Bg(ui_core.geom.color_scale_alpha(th.surface, a))], take none))
+    }
+    ui_core.vnode.overlay(
+        fade_key,
+        ui_core.vnode.spec_inline(anchor, anchor, 0.0, 0.0),
+        [Row, W(FADE_LEN), H(thickness), NoPointer, SemHidden],
+        ui_core.vnode.box_v([Row, W(FADE_LEN), H(thickness)], take cols),
+    )
 }

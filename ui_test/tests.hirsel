@@ -153,6 +153,55 @@ fn inset_shadow_dashed_border_and_segment_rasterize_cleanly() -> Result[(), ()] 
 }
 
 @test
+fn rounded_clip_keeps_children_inside_the_corners_of_nested_clips() -> Result[(), ()] {
+    let vp = ui_core.geom.rect(0.0, 0.0, 120.0, 80.0)
+    let mut sc = ui_core.scene.scene_new(vp)
+    // A rounded clip, then a square one sharing its bottom edge: the bottom corners stay round.
+    ui_core.scene.scene_push_rounded_clip(mut sc, ui_core.geom.rect(10.0, 10.0, 100.0, 60.0), ui_core.geom.corners_all(12.0))
+    ui_core.scene.scene_push_clip(mut sc, ui_core.geom.rect(0.0, 40.0, 120.0, 40.0))
+    ui_core.scene.scene_push_rect(
+        mut sc, vp, ui_core.geom.corners_zero(), false,
+        ui_core.geom.hex(0xFFFFFF), ui_core.geom.transparent(), 0.0, 1,
+    )
+    ui_core.scene.scene_pop_clip(mut sc)
+    ui_core.scene.scene_pop_clip(mut sc)
+    // An opaque fill under a rounded clip is blended, so the GPU can round it too.
+    assert(sc.opaque_count == 0)
+
+    let outlines = ui_text.outline.store_new()
+    let fb = raster.render_scene(sc, outlines, 120, 80, 1.0, ui_core.geom.hex(0x000000))
+    let (corner, _, _, _) = raster.fb_pixel_at(fb, 11, 68)
+    let (edge, _, _, _) = raster.fb_pixel_at(fb, 60, 68)
+    let (cut, _, _, _) = raster.fb_pixel_at(fb, 11, 41)
+    assert(corner < 40)
+    assert(edge > 240)
+    // Where the square clip cuts the rounded one its corners are square.
+    assert(cut > 240)
+    Ok(())
+}
+
+@test
+fn rounded_shadow_follows_the_corner_radius() -> Result[(), ()] {
+    let vp = ui_core.geom.rect(0.0, 0.0, 120.0, 120.0)
+    let mut sq = ui_core.scene.scene_new(vp)
+    let mut rd = ui_core.scene.scene_new(vp)
+    let box = ui_core.geom.rect(30.0, 30.0, 60.0, 60.0)
+    ui_core.scene.scene_push_shadow(mut sq, box, ui_core.geom.corners_zero(), ui_core.geom.hex(0xFFFFFF), 4.0, 0.0, 0.0, false, 1)
+    ui_core.scene.scene_push_shadow(mut rd, box, ui_core.geom.corners_all(20.0), ui_core.geom.hex(0xFFFFFF), 4.0, 0.0, 0.0, false, 1)
+    let outlines = ui_text.outline.store_new()
+    let fb_sq = raster.render_scene(sq, outlines, 120, 120, 1.0, ui_core.geom.hex(0x000000))
+    let fb_rd = raster.render_scene(rd, outlines, 120, 120, 1.0, ui_core.geom.hex(0x000000))
+    // Just inside the corner the rounded shadow is much fainter; mid-edge they agree.
+    let (sq_corner, _, _, _) = raster.fb_pixel_at(fb_sq, 32, 32)
+    let (rd_corner, _, _, _) = raster.fb_pixel_at(fb_rd, 32, 32)
+    let (sq_edge, _, _, _) = raster.fb_pixel_at(fb_sq, 60, 31)
+    let (rd_edge, _, _, _) = raster.fb_pixel_at(fb_rd, 60, 31)
+    assert(sq_corner > rd_corner + 60)
+    assert((if sq_edge > rd_edge { sq_edge - rd_edge } else { rd_edge - sq_edge }) < 12)
+    Ok(())
+}
+
+@test
 fn png_round_trip_into_image_store_and_kind_image_raster() -> Result[(), ()] {
     // 1. Build a crisp 8x8 orange-teal checker framebuffer and encode as PNG.
     let mut src = raster.fb_new(8, 8, ui_core.geom.hex(0xFAB387))

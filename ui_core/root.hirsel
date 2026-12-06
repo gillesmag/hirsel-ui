@@ -177,6 +177,10 @@ pub type RenderRoot[Msg] {
     scene: scene.Scene,
     // Drawn under the whole view when set (`set_card_field`).
     card_field: Option[scene.CardField],
+    // The colours of focus and of text editing, from the app's theme (`set_focus_look`).
+    focus_look: FocusLook,
+    // The keyboard focus ring, waiting to be painted over the rest of what its clip holds.
+    pending_ring: Option[PendingRing],
     viewport: geom.Size,
     scale_factor: f32,
     mouse_pos: geom.Point,
@@ -186,6 +190,9 @@ pub type RenderRoot[Msg] {
     hovered_node: u32,
     // Nearest ancestor of `hovered_node` (inclusive) that declares hover visuals; it carries `flags.hovered`.
     hover_styled_node: u32,
+    // `hover_styled_node` while the primary button is held on it and it has a pressed look;
+    // it carries `flags.active`.
+    pressed_node: u32,
     captured_node: u32,
     drag_node: u32,
     // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
@@ -228,6 +235,35 @@ pub type RenderRoot[Msg] {
     stats: PassStats,
 }
 
+// The colours of the keyboard focus ring and of a text input's caret, selection and
+// placeholder. They belong to the app's theme; the default suits a dark one.
+pub type FocusLook {
+    ring: geom.Color,
+    caret: geom.Color,
+    selection: geom.Color,
+    placeholder: geom.Color,
+}
+
+pub fn focus_look_default() -> FocusLook noalloc {
+    FocusLook(
+        ring: geom.hex(0x89B4FA),
+        caret: geom.hex(0x89B4FA),
+        selection: geom.rgba_u8(137, 180, 250, 88),
+        placeholder: geom.rgba_u8(108, 112, 134, 215),
+    )
+}
+
+// A focus ring is painted once everything else inside its clip is: a later sibling (the
+// next header of an accordion, a rule) must not paint over it. `depth` is how many clips
+// were pushed when it was made; it goes out as that many are about to be popped.
+type PendingRing {
+    rect: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    depth: u64,
+    id: u32,
+}
+
 pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
     let hitboxes: List[Hitbox] = list.new()
     let signals: List[RenderRootSignal[Msg]] = list.new()
@@ -240,6 +276,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         springs: take springs,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
         card_field: None,
+        focus_look: focus_look_default(),
+        pending_ring: None,
         viewport: geom.size(width, height),
         scale_factor: scale_factor,
         mouse_pos: geom.pt(-1.0, -1.0),
@@ -248,6 +286,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         focused_via_keyboard: false,
         hovered_node: arena.NONE_NODE,
         hover_styled_node: arena.NONE_NODE,
+        pressed_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
         drag_key: 0u64,
@@ -376,6 +415,27 @@ pub fn set_card_field[Msg](mut rr: RenderRoot[Msg], take field: scene.CardField)
     rr.needs_redraw = true
 }
 
+// Takes the focus ring, caret, selection and placeholder colours from the app's theme. Call
+// it whenever the theme may have changed; the same look again costs nothing. True when the
+// look changed, so the view needs drawing again.
+pub fn set_focus_look[Msg](mut rr: RenderRoot[Msg], look: FocusLook) -> bool {
+    let cur = rr.focus_look
+    if arena.color_eq(cur.ring, look.ring) && arena.color_eq(cur.caret, look.caret)
+        && arena.color_eq(cur.selection, look.selection) && arena.color_eq(cur.placeholder, look.placeholder)
+    {
+        return false
+    }
+    rr.focus_look = look
+    // Text inputs keep their caret, selection and placeholder in their cached paint.
+    for i in 0 .. list.len(rr.tree.links) {
+        if rr.tree.links[i].alive && rr.tree.links[i].kind == KindTextInput {
+            rr.tree.frag_ranges[i].valid = false
+        }
+    }
+    rr.needs_redraw = true
+    true
+}
+
 pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale_factor: f32) {
     rr.viewport = geom.size(width, height)
     rr.scale_factor = scale_factor
@@ -424,7 +484,8 @@ pub fn set_scroll[Msg](mut rr: RenderRoot[Msg], node_id: u32, offset_x: f32, off
 }
 
 // Scrolls the scroll node with `scroll_key` just far enough that the node with `item_key`
-// inside it shows whole. True when it scrolled.
+// inside it shows whole, with the padding that the scroll node and its content keep around
+// what they hold: the first and the last row sit the same way. True when it scrolled.
 pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key: u64) -> bool {
     let sid = node_of_key(rr, scroll_key)
     let iid = node_of_key(rr, item_key)
@@ -432,11 +493,20 @@ pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key:
     let v = rr.tree.window_rects[int.widen(sid)]
     let r = rr.tree.window_rects[int.widen(iid)]
     let sc = rr.tree.scrolls[int.widen(sid)]
+    let mut pad_top = rr.tree.styles[int.widen(sid)].pad.top
+    let mut pad_bottom = rr.tree.styles[int.widen(sid)].pad.bottom
+    let content = rr.tree.links[int.widen(sid)].first_child
+    if content != arena.NONE_NODE && content != iid {
+        pad_top += rr.tree.styles[int.widen(content)].pad.top
+        pad_bottom += rr.tree.styles[int.widen(content)].pad.bottom
+    }
+    let top = r.y - pad_top
+    let bottom = r.y + r.h + pad_bottom
     let mut dy: f32 = 0.0
-    if float.lt(r.y, v.y) {
-        dy = r.y - v.y
-    } else if float.gt(r.y + r.h, v.y + v.h) {
-        dy = std.float.min_f32(r.y + r.h - (v.y + v.h), r.y - v.y)
+    if float.lt(top, v.y) {
+        dy = top - v.y
+    } else if float.gt(bottom, v.y + v.h) {
+        dy = std.float.min_f32(bottom - (v.y + v.h), top - v.y)
     }
     if !float.gt(float.abs(dy), 0.01f32) { return false }
     set_scroll(mut rr, sid, sc.offset_x, sc.offset_y + dy)
@@ -798,6 +868,35 @@ fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
     }
 }
 
+// Shows the pressed look on the hover-styled node while the pointer holds it, and takes it
+// off again on release, on a cancelled press, or when the hover moves to another node.
+fn sync_pressed[Msg](mut rr: RenderRoot[Msg]) {
+    let mut want = arena.NONE_NODE
+    if rr.captured_node != arena.NONE_NODE && rr.hover_styled_node != arena.NONE_NODE {
+        let idx: u64 = int.widen(rr.hover_styled_node)
+        if idx < list.len(rr.tree.pressed_visuals) {
+            match rr.tree.pressed_visuals[idx] {
+                Some(_) => { want = rr.hover_styled_node },
+                None => {},
+            }
+        }
+    }
+    if want == rr.pressed_node { return }
+    if rr.pressed_node != arena.NONE_NODE {
+        let old_idx: u64 = int.widen(rr.pressed_node)
+        if old_idx < list.len(rr.tree.flags) {
+            rr.tree.flags[old_idx].active = false
+            arena.mark_dirty_paint_only(mut rr.tree, rr.pressed_node)
+        }
+    }
+    rr.pressed_node = want
+    if want != arena.NONE_NODE {
+        let new_idx: u64 = int.widen(want)
+        rr.tree.flags[new_idx].active = true
+        arena.mark_dirty_paint_only(mut rr.tree, want)
+    }
+}
+
 // Two-tier back-to-front hit-test (GPUI BlockMouse vs BlockMouseExceptScroll + keyboard-suppresses-hover).
 fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     let mut new_hover = arena.NONE_NODE
@@ -864,6 +963,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
             arena.mark_dirty_paint_only(mut rr.tree, styled)
         }
     }
+    sync_pressed(mut rr)
 
     // Resolve effective cursor from active drag target or hovered ancestor chain.
     let mut want_cursor: u32 = 0
@@ -1566,7 +1666,10 @@ fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
         list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key, cancelled: cancelled))
     }
     rr.drag_node = arena.NONE_NODE
-    if cancelled { rr.captured_node = arena.NONE_NODE }
+    if cancelled {
+        rr.captured_node = arena.NONE_NODE
+        sync_pressed(mut rr)
+    }
     true
 }
 
@@ -1770,6 +1873,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 return
             }
             rr.captured_node = rr.hovered_node
+            sync_pressed(mut rr)
             rr.drag_node = arena.NONE_NODE
             let mut clicked_focus = arena.NONE_NODE
             let mut window_drag = false
@@ -1830,6 +1934,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             if window_drag {
                 // The host's move takes the pointer, so no release follows this press.
                 rr.captured_node = arena.NONE_NODE
+                sync_pressed(mut rr)
                 list.push(mut rr.signals, SigWindowDrag(double_click: clicks == 2))
             }
             if clicked_focus != arena.NONE_NODE {
@@ -2133,6 +2238,13 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 // ============================================================================
 
 fn effective_visual[Msg](t: arena.RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
+    // A press is the most immediate state, so its look wins over focus and hover.
+    if t.flags[idx].active {
+        match t.pressed_visuals[idx] {
+            Some(pv) => { return pv },
+            None => {},
+        }
+    }
     if t.flags[idx].focused {
         match t.focus_visuals[idx] {
             Some(fv) => fv,
@@ -2175,15 +2287,92 @@ fn paint_text_sel(
     id: u32,
 ) {
     let fill = geom.color_scale_alpha(vis.sel_color, opacity)
-    for r in ui_text.text.range_rects(lay, total, vis.sel_lo, vis.sel_hi) {
-        scene.scene_push_rect(mut scratch, geom.rect(ox + r.x, oy + r.y, r.w, r.h), geom.corners_all(2.0), false, fill, geom.transparent(), 0.0, id)
+    paint_sel_rows(mut scratch, ui_text.text.range_rects(lay, total, vis.sel_lo, vis.sel_hi), ox, oy, fill, id)
+}
+
+// The rows of a selection, one per line, each the whole line box tall so that they meet.
+// Only the selection's own top and bottom corners are rounded: rounded corners where two
+// rows meet would leave notches between them.
+fn paint_sel_rows(mut scratch: scene.Scene, rows: List[ui_text.text.SelectionRect], ox: f32, oy: f32, fill: geom.Color, id: u32) {
+    let n = list.len(rows)
+    for i in 0 .. n {
+        let r = rows[i]
+        let top: f32 = if i == 0 { 2.0 } else { 0.0 }
+        let bottom: f32 = if i + 1 == n { 2.0 } else { 0.0 }
+        scene.scene_push_rect(
+            mut scratch,
+            geom.rect(ox + r.x, oy + r.y, r.w, r.h),
+            geom.Corners(tl: top, tr: top, br: bottom, bl: bottom),
+            false,
+            fill,
+            geom.transparent(),
+            0.0,
+            id,
+        )
     }
+}
+
+// The fills behind the spans of a rich text node, the chips or the others. Fills of one
+// colour that touch on a line are one rectangle: a tint across several spans must not
+// darken where its pieces would overlap. A chip stands a little past its text; any other
+// fill covers the text's own advance on the whole line box, so it reaches neither the next
+// glyph nor short of the line below.
+fn paint_span_fills(
+    mut scratch: scene.Scene,
+    lay: ui_text.text.TextLayout,
+    spans: List[vnode.RichSpan],
+    chips: bool,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    id: u32,
+) {
+    let span_n = list.len(spans)
+    let fill_n = list.len(lay.fills)
+    let mut fi: u64 = 0
+    while fi < fill_n {
+        let f = lay.fills[fi]
+        let bi: u64 = int.widen(f.brush_index)
+        let mut fj = fi + 1
+        if bi < span_n && spans[bi].chip == chips {
+            let mut x1 = f.x1
+            while fj < fill_n {
+                let g = lay.fills[fj]
+                let gi: u64 = int.widen(g.brush_index)
+                if gi >= span_n || spans[gi].chip != chips || !fill_joins(f, x1, spans[bi].bg, g, spans[gi].bg) { break }
+                x1 = g.x1
+                fj += 1
+            }
+            let w = std.float.max_f32(x1 - f.x0, 0.0f32)
+            let (r, radii) = if chips {
+                (geom.rect(ox + f.x0 - 3.0, oy + f.y0, w + 6.0, f.y1 - f.y0), geom.corners_all(4.0))
+            } else {
+                let (top, h) = line_box_at(lay, (f.y0 + f.y1) * 0.5)
+                (geom.rect(ox + f.x0, oy + top, w, h), geom.corners_zero())
+            }
+            scene.scene_push_rect(mut scratch, r, radii, false, geom.color_scale_alpha(spans[bi].bg, opacity), geom.transparent(), 0.0, id)
+        }
+        fi = fj
+    }
+}
+
+// The top and height of the line of `lay` that the point `y` below its top is on.
+fn line_box_at(lay: ui_text.text.TextLayout, y: f32) -> (f32, f32) noalloc {
+    let mut top: f32 = 0.0
+    let n = list.len(lay.lines)
+    for li in 0 .. n {
+        let h = lay.lines[li].height
+        if float.lt(y, top + h) || li + 1 == n { return (top, h) }
+        top += h
+    }
+    (0.0f32, 0.0f32)
 }
 
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
+    look: FocusLook,
     id: u32,
 ) {
     let idx: u64 = int.widen(id)
@@ -2219,7 +2408,8 @@ fn paint_node_into_fragment[Msg](
     let is_dashed = has_border && float.gt(vis.border_dash, 0.0f32)
     let has_inset_shadow = vis.shadow_inset && geom.color_is_visible(vis.shadow_color) && float.gt(vis.shadow_blur, 0.0f32)
 
-    // Pre-paint 2: background fill or gradient (and solid border when no inset shadow / gradient).
+    // Pre-paint 2: background fill or gradient. The border waits for the post-paint, over the
+    // children, so a child's fill cannot cover the frame.
     match vis.bg_bottom {
         Some(bot) => {
             scene.scene_push_gradient(
@@ -2244,91 +2434,30 @@ fn paint_node_into_fragment[Msg](
                     id,
                 )
             }
-            if is_dashed {
-                scene.scene_push_dashed_rect(
-                    mut scratch,
-                    wr,
-                    vis.radii,
-                    vis.squircle,
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
-                    vis.border_dash,
-                    vis.border_gap,
-                    id,
-                )
-            } else if has_border {
-                scene.scene_push_rect(
-                    mut scratch,
-                    wr,
-                    vis.radii,
-                    vis.squircle,
-                    geom.transparent(),
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
-                    id,
-                )
-            }
         },
         None => {
-            if is_dashed || has_inset_shadow {
-                if geom.color_is_visible(vis.bg) {
-                    scene.scene_push_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.color_scale_alpha(vis.bg, eff_opacity),
-                        geom.transparent(),
-                        0.0,
-                        id,
-                    )
-                }
-                if has_inset_shadow {
-                    scene.scene_push_shadow(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        geom.color_scale_alpha(vis.shadow_color, eff_opacity),
-                        vis.shadow_blur,
-                        vis.shadow_offset_x,
-                        vis.shadow_offset_y,
-                        true,
-                        id,
-                    )
-                }
-                if is_dashed {
-                    scene.scene_push_dashed_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.color_scale_alpha(vis.border_color, eff_opacity),
-                        vis.border_width,
-                        vis.border_dash,
-                        vis.border_gap,
-                        id,
-                    )
-                } else if has_border {
-                    scene.scene_push_rect(
-                        mut scratch,
-                        wr,
-                        vis.radii,
-                        vis.squircle,
-                        geom.transparent(),
-                        geom.color_scale_alpha(vis.border_color, eff_opacity),
-                        vis.border_width,
-                        id,
-                    )
-                }
-            } else if geom.color_is_visible(vis.bg) || has_border {
+            if geom.color_is_visible(vis.bg) {
                 scene.scene_push_rect(
                     mut scratch,
                     wr,
                     vis.radii,
                     vis.squircle,
                     geom.color_scale_alpha(vis.bg, eff_opacity),
-                    geom.color_scale_alpha(vis.border_color, eff_opacity),
-                    vis.border_width,
+                    geom.transparent(),
+                    0.0,
+                    id,
+                )
+            }
+            if has_inset_shadow {
+                scene.scene_push_shadow(
+                    mut scratch,
+                    wr,
+                    vis.radii,
+                    geom.color_scale_alpha(vis.shadow_color, eff_opacity),
+                    vis.shadow_blur,
+                    vis.shadow_offset_x,
+                    vis.shadow_offset_y,
+                    true,
                     id,
                 )
             }
@@ -2389,41 +2518,16 @@ fn paint_node_into_fragment[Msg](
         let oy = wr.y + st.pad.top
         let span_n = list.len(t.rich_spans[idx])
         if let Some(lay) = t.text_layouts[idx] {
+            // Chips (inline code, pills) go under the selection, which shows over them like
+            // over any text; search matches and other plain fills go over it, so a match
+            // still shows inside a selection. All of them are under the text.
+            paint_span_fills(mut scratch, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
             if vis.sel_hi > vis.sel_lo {
                 let mut total: u64 = 0
                 for sp in t.rich_spans[idx] { total += string.byte_len(sp.text) }
                 paint_text_sel(mut scratch, lay, total, vis, ox, oy, eff_opacity, id)
             }
-            // Fills of one colour that touch on a line are one rectangle: a selection or a
-            // tint across several spans must not darken where its pieces would overlap.
-            let fill_n = list.len(lay.fills)
-            let mut fi: u64 = 0
-            while fi < fill_n {
-                let f = lay.fills[fi]
-                let bi: u64 = int.widen(f.brush_index)
-                let mut x1 = f.x1
-                let mut fj = fi + 1
-                if bi < span_n {
-                    while fj < fill_n {
-                        let g = lay.fills[fj]
-                        let gi: u64 = int.widen(g.brush_index)
-                        if gi >= span_n || !fill_joins(f, x1, t.rich_spans[idx][bi].bg, g, t.rich_spans[idx][gi].bg) { break }
-                        x1 = g.x1
-                        fj += 1
-                    }
-                    scene.scene_push_rect(
-                        mut scratch,
-                        geom.rect(ox + f.x0 - 3.0, oy + f.y0, std.float.max_f32(x1 - f.x0, 0.0f32) + 6.0, f.y1 - f.y0),
-                        geom.corners_all(4.0),
-                        false,
-                        geom.color_scale_alpha(t.rich_spans[idx][bi].bg, eff_opacity),
-                        geom.transparent(),
-                        0.0,
-                        id,
-                    )
-                }
-                fi = fj
-            }
+            paint_span_fills(mut scratch, lay, t.rich_spans[idx], false, ox, oy, eff_opacity, id)
             for g in lay.glyphs {
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
@@ -2505,21 +2609,9 @@ fn paint_node_into_fragment[Msg](
         if let Some(lay) = t.text_layouts[idx] {
             // 1. Selection highlight behind glyphs when focused.
             if focused && !is_empty && sel_lo < sel_hi {
-                let sel_col = geom.color_scale_alpha(geom.rgba_u8(137, 180, 250, 88), eff_opacity)
+                let sel_col = geom.color_scale_alpha(look.selection, eff_opacity)
                 if st.multiline {
-                    let srects = ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi)
-                    for sr in srects {
-                        scene.scene_push_rect(
-                            mut scratch,
-                            geom.rect(ox + sr.x, oy + sr.y, sr.w, sr.h),
-                            geom.corners_all(3.0),
-                            false,
-                            sel_col,
-                            geom.transparent(),
-                            0.0,
-                            id,
-                        )
-                    }
+                    paint_sel_rows(mut scratch, ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi), ox, oy, sel_col, id)
                 } else {
                     let sx0 = ui_text.text.caret_x_for_byte(lay, sel_lo)
                     let sx1 = ui_text.text.caret_x_for_byte(lay, sel_hi)
@@ -2540,7 +2632,7 @@ fn paint_node_into_fragment[Msg](
 
             // 2. Shaped glyphs (muted color for placeholder, full text_color for active text).
             let col = if is_empty {
-                geom.color_scale_alpha(geom.rgba_u8(108, 112, 134, 215), eff_opacity)
+                geom.color_scale_alpha(look.placeholder, eff_opacity)
             } else {
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
@@ -2565,7 +2657,7 @@ fn paint_node_into_fragment[Msg](
                     geom.rect(ox + cx, oy + cy + 1.0, 1.5, std.float.max_f32(ch - 2.0, 10.0f32)),
                     geom.corners_all(0.75),
                     false,
-                    geom.color_scale_alpha(geom.hex(0x89B4FA), eff_opacity),
+                    geom.color_scale_alpha(look.caret, eff_opacity),
                     geom.transparent(),
                     0.0,
                     id,
@@ -2597,6 +2689,33 @@ fn paint_node_into_fragment[Msg](
     let post_start = scene.scene_instance_count(scratch)
     let content_count = post_start - content_start
 
+    // Post-paint: the border, drawn after the children so it frames them.
+    if is_dashed {
+        scene.scene_push_dashed_rect(
+            mut scratch,
+            wr,
+            vis.radii,
+            vis.squircle,
+            geom.color_scale_alpha(vis.border_color, eff_opacity),
+            vis.border_width,
+            vis.border_dash,
+            vis.border_gap,
+            id,
+        )
+    } else if has_border {
+        scene.scene_push_rect(
+            mut scratch,
+            wr,
+            vis.radii,
+            vis.squircle,
+            geom.transparent(),
+            geom.color_scale_alpha(vis.border_color, eff_opacity),
+            vis.border_width,
+            id,
+        )
+    }
+    let post_count = scene.scene_instance_count(scratch) - post_start
+
     // Append fragment words to retained frag_words slab.
     let slab_base: u32 = int.narrow(list.len(t.frag_words) / scene.INSTANCE_WORDS)
     for w in scratch.words {
@@ -2608,7 +2727,7 @@ fn paint_node_into_fragment[Msg](
         content_start: slab_base + content_start,
         content_count: content_count,
         post_start: slab_base + post_start,
-        post_count: 0,
+        post_count: post_count,
         cached_origin_x: wr.x,
         cached_origin_y: wr.y,
         valid: true,
@@ -2628,7 +2747,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
-        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, id)
+        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, rr.focus_look, id)
         rr.stats.painted_nodes += 1
     } else {
         rr.stats.reused_fragments += 1
@@ -2646,24 +2765,40 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         scene.scene_push_layer_begin(mut rr.scene, layer_bounds, vis.opacity, id)
     }
 
-    // Pre-paint (unclipped: shadow, background, border).
+    // Pre-paint (unclipped: shadow, background).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.pre_start, fr.pre_count, dx, dy)
 
     let st = rr.tree.styles[idx]
     let is_ti = rr.tree.links[idx].kind == KindTextInput
     let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible || is_ti
     if clips {
-        let clip_r = if is_ti {
-            geom.rect(
+        if is_ti {
+            let clip_r = geom.rect(
                 wr.x + st.pad.left,
                 wr.y + st.pad.top,
                 std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
                 std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
             )
+            scene.scene_push_clip(mut rr.scene, clip_r)
         } else {
-            wr
+            // Children are clipped to the node's shape inside its border: the rect inset by
+            // the border width, with each corner radius less the border width.
+            let bw = if geom.color_is_visible(vis.border_color) { std.float.max_f32(vis.border_width, 0.0f32) } else { 0.0f32 }
+            let clip_r = geom.rect(
+                wr.x + bw,
+                wr.y + bw,
+                std.float.max_f32(0.0f32, wr.w - bw * 2.0),
+                std.float.max_f32(0.0f32, wr.h - bw * 2.0),
+            )
+            let max_r = std.float.min_f32(clip_r.w, clip_r.h) * 0.5
+            let inner = geom.Corners(
+                tl: std.float.clamp_f32(vis.radii.tl - bw, 0.0f32, max_r),
+                tr: std.float.clamp_f32(vis.radii.tr - bw, 0.0f32, max_r),
+                br: std.float.clamp_f32(vis.radii.br - bw, 0.0f32, max_r),
+                bl: std.float.clamp_f32(vis.radii.bl - bw, 0.0f32, max_r),
+            )
+            scene.scene_push_rounded_clip(mut rr.scene, clip_r, inner)
         }
-        scene.scene_push_clip(mut rr.scene, clip_r)
     }
 
     // Content paint + children (clipped).
@@ -2678,32 +2813,17 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
 
     if clips {
+        flush_focus_ring(mut rr)
         scene.scene_pop_clip(mut rr.scene)
     }
 
-    // Post-paint (unclipped overlays / keyboard-only focus rings).
+    // Post-paint (unclipped: the border over the children, then keyboard-only focus rings).
     scene.scene_append_translated(mut rr.scene, rr.tree.frag_words, fr.post_start, fr.post_count, dx, dy)
     // A text input shows its focus itself (its caret, its border), the root's own node and
     // one an app draws and steps alike.
     let edits_text = rr.tree.links[idx].kind == KindTextInput || (rr.tree.sems[idx].has_role && rr.tree.sems[idx].role == RoleTextInput)
     if rr.focused_via_keyboard && id == rr.focused_node && !edits_text {
-        let ring_r = geom.rect(wr.x - 2.0, wr.y - 2.0, wr.w + 4.0, wr.h + 4.0)
-        let ring_rad = geom.Corners(
-            tl: vis.radii.tl + 2.0,
-            tr: vis.radii.tr + 2.0,
-            br: vis.radii.br + 2.0,
-            bl: vis.radii.bl + 2.0,
-        )
-        scene.scene_push_rect(
-            mut rr.scene,
-            ring_r,
-            ring_rad,
-            vis.squircle,
-            geom.transparent(),
-            geom.hex(0x89B4FA),
-            2.0,
-            id,
-        )
+        rr.pending_ring = Some(focus_ring_of(rr, idx, id))
     }
 
     if is_group_layer {
@@ -2714,6 +2834,51 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     if st.compositor_layer {
         let layer_id: u64 = int.widen(id)
         list.push(mut rr.signals, SigSyncCompositorLayer(layer_id: layer_id, bounds: wr, opacity: rr.tree.visuals[idx].opacity))
+    }
+}
+
+// The keyboard focus ring of the focused node `idx`, under the clip its ancestors set. A
+// `focusable` wrapper has no look of its own, so the ring follows the control it wraps: its
+// rect, its corners and its ring ops. The ring goes around the control unless the control
+// asks for it inside (`FocusRingInset`) or the clip would cut it off where the control
+// itself shows whole: a tab in a strip just its height, the first row of a list.
+fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32) -> PendingRing {
+    let mut src = idx
+    if rr.tree.links[idx].kind == KindFocusable {
+        let ch = rr.tree.links[idx].first_child
+        if ch != arena.NONE_NODE && rr.tree.links[int.widen(ch)].next_sibling == arena.NONE_NODE {
+            src = int.widen(ch)
+        }
+    }
+    let r = rr.tree.window_rects[src]
+    let vis = effective_visual(rr.tree, src)
+    let clip = rr.scene.current_clip
+    let out = vis.focus_ring_gap + 2.0
+    let outer = geom.rect(r.x - out, r.y - out, r.w + out * 2.0, r.h + out * 2.0)
+    let inset = vis.focus_ring_inset || (rect_within(r, clip) && !rect_within(outer, clip))
+    let depth = list.len(rr.scene.clip_stack)
+    if inset {
+        PendingRing(rect: r, radii: vis.radii, squircle: vis.squircle, depth: depth, id: id)
+    } else {
+        let radii = geom.Corners(tl: vis.radii.tl + out, tr: vis.radii.tr + out, br: vis.radii.br + out, bl: vis.radii.bl + out)
+        PendingRing(rect: outer, radii: radii, squircle: vis.squircle, depth: depth, id: id)
+    }
+}
+
+fn rect_within(r: geom.Rect, outer: geom.Rect) -> bool noalloc {
+    let e: f32 = 0.01
+    float.ge(r.x, outer.x - e) && float.ge(r.y, outer.y - e)
+        && float.le(r.x + r.w, outer.x + outer.w + e) && float.le(r.y + r.h, outer.y + outer.h + e)
+}
+
+// Paints the pending focus ring once the clip it was made under is about to close (or the
+// pass is over), above everything else that clip holds.
+fn flush_focus_ring[Msg](mut rr: RenderRoot[Msg]) {
+    if let Some(ring) = rr.pending_ring {
+        if ring.depth == list.len(rr.scene.clip_stack) {
+            rr.pending_ring = None
+            scene.scene_push_rect(mut rr.scene, ring.rect, ring.radii, ring.squircle, geom.transparent(), rr.focus_look.ring, 2.0, ring.id)
+        }
     }
 }
 
@@ -2759,16 +2924,23 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
         compact_fragments(mut rr.tree)
     }
     scene.scene_reset(mut rr.scene, vp)
+    rr.pending_ring = None
     if let Some(field) = rr.card_field {
         scene.scene_push_card_field(mut rr.scene, field)
     }
     if rr.tree.root != arena.NONE_NODE {
         stitch_paint_tree(mut rr, rr.tree.root)
+        flush_focus_ring(mut rr)
         let n_top = list.len(rr.top_layers)
         for i in 0 .. n_top {
             let top_id = rr.top_layers[i].node_id
             if node_is_live(rr, top_id) {
+                let scrim = rr.tree.visuals[int.widen(top_id)].scrim
+                if geom.color_is_visible(scrim) {
+                    scene.scene_push_rect(mut rr.scene, vp, geom.corners_zero(), false, scrim, geom.transparent(), 0.0, top_id)
+                }
                 stitch_paint_tree(mut rr, top_id)
+                flush_focus_ring(mut rr)
             }
         }
     }
