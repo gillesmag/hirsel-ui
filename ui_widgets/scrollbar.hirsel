@@ -379,72 +379,82 @@ fn sync_axis[Msg](mut bar: Bar, rr: ui_core.root.RenderRoot[Msg], key: u64, at: 
 // A vertical bar `track` high for the viewport at `at`. Hang it on the scrolled area's far
 // edge; the node with `key` takes the presses (`dragged`).
 pub fn scrollbar_v[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32) -> ui_core.vnode.View[Msg] {
-    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    let alpha = bar.alpha
-    if !shows(at, track) {
-        return ui_core.vnode.keyed_box(key, [Col, W(STRIP), H(track)], take kids)
-    }
-    if float.gt(alpha, 0.0f32) {
-        let t = thumb(at, track, MIN_THUMB)
-        let w = bar.width
-        if float.gt(t.top, 0.0f32) {
-            let gap: List[ui_core.vnode.View[Msg]] = list.new()
-            list.push(mut kids, ui_core.vnode.box_v([W(w), H(t.top)], take gap))
-        }
-        let none: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.box_v(
-            [W(w), H(t.len), Radius(w / 2.0), Bg(th.text_muted), Opacity(alpha)],
-            take none,
-        ))
-    }
-    if bar.overlay {
-        ui_core.vnode.keyed_box(
-            key,
-            [Col, W(STRIP), H(track), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0), Draggable, Clip, SemHidden],
-            take kids,
-        )
-    } else {
-        ui_core.vnode.keyed_box(
-            key,
-            [Col, W(STRIP), H(track), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0), Bg(th.surface_alt), Draggable, Clip, SemHidden],
-            take kids,
-        )
-    }
+    bar_view(th, key, bar, at, track, false, 0.0f32)
 }
 
 // A horizontal bar `track` wide for the viewport at `at`. Hang it on the scrolled area's
 // bottom edge; the node with `key` takes the presses (`dragged`, with `rel_x` times the
 // track) and `sync_h` follows it.
 pub fn scrollbar_h[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32) -> ui_core.vnode.View[Msg] {
+    bar_view(th, key, bar, at, track, true, 0.0f32)
+}
+
+// How far a framed bar's thumb stays from the ends of its track, clear of the frame's curve.
+pub const FRAME_INSET: f32 = 2.0
+
+// The length a framed bar's thumb travels along a frame edge `track` long: what to hand
+// `dragged` and `page_tick` as the track for `scrollbar_v_framed` and `scrollbar_h_framed`.
+// `sync` reads it from the node itself.
+pub fn framed_track(track: f32) -> f32 noalloc {
+    std.float.max_f32(track - FRAME_INSET * 2.0, 0.0f32)
+}
+
+// A vertical bar that runs down the inside of a rounded frame's right edge, `track` long
+// from its top border to its bottom one. `radius` is the frame's inner radius: the track's
+// right corners follow it, and the thumb stops FRAME_INSET short of each end, so neither
+// squares off the frame's corners. The node with `key` is the thumb's travel,
+// `framed_track(track)` long.
+pub fn scrollbar_v_framed[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32, radius: f32) -> ui_core.vnode.View[Msg] {
+    bar_view(th, key, bar, at, track, false, radius)
+}
+
+// The same along the inside of a rounded frame's bottom edge: its bottom corners follow the
+// frame's inner `radius`.
+pub fn scrollbar_h_framed[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32, radius: f32) -> ui_core.vnode.View[Msg] {
+    bar_view(th, key, bar, at, track, true, radius)
+}
+
+// A bar `track` long. `radius` above 0 frames it: the track rounds its outer corners and the
+// keyed node, where the thumb travels, sits FRAME_INSET inside each end.
+fn bar_view[Msg](th: theme.Theme, key: u64, bar: Bar, at: ScrollPos, track: f32, horizontal: bool, radius: f32) -> ui_core.vnode.View[Msg] {
+    let framed = float.gt(radius, 0.0f32)
+    let len = if framed { framed_track(track) } else { track }
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
-    let alpha = bar.alpha
-    if !shows(at, track) {
-        return ui_core.vnode.keyed_box(key, [Row, W(track), H(STRIP)], take kids)
+    if !shows(at, len) {
+        let size: List[ui_core.style.StyleOp] = if horizontal { [Row, W(track), H(STRIP)] } else { [Col, W(STRIP), H(track)] }
+        return ui_core.vnode.keyed_box(key, take size, take kids)
     }
+    let alpha = bar.alpha
     if float.gt(alpha, 0.0f32) {
-        let t = thumb(at, track, MIN_THUMB)
+        let t = thumb(at, len, MIN_THUMB)
         let w = bar.width
         if float.gt(t.top, 0.0f32) {
             let gap: List[ui_core.vnode.View[Msg]] = list.new()
-            list.push(mut kids, ui_core.vnode.box_v([W(t.top), H(w)], take gap))
+            list.push(mut kids, ui_core.vnode.box_v(if horizontal { [W(t.top), H(w)] } else { [W(w), H(t.top)] }, take gap))
         }
         let none: List[ui_core.vnode.View[Msg]] = list.new()
-        list.push(mut kids, ui_core.vnode.box_v(
-            [W(t.len), H(w), Radius(w / 2.0), Bg(th.text_muted), Opacity(alpha)],
-            take none,
-        ))
+        let thumb_ops: List[ui_core.style.StyleOp] = if horizontal {
+            [W(t.len), H(w), Radius(w / 2.0), Bg(th.text_muted), Opacity(alpha)]
+        } else {
+            [W(w), H(t.len), Radius(w / 2.0), Bg(th.text_muted), Opacity(alpha)]
+        }
+        list.push(mut kids, ui_core.vnode.box_v(take thumb_ops, take none))
     }
-    if bar.overlay {
-        ui_core.vnode.keyed_box(
-            key,
-            [Row, W(track), H(STRIP), AlignItems(AlignEnd), PadXY(x: 0.0, y: 2.0), Draggable, Clip, SemHidden],
-            take kids,
-        )
+    let mut ops: List[ui_core.style.StyleOp] = if horizontal {
+        [Row, W(len), H(STRIP), AlignItems(AlignEnd), PadXY(x: 0.0, y: 2.0)]
     } else {
-        ui_core.vnode.keyed_box(
-            key,
-            [Row, W(track), H(STRIP), AlignItems(AlignEnd), PadXY(x: 0.0, y: 2.0), Bg(th.surface_alt), Draggable, Clip, SemHidden],
-            take kids,
-        )
+        [Col, W(STRIP), H(len), AlignItems(AlignEnd), PadXY(x: 2.0, y: 0.0)]
     }
+    if !framed && !bar.overlay { list.push(mut ops, Bg(th.surface_alt)) }
+    list.append(mut ops, [Draggable, Clip, SemHidden])
+    let travel = ui_core.vnode.keyed_box(key, take ops, take kids)
+    if !framed { return travel }
+    let mut frame: List[ui_core.style.StyleOp] = if horizontal {
+        [Row, W(track), H(STRIP), PadXY(x: FRAME_INSET, y: 0.0), Radii(ui_core.geom.Corners(tl: 0.0f32, tr: 0.0f32, br: radius, bl: radius))]
+    } else {
+        [Col, W(STRIP), H(track), PadXY(x: 0.0, y: FRAME_INSET), Radii(ui_core.geom.Corners(tl: 0.0f32, tr: radius, br: radius, bl: 0.0f32))]
+    }
+    if !bar.overlay { list.push(mut frame, Bg(th.surface_alt)) }
+    list.append(mut frame, [Clip, SemHidden])
+    ui_core.vnode.box_v(take frame, [take travel])
 }
