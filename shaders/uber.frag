@@ -255,8 +255,8 @@ vec4 shade(Instance inst, vec2 p) {
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
-        vec4 premul = vec4(tex.rgb * tex.a, tex.a);
-        return premul * inst.fill * cov;
+        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+        return tex * inst.fill * cov;
     } else if (kind == KIND_BACKDROP_BLUR) {
         // Frosted-glass single-pass fallback tint (multi-pass render targets handle full Gaussian blur).
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);

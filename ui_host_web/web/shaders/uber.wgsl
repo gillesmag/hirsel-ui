@@ -551,8 +551,8 @@ fn shade(inst: Instance, inst_id: u32, p: vec2<f32>) -> vec4<f32> {
         let img_w = inst.aux.y & 0xFFFFu;
         let img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         let tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
-        let premul = vec4<f32>(tex.rgb * tex.a, tex.a);
-        return premul * inst.fill * cov;
+        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+        return tex * inst.fill * cov;
     } else if (kind == KIND_BACKDROP_BLUR) {
         let d = rounded_box_sdf(p - center, half_sz, inst.radii);
         let cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);

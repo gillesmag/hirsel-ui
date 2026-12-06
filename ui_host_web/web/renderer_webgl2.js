@@ -497,8 +497,8 @@ vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params
     uint img_w = aux.y & 0xFFFFu;
     uint img_h = (aux.y >> 16u) & 0xFFFFu;
     vec4 tex = sample_image_bilinear(aux.x, img_w, img_h, suv);
-    vec4 premul = vec4(tex.rgb * tex.a, tex.a);
-    return premul * fill * cov;
+    // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+    return tex * fill * cov;
   } else if (kind == KIND_BACKDROP_BLUR) {
     float d = rounded_box_sdf(p - center, half_sz, radii);
     float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);

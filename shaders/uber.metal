@@ -599,8 +599,8 @@ static float4 shade(
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
         float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
-        // ImageStore pixels are straight alpha; the pipeline blends premultiplied colour.
-        return float4(tex.rgb * tex.a, tex.a) * inst.fill * cov;
+        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
+        return tex * inst.fill * cov;
     } else if (kind == KIND_CARD_FIELD) {
         return eval_card_field(inst, inst_id, insts, outlines, p, g.scale_factor);
     } else if (kind == KIND_GLYPH) {
