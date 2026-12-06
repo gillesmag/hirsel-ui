@@ -124,6 +124,39 @@ float approx_erf(float x) {
   return s * y;
 }
 
+// The blur (std dev sigma) of the box lo..hi at p, its corners rounded by radii. A square
+// box has the exact separable erf integral. A rounded one uses Evan Wallace's approximation:
+// the exact blur across x of each row of the rounded box, summed over four Gaussian-weighted
+// rows in y. Mirrors box_shadow in ui_test/raster.hirsel.
+float box_shadow(vec2 p, vec2 lo, vec2 hi, float sigma, vec4 radii) {
+  float s = max(sigma, 0.5);
+  float inv_s = 1.0 / (s * 1.41421356);
+  vec2 half_sz = (hi - lo) * 0.5;
+  vec2 q = p - (lo + half_sz);
+  float raw_r = (q.x < 0.0) ? ((q.y < 0.0) ? radii.x : radii.w)
+                            : ((q.y < 0.0) ? radii.y : radii.z);
+  float corner = min(abs(raw_r), min(half_sz.x, half_sz.y));
+  if (corner <= 0.0) {
+    float gx = 0.5 * (approx_erf((hi.x - p.x) * inv_s) - approx_erf((lo.x - p.x) * inv_s));
+    float gy = 0.5 * (approx_erf((hi.y - p.y) * inv_s) - approx_erf((lo.y - p.y) * inv_s));
+    return clamp(gx * gy, 0.0, 1.0);
+  }
+  float y0 = clamp(-3.0 * s, q.y - half_sz.y, q.y + half_sz.y);
+  float y1 = clamp(3.0 * s, q.y - half_sz.y, q.y + half_sz.y);
+  float step_y = (y1 - y0) * 0.25;
+  float norm = step_y / (s * 2.50662827);
+  float y = y0 + step_y * 0.5;
+  float sum = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    float delta = min(half_sz.y - corner - abs(q.y - y), 0.0);
+    float curved = half_sz.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+    float across = 0.5 * (approx_erf((q.x + curved) * inv_s) - approx_erf((q.x - curved) * inv_s));
+    sum += across * exp(-(y * y) / (2.0 * s * s)) * norm;
+    y += step_y;
+  }
+  return clamp(sum, 0.0, 1.0);
+}
+
 float eval_windfoil_coverage(uint band_base, uint band_count, float y_min, float y_max, vec2 em_pt, float em_per_px) {
   if (band_count == 0u || em_per_px <= 0.0) return 0.0;
   float y_span = y_max - y_min;
@@ -424,17 +457,11 @@ vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params
     float t = clamp((p.y - rect.y) / max(rect.w, 1e-4), 0.0, 1.0);
     return mix(fill, border, t) * cov;
   } else if (kind == KIND_SHADOW) {
-    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
-    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
-    return fill * clamp(gx * gy, 0.0, 1.0);
+    return fill * box_shadow(p, uv.xy, uv.zw, sigma, radii);
   } else if (kind == KIND_INSET_SHADOW) {
     float d = rounded_box_sdf(p - center, half_sz, radii);
     float inside = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float inv_s = 1.0 / (max(sigma, 0.5) * 1.41421356);
-    float gx = 0.5 * (approx_erf((uv.z - p.x) * inv_s) - approx_erf((uv.x - p.x) * inv_s));
-    float gy = 0.5 * (approx_erf((uv.w - p.y) * inv_s) - approx_erf((uv.y - p.y) * inv_s));
-    return fill * (inside * (1.0 - clamp(gx * gy, 0.0, 1.0)));
+    return fill * (inside * (1.0 - box_shadow(p, uv.xy, uv.zw, sigma, radii)));
   } else if (kind == KIND_DASHED) {
     vec2 lp = p - center;
     float d = rounded_box_sdf(lp, half_sz, radii);

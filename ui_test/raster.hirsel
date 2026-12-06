@@ -128,6 +128,47 @@ fn approx_erf(x: f32) -> f32 noalloc {
     sign * y
 }
 
+// The blur (std dev `sigma`) of the box from (x0, y0) to (x1, y1) at (lx, ly), its corners
+// rounded by the caster's radii. A square box has the exact separable erf integral. A rounded
+// one uses Evan Wallace's approximation: the exact blur across x of each row of the rounded
+// box, summed over four Gaussian-weighted rows in y.
+fn box_shadow(lx: f32, ly: f32, x0: f32, y0: f32, x1: f32, y1: f32, sigma: f32, rtl: f32, rtr: f32, rbr: f32, rbl: f32) -> f32 noalloc {
+    let s = std.float.max_f32(sigma, 0.5f32)
+    let inv_s = 1.0f32 / (s * 1.41421356)
+    let hx = (x1 - x0) * 0.5
+    let hy = (y1 - y0) * 0.5
+    let px = lx - (x0 + hx)
+    let py = ly - (y0 + hy)
+    let raw_r = if float.lt(px, 0.0f32) {
+        if float.lt(py, 0.0f32) { rtl } else { rbl }
+    } else if float.lt(py, 0.0f32) {
+        rtr
+    } else {
+        rbr
+    }
+    let corner = std.float.min_f32(float.abs(raw_r), std.float.min_f32(hx, hy))
+    if !float.gt(corner, 0.0f32) {
+        let gx = 0.5f32 * (approx_erf((x1 - lx) * inv_s) - approx_erf((x0 - lx) * inv_s))
+        let gy = 0.5f32 * (approx_erf((y1 - ly) * inv_s) - approx_erf((y0 - ly) * inv_s))
+        return std.float.clamp_f32(gx * gy, 0.0f32, 1.0f32)
+    }
+    let lo = std.float.clamp_f32(-3.0f32 * s, py - hy, py + hy)
+    let hi = std.float.clamp_f32(3.0f32 * s, py - hy, py + hy)
+    let step = (hi - lo) * 0.25
+    let norm = step / (s * 2.50662827)
+    let mut y = lo + step * 0.5
+    let mut sum: f32 = 0.0
+    for _ in 0u64 .. 4 {
+        let ry = py - y
+        let delta = std.float.min_f32(hy - corner - float.abs(ry), 0.0f32)
+        let curved = hx - corner + float.sqrt(std.float.max_f32(0.0f32, corner * corner - delta * delta))
+        let across = 0.5f32 * (approx_erf((px + curved) * inv_s) - approx_erf((px - curved) * inv_s))
+        sum += across * std.float.exp_f32(-(y * y) / (2.0f32 * s * s)) * norm
+        y += step
+    }
+    std.float.clamp_f32(sum, 0.0f32, 1.0f32)
+}
+
 fn clamp_i32_to_u32(v: f32, hi: u32) -> u32 noalloc {
     if float.le(v, 0.0f32) {
         return 0
@@ -519,11 +560,8 @@ pub fn render_scene_with_images(
                         sa = (fa * u + ba * t) * cov
                     }
                 } else if kind == ui_core.scene.KIND_SHADOW {
-                    // Separable Gaussian box integral (u0,v0..u1,v1 = shadow caster bounds).
-                    let inv_s = 1.0f32 / (std.float.max_f32(sigma, 0.5f32) * 1.41421356)
-                    let gx = 0.5f32 * (approx_erf((u1 - lx) * inv_s) - approx_erf((u0 - lx) * inv_s))
-                    let gy = 0.5f32 * (approx_erf((v1 - ly) * inv_s) - approx_erf((v0 - ly) * inv_s))
-                    let cov = std.float.clamp_f32(gx * gy, 0.0f32, 1.0f32)
+                    // Gaussian blur of the caster (u0,v0..u1,v1) with its rounded corners.
+                    let cov = box_shadow(lx, ly, u0, v0, u1, v1, sigma, rtl, rtr, rbr, rbl)
                     sr = fr * cov
                     sg = fg * cov
                     sb = fbl * cov
@@ -532,10 +570,7 @@ pub fn render_scene_with_images(
                     let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
                     let inside = std.float.clamp_f32(0.5f32 - d * scale, 0.0f32, 1.0f32)
                     if float.gt(inside, 0.0f32) {
-                        let inv_s = 1.0f32 / (std.float.max_f32(sigma, 0.5f32) * 1.41421356)
-                        let gx = 0.5f32 * (approx_erf((u1 - lx) * inv_s) - approx_erf((u0 - lx) * inv_s))
-                        let gy = 0.5f32 * (approx_erf((v1 - ly) * inv_s) - approx_erf((v0 - ly) * inv_s))
-                        let cov = inside * (1.0f32 - std.float.clamp_f32(gx * gy, 0.0f32, 1.0f32))
+                        let cov = inside * (1.0f32 - box_shadow(lx, ly, u0, v0, u1, v1, sigma, rtl, rtr, rbr, rbl))
                         sr = fr * cov
                         sg = fg * cov
                         sb = fbl * cov
