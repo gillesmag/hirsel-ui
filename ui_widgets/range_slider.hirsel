@@ -314,16 +314,24 @@ pub fn sync[Msg](mut s: RangeSlider, mut rr: ui_core.root.RenderRoot[Msg], key: 
     handle_of_key(key, ui_core.root.focused_key(rr))
 }
 
-fn knob[Msg](th: theme.Theme, key: u64, s: RangeSlider, h: Handle, width: f32, focused: bool, disabled: bool) -> ui_core.vnode.View[Msg] {
-    let none: List[ui_core.vnode.View[Msg]] = list.new()
-    let mut ops: List[ui_core.style.StyleOp] = [
+// How a knob looks: white, with a blue border while it has the keyboard.
+fn knob_look(th: theme.Theme, focused: bool) -> List[ui_core.style.StyleOp] {
+    [
         W(KNOB), H(KNOB), Radius(KNOB / 2.0), Bg(ui_core.geom.hex(0xFFFFFF)),
         Border(width: if focused { 2.0f32 } else { 1.0f32 }, color: if focused { th.border_focus } else { th.border }),
         Shadow(blur: 3.0, dy: 1.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.35)),
+    ]
+}
+
+fn knob[Msg](th: theme.Theme, key: u64, s: RangeSlider, h: Handle, width: f32, focused: bool, disabled: bool) -> ui_core.vnode.View[Msg] {
+    let none: List[ui_core.vnode.View[Msg]] = list.new()
+    let mut ops = knob_look(th, focused)
+    let more: List[ui_core.style.StyleOp] = [
         // The focused knob's own border is blue too: the keyboard ring stands clear of it.
         FocusRingGap(2.0),
         SemRole(RoleSlider), SemRange(now: float.narrow(value_of(s, h)), min: float.narrow(s.min), max: float.narrow(s.max)),
     ]
+    for op in more { list.push(mut ops, op) }
     if disabled { list.push(mut ops, SemDisabled) }
     let name = match h {
         HandleLow => "Minimum",
@@ -375,11 +383,20 @@ pub fn range_slider_view[Msg](
         list.push(mut rail_ops, Draggable)
         list.push(mut rail_ops, Cursor(CursorPointer))
     }
-    let rail = ui_core.vnode.keyed_box(
-        rail_key(key),
-        rail_ops,
-        [take track, take fill, knob(th, key, s, HandleLow, w, on_low, disabled), knob(th, key, s, HandleHigh, w, on_high, disabled)],
-    )
+    let mut rail_kids: List[ui_core.vnode.View[Msg]] = [take track, take fill, knob(th, key, s, HandleLow, w, on_low, disabled), knob(th, key, s, HandleHigh, w, on_high, disabled)]
+    if on_low {
+        // The high knob comes later and covers the low one where they meet. The knobs keep
+        // their order for Tab and screen readers, so a copy of the focused low knob is drawn
+        // on top instead.
+        let none3: List[ui_core.vnode.View[Msg]] = list.new()
+        list.push(mut rail_kids, ui_core.vnode.overlay(
+            ui_core.vnode.key_indexed("range_knob_top", key),
+            ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenter, low_x, 0.0),
+            [NoPointer, SemHidden],
+            ui_core.vnode.box_v(knob_look(th, true), take none3),
+        ))
+    }
+    let rail = ui_core.vnode.keyed_box(rail_key(key), rail_ops, take rail_kids)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     if string.byte_len(label) > 0 {
         list.push(mut kids, ui_core.vnode.text_v(string.from(label), [FontSize(12.0), FontId(th.font_ui), TextColor(th.text_muted), SemHidden]))
