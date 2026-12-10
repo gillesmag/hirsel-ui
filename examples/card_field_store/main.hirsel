@@ -203,9 +203,9 @@ pub fn hub(take job: HubJob) waits {
 }
 
 // The files of the browser build, by request path.
-fn asset(path: Bytes) -> Option[std.wsock.Asset] {
+fn asset(path: Bytes) -> Option[assets.SiteAsset] {
     if path == b"/" {
-        return Some(std.wsock.Asset(name: "index.html", content_type: "text/html; charset=utf-8"))
+        return Some(assets.SiteAsset(name: "index.html", content_type: "text/html; charset=utf-8"))
     }
     let files: List[(String, String)] = [
         ("sdk/index.js", "text/javascript; charset=utf-8"),
@@ -224,7 +224,7 @@ fn asset(path: Bytes) -> Option[std.wsock.Asset] {
         let mut route = string.from("/")
         string.push(mut route, name)
         if path == string.as_bytes(route) {
-            return Some(std.wsock.Asset(name: string.from(name), content_type: string.from(kind)))
+            return Some(assets.SiteAsset(name: string.from(name), content_type: string.from(kind)))
         }
     }
     None
@@ -246,14 +246,24 @@ pub type SessionJob: send {
 // WebSocket and stays until it closes.
 pub fn session(take job: SessionJob) waits {
     let SessionJob(socket: take socket, peer, slot: take slot, config: take config, clock: c, tasks, hub: take to_hub, id, web) = take job
-    let site: Option[std.wsock.Site] = match web {
-        Some(d) => Some(std.wsock.Site(dir: d, path: "dist", find: asset, sdk: false)),
-        None => None,
-    }
-    let ingress: List[std.net.Prefix] = list.new()
-    let served = std.wsock.server_with_site(
-        take socket, take slot, peer.ip, ingress, config, c, host.mono_ns(c), take site,
-        scoped fn(_target: Bytes) -> Result[Option[(bool, String)], Capacity] { Ok(None) },
+    let served = std.wsock.server_with_http(
+        take socket, take slot, peer.ip, config, c, host.mono_ns(c),
+        scoped fn(input: Bytes, head: std.http1.Head) -> Result[Option[std.http.Response], std.http.HandlerError] waits {
+            let target = list.slice(input, head.target.start, head.target.end)
+            let path_end = match list.find_byte(target, 0u64, list.len(target), b'?') {
+                Some(at) => at,
+                None => list.len(target),
+            }
+            // The WebSocket's own path, and everything when no browser build is served.
+            if list.slice(target, 0u64, path_end) == b"/hirsel" {
+                return Ok(None)
+            }
+            let Some(d) = web else {
+                return Ok(None)
+            }
+            let method = list.slice(input, head.method.start, head.method.end)
+            Ok(Some(assets.respond_site(method, target, assets.Site(dir: d, path: "dist", find: asset, sdk: false), None)?))
+        },
         scoped fn(_from: Ip) -> bool { true },
     )
     let upgraded = match take served {
