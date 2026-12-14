@@ -102,6 +102,7 @@ Build and admit the macOS native host archives and run the macOS demos:
 
 ```bash
 ./ui_host_darwin/native/build.sh
+./ui_host_darwin/native/test-pointer.sh  # Opens a temporary window and panel
 hirsel check ui_host_darwin
 hirsel build examples/demo_darwin -o target/demo_darwin
 ./target/demo_darwin

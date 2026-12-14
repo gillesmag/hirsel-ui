@@ -489,7 +489,10 @@ static void view_on_become_key(id self, SEL _cmd, id note) {
 
 static void view_on_resign_key(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_FOCUS, 0, 0, 0, 0);
+    if (!g_active_win || g_active_win->closed) return;
+    g_active_win->buttons_down = 0;
+    g_active_win->pointer_inside = 0;
+    push_event(g_active_win, EV_FOCUS, 0, 0, 0, 0);
 }
 
 static void pointer_left(DarwinWinState *st) {
@@ -1029,6 +1032,10 @@ static BOOL window_zoomed_or_miniaturized(DarwinWinState *st) {
     return MSG0(BOOL, st->window, sel_registerName("isZoomed")) || MSG0(BOOL, st->window, sel_registerName("isMiniaturized"));
 }
 
+static CGPoint content_point(DarwinWinState *st, CGPoint loc) {
+    return MSG2(CGPoint, st->view, sel_registerName("convertPoint:fromView:"), CGPoint, loc, id, NULL);
+}
+
 // Moves the window with the mouse from the press the app asked to drag from. AppKit tracks
 // the drag in a nested loop and swallows the release, so the app gets one from here.
 static void run_window_drag(DarwinWinState *st) {
@@ -1044,7 +1051,8 @@ static void run_window_drag(DarwinWinState *st) {
     if (st->buttons_down & 1u) {
         st->buttons_down &= ~1u;
         CGPoint loc = MSG0(CGPoint, st->window, sel_registerName("mouseLocationOutsideOfEventStream"));
-        push_event(st, EV_POINTER_UP, f32_bits((float)loc.x), f32_bits((float)((double)st->height - loc.y)), 0u, 0u);
+        CGPoint p = content_point(st, loc);
+        push_event(st, EV_POINTER_UP, f32_bits((float)p.x), f32_bits((float)p.y), 0u, 0u);
     }
 }
 
@@ -1076,6 +1084,25 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
     g_dispatching -= 1;
     end_tracking(st);
     return 1;
+}
+
+// Mouse moves can be sent to the key window even when a different window
+// covers the point. Check the event's position, not a later global sample.
+static BOOL pointer_over_window(DarwinWinState *st, CGPoint loc) {
+    if (!MSG0(BOOL, st->window, sel_registerName("isKeyWindow"))) return 0;
+    CGPoint p = MSG1(CGPoint, st->window, sel_registerName("convertPointToScreen:"), CGPoint, loc);
+    int64_t top = MSG2(int64_t, (id)objc_getClass("NSWindow"),
+        sel_registerName("windowNumberAtPoint:belowWindowWithWindowNumber:"), CGPoint, p, int64_t, 0);
+    return top == MSG0(int64_t, st->window, sel_registerName("windowNumber"));
+}
+
+static void hover_at(DarwinWinState *st, CGPoint loc, CGPoint p) {
+    if (p.x < 0 || p.y < 0 || p.x >= st->width || p.y >= st->height || !pointer_over_window(st, loc)) {
+        pointer_left(st);
+        return;
+    }
+    st->pointer_inside = 1;
+    push_event(st, EV_POINTER_MOVE, f32_bits((float)p.x), f32_bits((float)p.y), 0, 0);
 }
 
 // One pass of the AppKit event pump for the active window. Runs on the fiber, so it may be
@@ -1118,10 +1145,16 @@ static void pump_once(void) {
         BOOL is_drag = etype == 6u || etype == 7u || etype == 27u;  // Left / Right / Other MouseDragged
         BOOL watch_titlebar = 0;
         BOOL titlebar_state = 0;
-        if (etype == 5u || is_down || is_up || is_drag) {
+        BOOL pointer = etype == 5u || is_down || is_up || is_drag;
+        // A windowless event has screen coordinates. Never interpret those,
+        // or coordinates in a panel, as positions in our content view.
+        if ((pointer || etype == 22u || etype == 30u) && MSG0(id, ev, sel_registerName("window")) != st->window) {
+            if (!st->buttons_down) pointer_left(st);
+        } else if (pointer) {
             CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-            float fx = (float)loc.x;
-            float fy = (float)((double)st->height - loc.y);
+            CGPoint p = content_point(st, loc);
+            float fx = (float)p.x;
+            float fy = (float)p.y;
             // The system title bar and the screen around the window are not the app's.
             BOOL inside = fx >= 0.0f && fy >= 0.0f && fx < (float)st->width && fy < (float)st->height;
             // ui_core buttons: 0 primary, 1 secondary, 2 middle. Further buttons are not reported.
@@ -1133,12 +1166,7 @@ static void pump_once(void) {
                 known = MSG0(int64_t, ev, sel_registerName("buttonNumber")) == 2;
             }
             if (etype == 5u) {
-                if (inside) {
-                    st->pointer_inside = 1;
-                    push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
-                } else {
-                    pointer_left(st);
-                }
+                hover_at(st, loc, p);
             } else if (is_drag) {
                 // A drag keeps reporting past the window's edge: the app holds the capture.
                 if (st->buttons_down) push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
@@ -1161,11 +1189,18 @@ static void pump_once(void) {
             } else if (known && (st->buttons_down & (1u << button))) {
                 st->buttons_down &= ~(1u << button);
                 push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), button, event_mods(ev));
+                if (!st->buttons_down && (!inside || !pointer_over_window(st, loc))) pointer_left(st);
             }
         } else if (etype == 22u) { // ScrollWheel
             CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-            float fx = (float)loc.x;
-            float fy = (float)((double)st->height - loc.y);
+            CGPoint p = content_point(st, loc);
+            // A wheel may arrive before the first move. During a gesture and
+            // its momentum AppKit keeps sending the original scroll target,
+            // even as the pointer moves elsewhere. Only sample at the start.
+            uint64_t phase = MSG0(uint64_t, ev, sel_registerName("phase"));
+            if (!st->buttons_down && (phase == 0 || phase == 1) && !MSG0(uint64_t, ev, sel_registerName("momentumPhase"))) {
+                hover_at(st, loc, p);
+            }
             CGFloat dx = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaX"));
             CGFloat dy = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaY"));
             // scrollingDelta already follows the system's scroll direction setting, and ui_core
@@ -1175,15 +1210,14 @@ static void pump_once(void) {
                 dx *= 10.0;
                 dy *= 10.0;
             }
-            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits((float)dx), f32_bits((float)dy));
+            push_event(st, EV_POINTER_WHEEL, f32_bits((float)p.x), f32_bits((float)p.y), f32_bits((float)dx), f32_bits((float)dy));
             // The modifiers held ride in the record's sixth word.
             st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = event_mods(ev);
         } else if (etype == 30u) { // Magnify: a pinch, sent on as a wheel with Ctrl held, as browsers do
             CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-            float fx = (float)loc.x;
-            float fy = (float)((double)st->height - loc.y);
+            CGPoint p = content_point(st, loc);
             CGFloat mag = MSG0(CGFloat, ev, sel_registerName("magnification"));
-            push_event(st, EV_POINTER_WHEEL, f32_bits(fx), f32_bits(fy), f32_bits(0.0f), f32_bits((float)(mag * 100.0)));
+            push_event(st, EV_POINTER_WHEEL, f32_bits((float)p.x), f32_bits((float)p.y), f32_bits(0.0f), f32_bits((float)(mag * 100.0)));
             st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = MOD_CTRL;
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint32_t mods = event_mods(ev);

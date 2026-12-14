@@ -198,6 +198,7 @@ pub type RenderRoot[Msg] {
     // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
     // somewhere else among its siblings, and the drag goes with it.
     drag_key: u64,
+    drag_rect: geom.Rect,
     last_drag_pos: geom.Point,
     drag_mods: u32,
     press_mods: u32,
@@ -290,6 +291,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         captured_node: arena.NONE_NODE,
         drag_node: arena.NONE_NODE,
         drag_key: 0u64,
+        drag_rect: geom.rect(0.0, 0.0, 0.0, 0.0),
         last_drag_pos: geom.pt(0.0, 0.0),
         drag_mods: 0u32,
         press_mods: 0u32,
@@ -446,16 +448,22 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
 }
 
 pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.View[Msg]) {
+    let held = rr.captured_node
+    let generation = if held == arena.NONE_NODE { 0u32 } else { rr.tree.links[int.widen(held)].generation }
     arena.reconcile_root(mut rr.tree, take v)
     // Nodes are matched to the new view by their place among their siblings, so a keyed node
     // being dragged may now be another node: the drag follows its key.
-    if rr.drag_node != arena.NONE_NODE && rr.drag_key != 0 {
-        let didx: u64 = int.widen(rr.drag_node)
-        let same = didx < list.len(rr.tree.links) && rr.tree.links[didx].alive && rr.tree.links[didx].key == rr.drag_key
-        if !same {
-            let moved = node_of_key(rr, rr.drag_key)
-            if moved != arena.NONE_NODE { rr.drag_node = moved }
-        }
+    if rr.drag_key != 0 && (!node_is_live(rr, rr.drag_node) || rr.tree.links[int.widen(rr.drag_node)].key != rr.drag_key) {
+        // A virtual row may scroll out of the tree and back. Keep sending the
+        // drag to its original key, never to the row reusing its slot.
+        rr.drag_node = node_of_key(rr, rr.drag_key)
+        rr.captured_node = rr.drag_node
+    }
+    // A view change may have recycled the pressed label's slot for an
+    // unrelated node. Only a surviving keyed drag may keep the capture.
+    if held != arena.NONE_NODE && (!node_is_live(rr, held) || rr.tree.links[int.widen(held)].generation != generation) {
+        if rr.drag_key == 0 { let _ = end_drag(mut rr, true) }
+        rr.captured_node = rr.drag_node
     }
     run_rewrite_passes(mut rr)
 }
@@ -897,58 +905,58 @@ fn sync_pressed[Msg](mut rr: RenderRoot[Msg]) {
     }
 }
 
+// Treat a button and its label as one hover target. A nested control with
+// its own visuals is a separate target, even under a captured parent.
+fn hover_owner[Msg](rr: RenderRoot[Msg], node: u32) -> u32 noalloc {
+    let mut cur = node
+    while node_is_live(rr, cur) {
+        let idx: u64 = int.widen(cur)
+        if let Some(_) = rr.tree.hover_visuals[idx] { return cur }
+        cur = rr.tree.links[idx].parent
+    }
+    arena.NONE_NODE
+}
+
 // Two-tier back-to-front hit-test (GPUI BlockMouse vs BlockMouseExceptScroll + keyboard-suppresses-hover).
 fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     let mut new_hover = arena.NONE_NODE
     let mut hover_count: u64 = 0
 
     if rr.mouse_inside && !rr.last_input_was_keyboard {
-        if rr.captured_node != arena.NONE_NODE {
-            new_hover = rr.captured_node
-        } else {
-            let n = list.len(rr.hitboxes)
-            let floor = modal_floor(rr)
-            let mut i = n
-            while i > floor {
-                i -= 1
-                let hb = rr.hitboxes[i]
-                let eff = geom.rect_intersect(hb.bounds, hb.clip)
-                if geom.rect_contains(eff, rr.mouse_pos) {
-                    if new_hover == arena.NONE_NODE {
-                        new_hover = hb.node_id
-                        rr.hovered_hit = i
-                    }
-                    hover_count += 1
-                    match hb.behavior {
-                        HitBlockMouse => { break },
-                        HitBlockExceptScroll => { break },
-                        HitNormal => {},
-                        HitNone => {},
-                    }
+        let n = list.len(rr.hitboxes)
+        let floor = modal_floor(rr)
+        let mut i = n
+        while i > floor {
+            i -= 1
+            let hb = rr.hitboxes[i]
+            let eff = geom.rect_intersect(hb.bounds, hb.clip)
+            if geom.rect_contains(eff, rr.mouse_pos) {
+                if new_hover == arena.NONE_NODE {
+                    new_hover = hb.node_id
+                    rr.hovered_hit = i
+                }
+                hover_count += 1
+                match hb.behavior {
+                    HitBlockMouse => { break },
+                    HitBlockExceptScroll => { break },
+                    HitNormal => {},
+                    HitNone => {},
                 }
             }
         }
     }
 
     rr.hover_hitbox_count = hover_count
-    rr.hovered_node = new_hover
-
-    // The topmost hit node is often a label inside a button, so the hover visuals shown are those
-    // of the nearest ancestor that declares any, the way a click walks up to the nearest handler.
-    let mut styled = new_hover
-    let mut searching = true
-    while searching && styled != arena.NONE_NODE {
-        let idx: u64 = int.widen(styled)
-        if idx >= list.len(rr.tree.links) {
-            styled = arena.NONE_NODE
-        } else {
-            match rr.tree.hover_visuals[idx] {
-                Some(_) => { searching = false },
-                None => { styled = rr.tree.links[idx].parent },
-            }
-        }
+    let mut styled = hover_owner(rr, new_hover)
+    // Capturing drag events does not extend a control's hover outside its
+    // visible area. Suppress other hover targets until the button comes up.
+    if rr.captured_node != arena.NONE_NODE && (styled != hover_owner(rr, rr.captured_node)
+        || (styled == arena.NONE_NODE && !is_inside(rr, new_hover, rr.captured_node))) {
+        new_hover = arena.NONE_NODE
+        styled = arena.NONE_NODE
     }
-    if styled != rr.hover_styled_node {
+    rr.hovered_node = new_hover
+    if styled != rr.hover_styled_node || (styled != arena.NONE_NODE && !rr.tree.flags[int.widen(styled)].hovered) {
         if rr.hover_styled_node != arena.NONE_NODE {
             let old_idx: u64 = int.widen(rr.hover_styled_node)
             if old_idx < list.len(rr.tree.flags) {
@@ -1473,6 +1481,7 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
         return
     }
     rr.window_focused = focused
+    if !focused { leave_pointer(mut rr) }
     if rr.focused_node == arena.NONE_NODE {
         return
     }
@@ -1660,11 +1669,9 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
 // Ends the drag in progress, if any. A cancelled one also lets go of the pointer, so the
 // release that follows clicks nothing.
 fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
-    if rr.drag_node == arena.NONE_NODE { return false }
-    let didx: u64 = int.widen(rr.drag_node)
-    if didx < list.len(rr.tree.links) && rr.tree.links[didx].alive {
-        list.push(mut rr.signals, SigPointerDragEnd(key: rr.tree.links[didx].key, cancelled: cancelled))
-    }
+    if rr.drag_node == arena.NONE_NODE && rr.drag_key == 0 { return false }
+    list.push(mut rr.signals, SigPointerDragEnd(key: rr.drag_key, cancelled: cancelled))
+    rr.drag_key = 0
     rr.drag_node = arena.NONE_NODE
     if cancelled {
         rr.captured_node = arena.NONE_NODE
@@ -1674,15 +1681,14 @@ fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
 }
 
 fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, dx: f32, dy: f32) {
-    let idx: u64 = int.widen(node_id)
-    if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
-        return
+    if node_is_live(rr, node_id) {
+        rr.drag_rect = rr.tree.window_rects[int.widen(node_id)]
     }
-    let wr = rr.tree.window_rects[idx]
+    let wr = rr.drag_rect
     let rel_x = std.float.clamp_f32((x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32), 0.0f32, 1.0f32)
     let rel_y = std.float.clamp_f32((y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32), 0.0f32, 1.0f32)
     list.push(mut rr.signals, SigPointerDrag(PointerDrag(
-        key: rr.tree.links[idx].key,
+        key: rr.drag_key,
         x: x,
         y: y,
         dx: dx,
@@ -1780,6 +1786,14 @@ pub fn pass_wheel[Msg](mut rr: RenderRoot[Msg], turn: WheelTurn) {
     wheel_scroll(mut rr, turn.x, turn.y, turn.dx, turn.dy)
 }
 
+fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
+    rr.mouse_inside = false
+    let _ = end_drag(mut rr, true)
+    rr.captured_node = arena.NONE_NODE
+    run_hit_test(mut rr)
+    run_rewrite_passes(mut rr)
+}
+
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     if (rr.last_input_was_keyboard || rr.focused_via_keyboard) && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
@@ -1792,7 +1806,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_inside = true
             run_hit_test(mut rr)
             // Drag update on a captured Draggable node.
-            if rr.drag_node != arena.NONE_NODE {
+            if rr.drag_node != arena.NONE_NODE || rr.drag_key != 0 {
                 let dx = x - rr.last_drag_pos.x
                 let dy = y - rr.last_drag_pos.y
                 rr.last_drag_pos = geom.pt(x, y)
@@ -1875,6 +1889,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.captured_node = rr.hovered_node
             sync_pressed(mut rr)
             rr.drag_node = arena.NONE_NODE
+            rr.drag_key = 0
             let mut clicked_focus = arena.NONE_NODE
             let mut window_drag = false
             if rr.hovered_node != arena.NONE_NODE {
@@ -1987,6 +2002,8 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerWheel(x, y, dx, dy) => {
+            // Momentum can keep targeting a view after the pointer has left.
+            // Only pointer events from the host update the hover position.
             let taker = hit_test_wheel_taker(rr, geom.pt(x, y))
             if taker != arena.NONE_NODE {
                 let tidx: u64 = int.widen(taker)
@@ -2005,13 +2022,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             }
             wheel_scroll(mut rr, x, y, dx, dy)
         },
-        PointerLeave => {
-            rr.mouse_inside = false
-            let _ = end_drag(mut rr, true)
-            rr.captured_node = arena.NONE_NODE
-            run_hit_test(mut rr)
-            run_rewrite_passes(mut rr)
-        },
+        PointerLeave => leave_pointer(mut rr),
     }
 }
 
