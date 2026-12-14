@@ -323,6 +323,25 @@ fn id_of_key(sb: Sidebar, key: u64) -> u64 noalloc {
     0
 }
 
+// Resolve context menu requests by stable id. Both the paint node and its
+// keyboard focus wrapper belong to the same row.
+pub fn row_at_key(sb: Sidebar, key: u64) -> Option[u64] noalloc {
+    for section in sb.sections {
+        if section.collapsed { continue }
+        for r in section.rows {
+            if key == row_key(sb.key, r.id) || key == row_focus_key(sb.key, r.id) { return Some(r.id) }
+        }
+    }
+    None
+}
+
+pub fn header_at_key(sb: Sidebar, key: u64) -> Option[u64] noalloc {
+    for section in sb.sections {
+        if key == header_key(sb.key, section.id) { return Some(section.id) }
+    }
+    None
+}
+
 fn id_at(sb: Sidebar, at: sortable.SortSlot) -> u64 noalloc {
     if at.group < list.len(sb.sections) && at.index < list.len(sb.sections[at.group].rows) { sb.sections[at.group].rows[at.index].id } else { 0 }
 }
@@ -616,6 +635,51 @@ pub fn set_filter(mut sb: Sidebar, text: String) -> bool {
     if !was { sb.unfiltered = replace(mut sb.sections, list.new()) }
     sb.sections = narrowed(sb.unfiltered, text)
     true
+}
+
+// Refresh a live data source without replacing the filter, scroll request
+// or fold state. A slot in the old list is not a slot in the new list.
+pub fn replace_sections(mut sb: Sidebar, take incoming: List[SideSection]) {
+    let mut sections = take incoming
+    let previous = if is_filtered(sb) { replace(mut sb.unfiltered, []) } else { replace(mut sb.sections, []) }
+    for i in 0u64 .. list.len(sections) {
+        for old in previous {
+            if old.id == sections[i].id && sections[i].collapsible {
+                sections[i].collapsed = old.collapsed
+                break
+            }
+        }
+    }
+    sb.sort.phase = SortIdle
+    springs.clear(mut sb.shifts)
+    // Keep pointer capture until release. A held press cannot move or
+    // activate the new occupant of a removed row's slot.
+    sb.drag_slot = None
+    if is_filtered(sb) {
+        sb.sections = narrowed(sections, sb.filter)
+        sb.unfiltered = take sections
+    } else {
+        sb.sections = take sections
+    }
+    if let Some(id) = renaming(sb) {
+        if let None = find(sb, id) { sb.rename = None }
+    }
+    if let Some(id) = sb.selected {
+        if let None = find(sb, id) {
+            if !kept_aside(sb, id) {
+                sb.selected = None
+                sb.focus_want = false
+            }
+        }
+        if let Some(_) = replace(mut sb.reveal_want, None) {
+            let _ = select(mut sb, id)
+        }
+    }
+    let pressed = sb.press_id
+    if let None = find(sb, pressed) {
+        sb.press_id = 0
+        sb.press_at = -1.0f64
+    }
 }
 
 // The first row that shows: what Enter in the filter field opens.
