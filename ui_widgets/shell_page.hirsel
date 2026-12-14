@@ -16,6 +16,8 @@
 //
 // - The toolbar band is the title bar: empty parts of it move the window, its start clears
 //   the system's window buttons, and where the system draws none it ends in the app's own.
+//   With `title_strip` the middle fills the space between the controls. Put a tab strip
+//   there to have just one row above the content.
 // - The sidebar's toggle button sits just past the window buttons: in the sidebar's top band
 //   while it is open, at the start of the toolbar while it is closed. Ctrl+Shift+B
 //   (Shift+Cmd+B on macOS) does the same.
@@ -31,6 +33,7 @@
 // crates/rune-kit/src/shell/split.rs, split/page.rs and pane.rs.
 
 pub const GRIP: f32 = 6.0
+pub const STRIP_HEIGHT: f32 = 40.0
 // The window's background showing around the main card where no pane borders it.
 pub const FRAME_INSET: f32 = 8.0
 // The toggle: its side, the space between it and the system's window buttons, and from the
@@ -79,6 +82,8 @@ pub type Shell {
     peek: bool,
     // The main pane is flat, with hairlines, instead of a rounded card.
     flat: bool,
+    // Replace the centred toolbar with one flexible row, such as a tab strip.
+    title_strip: bool,
     // The closed sidebar holds something new: its toggle shows a dot.
     unread: bool,
     // The window's corner radius, where the shell is drawn as a window inside a rounded
@@ -111,6 +116,7 @@ pub fn shell_new(key: u64, sidebar_width: f32) -> Shell noalloc {
         has_inspector: false,
         peek: false,
         flat: false,
+        title_strip: false,
         unread: false,
         radius: 0.0f32,
         clock: 0.0f64,
@@ -217,6 +223,10 @@ fn lights(chrome: ui_core.window.WindowChrome) -> f32 noalloc {
     if float.gt(chrome.leading_inset, 0.0f32) { chrome.leading_inset + PAST_LIGHTS } else { EDGE }
 }
 
+fn band_height(sh: Shell) -> f32 noalloc {
+    if sh.title_strip { STRIP_HEIGHT } else { shell_toolbar.TOOLBAR_HEIGHT }
+}
+
 // The pointer rests where a peek opens, or strays from one that shows.
 fn peek_step[Msg](mut sh: Shell, rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
     // The pointer, measured from the shell's own corner: it need not fill the window.
@@ -252,7 +262,7 @@ fn peek_step[Msg](mut sh: Shell, rr: ui_core.root.RenderRoot[Msg], now: f64) -> 
     }
     let on_toggle = in_window && ui_core.root.hover_within(rr, toggle_key(sh.key))
     let frame = if sh.flat { 0.0f32 } else { FRAME_INSET }
-    let on_edge = in_window && float.lt(at.x, frame + PEEK_EDGE) && float.ge(at.y, shell_toolbar.TOOLBAR_HEIGHT)
+    let on_edge = in_window && float.lt(at.x, frame + PEEK_EDGE) && float.ge(at.y, band_height(sh))
     if !on_toggle && !on_edge {
         sh.rest_since = -1.0
         return false
@@ -378,7 +388,7 @@ fn places(sh: Shell, w: f32, h: f32) -> Places noalloc {
         insp_grip: insp_grip,
         main_w: main_w,
         card_w: std.float.max_f32(main_w - insp_slot - pad_left - pad_right - lines_w, 0.0f32),
-        card_h: std.float.max_f32(h - shell_toolbar.TOOLBAR_HEIGHT - frame - lines_h, 0.0f32),
+        card_h: std.float.max_f32(h - band_height(sh) - frame - lines_h, 0.0f32),
         pad_left: pad_left,
         pad_right: pad_right,
         frame: frame,
@@ -474,7 +484,7 @@ pub fn shell_view[Msg](
     wrap: fn(take ShellMsg) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
     let pl = places(sh, w, h)
-    let band = shell_toolbar.TOOLBAR_HEIGHT
+    let band = band_height(sh)
     let start = lights(chrome)
     let side_open = sh.has_sidebar && shell_pane.is_open(sh.sidebar)
     let side_built = sh.has_sidebar && (side_open || float.gt(pl.side, 0.5f32) || pl.floating)
@@ -533,10 +543,23 @@ pub fn shell_view[Msg](
         ))
     }
     let slot_w = pl.side + pl.side_grip
-    let bar = shell_toolbar.toolbar_view(
-        th, toolbar_key(sh.key), "Toolbar", pl.main_w, take lead, take center, take tail,
-        std.float.max_f32(start - slot_w, 0.0f32), chrome.trailing_inset,
-    )
+    let inset = std.float.max_f32(start - slot_w, 0.0f32)
+    let bar = if sh.title_strip {
+        let left = std.float.max_f32(EDGE, inset)
+        let right = std.float.max_f32(EDGE, chrome.trailing_inset)
+        list.push(mut lead, ui_core.vnode.row([WGrow(1.0), MinW(0.0), AlignItems(AlignCenter), Clip], [take center]))
+        for take item in take tail { list.push(mut lead, take item) }
+        ui_core.vnode.row([
+            W(pl.main_w), H(band), Shrink(0.0), AlignItems(AlignCenter), Gap(shell_toolbar.TOOLBAR_GAP),
+            PadEdges(ui_core.geom.Edges(top: 0.0f32, right: right, bottom: 0.0f32, left: left)),
+            Bg(if sh.flat { th.surface } else { th.bg }), WindowDrag,
+        ], take lead)
+    } else {
+        shell_toolbar.toolbar_view(
+            th, toolbar_key(sh.key), "Toolbar", pl.main_w, take lead, take center, take tail,
+            inset, chrome.trailing_inset,
+        )
+    }
 
     // The main card, with the inspector beside it.
     let mut card_ops: List[ui_core.style.StyleOp] = [W(pl.card_w), H(pl.card_h), Shrink(0.0), Bg(th.surface), Clip, AlignItems(AlignStart), SemRole(RoleGroup)]
