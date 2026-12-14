@@ -2,26 +2,93 @@
 #import <AppKit/AppKit.h>
 #include "hdarw_abi.h"
 
-enum { MouseMove = 1, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
+enum { MouseMove = 1, MouseDown = 2, MouseUp = 3, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
 
 // The window archive gets its drawing surface from the renderer in the app.
 void *hdarg_take_pending_drawable(void) { return NULL; }
 
-static bool move(void *host, NSInteger window, NSPoint location, bool expect_inside) {
-    NSEvent *event = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:location
+static NSInteger front(NSWindow *window, NSPoint location) {
+    return [NSWindow windowNumberAtPoint:[window convertPointToScreen:location]
+            belowWindowWithWindowNumber:0];
+}
+
+// An event pump iteration can return immediately. Counting iterations
+// races the opening animation and the WindowServer's stacking update.
+// Wait for the two actual hit points and their content coordinates to
+// settle before sending any of the events under test.
+static NSWindow *ready(void *host, NSWindow *panel, NSPoint point, NSPoint clear) {
+    uint32_t events[256 * EventWords];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    NSTimeInterval since = 0;
+    NSWindow *last = nil;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        hdarw_poll_events(host, 15, events, 256 * EventWords);
+        NSWindow *window = NSApp.keyWindow;
+        if (!window.visible || window.windowNumber <= 0) {
+            last = nil;
+            continue;
+        }
+        // Synthetic events pass through AppKit's presentation transform,
+        // which may still be animating after the view's bounds have settled.
+        NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:clear
+            modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil
+            eventNumber:41 clickCount:1 pressure:0];
+        NSPoint local = [window.contentView convertPoint:probe.locationInWindow fromView:nil];
+        NSInteger target = panel ? panel.windowNumber : window.windowNumber;
+        if (target <= 0 || front(window, clear) != window.windowNumber || front(window, point) != target ||
+            fabs(local.x - clear.x) >= 0.1 || fabs(local.y - (300 - clear.y)) >= 0.1) {
+            last = nil;
+            continue;
+        }
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (window != last) {
+            since = now;
+            last = window;
+        } else if (now - since >= 0.1) {
+            return window;
+        }
+    }
+    return nil;
+}
+
+static void enqueue(NSEventType type, NSInteger window, NSPoint location) {
+    NSEvent *event = [NSEvent mouseEventWithType:type location:location
         modifierFlags:0 timestamp:0 windowNumber:window context:nil eventNumber:42
         clickCount:1 pressure:0];
     [NSApp postEvent:event atStart:YES];
+}
+
+// Post each gesture as one sequence at the front of the process queue.
+// Pumping between its two moves allowed a real tracking-area exit from
+// opening the window or panel to clear hover before the second move.
+static bool gesture(void *host, NSInteger window, NSPoint from, NSInteger destination,
+                    NSPoint to, bool drag) {
+    const uint32_t hover[] = { MouseMove, MouseLeave };
+    const uint32_t capture[] = { MouseDown, MouseMove, MouseUp, MouseLeave };
+    const uint32_t *expected = drag ? capture : hover;
+    const unsigned length = drag ? 4 : 2;
+    if (drag) {
+        enqueue(NSEventTypeRightMouseUp, destination, to);
+        enqueue(NSEventTypeRightMouseDragged, destination, to);
+        enqueue(NSEventTypeRightMouseDown, window, from);
+    } else {
+        enqueue(NSEventTypeMouseMoved, destination, to);
+        enqueue(NSEventTypeMouseMoved, window, from);
+    }
     uint32_t events[256 * EventWords];
     uint32_t count = hdarw_poll_events(host, 0, events, 256 * EventWords);
+    unsigned next = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t *record = events + i * EventWords;
-        if (record[0] == MouseLeave) return !expect_inside;
-        if (record[0] != MouseMove) continue;
+        if (record[0] != MouseDown && record[0] != MouseMove &&
+            record[0] != MouseUp && record[0] != MouseLeave) continue;
+        if (next >= length || record[0] != expected[next]) return false;
+        if (record[0] == MouseLeave) return next + 1 == length;
+        NSPoint point = next == 0 ? from : to;
         float xy[2];
         memcpy(xy, record + 1, sizeof(xy));
-        // The window can still be in the last frame of its opening animation.
-        return expect_inside && fabs(xy[0] - location.x) < 1 && fabs(xy[1] - (300 - location.y)) < 1;
+        if (fabs(xy[0] - point.x) >= 0.5 || fabs(xy[1] - (300 - point.y)) >= 0.5) return false;
+        ++next;
     }
     return false;
 }
@@ -34,18 +101,18 @@ int main(void) {
         if (!host) return 1;
         hdarw_set_frame_ticks(host, 0);
         hdarw_window_command(host, IntegratedTitlebar);
-        uint32_t pending[256 * EventWords];
-        for (int i = 0; i < 60; ++i) {
-            hdarw_poll_events(host, 20, pending, 256 * EventWords);
-            if (i >= 10 && NSApp.keyWindow && NSApp.keyWindow.visible) break;
+        NSPoint point = NSMakePoint(190.5, 160);
+        NSPoint edge = NSMakePoint(60, 110);
+        NSWindow *window = ready(host, nil, point, edge);
+        if (!window) {
+            fprintf(stderr, "Pointer test needs an unobscured key window with settled content coordinates\n");
+            hdarw_close(host);
+            return 1;
         }
         // Both positions would be inside if interpreted as window coordinates.
         // An event without a window carries a screen point instead.
-        NSWindow *window = NSApp.keyWindow;
         NSInteger number = window.windowNumber;
-        NSPoint point = NSMakePoint(190.5, 160);
-        bool inside = number > 0 && move(host, number, point, true);
-        bool outside = move(host, 0, NSMakePoint(45.75, 91.25), false);
+        bool outside = gesture(host, number, point, 0, NSMakePoint(45.75, 91.25), false);
 
         // A floating panel can cover a point while the host stays key.
         NSRect rect = [window convertRectToScreen:NSMakeRect(150, 100, 100, 100)];
@@ -54,21 +121,21 @@ int main(void) {
         panel.animationBehavior = NSWindowAnimationBehaviorNone;
         panel.level = NSFloatingWindowLevel;
         [panel orderFront:nil];
-        NSPoint screen = [window convertPointToScreen:point];
-        for (int i = 0; i < 50; ++i) {
-            hdarw_poll_events(host, 10, pending, 256 * EventWords);
-            if ([NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] == panel.windowNumber) break;
+        if (ready(host, panel, point, edge) != window) {
+            fprintf(stderr, "Pointer test panel did not cover just the expected point\n");
+            [panel orderOut:nil];
+            hdarw_close(host);
+            return 1;
         }
-        bool clear = move(host, number, NSMakePoint(60, 110), true);
-        bool covered = move(host, number, point, false);
-        bool other = move(host, number, NSMakePoint(60, 110), true)
-            && move(host, panel.windowNumber, NSMakePoint(20, 40), false);
+        bool covered = gesture(host, number, edge, number, point, false);
+        bool other = gesture(host, number, edge, panel.windowNumber, NSMakePoint(20, 40), false);
+        bool drag = gesture(host, number, edge, number, NSMakePoint(-35, 122), true);
         [panel orderOut:nil];
         hdarw_close(host);
-        if (!inside) fprintf(stderr, "Expected a move at the local content point\n");
         if (!outside) fprintf(stderr, "Windowless mouse movement must clear hover\n");
-        if (!clear || !covered) fprintf(stderr, "Only the uncovered area of the key window should hover\n");
+        if (!covered) fprintf(stderr, "Only the uncovered area of the key window should hover\n");
         if (!other) fprintf(stderr, "Panel coordinates must not be sent to the key window\n");
-        return inside && outside && clear && covered && other ? 0 : 1;
+        if (!drag) fprintf(stderr, "A captured drag must finish and clear hover outside the content\n");
+        return outside && covered && other && drag ? 0 : 1;
     }
 }
