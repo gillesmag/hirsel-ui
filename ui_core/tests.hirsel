@@ -2594,3 +2594,45 @@ fn root_notification_calls_reach_the_host_as_signals() -> Result[(), ()] {
     assert(notify_signal_code(sigs[5]) == 6)
     Ok(())
 }
+
+fn label_probe(text: String, w: f32, ops: List[style.StyleOp]) -> vnode.View[TestMsg] {
+    vnode.col([AlignItems(AlignStart)], [
+        vnode.keyed_box(vnode.key_str("label"), [Col, W(w), AlignItems(AlignStretch)], [vnode.text_v(string.from(text), ops)]),
+    ])
+}
+
+@test
+fn ellipsis_keeps_the_whole_label_and_refits_it_after_a_resize() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(600.0f32, 400.0f32, 1.0f32)
+    let s = "éééééééééééééé"
+    let mark = ui_text.text.layout_text(mut rr.fonts, "…", 0, 14.0, 0, None)
+    root.set_view(mut rr, label_probe(s, 54.0, [NoWrap, FontSize(14.0)]))
+    root.redraw(mut rr)
+    let parent = root.node_of_key(rr, vnode.key_str("label"))
+    let idx: u64 = int.widen(rr.tree.links[int.widen(parent)].first_child)
+    let full = match rr.tree.text_layouts[idx] {
+        Some(lay) => lay.width,
+        None => return Error(()),
+    }
+    assert(float.gt(full, 54.0f32))
+    // Changing only the fitting policy must invalidate a retained label.
+    for width in [54.0f32, 30.0f32, 1.0f32, 420.0f32] {
+        root.set_view(mut rr, label_probe(s, width, [Ellipsis, FontSize(14.0)]))
+        root.redraw(mut rr)
+        assert(rr.tree.texts[idx] == s)
+        if let Some(lay) = rr.tree.text_layouts[idx] {
+            assert(float.le(lay.width, width))
+            let n = list.len(lay.glyphs)
+            if float.gt(width, full) {
+                assert(float.eq(lay.width, full))
+            } else if float.lt(width, mark.width) {
+                assert(n == 0)
+            } else {
+                assert(n > 0 && lay.glyphs[n - 1].glyph_id == mark.glyphs[0].glyph_id)
+                let end = lay.glyphs[n - 1].byte_index
+                assert(end == ui_text.grapheme.floor_boundary(s, end))
+            }
+        } else { return Error(()) }
+    }
+    Ok(())
+}

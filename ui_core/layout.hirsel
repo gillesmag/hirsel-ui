@@ -170,6 +170,16 @@ fn measure_node_uncached[Msg](
         if !text_fits(t, idx, wrap_w) {
             let mut lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, wrap_w)
             if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
+            // A sibling can trigger a new intrinsic measurement while this
+            // label keeps its rectangle. Layout then skips the unchanged
+            // subtree, so measuring may not overwrite its fitted glyphs.
+            if vis.ellipsis && t.text_wraps[idx].wrapped && option.is_some(t.text_layouts[idx]) {
+                t.text_shapes += 1
+                return geom.size(
+                    resolve_axis(st.width, avail_w, float.ceil(lay.width) + pad_h, st.min_w, st.max_w),
+                    resolve_axis(st.height, avail_h, float.ceil(lay.height) + pad_v, st.min_h, st.max_h),
+                )
+            }
             t.text_layouts[idx] = Some(take lay)
             text_made(mut t, idx, wrap_w)
         }
@@ -371,6 +381,32 @@ fn measure_node_uncached[Msg](
     )
 }
 
+// Elide after flex layout, when sibling icons, badges and controls have taken
+// their actual space. Only replace the shaped run, never the source text.
+// A ligature or combining sequence may cover more than one Unicode scalar.
+fn fit_label(mut fonts: ui_text.text.FontRegistry, text: String, vis: style.VisualStyle, w: f32, take full: ui_text.text.TextLayout) -> ui_text.text.TextLayout {
+    if float.le(full.width, w) && list.len(full.lines) <= 1 { return take full }
+    let mark = ui_text.text.layout_text(mut fonts, "…", vis.font_id, vis.font_size, 0, None)
+    if float.gt(mark.width, w) { return ui_text.text.layout_text(mut fonts, "", vis.font_id, vis.font_size, 0, None) }
+    let mut cut = option.unwrap_or(std.string.find(text, 0, "\n"), string.byte_len(text))
+    for g in full.glyphs {
+        if g.byte_index >= cut { break }
+        if float.gt(g.x + g.advance + mark.width, w) {
+            cut = ui_text.grapheme.floor_boundary(text, g.byte_index)
+            break
+        }
+    }
+    // Shaping a different last pair can change kerning right at the edge.
+    while cut > 0 {
+        let mut shown = string.from(string.slice(text, 0, cut))
+        string.push(mut shown, "…")
+        let line = ui_text.text.layout_text(mut fonts, shown, vis.font_id, vis.font_size, 0, None)
+        if float.le(line.width, w) { return take line }
+        cut = ui_text.grapheme.prev_boundary(text, cut)
+    }
+    take mark
+}
+
 // Performs top-down final layout and physical-pixel placement, clearing `dirty_layout`/`needs_layout`.
 pub fn layout_node[Msg](
     mut t: arena.RetainedTree[Msg],
@@ -418,6 +454,20 @@ pub fn layout_node[Msg](
     if kind == KindText {
         let vis = t.visuals[idx]
         let wrap_w: Option[f32] = if vis.no_wrap { None } else { Some(inner_w) }
+        if vis.ellipsis {
+            let measured = text_fits(t, idx, None)
+            if measured && float.le(text_size(t, idx).w, inner_w) && !std.string.contains(t.texts[idx], "\n") { return laid_out }
+            let full = if measured {
+                option.unwrap(replace(mut t.text_layouts[idx], None))
+            } else {
+                ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, None)
+            }
+            let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
+            if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
+            t.text_layouts[idx] = Some(take lay)
+            text_made(mut t, idx, Some(inner_w))
+            return laid_out
+        }
         if text_fits(t, idx, wrap_w) { return laid_out }
         let mut lay = ui_text.text.layout_text(mut fonts, t.texts[idx], vis.font_id, vis.font_size, 0, wrap_w)
         if float.gt(vis.line_height, 0.0f32) { ui_text.text.respace_lines(mut lay, vis.line_height) }
