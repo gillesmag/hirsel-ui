@@ -18,9 +18,9 @@
 //   the system's window buttons, and where the system draws none it ends in the app's own.
 //   With `title_strip` the middle fills the space between the controls. Put a tab strip
 //   there to have just one row above the content.
-// - The sidebar's toggle button sits just past the window buttons: in the sidebar's top band
-//   while it is open, at the start of the toolbar while it is closed. Ctrl+Shift+B
-//   (Shift+Cmd+B on macOS) does the same.
+// - The sidebar toggle sits just past the window buttons. In a tabbed shell without
+//   hover peek, one fixed control stays there throughout the slide. Ctrl+Shift+B
+//   (Shift+Cmd+B on macOS) also toggles the sidebar.
 // - A grip 6 wide on each pane's inner edge resizes it: drag it, double press it to go back
 //   to the first width, drag below half the minimum to close the pane, Escape to put back
 //   what the drag changed. It is a tab stop: arrows resize, Home resets, End takes the most.
@@ -432,11 +432,18 @@ pub type TitleStart {
     toggle: bool,
 }
 
+fn fixed_toggle(sh: Shell) -> bool noalloc {
+    sh.has_sidebar && sh.title_strip && !sh.peek
+}
+
+// The left edge of the tabs follows the sliding sidebar until it meets
+// the stationary toggle. It does not jump when the sidebar disappears.
 pub fn title_start(sh: Shell, chrome: ui_core.window.WindowChrome) -> TitleStart noalloc {
     let pl = places(sh, 0.0f32, 0.0f32)
+    let reserve = if fixed_toggle(sh) { TOGGLE_SIZE + shell_toolbar.TOOLBAR_GAP } else { 0.0f32 }
     TitleStart(
-        inset: std.float.max_f32(EDGE, lights(chrome) - pl.side - pl.side_grip - pl.side_line),
-        toggle: sh.has_sidebar && !shell_pane.is_open(sh.sidebar) && !float.gt(pl.side, 0.5f32) && !pl.floating,
+        inset: std.float.max_f32(EDGE, lights(chrome) + reserve - pl.side - pl.side_grip - pl.side_line),
+        toggle: sh.has_sidebar && !fixed_toggle(sh) && !shell_pane.is_open(sh.sidebar) && !float.gt(pl.side, 0.5f32) && !pl.floating,
     )
 }
 
@@ -535,6 +542,7 @@ pub fn shell_view_with_sidebar_title[Msg](
     let pl = places(sh, w, h)
     let band = band_height(sh)
     let start = lights(chrome)
+    let anchored = fixed_toggle(sh)
     let side_open = sh.has_sidebar && shell_pane.is_open(sh.sidebar)
     let side_built = sh.has_sidebar && (side_open || float.gt(pl.side, 0.5f32) || pl.floating)
     let mut root_kids: List[ui_core.vnode.View[Msg]] = list.new()
@@ -544,10 +552,11 @@ pub fn shell_view_with_sidebar_title[Msg](
     let body_w = std.float.max_f32(sh.sidebar.width - GRIP, 0.0f32)
     let mut slot_kids: List[ui_core.vnode.View[Msg]] = list.new()
     if side_built {
+        let reserved = if anchored { start + TOGGLE_SIZE } else { start }
         let mut controls: List[ui_core.vnode.View[Msg]] = [
-            ui_core.vnode.box_v([W(start), Shrink(0.0), SemHidden], list.new()),
-            toggle_view(th, sh, wrap),
+            ui_core.vnode.box_v([W(reserved), Shrink(0.0), SemHidden], list.new()),
         ]
+        if !anchored { list.push(mut controls, toggle_view(th, sh, wrap)) }
         if let Some(take title) = take sidebar_title {
             list.push(mut controls, ui_core.vnode.row([
                 WGrow(1.0), MinW(0.0), H(band), AlignItems(AlignCenter), PadXY(x: shell_toolbar.TOOLBAR_GAP, y: 0.0), Clip,
@@ -578,7 +587,7 @@ pub fn shell_view_with_sidebar_title[Msg](
             list.push(mut slot_kids, ui_core.vnode.box_v(take clip_ops, [take body]))
         }
     }
-    let mut slot_ops: List[ui_core.style.StyleOp] = [Row, W(pl.side), H(h), Shrink(0.0), JustifyContent(if pl.floating { JustifyStart } else { JustifyEnd }), SemRole(RoleGroup)]
+    let mut slot_ops: List[ui_core.style.StyleOp] = [Row, W(pl.side), H(h), Shrink(0.0), JustifyContent(if pl.floating || anchored { JustifyStart } else { JustifyEnd }), SemRole(RoleGroup)]
     if !pl.floating { list.push(mut slot_ops, Clip) }
     if !side_built { list.push(mut slot_ops, SemHidden) }
     list.push(mut root_kids, ui_core.vnode.named(ui_core.vnode.keyed_box(sidebar_key(sh.key), take slot_ops, take slot_kids), "Sidebar"))
@@ -591,7 +600,7 @@ pub fn shell_view_with_sidebar_title[Msg](
     // The toolbar: the toggle leads it while the sidebar is away, and the app's window
     // buttons end it where the system draws none.
     let mut lead: List[ui_core.vnode.View[Msg]] = take leading
-    if sh.has_sidebar && !side_built { list.insert(mut lead, 0u64, toggle_view(th, sh, wrap)) }
+    if sh.has_sidebar && !anchored && !side_built { list.insert(mut lead, 0u64, toggle_view(th, sh, wrap)) }
     let mut tail: List[ui_core.vnode.View[Msg]] = take trailing
     if ui_core.window.app_draws_window_buttons(chrome) {
         list.push(mut tail, shell_titlebar.window_buttons(
@@ -601,7 +610,7 @@ pub fn shell_view_with_sidebar_title[Msg](
     let slot_w = pl.side + pl.side_grip + pl.side_line
     let inset = std.float.max_f32(start - slot_w, 0.0f32)
     let bar = if sh.title_strip {
-        let left = std.float.max_f32(EDGE, inset)
+        let left = title_start(sh, chrome).inset
         let right = std.float.max_f32(EDGE, chrome.trailing_inset)
         list.push(mut lead, ui_core.vnode.row([WGrow(1.0), MinW(0.0), AlignItems(AlignCenter), Clip], [take center]))
         for take item in take tail { list.push(mut lead, take item) }
@@ -659,6 +668,15 @@ pub fn shell_view_with_sidebar_title[Msg](
     }
     list.push(mut column, take below)
     list.push(mut root_kids, ui_core.vnode.col([W(pl.main_w), H(h), Shrink(0.0)], take column))
+    if anchored {
+        // A single, stable hit target belongs to the window. Neither the
+        // sidebar clip nor a reflow of the tab strip can move or hide it.
+        list.push(mut root_kids, ui_core.vnode.overlay(
+            ui_core.vnode.key_indexed("shell_toggle_slot", sh.key),
+            ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, start, (band - TOGGLE_SIZE) * 0.5f32),
+            [W(TOGGLE_SIZE), H(TOGGLE_SIZE)], toggle_view(th, sh, wrap),
+        ))
+    }
     let mut root_ops: List[ui_core.style.StyleOp] = [Row, W(w), H(h), Bg(th.bg), Clip]
     if float.gt(sh.radius, 0.0f32) { list.push(mut root_ops, Radius(sh.radius)) }
     ui_core.vnode.keyed_box(sh.key, take root_ops, take root_kids)
