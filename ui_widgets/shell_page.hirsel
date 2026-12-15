@@ -84,6 +84,9 @@ pub type Shell {
     flat: bool,
     // Replace the centred toolbar with one flexible row, such as a tab strip.
     title_strip: bool,
+    // The main view provides its own title bar (for example, tiled tab strips).
+    // The sidebar retains its normal title, toggle and native inset.
+    content_in_titlebar: bool,
     // Can follow WindowChrome.titlebar_height where the host centers native buttons.
     title_strip_height: f32,
     // The closed sidebar holds something new: its toggle shows a dot.
@@ -119,6 +122,7 @@ pub fn shell_new(key: u64, sidebar_width: f32) -> Shell noalloc {
         peek: false,
         flat: false,
         title_strip: false,
+        content_in_titlebar: false,
         title_strip_height: STRIP_HEIGHT,
         unread: false,
         radius: 0.0f32,
@@ -396,7 +400,7 @@ fn places(sh: Shell, w: f32, h: f32) -> Places noalloc {
         insp_line: insp_line,
         main_w: main_w,
         card_w: std.float.max_f32(main_w - insp_slot - pad_left - pad_right - insp_line, 0.0f32),
-        card_h: std.float.max_f32(h - band_height(sh) - frame - lines_h, 0.0f32),
+        card_h: std.float.max_f32(h - frame - (if sh.content_in_titlebar { 0.0f32 } else { band_height(sh) + lines_h }), 0.0f32),
         pad_left: pad_left,
         pad_right: pad_right,
         frame: frame,
@@ -422,7 +426,21 @@ pub fn content_size(sh: Shell, w: f32, h: f32) -> ShellSize noalloc {
 // View
 // ============================================================================
 
-fn toggle_view[Msg](th: theme.Theme, sh: Shell, wrap: fn(take ShellMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+// The leading controls a custom title bar must accommodate as the sidebar animates.
+pub type TitleStart {
+    inset: f32,
+    toggle: bool,
+}
+
+pub fn title_start(sh: Shell, chrome: ui_core.window.WindowChrome) -> TitleStart noalloc {
+    let pl = places(sh, 0.0f32, 0.0f32)
+    TitleStart(
+        inset: std.float.max_f32(EDGE, lights(chrome) - pl.side - pl.side_grip - pl.side_line),
+        toggle: sh.has_sidebar && !shell_pane.is_open(sh.sidebar) && !float.gt(pl.side, 0.5f32) && !pl.floating,
+    )
+}
+
+pub fn toggle_view[Msg](th: theme.Theme, sh: Shell, wrap: fn(take ShellMsg) -> Msg) -> ui_core.vnode.View[Msg] {
     let open = shell_pane.is_open(sh.sidebar)
     let marked = sh.unread && !open
     let mut kids: List[ui_core.vnode.View[Msg]] = [ui_core.vnode.icon(ui_text.outline.ICON_PANEL_LEFT, 15.0f32, if marked { th.accent } else { th.text_muted })]
@@ -631,11 +649,16 @@ pub fn shell_view_with_sidebar_title[Msg](
         list.push(mut below_kids, ui_core.vnode.named(ui_core.vnode.keyed_box(inspector_key(sh.key), take insp_ops, take insp_kids), "Inspector"))
     }
     let below = ui_core.vnode.row(
-        [W(pl.main_w), H(std.float.max_f32(h - band - hair, 0.0f32)), Shrink(0.0), AlignItems(AlignStart), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: pl.pad_right, bottom: 0.0f32, left: pl.pad_left))],
+        [W(pl.main_w), H(pl.card_h + pl.frame), Shrink(0.0), AlignItems(AlignStart), PadEdges(ui_core.geom.Edges(top: 0.0f32, right: pl.pad_right, bottom: 0.0f32, left: pl.pad_left))],
         take below_kids,
     )
-    let top_line: ui_core.vnode.View[Msg] = ui_core.vnode.box_v([W(pl.main_w), H(hair), Shrink(0.0), Bg(th.border), SemHidden], list.new())
-    list.push(mut root_kids, ui_core.vnode.col([W(pl.main_w), H(h), Shrink(0.0)], [take bar, take top_line, take below]))
+    let mut column: List[ui_core.vnode.View[Msg]] = []
+    if !sh.content_in_titlebar {
+        list.push(mut column, take bar)
+        list.push(mut column, ui_core.vnode.box_v([W(pl.main_w), H(hair), Shrink(0.0), Bg(th.border), SemHidden], list.new()))
+    }
+    list.push(mut column, take below)
+    list.push(mut root_kids, ui_core.vnode.col([W(pl.main_w), H(h), Shrink(0.0)], take column))
     let mut root_ops: List[ui_core.style.StyleOp] = [Row, W(w), H(h), Bg(th.bg), Clip]
     if float.gt(sh.radius, 0.0f32) { list.push(mut root_ops, Radius(sh.radius)) }
     ui_core.vnode.keyed_box(sh.key, take root_ops, take root_kids)

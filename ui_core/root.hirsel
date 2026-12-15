@@ -170,6 +170,7 @@ pub type PassStats {
 
 pub type RenderRoot[Msg] {
     tree: arena.RetainedTree[Msg],
+    lookup_scope: u64,
     fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
     a11y: a11y.A11yTree,
@@ -271,6 +272,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
     let springs: List[SpringTrack] = list.new()
     RenderRoot(
         tree: arena.tree_new(),
+        lookup_scope: 0,
         fonts: ui_text.text.registry_new(),
         images: image.store_new(),
         a11y: a11y.tree_new(),
@@ -537,7 +539,7 @@ pub fn memo_hash_of[Msg](rr: RenderRoot[Msg], key: u64) -> u64 noalloc {
     let n = list.len(rr.tree.links)
     for i in 0 .. n {
         let lnk = rr.tree.links[i]
-        if lnk.alive && lnk.kind == KindMemo && lnk.key == key && lnk.first_child != arena.NONE_NODE {
+        if lnk.alive && lnk.kind == KindMemo && lnk.key == key && lnk.first_child != arena.NONE_NODE && in_scope(rr, int.narrow(i)) {
             return rr.tree.memo_hashes[i]
         }
     }
@@ -990,7 +992,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
             want_cursor = 2
             break
         }
-        if let Some(_) = rr.tree.clicks[idx] {
+        if !rr.tree.styles[idx].input_scope && option.is_some(rr.tree.clicks[idx]) {
             want_cursor = 1
             break
         }
@@ -1207,6 +1209,45 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
     }
 }
 
+// Only the descendants of input scopes are private. The window's controls
+// remain addressable. Zero restores the ordinary whole-tree lookup.
+pub fn set_lookup_scope[Msg](mut rr: RenderRoot[Msg], key: u64) noalloc {
+    rr.lookup_scope = key
+}
+
+fn scope_of[Msg](rr: RenderRoot[Msg], node: u32) -> u32 noalloc {
+    let mut cur = node
+    while cur != arena.NONE_NODE {
+        let i: u64 = int.widen(cur)
+        if i >= list.len(rr.tree.links) || !rr.tree.links[i].alive { break }
+        if rr.tree.styles[i].input_scope { return cur }
+        cur = rr.tree.links[i].parent
+    }
+    arena.NONE_NODE
+}
+
+// Actual owner of the keyboard focus, even during a scoped lookup.
+// Zero denotes a window-level control or no focused node.
+pub fn focused_scope[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
+    let owner = scope_of(rr, rr.focused_node)
+    if owner == arena.NONE_NODE { 0 } else { rr.tree.links[int.widen(owner)].key }
+}
+
+fn in_scope[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+    if rr.lookup_scope == 0 { return true }
+    let owner = scope_of(rr, node)
+    owner == arena.NONE_NODE || owner == node || rr.tree.links[int.widen(owner)].key == rr.lookup_scope
+}
+
+fn enter_scope[Msg: plain](mut rr: RenderRoot[Msg], node: u32) {
+    let owner = scope_of(rr, node)
+    if owner != arena.NONE_NODE {
+        if let Some(msg) = rr.tree.clicks[int.widen(owner)] {
+            list.push(mut rr.signals, SigAction(msg))
+        }
+    }
+}
+
 // Gives keyboard focus to the focusable node with `key`. False when the view has none.
 pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
     let mut found = arena.NONE_NODE
@@ -1215,7 +1256,7 @@ pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
         collect_focusables(rr.tree, rr.tree.root, mut foc)
     }
     for id in foc {
-        if found == arena.NONE_NODE && rr.tree.links[int.widen(id)].key == key {
+        if found == arena.NONE_NODE && rr.tree.links[int.widen(id)].key == key && in_scope(rr, id) {
             found = id
         }
     }
@@ -1232,7 +1273,7 @@ pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
 pub fn node_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
     let n = list.len(rr.tree.links)
     for i in 0 .. n {
-        if rr.tree.links[i].alive && rr.tree.links[i].key == key {
+        if rr.tree.links[i].alive && rr.tree.links[i].key == key && in_scope(rr, int.narrow(i)) {
             return int.narrow(i)
         }
     }
@@ -1440,7 +1481,7 @@ fn within_key[Msg](rr: RenderRoot[Msg], node: u32, key: u64) -> bool noalloc {
         if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
             return false
         }
-        if rr.tree.links[idx].key == key {
+        if rr.tree.links[idx].key == key && in_scope(rr, cur) {
             return true
         }
         cur = rr.tree.links[idx].parent
@@ -1471,7 +1512,7 @@ pub fn focused_by_keyboard[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
 
 // Key of the node holding keyboard focus, or 0.
 pub fn focused_key[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
-    if node_is_live(rr, rr.focused_node) { rr.tree.links[int.widen(rr.focused_node)].key } else { 0 }
+    if node_is_live(rr, rr.focused_node) && in_scope(rr, rr.focused_node) { rr.tree.links[int.widen(rr.focused_node)].key } else { 0 }
 }
 
 // The window gained or lost the keyboard. The focused node keeps its focus across the change
@@ -1862,6 +1903,9 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     return
                 }
             }
+            if button == BUTTON_PRIMARY || button == BUTTON_SECONDARY || button == BUTTON_MIDDLE {
+                enter_scope(mut rr, rr.hovered_node)
+            }
             if button == BUTTON_SECONDARY || button == BUTTON_MIDDLE {
                 // A secondary or middle press goes to the nearest keyed ancestor.
                 let mut target_key: u64 = 0
@@ -1915,7 +1959,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     if rr.drag_node == arena.NONE_NODE && rr.tree.styles[idx].draggable {
                         rr.drag_node = cur
                     }
-                    if !fired_click {
+                    if !fired_click && !rr.tree.styles[idx].input_scope {
                         if let Some(msg) = rr.tree.clicks[idx] {
                             list.push(mut rr.signals, SigAction(msg))
                             fired_click = true
@@ -2181,6 +2225,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                     if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
                         break
                     }
+                    if rr.tree.styles[idx].input_scope { break }
                     if let Some(msg) = rr.tree.clicks[idx] {
                         list.push(mut rr.signals, SigAction(msg))
                         consumed = true
@@ -2232,6 +2277,9 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
                 if let Some(i) = next {
                     rr.focused_via_keyboard = true
+                    if scope_of(rr, rr.focused_node) != scope_of(rr, foc[i]) {
+                        enter_scope(mut rr, foc[i])
+                    }
                     set_focus(mut rr, foc[i])
                 }
             }
