@@ -19,12 +19,31 @@ pub type ImageStore {
     // Flat packed premultiplied RGBA8 words (u32 = r | (g << 8) | (b << 16) | (a << 24)),
     // uploaded directly to GPU SSBO binding 2 and sampled identically by ui_test.raster.
     pixels: List[u32],
+    emoji_tiles: Map[u32, ImageRecord],
+    pending_emoji: List[(u32, u32)],
 }
 
 pub fn store_new() -> ImageStore noalloc {
     let records: List[ImageRecord] = list.new()
     let pixels: List[u32] = list.new()
-    ImageStore(records: take records, pixels: take pixels)
+    let tiles: Map[u32, ImageRecord] = map.new()
+    let pending: List[(u32, u32)] = list.new()
+    ImageStore(records: take records, pixels: take pixels, emoji_tiles: take tiles, pending_emoji: take pending)
+}
+
+pub const EMOJI_SIDE: u32 = 40
+
+// Reserve only on first paint. Retained fragments keep stable pixel offsets
+// and the host fills new tiles between redraw and the usual image upload.
+pub fn emoji_tile(mut store: ImageStore, glyph: u32) -> ImageRecord {
+    if let Some(tile) = map.get(store.emoji_tiles, glyph) { return tile }
+    let base: u32 = int.narrow(list.len(store.pixels))
+    let side: u64 = int.widen(EMOJI_SIDE)
+    for _ in 0 .. side * side { list.push(mut store.pixels, 0) }
+    let tile = ImageRecord(id: 0, width: EMOJI_SIDE, height: EMOJI_SIDE, pixel_base: base)
+    let _ = map.insert(mut store.emoji_tiles, glyph, tile)
+    list.push(mut store.pending_emoji, (glyph, base))
+    tile
 }
 
 fn premul_pack(r: u8, g: u8, b: u8, a: u8) -> u32 noalloc {

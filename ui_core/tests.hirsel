@@ -2680,3 +2680,62 @@ fn a_keyed_sibling_retains_focus_through_insertion_removal_and_reordering() -> R
     assert(root.focused_key(rr) != 42 && root.node_of_key(rr, 42) == arena.NONE_NODE)
     Ok(())
 }
+
+@test
+fn colour_glyphs_share_one_tile_across_text_spans_and_inputs() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 200.0f32, 1.0f32)
+    ui_text.text.enable_emoji(mut rr.fonts)
+    // An ordinary image already owns the first pixel.
+    let id = result.unwrap(image.register_rgba8(mut rr.images, 1, 1, [255, 0, 0, 255]))
+    let kids: List[vnode.View[TestMsg]] = [
+        vnode.text_v("🗝️", [W(80.0)]),
+        vnode.rich_text([vnode.span("🗝️", 0, 16.0, geom.hex(0x123456), false)], [W(80.0)]),
+        vnode.text_input(42, "🗝️", "Message", [W(120.0), H(30.0)], [], None),
+    ]
+    root.set_view(mut rr, vnode.row([W(400.0), H(50.0)], take kids))
+    root.redraw(mut rr)
+    let mut images: u32 = 0
+    for i in 0u64 .. int.widen(scene.scene_instance_count(rr.scene)) {
+        let kind = rr.scene.words[i * scene.INSTANCE_WORDS + 17]
+        if kind == scene.KIND_IMAGE { images += 1 }
+        assert(kind != scene.KIND_GLYPH)
+    }
+    assert(images == 3 && list.len(rr.images.pending_emoji) == 1)
+    let (glyph, base) = rr.images.pending_emoji[0]
+    assert(rr.fonts.emoji_text[int.widen(glyph)] == "🗝️" && base == 1)
+    assert(option.unwrap(image.lookup(rr.images, id)).pixel_base == 0)
+    assert(rr.images.pixels[0] == 0xFF0000FF)
+    let count = list.len(rr.images.pixels)
+    list.clear(mut rr.images.pending_emoji)
+    root.set_view(mut rr, vnode.text_v("🗝️🗝️", [W(120.0)]))
+    root.redraw(mut rr)
+    assert(list.len(rr.images.pending_emoji) == 0 && list.len(rr.images.pixels) == count)
+    assert(root.sync_a11y(mut rr))
+    for node in rr.a11y.nodes {
+        if node.label == "🗝️🗝️" { return Ok(()) }
+    }
+    Error(())
+}
+
+@test
+fn emoji_in_input_select_copy_and_delete_one_cluster_at_a_time() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0f32, 60.0f32, 1.0f32)
+    ui_text.text.enable_emoji(mut rr.fonts)
+    root.set_view(mut rr, vnode.text_input(42, "a🗝️👩🏽‍💻", "", [W(240.0), H(36.0)], [], None))
+    root.redraw(mut rr)
+    root.handle_pointer_event(mut rr, PointerDown(x: 180.0, y: 18.0, button: 0, mods: 0u32, clicks: 1u32))
+    let _ = root.drain_signals(mut rr)
+    for cluster in ["👩🏽‍💻", "🗝️"] {
+        root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_LEFT, mods: root.MOD_SHIFT))
+        root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_C, mods: root.MOD_CTRL))
+        let mut copied = false
+        for s in root.drain_signals(mut rr) {
+            if let SigClipboardStore(v) = s { copied = v == cluster }
+        }
+        assert(copied)
+        root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_BACKSPACE, mods: 0))
+        root.redraw(mut rr)
+    }
+    assert(root.text_input_value(rr, rr.focused_node) == "a")
+    Ok(())
+}

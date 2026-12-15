@@ -2,6 +2,7 @@
 // Mirrors ui_host_linux.host so apps swap hosts cleanly at the package boundary.
 
 pub opaque type DarwinWin {}
+pub opaque type DarwinText {}
 pub opaque type DarwinWinHandle {}
 pub opaque type DarwinGpu {}
 pub opaque type DarwinGpuHandle {}
@@ -398,12 +399,46 @@ pub fn sync_a11y_tree[Msg](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[
     cnt
 }
 
+// With ui_text.text.enable_emoji, painting reserves tiles for new clusters.
+// Resolve them here for both headless clients and windowed presentation.
+pub fn redraw_with_emoji[Msg](
+    cap: Foreign[DarwinText],
+    mut rr: ui_core.root.RenderRoot[Msg],
+) waits {
+    ui_core.root.redraw(mut rr)
+    for (glyph, base) in rr.images.pending_emoji {
+        let index: u64 = int.widen(glyph)
+        let _ = text_native.rasterize_emoji(
+            cap, string.as_bytes(rr.fonts.emoji_text[index]), ui_core.image.EMOJI_SIDE, base, mut rr.images.pixels,
+        )
+    }
+    list.clear(mut rr.images.pending_emoji)
+}
+
+pub fn present_root_with_emoji[Msg](
+    mut w: DarwinWindow,
+    cap: Foreign[DarwinText],
+    mut rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+) -> Result[(), HostError] waits {
+    redraw_with_emoji(cap, mut rr)
+    submit_root(mut w, mut rr, bg)
+}
+
 pub fn present_root[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
     ui_core.root.redraw(mut rr)
+    submit_root(mut w, mut rr, bg)
+}
+
+fn submit_root[Msg](
+    mut w: DarwinWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+) -> Result[(), HostError] waits {
     let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {

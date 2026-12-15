@@ -311,6 +311,51 @@ fn is_regional(cp: u32) -> bool noalloc {
     cp >= 0x1F1E6 && cp <= 0x1F1FF
 }
 
+// Emoji_Presentation in the BMP. Other symbols (arrows, copyright marks,
+// hearts, etc.) keep their text face unless a sequence asks for emoji.
+fn emoji_default(cp: u32) -> bool noalloc {
+    if cp < 0x231A { return false }
+    if cp <= 0x2615 {
+        return cp <= 0x231B || (cp >= 0x23E9 && cp <= 0x23EC) || cp == 0x23F0 || cp == 0x23F3
+            || (cp >= 0x25FD && cp <= 0x25FE) || cp >= 0x2614
+    }
+    if cp <= 0x26FD {
+        return (cp >= 0x2648 && cp <= 0x2653) || cp == 0x267F || cp == 0x2693 || cp == 0x26A1
+            || cp == 0x26AA || cp == 0x26AB || cp == 0x26BD || cp == 0x26BE || cp == 0x26C4
+            || cp == 0x26C5 || cp == 0x26CE || cp == 0x26D4 || cp == 0x26EA || cp == 0x26F2
+            || cp == 0x26F3 || cp == 0x26F5 || cp == 0x26FA || cp == 0x26FD
+    }
+    cp == 0x2705 || cp == 0x270A || cp == 0x270B || cp == 0x2728 || cp == 0x274C || cp == 0x274E
+        || (cp >= 0x2753 && cp <= 0x2755) || cp == 0x2757 || (cp >= 0x2795 && cp <= 0x2797)
+        || cp == 0x27B0 || cp == 0x27BF || cp == 0x2B1B || cp == 0x2B1C || cp == 0x2B50 || cp == 0x2B55
+}
+
+// Return the exclusive byte offset of a colour glyph, or the start offset
+// to let the normal font chain handle this scalar. Use the same boundaries
+// as editing, so shaping and cursor movement agree on joined sequences.
+pub fn emoji_end(s: String, start: u64, cp: u32, next: u64) -> u64 noalloc {
+    if cp < 128 {
+        if cp != 35 && cp != 42 && (cp < 48 || cp > 57) { return start }
+        let raw = string.as_bytes(s)
+        if next >= list.len(raw) || raw[next] < 128 { return start }
+        let (mark, len) = decode(raw, next)
+        if mark == 0x20E3 { return next + len }
+        if mark == 0xFE0F && next + len < list.len(raw) {
+            let (cap, size) = decode(raw, next + len)
+            if cap == 0x20E3 { return next + len + size }
+        }
+        return start
+    }
+    if !is_pictograph(cp) && !is_regional(cp) { return start }
+    let end = next_boundary(s, start)
+    if end > next {
+        let (mark, _) = decode(string.as_bytes(s), next)
+        if mark == 0xFE0E { return start }
+        if mark == 0xFE0F || mark == ZWJ || (mark >= 0x1F3FB && mark <= 0x1F3FF) { return end }
+    }
+    if (cp >= 0x1F000 && cp <= 0x1FAFF) || emoji_default(cp) { end } else { start }
+}
+
 fn is_control(cp: u32) -> bool noalloc {
     cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF
 }

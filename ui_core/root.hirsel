@@ -2379,10 +2379,27 @@ fn line_box_at(lay: ui_text.text.TextLayout, y: f32) -> (f32, f32) noalloc {
     (0.0f32, 0.0f32)
 }
 
+fn paint_glyph(
+    mut sc: scene.Scene,
+    fonts: ui_text.text.FontRegistry,
+    mut images: image.ImageStore,
+    g: ui_text.text.ShapedGlyph,
+    ox: f32, oy: f32, col: geom.Color, id: u32,
+) {
+    if g.font_id == ui_text.text.EMOJI_FONT_ID {
+        let rec = image.emoji_tile(mut images, g.glyph_id)
+        let bounds = geom.rect(ox + g.x, oy + g.y - g.size_px * 0.9, g.advance, g.advance)
+        let tint = geom.rgba(1.0, 1.0, 1.0, col.a)
+        scene.scene_push_image(mut sc, bounds, geom.corners_zero(), false, tint, rec, id)
+    } else if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
+        scene.scene_push_glyph(mut sc, ox + g.x, oy + g.y, g.size_px, rec, col, id)
+    }
+}
+
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
-    images: image.ImageStore,
+    mut images: image.ImageStore,
     look: FocusLook,
     id: u32,
 ) {
@@ -2518,9 +2535,7 @@ fn paint_node_into_fragment[Msg](
                 paint_text_sel(mut scratch, lay, string.byte_len(t.texts[idx]), vis, ox, oy, eff_opacity, id)
             }
             for g in lay.glyphs {
-                if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
-                    scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
-                }
+                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
             }
         }
     } else if kind == KindRichText {
@@ -2543,9 +2558,7 @@ fn paint_node_into_fragment[Msg](
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
-                if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
-                    scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
-                }
+                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
             }
             for u in lay.underlines {
                 let bi: u64 = int.widen(u.brush_index)
@@ -2648,9 +2661,7 @@ fn paint_node_into_fragment[Msg](
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
             for g in lay.glyphs {
-                if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
-                    scene.scene_push_glyph(mut scratch, ox + g.x, oy + g.y, g.size_px, rec, col, id)
-                }
+                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
             }
 
             // 3. Crisp text caret when focused (2D for multiline text areas).
@@ -2758,7 +2769,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
-        paint_node_into_fragment(mut rr.tree, rr.fonts, rr.images, rr.focus_look, id)
+        paint_node_into_fragment(mut rr.tree, rr.fonts, mut rr.images, rr.focus_look, id)
         rr.stats.painted_nodes += 1
     } else {
         rr.stats.reused_fragments += 1

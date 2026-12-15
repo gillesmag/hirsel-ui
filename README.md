@@ -98,10 +98,18 @@ hirsel build --release -o out/workbench examples/workbench
 ./out/workbench
 ```
 
+For colour emoji on macOS, grant `Foreign("local/ui_host_darwin@0/host/DarwinText")`
+and call `ui_text.text.enable_emoji(mut root.fonts)` before laying out text.
+Use `ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut root, bg)`
+to draw a window. A headless client can call `ui_host_darwin.host.redraw_with_emoji(text_cap, mut root)`
+before CPU rasterization. The text capability works independently of the window and GPU.
+Each cluster keeps its original UTF-8 byte offsets and shares a cached image across text styles.
+
 Build and admit the macOS native host archives and run the macOS demos:
 
 ```bash
 ./ui_host_darwin/native/build.sh
+./ui_host_darwin/native/test-text.sh     # Checks colour emoji without opening a window
 ./ui_host_darwin/native/test-pointer.sh  # Opens a temporary window and panel
 hirsel check ui_host_darwin
 hirsel build examples/demo_darwin -o target/demo_darwin

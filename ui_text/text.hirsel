@@ -20,6 +20,17 @@ pub type FontRegistry {
     faces: List[FontFace],
     outlines: outline.OutlineStore,
     fallbacks: List[u32],
+    emoji_enabled: bool,
+    emoji_ids: Map[String, u32],
+    emoji_text: List[String],
+}
+
+// A host with colour glyph support opts in before the first layout. Like
+// icons, these IDs live outside the list of ordinary outline faces.
+pub const EMOJI_FONT_ID: u32 = 0xFFFFFFFD
+
+pub fn enable_emoji(mut reg: FontRegistry) noalloc {
+    reg.emoji_enabled = true
 }
 
 pub fn registry_new() -> FontRegistry {
@@ -45,7 +56,12 @@ pub fn registry_new() -> FontRegistry {
         kern_cache: take kern_cache,
     ))
     let fallbacks: List[u32] = list.new()
-    FontRegistry(faces: take faces, outlines: outline.store_new(), fallbacks: take fallbacks)
+    let emoji_ids: Map[String, u32] = map.new()
+    let emoji_text: List[String] = list.new()
+    FontRegistry(
+        faces: take faces, outlines: outline.store_new(), fallbacks: take fallbacks,
+        emoji_enabled: false, emoji_ids: take emoji_ids, emoji_text: take emoji_text,
+    )
 }
 
 pub fn register_fallback(mut reg: FontRegistry, font_id: u32) {
@@ -248,6 +264,50 @@ fn resolve_font_and_gid(reg: FontRegistry, primary_font_id: u32, cp: u32) -> (u3
     (primary_font_id, 0u32)
 }
 
+// A selector, joiner or tag left over after shaping has no glyph of its own.
+fn invisible(cp: u32) -> bool noalloc {
+    cp == 0x200C || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+// There are finitely many base pictographs, but arbitrarily many ways to
+// join and decorate them. Once the cache is full, keep serving known forms
+// and draw the first scalar of any new sequence. The caller still advances
+// over the entire cluster, preserving the original bytes for selection.
+fn emoji_gid(mut reg: FontRegistry, s: String, at: u64, next: u64, end: u64) -> u32 {
+    let mut stop = if end - at <= 64 { end } else { next }
+    if let Some(id) = map.get(reg.emoji_ids, string.slice(s, at, stop)) { return id }
+    if stop > next && list.len(reg.emoji_text) >= 4096 {
+        stop = next
+        if let Some(id) = map.get(reg.emoji_ids, string.slice(s, at, stop)) { return id }
+    }
+    let cluster = string.slice(s, at, stop)
+    let id: u32 = int.narrow(list.len(reg.emoji_text))
+    let _ = map.insert(mut reg.emoji_ids, string.from(cluster), id)
+    list.push(mut reg.emoji_text, string.from(cluster))
+    id
+}
+
+fn resolve_cluster(
+    mut reg: FontRegistry, font_id: u32, s: String, at: u64, cp: u32, next: u64,
+) -> (u32, u32, u64) {
+    if cp == 10 { return (font_id, 0u32, next) }
+    if reg.emoji_enabled {
+        let end = grapheme.emoji_end(s, at, cp, next)
+        if end > at {
+            let id = emoji_gid(mut reg, s, at, next, end)
+            return (EMOJI_FONT_ID, id, end)
+        }
+    }
+    let (fid, gid) = resolve_font_and_gid(reg, font_id, cp)
+    (fid, gid, next)
+}
+
+fn glyph_advance_em(mut reg: FontRegistry, fid: u32, gid: u32) -> f32 {
+    if fid == EMOJI_FONT_ID { return 1.1 }
+    ensure_glyph_by_id(mut reg, fid, gid).advance_em
+}
+
 fn pair_kern_em(mut reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 {
     let idx: u64 = int.widen(font_id)
     if idx >= list.len(reg.faces) || !reg.faces[idx].has_kern {
@@ -353,15 +413,19 @@ pub fn layout_text(
     let mut at: u64 = 0
     while let Some((ch, next_at)) = string.next_scalar(content, at) {
         let cp: u32 = char.to_u32(ch)
+        if invisible(cp) {
+            at = next_at
+            continue
+        }
         list.push(mut raw_cps, cp)
-        let (use_fid, gid) = if cp == 10 { (font_id, 0u32) } else { resolve_font_and_gid(reg, font_id, cp) }
+        let (use_fid, gid, end) = resolve_cluster(mut reg, font_id, content, at, cp, next_at)
         if !any_liga_candidate && cp != 10 && can_start_ligature(reg, use_fid, gid) {
             any_liga_candidate = true
         }
         list.push(mut raw_fids, use_fid)
         list.push(mut raw_gids, gid)
         list.push(mut raw_bytes, at)
-        at = next_at
+        at = end
     }
 
     // Stage 2: OpenType GSUB `liga` ligature substitution (skipped completely when no glyph can start a ligature).
@@ -441,7 +505,7 @@ pub fn layout_text(
         }
 
         let gid = shaped_gids[si]
-        let rec = ensure_glyph_by_id(mut reg, gid_fid, gid)
+        let adv = glyph_advance_em(mut reg, gid_fid, gid) * size_px
         let kern = match prev_gid {
             Some(pg) => if prev_fid == gid_fid {
                 pair_kern_em(mut reg, gid_fid, pg, gid) * size_px
@@ -450,7 +514,6 @@ pub fn layout_text(
             },
             None => 0.0f32,
         }
-        let adv = rec.advance_em * size_px
 
         // Wrap line if exceeding max_width (with 0.25 px tolerance for float/snap rounding).
         if let Some(limit_w) = max_width {
@@ -616,7 +679,12 @@ pub fn layout_rich_text(
         while let Some((ch, next_at)) = string.next_scalar(sp.text, at) {
             let cp: u32 = char.to_u32(ch)
             let this_byte = global_byte + at
-            at = next_at
+            if invisible(cp) {
+                at = next_at
+                continue
+            }
+            let (use_fid, gid, end) = resolve_cluster(mut reg, sp.font_id, sp.text, at, cp, next_at)
+            at = end
             if cp == 10 {
                 let g_now: u32 = int.narrow(list.len(glyphs))
                 rich_close_line(mut lines, line_start, g_now, cur_x, lh, asc)
@@ -628,13 +696,11 @@ pub fn layout_rich_text(
                 continue
             }
 
-            let (use_fid, gid) = resolve_font_and_gid(reg, sp.font_id, cp)
-            let rec = ensure_glyph_by_id(mut reg, use_fid, gid)
+            let adv = glyph_advance_em(mut reg, use_fid, gid) * sp.size_px
             let mut kern = match prev_gid {
                 Some(pg) => if prev_fid == use_fid { pair_kern_em(mut reg, use_fid, pg, gid) * sp.size_px } else { 0.0f32 },
                 None => 0.0f32,
             }
-            let adv = rec.advance_em * sp.size_px
 
             if let Some(limit_w) = max_width {
                 if float.gt(cur_x + kern + adv, limit_w + 0.25) && float.gt(cur_x, 0.0f32) && cp != 32 {

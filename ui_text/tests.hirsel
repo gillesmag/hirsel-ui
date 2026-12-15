@@ -465,3 +465,68 @@ fn a_span_is_marked_once_on_each_line_it_is_on() -> Result[(), ()] {
     assert(float.lt(float.abs(wrapped.strikes[1].x0), 0.01f32))
     Ok(())
 }
+
+@test
+fn emoji_are_single_glyphs_with_the_original_selection_boundaries() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let sample = "A🗝️B"
+    let plain = text.layout_text(mut reg, sample, 0, 20.0, 0, None)
+    // Without a colour renderer the selector still has no advance or box.
+    assert(list.len(plain.glyphs) == 3 && list.len(reg.emoji_text) == 0)
+    text.enable_emoji(mut reg)
+    let lay = text.layout_text(mut reg, sample, 0, 20.0, 0, None)
+    assert(list.len(lay.glyphs) == 3)
+    let key = lay.glyphs[1]
+    assert(key.font_id == text.EMOJI_FONT_ID && key.byte_index == 1)
+    assert(lay.glyphs[2].byte_index == 8)
+    let lo = text.hit_test_byte_index(lay, 9, key.x + key.advance * 0.25)
+    let hi = text.hit_test_byte_index(lay, 9, key.x + key.advance * 0.75)
+    assert(lo == 1 && hi == 8 && string.slice(sample, lo, hi) == "🗝️")
+    let rects = text.selection_rects(lay, sample, lo, hi)
+    assert(list.len(rects) == 1 && float.lt(float.abs(rects[0].w - key.advance), 0.01f32))
+
+    let spans: List[text.StyledSpan] = [plain_span("A"), plain_span("🗝️B")]
+    let rich = text.layout_rich_text(mut reg, spans, None, None)
+    assert(list.len(rich.glyphs) == 3 && rich.glyphs[2].byte_index == 8)
+    assert(rich.glyphs[1].glyph_id == key.glyph_id && list.len(reg.emoji_text) == 1)
+    assert(reg.emoji_text[0] == "🗝️")
+    Ok(())
+}
+
+@test
+fn emoji_sequences_wrap_together_and_text_symbols_stay_text() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    text.enable_emoji(mut reg)
+    let sample = "🇳🇱👨‍👩‍👧‍👦👩🏽‍💻1️⃣⏳❤️"
+    let lay = text.layout_text(mut reg, sample, 0, 20.0, 0, Some(24.0f32))
+    let rich = text.layout_rich_text(mut reg, [plain_span(sample)], Some(18.0f32), None)
+    assert(list.len(lay.glyphs) == 6 && list.len(lay.lines) == 6)
+    assert(list.len(rich.glyphs) == 6 && list.len(rich.lines) == 6)
+    let mut at: u64 = 0
+    for i in 0u64 .. 6 {
+        let end = grapheme.next_boundary(sample, at)
+        assert(lay.glyphs[i].font_id == text.EMOJI_FONT_ID && lay.glyphs[i].byte_index == at)
+        assert(rich.glyphs[i].font_id == text.EMOJI_FONT_ID && rich.glyphs[i].byte_index == at)
+        assert(reg.emoji_text[i] == string.slice(sample, at, end))
+        at = end
+    }
+    assert(at == string.byte_len(sample))
+    let symbols = text.layout_text(mut reg, "10*#©↔♥⌚\u{FE0E}", 0, 20.0, 0, None)
+    assert(list.len(symbols.glyphs) == 8)
+    for g in symbols.glyphs { assert(g.font_id == 0) }
+    assert(list.len(reg.emoji_text) == 6)
+    Ok(())
+}
+
+@test
+fn oversized_joined_emoji_keep_one_glyph_and_a_complete_source_range() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    text.enable_emoji(mut reg)
+    let mut s = string.new()
+    for _ in 0u64 .. 20 { string.push(mut s, "👩\u{200D}") }
+    string.push(mut s, "💻!")
+    let lay = text.layout_text(mut reg, s, 0, 14.0, 0, None)
+    assert(list.len(lay.glyphs) == 2 && lay.glyphs[0].font_id == text.EMOJI_FONT_ID)
+    assert(reg.emoji_text[0] == "👩" && lay.glyphs[1].byte_index == string.byte_len(s) - 1)
+    Ok(())
+}
