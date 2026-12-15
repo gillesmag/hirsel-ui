@@ -167,6 +167,7 @@ pub type Sidebar {
     scroll: f32,
     max_scroll: f32,
     view_y: f32,
+    view_w: f32,
     view_h: f32,
     // Things `sync` is to do: give the selected row the keyboard, bring a stretch into view,
     // scroll to an offset.
@@ -205,6 +206,7 @@ pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
         scroll: 0.0f32,
         max_scroll: 0.0f32,
         view_y: 0.0f32,
+        view_w: 0.0f32,
         view_h: 0.0f32,
         focus_want: false,
         reveal_want: None,
@@ -995,7 +997,8 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
     let idx: u64 = int.widen(node)
     let mut changed = false
     let rect = rr.tree.window_rects[idx]
-    if float.gt(float.abs(rect.h - sb.view_h), 0.5f32) || float.gt(float.abs(rect.y - sb.view_y), 0.5f32) {
+    if float.gt(float.abs(rect.w - sb.view_w), 0.5f32) || float.gt(float.abs(rect.h - sb.view_h), 0.5f32) || float.gt(float.abs(rect.y - sb.view_y), 0.5f32) {
+        sb.view_w = rect.w
         sb.view_h = rect.h
         sb.view_y = rect.y
         changed = true
@@ -1162,12 +1165,36 @@ fn row_value(row: SideRow) -> String {
     out
 }
 
+// Keep the identity and status of a row ahead of optional trailing text.
+// Badges have priority over details. Neither is partially clipped, and both
+// stay in row_value for assistive technology even when visually omitted.
+pub fn row_accessories(th: theme.Theme, row: SideRow, width: f32, mut fonts: ui_text.text.FontRegistry) -> (bool, bool) {
+    let detail = row.detail != ""
+    let badge = row.badge != ""
+    if (!detail && !badge) || !float.gt(width, 0.0f32) { return (detail, badge) }
+    let depth: f32 = float.from_int(row.depth)
+    let mut left = width - 3.0 * INSET - 6.0 - depth * INDENT
+    if row.icon != 0 { left -= 16.0 + ROW_ITEM_GAP }
+    if row.status != StatusNone { left -= 20.0 + ROW_ITEM_GAP }
+    left -= std.float.min_f32(112.0f32, controls.label_width(mut fonts, th.font_ui, 13.0, row.label))
+    if badge {
+        left -= ROW_ITEM_GAP + 10.0 + controls.label_width(mut fonts, th.font_ui, 10.5, row.badge)
+        if float.lt(left, 0.0f32) { return (false, false) }
+    }
+    let fits = detail && !float.lt(left, ROW_ITEM_GAP + controls.label_width(mut fonts, th.font_ui, 11.5, row.detail))
+    (fits, badge)
+}
+
+const ROW_ITEM_GAP: f32 = 8.0
+
 fn row_view[Msg](
     th: theme.Theme,
     sb: Sidebar,
     si: u64,
     i: u64,
     row: SideRow,
+    width: f32,
+    mut fonts: ui_text.text.FontRegistry,
     wrap: fn(take SideMsg) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
     let key = row_key(sb.key, row.id)
@@ -1204,10 +1231,11 @@ fn row_view[Msg](
             list.push(mut lines, label_text(th, string.from(row.subtitle), 11.5f32, th.text_muted))
         }
         list.push(mut kids, ui_core.vnode.col([WGrow(1.0), MinW(0.0), Clip, Gap(1.0), JustifyContent(JustifyCenter), SemHidden], take lines))
-        if string.byte_len(row.detail) > 0 {
+        let (detail, badge) = row_accessories(th, row, width, mut fonts)
+        if detail {
             list.push(mut kids, ui_core.vnode.row([Shrink(0.0), SemHidden], [label_text(th, string.from(row.detail), 11.5f32, th.text_muted)]))
         }
-        if string.byte_len(row.badge) > 0 {
+        if badge {
             list.push(mut kids, ui_core.vnode.row(
                 [H(16.0), PadXY(x: 5.0, y: 0.0), Radius(8.0), Bg(th.border), AlignItems(AlignCenter), Shrink(0.0), SemHidden],
                 [label_text(th, string.from(row.badge), 10.5f32, th.text)],
@@ -1222,7 +1250,7 @@ fn row_view[Msg](
     // the row under the pointer never reads as a second selection.
     let fill = if up { th.surface_raised } else if on { th.selected } else { ui_core.geom.transparent() }
     let mut ops: List[ui_core.style.StyleOp] = [
-        Row, AlignItems(AlignCenter), Gap(8.0), H(height), Shrink(0.0), Radius(6.0), Bg(fill),
+        Row, AlignItems(AlignCenter), Gap(ROW_ITEM_GAP), H(height), Shrink(0.0), Radius(6.0), Bg(fill),
         PadEdges(ui_core.geom.Edges(top: 0.0f32, right: 6.0f32, bottom: 0.0f32, left: INSET + depth * INDENT)),
         SemRole(RoleListItem), SemSelected(on),
         SemPos(pos: int.truncate(i + 1), count: int.truncate(list.len(sb.sections[si].rows))),
@@ -1305,7 +1333,7 @@ fn unbuilt[Msg](count: u64, pitch: f32) -> ui_core.vnode.View[Msg] {
     ui_core.vnode.box_v([H(n * pitch - ROW_GAP), Shrink(0.0), SemHidden], take no_kids)
 }
 
-fn section_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, top: f32, wrap: fn(take SideMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+fn section_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, top: f32, width: f32, mut fonts: ui_text.text.FontRegistry, wrap: fn(take SideMsg) -> Msg) -> ui_core.vnode.View[Msg] {
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     if float.gt(head_h(sb.sections[si]), 0.0f32) {
         list.push(mut kids, header_view(th, sb, si, wrap))
@@ -1338,20 +1366,20 @@ fn section_view[Msg](th: theme.Theme, sb: Sidebar, si: u64, top: f32, wrap: fn(t
         // Extras before the rows near what shows, those rows, then extras after them.
         while e < list.len(extra) && extra[e] < first {
             if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, pitch)) }
-            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], wrap))
+            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], width, mut fonts, wrap))
             next = extra[e] + 1
             e += 1
         }
         if first < last {
             if first > next { list.push(mut kids, unbuilt(first - next, pitch)) }
             for i in first .. last {
-                list.push(mut kids, row_view(th, sb, si, i, sb.sections[si].rows[i], wrap))
+                list.push(mut kids, row_view(th, sb, si, i, sb.sections[si].rows[i], width, mut fonts, wrap))
             }
             next = last
         }
         while e < list.len(extra) {
             if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, pitch)) }
-            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], wrap))
+            list.push(mut kids, row_view(th, sb, si, extra[e], sb.sections[si].rows[extra[e]], width, mut fonts, wrap))
             next = extra[e] + 1
             e += 1
         }
@@ -1394,10 +1422,25 @@ pub fn sidebar_view[Msg](
     take footer: ui_core.vnode.View[Msg],
     wrap: fn(take SideMsg) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
+    let mut fonts = ui_text.text.registry_new()
+    sidebar_view_sized(th, sb, sb.view_w, mut fonts, take name, take header, take footer, wrap)
+}
+
+// Pass the actual pane width and font registry when known before first layout.
+pub fn sidebar_view_sized[Msg](
+    th: theme.Theme,
+    sb: Sidebar,
+    width: f32,
+    mut fonts: ui_text.text.FontRegistry,
+    take name: String,
+    take header: ui_core.vnode.View[Msg],
+    take footer: ui_core.vnode.View[Msg],
+    wrap: fn(take SideMsg) -> Msg,
+) -> ui_core.vnode.View[Msg] {
     let mut parts: List[ui_core.vnode.View[Msg]] = list.new()
     let mut top = TOP_PAD
     for si in 0u64 .. list.len(sb.sections) {
-        list.push(mut parts, section_view(th, sb, si, top, wrap))
+        list.push(mut parts, section_view(th, sb, si, top, width, mut fonts, wrap))
         top += section_h(sb.sections[si]) + SECTION_GAP
     }
     if is_filtered(sb) && list.len(sb.sections) == 0 {
