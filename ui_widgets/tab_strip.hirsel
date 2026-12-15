@@ -26,7 +26,9 @@
 // strip pulls the tab or group off: it follows the pointer freely, the rest close the gap,
 // and letting go reports where (`StripTornOut`). Brought back within `REATTACH` it joins the
 // reorder again. Near an end of a scrolled strip a drag scrolls it. Escape puts everything
-// back.
+// back. When the application draws the lifted tab itself, use
+// `set_external_preview` on its source and set `drop_x` to the window
+// coordinate over the receiving strip while the drag is there.
 //
 // Keyboard: the strip is one tab stop, on the active tab. Left, Right, Home and End move to
 // another tab and select it; Delete or Backspace asks to close it.
@@ -196,6 +198,10 @@ pub type TabStrip {
     tear_out: bool,
     // The strip's only tab tears out too.
     tear_lone: bool,
+    // The host is drawing the lifted tab in another pane or layer.
+    external_preview: bool,
+    // A tab held over this strip from another strip, for auto-scrolling.
+    drop_x: Option[f32],
     // The strip ends in a new-tab button.
     new_button: bool,
     // A tab or its close button has the keyboard, as of the last `sync`.
@@ -234,6 +240,8 @@ pub fn strip_new(key: u64, take tabs: List[Tab]) -> TabStrip {
         active: None,
         tear_out: false,
         tear_lone: false,
+        external_preview: false,
+        drop_x: None,
         new_button: true,
         focused: false,
         gesture: GIdle,
@@ -694,6 +702,7 @@ fn follow_group(mut st: TabStrip, g: u64, tx: f32, ty: f32, scrolled: f32) -> bo
 
 // How far tab `i` is drawn from where it rests while a gesture is in flight.
 fn tab_shift(st: TabStrip, i: u64) -> (f32, f32) noalloc {
+    if st.external_preview { return (0.0f32, 0.0f32) }
     match st.gesture {
         GReorder(from, to, delta, pitch, ..) => {
             if i == from {
@@ -748,6 +757,7 @@ fn unit_shift(u: u64, from_unit: u64, to_unit: u64, delta: f32, span: f32) -> f3
 
 // How far group `g`'s chip is drawn from where it rests.
 fn chip_shift(st: TabStrip, g: u64) -> (f32, f32) noalloc {
+    if st.external_preview { return (0.0f32, 0.0f32) }
     match st.gesture {
         GTorn(from, pitch, ..) => if st.groups[g].start > from { (0.0 - pitch, 0.0f32) } else { (0.0f32, 0.0f32) },
         GGroupReorder(..) => tab_shift(st, st.groups[g].start),
@@ -1059,11 +1069,19 @@ pub fn dragged(mut st: TabStrip, drag: ui_core.root.PointerDrag) -> StripResult 
     StripResult(handled: moved, event: event)
 }
 
+// While the host shows its own drag preview, keep the source tab dimmed
+// in place. The same capture can return to reordering without a new press.
+pub fn set_external_preview(mut st: TabStrip, outside: bool) {
+    let active = outside && option.is_some(dragging(st))
+    if replace(mut st.external_preview, active) != active { retarget(mut st) }
+}
+
 // The drag on the node with `drag_key` ended (`SigPointerDragEnd`): a reorder lands, a
 // torn-out tab is reported, a press on a chip folds its group. `cancelled` puts it all back.
 pub fn drag_ended(mut st: TabStrip, drag_key: u64, cancelled: bool) -> StripResult {
     if drag_key == 0 || drag_key != st.drag_key { return nothing() }
     st.drag_key = 0
+    let external = replace(mut st.external_preview, false)
     let was = replace(mut st.gesture, GIdle)
     let x = st.pointer_x
     let y = st.pointer_y
@@ -1073,7 +1091,7 @@ pub fn drag_ended(mut st: TabStrip, drag_key: u64, cancelled: bool) -> StripResu
         GReorder(from, to, delta, ..) => {
             if cancelled || from == to {
                 // It springs back, or settles into its own place.
-                if from < list.len(st.tabs) {
+                if !external && from < list.len(st.tabs) {
                     springs.release(mut st.shifts, tab_key(st.key, st.tabs[from].id), delta)
                 }
                 StripNothing
@@ -1263,14 +1281,18 @@ pub fn sync[Msg](mut st: TabStrip, mut rr: ui_core.root.RenderRoot[Msg]) -> bool
 // How fast a drag at the pointer's place scrolls the strip, in pixels a second: toward the
 // end it is near, faster the nearer.
 fn edge_speed(st: TabStrip) -> f32 noalloc {
-    let dragging_along = match st.gesture {
-        GReorder(..) => true,
-        GGroupReorder(..) => true,
-        _ => false,
+    if st.external_preview { return 0.0 }
+    let pointer = match st.drop_x {
+        Some(x) => x,
+        None => match st.gesture {
+            GReorder(..) => st.pointer_x,
+            GGroupReorder(..) => st.pointer_x,
+            _ => return 0.0,
+        },
     }
-    if !dragging_along || !float.gt(st.view_w, 0.0f32) || !float.gt(st.max_scroll, 0.0f32) { return 0.0 }
+    if !float.gt(st.view_w, 0.0f32) || !float.gt(st.max_scroll, 0.0f32) { return 0.0 }
     let band = st.view_w * EDGE_SHARE
-    let pos = st.pointer_x - st.view_x
+    let pos = pointer - st.view_x
     if float.le(pos, band) && float.gt(st.scroll, 0.0f32) {
         return 0.0 - EDGE_SPEED * std.float.clamp_f32((band - pos) / band, 0.0f32, 1.0f32)
     }
@@ -1375,7 +1397,10 @@ fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take 
     let dx = if up { ax } else { springs.value(st.shifts, key, ax) }
     let dy = if up { ay } else { 0.0f32 }
     if float.gt(float.abs(dx), 0.0f32) || float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: dx, y: dy)) }
-    if up {
+    if up && st.external_preview {
+        list.push(mut ops, Opacity(0.4f32))
+        list.push(mut ops, NoPointer)
+    } else if up {
         list.push(mut ops, Raise)
         list.push(mut ops, Shadow(blur: if torn { 22.0f32 } else { 12.0f32 }, dy: if torn { 8.0f32 } else { 3.0f32 }, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)))
         if torn { list.push(mut ops, Border(width: 1.0, color: th.border_focus)) }
