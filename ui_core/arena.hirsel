@@ -992,26 +992,52 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
 fn reconcile_children[Msg](mut t: RetainedTree[Msg], parent: u32, take kids: List[vnode.View[Msg]]) {
     let pidx: u64 = int.widen(parent)
     let mut cur = t.links[pidx].first_child
+    let mut tail = NONE_NODE
     let mut structure_changed = false
 
-    // Reset parent child list links and rebuild sequentially without allocating a temp list.
+    // Keep the remaining old siblings linked until matched. Taking the head
+    // is the common case. On insertion or reorder, a keyed subtree (including
+    // its focused descendants and scroll state) follows its key, not its slot.
+    // Key zero consumes the next unkeyed sibling in order. Never reuse a node
+    // twice, even if a view contains duplicate keys.
     t.links[pidx].first_child = NONE_NODE
     t.links[pidx].child_count = 0
 
     for take kv in take kids {
-        let existing = cur
-        if cur != NONE_NODE {
-            let cidx: u64 = int.widen(cur)
-            cur = t.links[cidx].next_sibling
-            t.links[cidx].next_sibling = NONE_NODE
+        let key = view_key(kv)
+        let mut existing = cur
+        let mut prev = NONE_NODE
+        while existing != NONE_NODE && t.links[int.widen(existing)].key != key {
+            prev = existing
+            existing = t.links[int.widen(existing)].next_sibling
+        }
+        if existing != NONE_NODE {
+            let idx: u64 = int.widen(existing)
+            let next = t.links[idx].next_sibling
+            t.links[idx].next_sibling = NONE_NODE
+            if prev == NONE_NODE {
+                cur = next
+            } else {
+                t.links[int.widen(prev)].next_sibling = next
+                structure_changed = true
+            }
+            if t.links[idx].kind != view_kind(kv) {
+                structure_changed = true
+            }
         } else {
             structure_changed = true
         }
+
+        // We already know the tail. A frame with unchanged keys needs only
+        // one pass over the siblings and no temporary collection.
         let cid = reconcile_node(mut t, existing, parent, take kv)
-        if cid != existing {
-            structure_changed = true
+        if tail == NONE_NODE {
+            t.links[pidx].first_child = cid
+        } else {
+            t.links[int.widen(tail)].next_sibling = cid
         }
-        append_child(mut t, parent, cid)
+        t.links[pidx].child_count += 1
+        tail = cid
     }
 
     // Free surplus old children.
@@ -1025,6 +1051,6 @@ fn reconcile_children[Msg](mut t: RetainedTree[Msg], parent: u32, take kids: Lis
     }
 
     if structure_changed {
-        mark_dirty_layout(mut t, parent)
+        mark_dirty_all(mut t, parent)
     }
 }
