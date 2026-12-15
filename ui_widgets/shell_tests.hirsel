@@ -1666,6 +1666,68 @@ fn node_mid(rr: ui_core.root.RenderRoot[TMsg], key: u64) -> ui_core.geom.Point {
     ui_core.geom.pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
+fn mount_sidebar_title(mut rr: ui_core.root.RenderRoot[TMsg], sh: shell_page.Shell, chrome: ui_core.window.WindowChrome) {
+    ui_core.root.set_view(mut rr, shell_page.shell_view_with_sidebar_title(
+        theme.theme_dark(), sh, SHELL_W, SHELL_H, chrome, Some(ping_button(9, "Space")),
+        ping_button(5, "Inbox"), [], ui_core.vnode.empty(), [], ui_core.vnode.empty(), ui_core.vnode.empty(), wrap_shell,
+    ))
+    ui_core.root.redraw(mut rr)
+}
+
+@test
+fn shell_sidebar_title_respects_window_buttons_drag_space_and_collapse() -> Result[(), ()] {
+    let mut mac = ui_core.window.chrome_from_event(0, 84.0, 0.0, 0.0)
+    mac.system_titlebar = true
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    sh.flat = true
+    sh.title_strip = true
+    let mut log = bar_log()
+    mount_sidebar_title(mut rr, sh, mac)
+    let toggle = rect_of(rr, shell_page.toggle_key(shell_id()))
+    assert(near(toggle.x, mac.leading_inset + shell_page.PAST_LIGHTS))
+    assert(near(rect_of(rr, ping_key(9)).x, toggle.x + toggle.w + shell_toolbar.TOOLBAR_GAP))
+    assert(near(node_mid(rr, ping_key(9)).y, shell_page.STRIP_HEIGHT / 2.0))
+    click_node(mut rr, ping_key(9))
+    shell_route(mut rr, mut sh, mut log, mac, 0.1)
+    assert(log.drags == 0 && list.len(log.pings) == 1 && log.pings[0] == 9)
+
+    mount_sidebar_title(mut rr, sh, mac)
+    click_at(mut rr, 224.0, shell_page.STRIP_HEIGHT / 2.0)
+    shell_route(mut rr, mut sh, mut log, mac, 0.2)
+    assert(log.drags == 1)
+    click_node(mut rr, shell_page.toggle_key(shell_id()))
+    shell_route(mut rr, mut sh, mut log, mac, 1.0)
+    shell_mount(mut rr, mut sh, mac, 2.0)
+    mount_sidebar_title(mut rr, sh, mac)
+    assert(!shown(rr, ping_key(9)) && !shown(rr, ping_key(5)))
+    assert(shown(rr, shell_page.toggle_key(shell_id())))
+    Ok(())
+}
+
+@test
+fn shell_flat_separators_span_their_panes_without_covering_content() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_new(SHELL_W, SHELL_H, 1.0f32)
+    let mut sh = shell_page.shell_new(shell_id(), 248.0)
+    sh.flat = true
+    shell_page.add_inspector(mut sh, 210.0, true)
+    shell_mount(mut rr, mut sh, ui_core.window.chrome_default(), 0.0)
+    let card = rect_of(rr, ui_core.vnode.key_str("test_main"))
+    assert(near(card.x, 249.0) && near(card.x + card.w, SHELL_W - 211.0))
+    let mut left = false
+    let mut right = false
+    let th = theme.theme_dark()
+    for i in 0 .. list.len(rr.tree.links) {
+        if !rr.tree.links[i].alive || !ui_core.arena.color_eq(rr.tree.visuals[i].bg, th.border) { continue }
+        let r = rr.tree.window_rects[i]
+        if !near(r.w, 1.0) { continue }
+        if near(r.x + r.w, card.x) { left = near(r.y, 0.0) && near(r.h, SHELL_H) }
+        if near(r.x, card.x + card.w) { right = near(r.y, card.y) && near(r.h, card.h) }
+    }
+    assert(left && right)
+    Ok(())
+}
+
 @test
 fn shell_title_strip_shares_the_window_controls_and_frees_the_rest_for_content() -> Result[(), ()] {
     let mut mac = ui_core.window.chrome_from_event(0, 84.0, 0.0, 0.0)

@@ -350,8 +350,10 @@ type Places {
     // The sidebar's slot beside the content and its grip, and the same for the inspector.
     side: f32,
     side_grip: f32,
+    side_line: f32,
     insp: f32,
     insp_grip: f32,
+    insp_line: f32,
     // The card's own room.
     main_w: f32,
     card_w: f32,
@@ -376,18 +378,21 @@ fn places(sh: Shell, w: f32, h: f32) -> Places noalloc {
     let insp_grip = if sh.has_inspector { grip_of(sh.inspector, insp_slot) } else { 0.0f32 }
     let pad_left = std.float.max_f32(frame - side_slot, 0.0f32)
     let pad_right = std.float.max_f32(frame - insp_slot, 0.0f32)
-    let main_w = std.float.max_f32(w - side_slot, 0.0f32)
     // A flat pane's hairlines take a pixel where a pane or the toolbar meets it.
-    let lines_w = if sh.flat { (if float.gt(side_slot, 0.0f32) { 1.0f32 } else { 0.0f32 }) + (if float.gt(insp_slot, 0.0f32) { 1.0f32 } else { 0.0f32 }) } else { 0.0f32 }
+    let side_line = if sh.flat && float.gt(side_slot, 0.0f32) { 1.0f32 } else { 0.0f32 }
+    let insp_line = if sh.flat && float.gt(insp_slot, 0.0f32) { 1.0f32 } else { 0.0f32 }
     let lines_h = if sh.flat { 1.0f32 } else { 0.0f32 }
+    let main_w = std.float.max_f32(w - side_slot - side_line, 0.0f32)
     let shown = if sh.has_sidebar && sh.peek { shell_pane.peek_shown(sh.sidebar, sh.clock) } else { 0.0f32 }
     Places(
         side: side_slot - side_grip,
         side_grip: side_grip,
+        side_line: side_line,
         insp: insp_slot - insp_grip,
         insp_grip: insp_grip,
+        insp_line: insp_line,
         main_w: main_w,
-        card_w: std.float.max_f32(main_w - insp_slot - pad_left - pad_right - lines_w, 0.0f32),
+        card_w: std.float.max_f32(main_w - insp_slot - pad_left - pad_right - insp_line, 0.0f32),
         card_h: std.float.max_f32(h - band_height(sh) - frame - lines_h, 0.0f32),
         pad_left: pad_left,
         pad_right: pad_right,
@@ -483,6 +488,29 @@ pub fn shell_view[Msg](
     take inspector: ui_core.vnode.View[Msg],
     wrap: fn(take ShellMsg) -> Msg,
 ) -> ui_core.vnode.View[Msg] {
+    shell_view_with_sidebar_title(
+        th, sh, w, h, chrome, None, take sidebar, take leading, take center, take trailing, take main, take inspector, wrap,
+    )
+}
+
+// The title shares the sidebar's drag region with its toggle. It can hold a label or
+// controls, such as a workspace switcher. It stays with the pane during a peek and
+// disappears with it when closed. The toolbar and main content keep their full width.
+pub fn shell_view_with_sidebar_title[Msg](
+    th: theme.Theme,
+    sh: Shell,
+    w: f32,
+    h: f32,
+    chrome: ui_core.window.WindowChrome,
+    take sidebar_title: Option[ui_core.vnode.View[Msg]],
+    take sidebar: ui_core.vnode.View[Msg],
+    take leading: List[ui_core.vnode.View[Msg]],
+    take center: ui_core.vnode.View[Msg],
+    take trailing: List[ui_core.vnode.View[Msg]],
+    take main: ui_core.vnode.View[Msg],
+    take inspector: ui_core.vnode.View[Msg],
+    wrap: fn(take ShellMsg) -> Msg,
+) -> ui_core.vnode.View[Msg] {
     let pl = places(sh, w, h)
     let band = band_height(sh)
     let start = lights(chrome)
@@ -495,12 +523,18 @@ pub fn shell_view[Msg](
     let body_w = std.float.max_f32(sh.sidebar.width - GRIP, 0.0f32)
     let mut slot_kids: List[ui_core.vnode.View[Msg]] = list.new()
     if side_built {
+        let mut controls: List[ui_core.vnode.View[Msg]] = [
+            ui_core.vnode.box_v([W(start), Shrink(0.0), SemHidden], list.new()),
+            toggle_view(th, sh, wrap),
+        ]
+        if let Some(take title) = take sidebar_title {
+            list.push(mut controls, ui_core.vnode.row([
+                WGrow(1.0), MinW(0.0), H(band), AlignItems(AlignCenter), PadXY(x: shell_toolbar.TOOLBAR_GAP, y: 0.0), Clip,
+            ], [take title]))
+        }
         let top: ui_core.vnode.View[Msg] = ui_core.vnode.row(
             [W(body_w), H(band), Shrink(0.0), AlignItems(AlignCenter), WindowDrag],
-            [
-                ui_core.vnode.box_v([W(start), Shrink(0.0), SemHidden], list.new()),
-                toggle_view(th, sh, wrap),
-            ],
+            take controls,
         )
         let under: ui_core.vnode.View[Msg] = ui_core.vnode.col([W(body_w), H(std.float.max_f32(h - band, 0.0f32)), Shrink(0.0), Clip, AlignItems(AlignStretch)], [take sidebar])
         let mut body_ops: List[ui_core.style.StyleOp] = [W(body_w), H(h), Shrink(0.0), Bg(th.bg)]
@@ -531,6 +565,7 @@ pub fn shell_view[Msg](
         th, sh.sidebar, sidebar_grip_key(sh.key), sidebar_grip_focus_key(sh.key), "Resize sidebar", pl.side_grip, h,
         sh.focused == FocusSidebar || sh.hot == FocusSidebar || shell_pane.is_resizing(sh.sidebar), true,
     ))
+    list.push(mut root_kids, ui_core.vnode.box_v([W(pl.side_line), H(h), Shrink(0.0), Bg(th.border), SemHidden, NoPointer], list.new()))
 
     // The toolbar: the toggle leads it while the sidebar is away, and the app's window
     // buttons end it where the system draws none.
@@ -542,7 +577,7 @@ pub fn shell_view[Msg](
             th, chrome, sh.close_hot, wrap(ShellWindow(button: WinMinimize)), wrap(ShellWindow(button: WinToggleMaximize)), wrap(ShellWindow(button: WinClose)),
         ))
     }
-    let slot_w = pl.side + pl.side_grip
+    let slot_w = pl.side + pl.side_grip + pl.side_line
     let inset = std.float.max_f32(start - slot_w, 0.0f32)
     let bar = if sh.title_strip {
         let left = std.float.max_f32(EDGE, inset)
@@ -572,9 +607,8 @@ pub fn shell_view[Msg](
     let card = ui_core.vnode.named(ui_core.vnode.keyed_box(main_key(sh.key), take card_ops, [take main]), "Main")
     let hair = if sh.flat { 1.0f32 } else { 0.0f32 }
     let mut below_kids: List[ui_core.vnode.View[Msg]] = [
-        ui_core.vnode.box_v([W(if float.gt(slot_w, 0.0f32) { hair } else { 0.0f32 }), Shrink(0.0), Bg(th.border), SemHidden], list.new()),
         take card,
-        ui_core.vnode.box_v([W(if float.gt(pl.insp + pl.insp_grip, 0.0f32) { hair } else { 0.0f32 }), Shrink(0.0), Bg(th.border), SemHidden], list.new()),
+        ui_core.vnode.box_v([W(pl.insp_line), H(pl.card_h), Shrink(0.0), Bg(th.border), SemHidden, NoPointer], list.new()),
     ]
     if sh.has_inspector {
         list.push(mut below_kids, grip_view(
