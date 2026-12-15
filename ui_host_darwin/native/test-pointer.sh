@@ -5,7 +5,17 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 "${HIRSEL:-hirsel}" inspect "$root" --foreign-header local/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
+contents="$stage/Pointer Test.app/Contents"
+mkdir -p "$contents/MacOS"
+cat > "$contents/Info.plist" <<'PLIST'
+<plist version="1.0"><dict>
+    <key>CFBundleName</key><string>Pointer Test</string>
+    <key>CFBundleExecutable</key><string>test-pointer</string>
+    <key>CFBundleIdentifier</key><string>local.hirsel.pointer-test</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
 xcrun clang -Wall -Werror -I"$stage" "$root/native/pointer_test.m" \
     "$root/native/aarch64-apple-darwin/libhirsel_darwin_win.a" \
-    -framework AppKit -framework QuartzCore -o "$stage/test-pointer"
-"$stage/test-pointer"
+    -framework AppKit -framework QuartzCore -o "$contents/MacOS/test-pointer"
+"$contents/MacOS/test-pointer"

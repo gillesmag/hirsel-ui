@@ -808,14 +808,19 @@ static void install_main_menu(id app) {
 
     id bar = MSG0(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")), sel_registerName("init"));
 
-    id info = MSG0(id, (id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
-    id name = info ? MSG0(id, info, sel_registerName("processName")) : NULL;
+    // The executable can be a helper. Use the same localized app name as the Dock.
+    id running = MSG0(id, (id)objc_getClass("NSRunningApplication"), sel_registerName("currentApplication"));
+    id name = MSG0(id, running, sel_registerName("localizedName"));
+    if (!name || !MSG0(uint64_t, name, sel_registerName("length"))) {
+        id info = MSG0(id, (id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+        name = MSG0(id, info, sel_registerName("processName"));
+    }
     const char *name_utf8 = name ? MSG0(const char *, name, sel_registerName("UTF8String")) : NULL;
     char hide_title[160], quit_title[160];
     join_title(hide_title, sizeof(hide_title), "Hide ", name_utf8);
     join_title(quit_title, sizeof(quit_title), "Quit ", name_utf8);
 
-    // The first submenu is the app menu; AppKit titles it with the process name.
+    // AppKit sets the title of the first submenu in the menu bar.
     id app_menu = add_submenu(bar, "");
     add_menu_item(app_menu, hide_title, "hide:", "h", NS_COMMAND, app, 0);
     add_menu_item(app_menu, "Hide Others", "hideOtherApplications:", "h", NS_COMMAND | NS_OPTION, app, 0);

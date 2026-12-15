@@ -150,6 +150,12 @@ int main(void) {
         const uint8_t title[] = "Hirsel UI pointer test";
         void *host = hdarw_open(title, sizeof(title) - 1, 390, 300, meta, 4);
         if (!host) return 1;
+        NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
+        if (![menu itemWithTitle:@"Hide Pointer Test"] || ![menu itemWithTitle:@"Quit Pointer Test"]) {
+            fprintf(stderr, "App menu should use the bundle name even when the executable has a different name\n");
+            hdarw_close(host);
+            return 1;
+        }
         hdarw_set_frame_ticks(host, 0);
         hdarw_window_command(host, IntegratedTitlebar);
         NSPoint point = NSMakePoint(190.5, 160);
