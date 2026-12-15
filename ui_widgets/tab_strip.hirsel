@@ -1343,7 +1343,7 @@ fn status_mark[Msg](th: theme.Theme, status: TabStatus) -> ui_core.vnode.View[Ms
     }
 }
 
-fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, height: f32, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
     let key = tab_key(st.key, tab.id)
     let on = st.active == Some(tab.id)
     let up = lifted(st, i)
@@ -1380,7 +1380,12 @@ fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take 
     }
     let fill = if on || up { th.surface_raised } else { ui_core.geom.transparent() }
     let mut ops: List[ui_core.style.StyleOp] = [
-        Row, AlignItems(AlignCenter), Gap(6.0), W(width), H(TAB_HEIGHT), Shrink(0.0), Radius(6.0), Bg(fill), Draggable,
+        Row, AlignItems(AlignCenter), Gap(6.0), W(width), H(TAB_HEIGHT), Shrink(0.0), Radius(6.0), Bg(fill),
+    ]
+    // The full height is the tab's hit target. The painted face and its
+    // close button keep their size in a taller title bar.
+    let mut target: List[ui_core.style.StyleOp] = [
+        Row, AlignItems(AlignCenter), W(width), H(height), Shrink(0.0), Draggable,
         SemRole(RoleTab), SemSelected(on), SemPos(pos: int.truncate(i + 1), count: int.truncate(list.len(st.tabs))),
     ]
     if density == DensityIconOnly {
@@ -1396,12 +1401,12 @@ fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take 
     let (ax, ay) = tab_shift(st, i)
     let dx = if up { ax } else { springs.value(st.shifts, key, ax) }
     let dy = if up { ay } else { 0.0f32 }
-    if float.gt(float.abs(dx), 0.0f32) || float.gt(float.abs(dy), 0.0f32) { list.push(mut ops, Offset(x: dx, y: dy)) }
+    if float.gt(float.abs(dx), 0.0f32) || float.gt(float.abs(dy), 0.0f32) { list.push(mut target, Offset(x: dx, y: dy)) }
     if up && st.external_preview {
-        list.push(mut ops, Opacity(0.4f32))
-        list.push(mut ops, NoPointer)
+        list.push(mut target, Opacity(0.4f32))
+        list.push(mut target, NoPointer)
     } else if up {
-        list.push(mut ops, Raise)
+        list.push(mut target, Raise)
         list.push(mut ops, Shadow(blur: if torn { 22.0f32 } else { 12.0f32 }, dy: if torn { 8.0f32 } else { 3.0f32 }, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.4)))
         if torn { list.push(mut ops, Border(width: 1.0, color: th.border_focus)) }
     }
@@ -1409,18 +1414,21 @@ fn tab_view[Msg](th: theme.Theme, st: TabStrip, i: u64, tab: Tab, wrap: fn(take 
     // Half the active tab's fill, so a hovered tab never reads as the active one in either theme.
     let hover: List[ui_core.style.StyleOp] = if on || up { [] } else { [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.5))] }
     let body: ui_core.vnode.View[Msg] = BoxNode(
-        key: key,
+        key: 0,
         style: base,
         hover_style: Some(ui_core.style.resolve_ops_base(base, hover)),
         pressed_style: None,
         on_click: None,
-        label: string.from(tab.title),
-        value: status_word(tab.status),
+        label: "",
+        value: "",
         children: take kids,
+    )
+    let tab_button = ui_core.vnode.described(
+        ui_core.vnode.keyed_box(key, take target, [take body]), string.from(tab.title), status_word(tab.status),
     )
     // The active tab is the strip's one tab stop; with none active every tab is one.
     let stop: i32 = if on || st.active == None { 0 } else { -1 }
-    ui_core.vnode.focusable(tab_focus_key(st.key, tab.id), stop, 0u64, take body)
+    ui_core.vnode.focusable(tab_focus_key(st.key, tab.id), stop, 0u64, take tab_button)
 }
 
 fn chip_view[Msg](th: theme.Theme, st: TabStrip, g: u64) -> ui_core.vnode.View[Msg] {
@@ -1465,6 +1473,13 @@ fn unbuilt[Msg](count: u64, pitch: f32) -> ui_core.vnode.View[Msg] {
 // The strip. `name` says what the tabs switch between ("Open files"). It takes the width it
 // is given and is `TAB_HEIGHT` high.
 pub fn strip_view[Msg](th: theme.Theme, st: TabStrip, take name: String, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    strip_view_in_band(th, st, take name, TAB_HEIGHT, wrap)
+}
+
+// A strip in a taller toolbar. Dragging above or below a tab's face still
+// grabs that tab. Unoccupied space remains available to a WindowDrag parent.
+pub fn strip_view_in_band[Msg](th: theme.Theme, st: TabStrip, take name: String, band: f32, wrap: fn(take StripMsg) -> Msg) -> ui_core.vnode.View[Msg] {
+    let height = std.float.max_f32(band, TAB_HEIGHT)
     let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
     let active_at = match st.active {
         Some(id) => index_of(st, id),
@@ -1497,28 +1512,28 @@ pub fn strip_view[Msg](th: theme.Theme, st: TabStrip, take name: String, wrap: f
         let mut e: u64 = 0
         while e < list.len(extra) && extra[e] < first {
             if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, r.pitch)) }
-            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], wrap))
+            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], height, wrap))
             next = extra[e] + 1
             e += 1
         }
         if first < last {
             if first > next { list.push(mut kids, unbuilt(first - next, r.pitch)) }
             for i in first .. last {
-                list.push(mut kids, tab_view(th, st, i, st.tabs[i], wrap))
+                list.push(mut kids, tab_view(th, st, i, st.tabs[i], height, wrap))
             }
             next = last
         }
         while e < list.len(extra) {
             if extra[e] > next { list.push(mut kids, unbuilt(extra[e] - next, r.pitch)) }
-            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], wrap))
+            list.push(mut kids, tab_view(th, st, extra[e], st.tabs[extra[e]], height, wrap))
             next = extra[e] + 1
             e += 1
         }
         if r.end > next { list.push(mut kids, unbuilt(r.end - next, r.pitch)) }
     }
-    let line = ui_core.vnode.row([AlignItems(AlignCenter), Gap(TAB_GAP), H(TAB_HEIGHT)], take kids)
+    let line = ui_core.vnode.row([AlignItems(AlignCenter), Gap(TAB_GAP), H(height)], take kids)
     // A row, so that its one child keeps its full width and the strip scrolls along it.
-    let mut scroll_style = ui_core.style.resolve_ops([Row, WGrow(1.0), Shrink(1.0), MinW(0.0), H(TAB_HEIGHT), SemRole(RoleTabList)])
+    let mut scroll_style = ui_core.style.resolve_ops([Row, WGrow(1.0), Shrink(1.0), MinW(0.0), H(height), SemRole(RoleTabList)])
     scroll_style.layout.overflow_x = OverflowScroll
     scroll_style.layout.overflow_y = OverflowClip
     let scroller: ui_core.vnode.View[Msg] = ScrollNode(
@@ -1539,5 +1554,5 @@ pub fn strip_view[Msg](th: theme.Theme, st: TabStrip, take name: String, wrap: f
             [ui_core.vnode.text_v("+", [FontSize(17.0), FontId(th.font_ui), TextColor(th.text_muted), SemHidden])],
         ), "New tab"))
     }
-    ui_core.vnode.keyed_box(strip_key(st.key), [Row, AlignItems(AlignCenter), Gap(TAB_GAP), WGrow(1.0), Shrink(1.0), MinW(0.0), H(TAB_HEIGHT)], take parts)
+    ui_core.vnode.keyed_box(strip_key(st.key), [Row, AlignItems(AlignCenter), Gap(TAB_GAP), WGrow(1.0), Shrink(1.0), MinW(0.0), H(height)], take parts)
 }
