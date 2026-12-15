@@ -83,6 +83,7 @@ Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text in
 | `6` | Show the system window menu at the pointer (Linux; ignored on macOS) |
 | `7` / `8` | App-drawn title bar on / off. Linux asks the compositor through `xdg-decoration` and reports what it granted in WindowState; macOS extends the content under a transparent title bar and keeps the traffic lights |
 | `9` | Double click on an app-drawn title bar: toggle maximize on Linux, the user's System Settings choice on macOS |
+| `10` | On macOS, use the app-drawn title bar with the traffic lights centered in a compact toolbar. WindowState reports the resulting height and insets. Commands `7` and `8` leave compact mode. |
 
 An app marks its title bar with the `WindowDrag` style; `ui_core` then emits `SigWindowDrag`, and each host's `handle_host_signal` sends command `5` or `9`.
 

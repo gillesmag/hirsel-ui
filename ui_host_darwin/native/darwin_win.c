@@ -101,6 +101,7 @@ enum {
     CMD_INTEGRATED_TITLEBAR_ON = 7,
     CMD_INTEGRATED_TITLEBAR_OFF = 8,
     CMD_TITLEBAR_DOUBLE_CLICK = 9,
+    CMD_COMPACT_TITLEBAR = 10,
 };
 
 // ui_core.root modifier bits.
@@ -162,6 +163,7 @@ typedef struct {
     // Title bar drawn by the app in a full-size content view, and the window state last sent
     // as EV_WINDOW_STATE.
     BOOL integrated_titlebar;
+    BOOL compact_titlebar;
     // AppKit's own title bar already zoomed or miniaturized the window on the last press.
     BOOL titlebar_acted;
     BOOL state_sent;
@@ -1293,6 +1295,24 @@ void hdarw_set_frame_ticks(void *win, uint32_t on) {
     }
 }
 
+// Reserve the compact toolbar's height but leave it empty and transparent. AppKit
+// owns the buttons' frames and hit targets, including through live resize and zoom.
+static void set_compact_toolbar(id window, BOOL compact) {
+    id toolbar = NULL;
+    if (compact) {
+        static const uint8_t name[] = "HirselTitlebar";
+        id identifier = make_nsstring(name, sizeof(name) - 1u);
+        id alloc = MSG0(id, (id)objc_getClass("NSToolbar"), sel_registerName("alloc"));
+        toolbar = MSG1(id, alloc, sel_registerName("initWithIdentifier:"), id, identifier);
+        MSG0(void, identifier, sel_registerName("release"));
+    }
+    // NSWindowToolbarStyleUnifiedCompact / Automatic, NSTitlebarSeparatorStyleNone / Automatic.
+    MSG1(void, window, sel_registerName("setToolbarStyle:"), int64_t, compact ? 4 : 0);
+    MSG1(void, window, sel_registerName("setTitlebarSeparatorStyle:"), int64_t, compact ? 1 : 0);
+    MSG1(void, window, sel_registerName("setToolbar:"), id, toolbar);
+    if (toolbar) MSG0(void, toolbar, sel_registerName("release"));
+}
+
 // Window operations the app asks for (ui_core.window CMD_*).
 void hdarw_window_command(void *win, uint32_t command) {
     DarwinWinState *st = (DarwinWinState *)win;
@@ -1318,15 +1338,21 @@ void hdarw_window_command(void *win, uint32_t command) {
             st->pending_drag = 1;
             break;
         case CMD_INTEGRATED_TITLEBAR_ON:
+        case CMD_COMPACT_TITLEBAR:
         case CMD_INTEGRATED_TITLEBAR_OFF: {
-            BOOL on = command == CMD_INTEGRATED_TITLEBAR_ON;
-            if (on == st->integrated_titlebar) break;
+            BOOL on = command != CMD_INTEGRATED_TITLEBAR_OFF;
+            BOOL compact = command == CMD_COMPACT_TITLEBAR;
+            if (on == st->integrated_titlebar && compact == st->compact_titlebar) break;
             st->integrated_titlebar = on;
             uint64_t next = on ? (style | NS_STYLE_FULL_SIZE_CONTENT) : (style & ~NS_STYLE_FULL_SIZE_CONTENT);
             MSG1(void, st->window, sel_registerName("setStyleMask:"), uint64_t, next);
             MSG1(void, st->window, sel_registerName("setTitlebarAppearsTransparent:"), BOOL, on);
             // NSWindowTitleVisible = 0, NSWindowTitleHidden = 1.
             MSG1(void, st->window, sel_registerName("setTitleVisibility:"), int64_t, on ? 1 : 0);
+            if (compact != st->compact_titlebar) {
+                st->compact_titlebar = compact;
+                set_compact_toolbar(st->window, compact);
+            }
             // Changing the style mask can drop the first responder.
             MSG1(BOOL, st->window, sel_registerName("makeFirstResponder:"), id, st->view);
             break;

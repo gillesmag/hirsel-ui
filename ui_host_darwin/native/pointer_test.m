@@ -3,6 +3,7 @@
 #include "hdarw_abi.h"
 
 enum { MouseMove = 1, MouseDown = 2, MouseUp = 3, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
+enum { WindowState = 15, SystemTitlebar = 8, CompactTitlebar = 10 };
 
 // The window archive gets its drawing surface from the renderer in the app.
 void *hdarg_take_pending_drawable(void) { return NULL; }
@@ -93,6 +94,56 @@ static bool gesture(void *host, NSInteger window, NSPoint from, NSInteger destin
     return false;
 }
 
+// Read the metrics the application gets, then check them against the real AppKit
+// controls. Testing only the window's layout rect would miss a stale WindowState.
+static bool alignedButtons(NSWindow *window, float height, float leading) {
+    NSView *frame = window.contentView.superview;
+    [frame layoutSubtreeIfNeeded];
+    if (fabs(NSHeight(window.frame) - NSHeight(window.contentLayoutRect) - height) > 0.5) return false;
+    // The titlebar beside the buttons belongs to the app's tabs and sidebar toggle.
+    NSPoint toggle = NSMakePoint(leading + 20, NSHeight(window.frame) - height / 2);
+    if ([frame hitTest:toggle] != window.contentView) return false;
+    for (NSWindowButton i = NSWindowCloseButton; i <= NSWindowZoomButton; ++i) {
+        NSButton *button = [window standardWindowButton:i];
+        if (!button || button.hidden) return false;
+        NSRect rect = [button convertRect:button.bounds toView:nil];
+        NSPoint center = NSMakePoint(NSMidX(rect), NSMidY(rect));
+        if (NSMaxX(rect) > leading ||
+            fabs(NSHeight(window.frame) - center.y - height / 2) > 0.5 ||
+            [frame hitTest:center] != button) return false;
+    }
+    return true;
+}
+
+static bool compactTitlebar(void *host, NSWindow *window) {
+    NSRect original = window.frame;
+    hdarw_window_command(host, CompactTitlebar);
+    uint32_t events[256 * EventWords];
+    uint32_t count = hdarw_poll_events(host, 0, events, 256 * EventWords);
+    float leading = 0, height = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t *record = events + i * EventWords;
+        if (record[0] == WindowState) {
+            memcpy(&leading, record + 2, sizeof(leading));
+            memcpy(&height, record + 4, sizeof(height));
+        }
+    }
+    NSToolbar *toolbar = window.toolbar;
+    if (!toolbar || window.toolbarStyle != NSWindowToolbarStyleUnifiedCompact ||
+        !window.titlebarAppearsTransparent || !alignedButtons(window, height, leading)) return false;
+    hdarw_window_command(host, CompactTitlebar);
+    [window setFrame:NSInsetRect(original, -45, -12) display:YES];
+    if (window.toolbar != toolbar || !alignedButtons(window, height, leading)) return false;
+    [window setFrame:original display:YES];
+    hdarw_window_command(host, IntegratedTitlebar);
+    if (window.toolbar || !window.titlebarAppearsTransparent) return false;
+    hdarw_window_command(host, CompactTitlebar);
+    hdarw_window_command(host, SystemTitlebar);
+    return !window.toolbar && !window.titlebarAppearsTransparent &&
+           window.toolbarStyle == NSWindowToolbarStyleAutomatic &&
+           window.titlebarSeparatorStyle == NSTitlebarSeparatorStyleAutomatic;
+}
+
 int main(void) {
     @autoreleasepool {
         uint64_t meta[4];
@@ -131,11 +182,13 @@ int main(void) {
         bool other = gesture(host, number, edge, panel.windowNumber, NSMakePoint(20, 40), false);
         bool drag = gesture(host, number, edge, number, NSMakePoint(-35, 122), true);
         [panel orderOut:nil];
+        bool aligned = compactTitlebar(host, window);
         hdarw_close(host);
         if (!outside) fprintf(stderr, "Windowless mouse movement must clear hover\n");
         if (!covered) fprintf(stderr, "Only the uncovered area of the key window should hover\n");
         if (!other) fprintf(stderr, "Panel coordinates must not be sent to the key window\n");
         if (!drag) fprintf(stderr, "A captured drag must finish and clear hover outside the content\n");
-        return outside && covered && other && drag ? 0 : 1;
+        if (!aligned) fprintf(stderr, "Compact titlebar must align native buttons with the reported strip and restore the ordinary titlebar\n");
+        return outside && covered && other && drag && aligned ? 0 : 1;
     }
 }
