@@ -195,6 +195,8 @@ pub type RenderRoot[Msg] {
     // it carries `flags.active`.
     pressed_node: u32,
     captured_node: u32,
+    // The capture belongs to a button waiting for its primary release.
+    button_armed: bool,
     drag_node: u32,
     // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
     // somewhere else among its siblings, and the drag goes with it.
@@ -291,6 +293,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         hover_styled_node: arena.NONE_NODE,
         pressed_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
+        button_armed: false,
         drag_node: arena.NONE_NODE,
         drag_key: 0u64,
         drag_rect: geom.rect(0.0, 0.0, 0.0, 0.0),
@@ -461,11 +464,14 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.View[Msg]) {
         rr.drag_node = node_of_key(rr, rr.drag_key)
         rr.captured_node = rr.drag_node
     }
-    // A view change may have recycled the pressed label's slot for an
-    // unrelated node. Only a surviving keyed drag may keep the capture.
-    if held != arena.NONE_NODE && (!node_is_live(rr, held) || rr.tree.links[int.widen(held)].generation != generation) {
+    // A view change may have recycled the pressed slot or disabled its
+    // action. Re-enabling a control later must not revive the press.
+    if held != arena.NONE_NODE && (!node_is_live(rr, held) || rr.tree.links[int.widen(held)].generation != generation
+        || (rr.button_armed && !live_button(rr, held))) {
         if rr.drag_key == 0 { let _ = end_drag(mut rr, true) }
         rr.captured_node = rr.drag_node
+        rr.button_armed = false
+        sync_pressed(mut rr)
     }
     run_rewrite_passes(mut rr)
 }
@@ -500,6 +506,10 @@ pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key:
     let sid = node_of_key(rr, scroll_key)
     let iid = node_of_key(rr, item_key)
     if sid == arena.NONE_NODE || iid == arena.NONE_NODE { return false }
+    reveal_item(mut rr, sid, iid)
+}
+
+fn reveal_item[Msg](mut rr: RenderRoot[Msg], sid: u32, iid: u32) -> bool {
     let v = rr.tree.window_rects[int.widen(sid)]
     let r = rr.tree.window_rects[int.widen(iid)]
     let sc = rr.tree.scrolls[int.widen(sid)]
@@ -521,6 +531,22 @@ pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key:
     if !float.gt(float.abs(dy), 0.01f32) { return false }
     set_scroll(mut rr, sid, sc.offset_x, sc.offset_y + dy)
     float.gt(float.abs(rr.tree.scrolls[int.widen(sid)].offset_y - sc.offset_y), 0.001f32)
+}
+
+// Tab can reach a wrapped row below the visible part of a panel. Scroll
+// from the innermost viewport out. Use node IDs because two panes may
+// contain controls with identical keys. A popup never scrolls its owner.
+fn reveal_tab_stop[Msg](mut rr: RenderRoot[Msg], target: u32) {
+    let mut child = target
+    while node_is_live(rr, child) && !arena.in_top_layer(rr.tree, child) {
+        let parent = rr.tree.links[int.widen(child)].parent
+        if parent == arena.NONE_NODE { break }
+        let i: u64 = int.widen(parent)
+        if rr.tree.links[i].kind == KindScroll && rr.tree.styles[i].overflow_y == OverflowScroll {
+            let _ = reveal_item(mut rr, parent, target)
+        }
+        child = parent
+    }
 }
 
 // Puts `text` on the system clipboard (the host carries out `SigClipboardStore`), for a view
@@ -1843,8 +1869,32 @@ fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
     rr.mouse_inside = false
     let _ = end_drag(mut rr, true)
     rr.captured_node = arena.NONE_NODE
+    rr.button_armed = false
     run_hit_test(mut rr)
     run_rewrite_passes(mut rr)
+}
+
+fn live_button[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+    if !node_is_live(rr, node) { return false }
+    let idx: u64 = int.widen(node)
+    rr.tree.styles[idx].release_inside && !rr.tree.sems[idx].disabled && !rr.tree.flags[idx].disabled
+        && option.is_some(rr.tree.clicks[idx])
+}
+
+// Use the new hit test, including clipping and overlays. A press on an icon
+// can finish on the label, but never on a nested or adjacent control.
+fn release_button[Msg: plain](mut rr: RenderRoot[Msg], target: u32) {
+    if !live_button(rr, target) { return }
+    let mut cur = rr.hovered_node
+    while node_is_live(rr, cur) {
+        let idx: u64 = int.widen(cur)
+        if cur == target {
+            if let Some(msg) = rr.tree.clicks[idx] { list.push(mut rr.signals, SigAction(msg)) }
+            return
+        }
+        if rr.tree.styles[idx].release_inside || rr.tree.focus_meta[idx].focusable || rr.tree.styles[idx].draggable { return }
+        cur = rr.tree.links[idx].parent
+    }
 }
 
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
@@ -1895,6 +1945,10 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
+            if rr.button_armed {
+                rr.captured_node = arena.NONE_NODE
+                rr.button_armed = false
+            }
             rr.press_mods = mods
             rr.press_clicks = clicks
             rr.held_mods = mods
@@ -1967,7 +2021,16 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                         rr.drag_node = cur
                     }
                     if !fired_click && !rr.tree.styles[idx].input_scope {
-                        if let Some(msg) = rr.tree.clicks[idx] {
+                        if rr.tree.styles[idx].release_inside {
+                            // Capture the button itself, never a transient label.
+                            if live_button(rr, cur) {
+                                rr.captured_node = cur
+                                rr.button_armed = true
+                            } else {
+                                rr.captured_node = arena.NONE_NODE
+                            }
+                            break
+                        } else if let Some(msg) = rr.tree.clicks[idx] {
                             list.push(mut rr.signals, SigAction(msg))
                             fired_click = true
                         }
@@ -2047,16 +2110,20 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         PointerUp(x, y, button, mods) => {
             rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
+            let mut released = arena.NONE_NODE
             if button == BUTTON_PRIMARY {
                 // A host can coalesce the last move into the release. Apply that
                 // delta once, before the receiver commits its drop or resize.
                 if !float.eq(x, rr.last_drag_pos.x) || !float.eq(y, rr.last_drag_pos.y) {
                     drag_to(mut rr, x, y)
                 }
-                let _ = end_drag(mut rr, false)
+                let dragged = end_drag(mut rr, false)
+                if rr.button_armed && !dragged { released = rr.captured_node }
+                rr.button_armed = false
                 rr.captured_node = arena.NONE_NODE
             }
             run_hit_test(mut rr)
+            if released != arena.NONE_NODE { release_button(mut rr, released) }
             run_rewrite_passes(mut rr)
         },
         PointerWheel(x, y, dx, dy) => {
@@ -2119,6 +2186,16 @@ fn collect_focus_context_chain[Msg](t: arena.RetainedTree[Msg], focused: u32) ->
     chain
 }
 
+fn dispatch_binding[Msg](mut rr: RenderRoot[Msg], key_code: u32, mods: u32) -> bool {
+    let chain = collect_focus_context_chain(rr.tree, rr.focused_node)
+    let stroke = keymap.Keystroke(code: key_code, mods: mods)
+    if let Some(action_id) = keymap.match_action(rr.keymap, chain, stroke) {
+        list.push(mut rr.signals, SigKeyAction(action_id))
+        return true
+    }
+    false
+}
+
 fn handle_text_input_key[Msg: plain](
     mut rr: RenderRoot[Msg],
     fid: u32,
@@ -2139,6 +2216,11 @@ fn handle_text_input_key[Msg: plain](
     ed.single_line = !is_multiline
     ed.enter_submits = rr.tree.styles[fidx].enter_submits
     ed.mac_keys = rr.mac_keys
+    // Return confirms the input method's candidate. Wait for its commit.
+    if key_code == KEY_ENTER && ui_edit.edit.is_composing(ed) {
+        rr.tree.edits[fidx] = Some(take ed)
+        return true
+    }
     // Home and End have nowhere to go in an empty single-line field, so they pass on to
     // whatever the field searches (a list under it). With a modifier they are the app's in
     // any single-line field: a number field takes Ctrl+End for its upper bound.
@@ -2162,6 +2244,11 @@ fn handle_text_input_key[Msg: plain](
         let ui_edit.keys.KeyOutcome(handled, submit, clipboard: take copied, wants_paste, ..) = take out
         if submit {
             rr.tree.edits[fidx] = Some(take ed)
+            // Only an exact modified Return binding overrides submission.
+            // Ordinary Return, editing shortcuts and line breaks stay local.
+            if key_code == KEY_ENTER && mods != 0 && dispatch_binding(mut rr, key_code, mods) {
+                return true
+            }
             if let Some(msg) = rr.tree.submits[fidx] {
                 list.push(mut rr.signals, SigAction(msg))
                 return true
@@ -2211,6 +2298,12 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
             }
 
+            if !consumed && key_code == KEY_ESCAPE && rr.button_armed {
+                rr.button_armed = false
+                rr.captured_node = arena.NONE_NODE
+                sync_pressed(mut rr)
+                consumed = true
+            }
             // Escape during a drag cancels the drag and nothing else.
             if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
                 consumed = true
@@ -2221,14 +2314,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 consumed = true
             }
 
-            if !consumed {
-                let chain = collect_focus_context_chain(rr.tree, rr.focused_node)
-                let stroke = keymap.Keystroke(code: key_code, mods: mods)
-                if let Some(action_id) = keymap.match_action(rr.keymap, chain, stroke) {
-                    list.push(mut rr.signals, SigKeyAction(action_id))
-                    consumed = true
-                }
-            }
+            if !consumed { consumed = dispatch_binding(mut rr, key_code, mods) }
 
             // Keyboard activation: Enter or Space activates a keyboard-focused clickable element,
             // unless the app takes text itself: then they are a new line and a space.
@@ -2240,6 +2326,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                         break
                     }
                     if rr.tree.styles[idx].input_scope { break }
+                    if rr.tree.styles[idx].release_inside && !live_button(rr, cur) { break }
                     if let Some(msg) = rr.tree.clicks[idx] {
                         list.push(mut rr.signals, SigAction(msg))
                         consumed = true
@@ -2295,6 +2382,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                         enter_scope(mut rr, foc[i])
                     }
                     set_focus(mut rr, foc[i])
+                    reveal_tab_stop(mut rr, foc[i])
                 }
             }
             if !consumed && (key_code != KEY_TAB || tab_is_text) {

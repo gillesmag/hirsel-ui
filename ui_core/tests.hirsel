@@ -75,6 +75,8 @@ fn button_click_hover_and_keyboard_suppresses_hover() -> Result[(), ()] {
 
     let _ = root.drain_signals(mut rr)
     root.handle_pointer_event(mut rr, PointerDown(x: 50.0, y: 20.0, button: 0, mods: 0u32, clicks: 1u32))
+    assert(list.len(clicked_values(mut rr)) == 0)
+    root.handle_pointer_event(mut rr, PointerUp(x: 50.0, y: 20.0, button: 0, mods: 0u32))
     let sigs = root.drain_signals(mut rr)
     let mut got_click = false
     for s in sigs {
@@ -1037,6 +1039,7 @@ fn window_drag_region_yields_to_controls_and_ignores_other_buttons() -> Result[(
 
     // A button inside the bar takes the press itself.
     root.handle_pointer_event(mut rr, PointerDown(x: 220.0, y: 16.0, button: root.BUTTON_PRIMARY, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 220.0, y: 16.0, button: root.BUTTON_PRIMARY, mods: 0u32))
     let mut clicked = false
     let mut dragged = false
     for s in root.drain_signals(mut rr) {
@@ -1128,6 +1131,116 @@ fn clicked_values(mut rr: root.RenderRoot[TestMsg]) -> List[u32] {
     out
 }
 
+fn release_probe(key: u64, enabled: bool) -> vnode.View[TestMsg] {
+    let msg: Option[TestMsg] = if enabled { Some(Clicked(42)) } else { None }
+    let ok = vnode.pressable(key, [W(120.0), H(40.0)], [Bg(geom.hex(0x444444))], [Bg(geom.hex(0x222222))], take msg, [vnode.text_v("Continue", [])])
+    vnode.row([W(300.0), H(80.0)], [take ok, vnode.button(3, "Other", [W(110.0), H(40.0)], [], Clicked(3))])
+}
+
+@test
+fn tab_reveals_a_wrapped_action_and_shift_tab_returns_to_the_first() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(180.0, 40.0, 1.0)
+    let row = vnode.row([W(170.0), Wrap, Gap(6.0)], [
+        vnode.button(1, "Save", [W(90.0), H(30.0)], [], Clicked(1)),
+        vnode.button(2, "Remove", [W(90.0), H(30.0)], [], Clicked(2)),
+    ])
+    root.set_view(mut rr, vnode.scroll_free(3, [W(180.0), H(40.0)], take row))
+    for key in [1u64, 2u64, 1u64] {
+        let mods = if key == 1 && root.focused_key(rr) == 2 { root.MOD_SHIFT } else { 0u32 }
+        root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_TAB, mods: mods))
+        assert(root.focused_key(rr) == key)
+        let r = option.unwrap(root.rect_of_key(rr, key))
+        assert(!float.lt(r.y, 0.0f32) && !float.gt(r.y + r.h, 40.0f32))
+    }
+    Ok(())
+}
+
+@test
+fn button_only_commits_a_live_press_released_on_the_same_control() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0, 80.0, 1.0)
+    let down: root.PointerEvent = PointerDown(x: 6.0, y: 8.0, button: 0, mods: 0, clicks: 1)
+    let up: root.PointerEvent = PointerUp(x: 100.0, y: 30.0, button: 0, mods: 0)
+    root.set_view(mut rr, release_probe(1, true))
+    root.handle_pointer_event(mut rr, down)
+    assert(rr.button_armed && rr.pressed_node != arena.NONE_NODE)
+    assert(list.len(clicked_values(mut rr)) == 0)
+    // Rebuilding and moving from the label to its padding keeps the press.
+    root.set_view(mut rr, release_probe(1, true))
+    root.handle_pointer_event(mut rr, PointerMove(x: 140.0, y: 10.0))
+    assert(rr.pressed_node == arena.NONE_NODE)
+    root.handle_pointer_event(mut rr, up)
+    root.handle_pointer_event(mut rr, up)
+    let clicks = clicked_values(mut rr)
+    assert(list.len(clicks) == 1 && clicks[0] == 42)
+    // No intervening motion event is required for a release outside.
+    root.handle_pointer_event(mut rr, down)
+    root.handle_pointer_event(mut rr, PointerUp(x: 135.0, y: 8.0, button: 0, mods: 0))
+    assert(list.len(clicked_values(mut rr)) == 0)
+    root.handle_pointer_event(mut rr, down)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_ESCAPE, mods: 0))
+    root.handle_pointer_event(mut rr, up)
+    root.handle_pointer_event(mut rr, down)
+    root.handle_window_focus(mut rr, false)
+    root.handle_window_focus(mut rr, true)
+    root.handle_pointer_event(mut rr, up)
+    assert(list.len(clicked_values(mut rr)) == 0)
+    root.handle_pointer_event(mut rr, down)
+    root.set_view(mut rr, release_probe(1, false))
+    assert(!rr.button_armed && !root.focus_key(mut rr, 1))
+    root.set_view(mut rr, release_probe(1, true))
+    root.handle_pointer_event(mut rr, up)
+    root.handle_pointer_event(mut rr, down)
+    root.set_view(mut rr, release_probe(2, true))
+    root.handle_pointer_event(mut rr, up)
+    assert(list.len(clicked_values(mut rr)) == 0)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_TAB, mods: 0))
+    assert(root.focused_key(rr) == 2)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_SPACE, mods: 0))
+    assert(list.len(clicked_values(mut rr)) == 1)
+    Ok(())
+}
+
+@test
+fn exact_modified_return_beats_submit_but_preserves_editing_and_composition() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 80.0, 1.0)
+    let chord = root.MOD_META | root.MOD_SHIFT
+    root.bind_key(mut rr, 0, root.KEY_ENTER, chord, 10)
+    root.bind_key(mut rr, keymap.context_id("TextInput"), root.KEY_ENTER, chord, 11)
+    root.bind_key(mut rr, 0, root.KEY_ENTER, 0, 12)
+    root.set_view(mut rr, vnode.text_input(1, "draft", "", [W(240.0), H(36.0)], [], Some(Clicked(7))))
+    assert(root.focus_key(mut rr, 1))
+    let zoom: root.KeyEvent = KeyDown(codepoint: 0, key_code: root.KEY_ENTER, mods: chord)
+    root.handle_key_event(mut rr, zoom)
+    let mut bindings = 0u64
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigKeyAction(id) => { assert(id == 11); bindings += 1 },
+            SigAction(_) | SigTextChanged(..) => fail("A shortcut must leave the field alone"),
+            _ => {},
+        }
+    }
+    assert(bindings == 1)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_ENTER, mods: 0))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_ENTER, mods: root.MOD_META))
+    assert(list.len(clicked_values(mut rr)) == 2)
+    root.handle_ime_event(mut rr, ImePreedit(text: "あ", cursor_start: 3, cursor_end: 3))
+    root.handle_key_event(mut rr, zoom)
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigKeyAction(_) | SigAction(_) => fail("The input method owns Return while composing"),
+            _ => {},
+        }
+    }
+    root.handle_ime_event(mut rr, ImeCommit(text: "あ"))
+    root.handle_key_event(mut rr, zoom)
+    let mut back = false
+    for s in root.drain_signals(mut rr) {
+        if let SigKeyAction(11) = s { back = true }
+    }
+    assert(back)
+    Ok(())
+}
+
 @test
 fn popup_escapes_clips_takes_presses_and_closes_on_outside_press_or_escape() -> Result[(), ()] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0f32, 300.0f32, 1.0f32)
@@ -1167,6 +1280,7 @@ fn popup_escapes_clips_takes_presses_and_closes_on_outside_press_or_escape() -> 
     let _ = root.drain_signals(mut rr)
     root.handle_pointer_event(mut rr, PointerMove(x: 300.0, y: 150.0))
     root.handle_pointer_event(mut rr, PointerDown(x: 300.0, y: 150.0, button: press, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: 300.0, y: 150.0, button: press, mods: 0u32))
     let closed = clicked_values(mut rr)
     assert(list.len(closed) == 1 && closed[0] == 1)
     Ok(())
