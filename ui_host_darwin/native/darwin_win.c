@@ -334,6 +334,13 @@ static BOOL view_is_flipped(id self, SEL _cmd) {
     return 1;
 }
 
+// One non-opaque Metal view contains both controls and blank drag regions.
+// Only the app's hit test can tell them apart.
+static BOOL view_mouse_down_can_move_window(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 0;
+}
+
 typedef struct { float minimum; float maximum; float preferred; } CAFrameRateRange;
 
 // Asks the display link for the screen's full refresh rate. Without a range, a ProMotion
@@ -664,6 +671,7 @@ static void ensure_view_class(void) {
     if (!cls) return;
     class_addMethod(cls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first_responder, "B@:");
     class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
+    class_addMethod(cls, sel_registerName("mouseDownCanMoveWindow"), (IMP)view_mouse_down_can_move_window, "B@:");
     class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
@@ -1043,18 +1051,20 @@ static CGPoint content_point(DarwinWinState *st, CGPoint loc) {
     return MSG2(CGPoint, st->view, sel_registerName("convertPoint:fromView:"), CGPoint, loc, id, NULL);
 }
 
-// Moves the window with the mouse from the press the app asked to drag from. AppKit tracks
-// the drag in a nested loop and swallows the release, so the app gets one from here.
+// Hand only a press approved by the app's WindowDrag hit test to the window
+// server. It can consume the release, so finish the app's capture here.
 static void run_window_drag(DarwinWinState *st) {
     st->pending_drag = 0;
     id ev = st->last_down_event;
     uint64_t pressed = MSG0(uint64_t, (id)objc_getClass("NSEvent"), sel_registerName("pressedMouseButtons"));
-    if (!ev || !(pressed & 1ull)) return;
+    if (!ev || !(st->buttons_down & 1u) || !(pressed & 1ull)) return;
     g_dispatching += 1;
+    if (st->integrated_titlebar) MSG1(void, st->window, sel_registerName("setMovable:"), BOOL, 1);
     MSG1(void, st->window, sel_registerName("performWindowDragWithEvent:"), id, ev);
     g_dispatching -= 1;
     end_tracking(st);
     if (g_active_win != st) return;
+    if (st->integrated_titlebar) MSG1(void, st->window, sel_registerName("setMovable:"), BOOL, 0);
     if (st->buttons_down & 1u) {
         st->buttons_down &= ~1u;
         CGPoint loc = MSG0(CGPoint, st->window, sel_registerName("mouseLocationOutsideOfEventStream"));
@@ -1261,6 +1271,10 @@ static void pump_once(void) {
             // The window may have been closed and its state freed while this was suspended.
             if (g_active_win != st) break;
             if (watch_titlebar && window_zoomed_or_miniaturized(st) != titlebar_state) st->titlebar_acted = 1;
+            // The app decides whether a press starts a window move after this
+            // batch. A second press must not replace last_down_event while a
+            // decision for the released press is still outstanding.
+            if (etype == 2u && st->integrated_titlebar) break;
         }
     }
 
@@ -1358,6 +1372,9 @@ void hdarw_window_command(void *win, uint32_t command) {
                 st->compact_titlebar = compact;
                 set_compact_toolbar(st->window, compact);
             }
+            // WindowServer can start moving the native titlebar before our event
+            // pump gets the press. Reserve it for the app while tabs occupy it.
+            MSG1(void, st->window, sel_registerName("setMovable:"), BOOL, !on);
             // Changing the style mask can drop the first responder.
             MSG1(BOOL, st->window, sel_registerName("makeFirstResponder:"), id, st->view);
             break;

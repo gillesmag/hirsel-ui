@@ -1,9 +1,10 @@
 // Feed AppKit events to this process only. The system pointer stays put.
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #include "hdarw_abi.h"
 
 enum { MouseMove = 1, MouseDown = 2, MouseUp = 3, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
-enum { WindowState = 15, SystemTitlebar = 8, CompactTitlebar = 10 };
+enum { WindowState = 15, BeginMove = 5, SystemTitlebar = 8, CompactTitlebar = 10 };
 
 // The window archive gets its drawing surface from the renderer in the app.
 void *hdarg_take_pending_drawable(void) { return NULL; }
@@ -115,6 +116,57 @@ static bool alignedButtons(NSWindow *window, float height, float leading) {
     return true;
 }
 
+// A queued event doesn't hold the physical mouse button or start a WindowServer
+// drag. Observe the actual handoff and simulate the held button in this test
+// process only. Neither the system pointer nor the window should move.
+static NSUInteger held(id self, SEL cmd) { return 1; }
+static unsigned moves;
+static void recordMove(NSWindow *window, SEL cmd, NSEvent *event) {
+    if (window.movable && event.window == window && event.type == NSEventTypeLeftMouseDown) ++moves;
+}
+
+static bool titlebarDrag(void *host, NSWindow *window, float height, float leading) {
+    if (window.movable || window.contentView.mouseDownCanMoveWindow) return false;
+    NSPoint tab = NSMakePoint(leading + 80, NSHeight(window.frame) - height / 2);
+    NSPoint body = NSMakePoint(tab.x + 70, tab.y - 90);
+    if ([window.contentView.superview hitTest:tab] != window.contentView) return false;
+    Method buttons = class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons));
+    Method start = class_getInstanceMethod(window.class, @selector(performWindowDragWithEvent:));
+    IMP previousButtons = method_setImplementation(buttons, (IMP)held);
+    IMP previousStart = method_setImplementation(start, (IMP)recordMove);
+    uint32_t events[256 * EventWords];
+    enqueue(NSEventTypeLeftMouseUp, window.windowNumber, body);
+    enqueue(NSEventTypeLeftMouseDragged, window.windowNumber, body);
+    enqueue(NSEventTypeLeftMouseDown, window.windowNumber, tab);
+    uint32_t count = hdarw_poll_events(host, 0, events, 256 * EventWords);
+    const uint32_t expected[] = { MouseDown, MouseMove, MouseUp };
+    unsigned next = 0;
+    for (uint32_t i = 0; i < count && next < 3; ++i) {
+        if (events[i * EventWords] == expected[next]) ++next;
+    }
+    bool captured = next == 3 && moves == 0;
+    // Click the background, then grab a tab before the next poll. The host
+    // must not hand the second press to a move requested for the first.
+    NSPoint blank = NSMakePoint(tab.x + 120, tab.y);
+    enqueue(NSEventTypeLeftMouseDown, window.windowNumber, tab);
+    enqueue(NSEventTypeLeftMouseUp, window.windowNumber, blank);
+    enqueue(NSEventTypeLeftMouseDown, window.windowNumber, blank);
+    hdarw_poll_events(host, 0, events, 256 * EventWords);
+    hdarw_window_command(host, BeginMove);
+    hdarw_poll_events(host, 0, events, 256 * EventWords);
+    captured = captured && moves == 0;
+    enqueue(NSEventTypeLeftMouseUp, window.windowNumber, tab);
+    hdarw_poll_events(host, 0, events, 256 * EventWords);
+    // Same physical strip, this time over a blank WindowDrag region.
+    enqueue(NSEventTypeLeftMouseDown, window.windowNumber, blank);
+    hdarw_poll_events(host, 0, events, 256 * EventWords);
+    hdarw_window_command(host, BeginMove);
+    hdarw_poll_events(host, 0, events, 256 * EventWords);
+    method_setImplementation(start, previousStart);
+    method_setImplementation(buttons, previousButtons);
+    return captured && moves == 1 && !window.movable;
+}
+
 static bool compactTitlebar(void *host, NSWindow *window) {
     NSRect original = window.frame;
     hdarw_window_command(host, CompactTitlebar);
@@ -131,15 +183,19 @@ static bool compactTitlebar(void *host, NSWindow *window) {
     NSToolbar *toolbar = window.toolbar;
     if (!toolbar || window.toolbarStyle != NSWindowToolbarStyleUnifiedCompact ||
         !window.titlebarAppearsTransparent || !alignedButtons(window, height, leading)) return false;
+    if (!titlebarDrag(host, window, height, leading)) {
+        fprintf(stderr, "Only an explicit window move may drag the integrated titlebar\n");
+        return false;
+    }
     hdarw_window_command(host, CompactTitlebar);
     [window setFrame:NSInsetRect(original, -45, -12) display:YES];
     if (window.toolbar != toolbar || !alignedButtons(window, height, leading)) return false;
     [window setFrame:original display:YES];
     hdarw_window_command(host, IntegratedTitlebar);
-    if (window.toolbar || !window.titlebarAppearsTransparent) return false;
+    if (window.toolbar || !window.titlebarAppearsTransparent || window.movable) return false;
     hdarw_window_command(host, CompactTitlebar);
     hdarw_window_command(host, SystemTitlebar);
-    return !window.toolbar && !window.titlebarAppearsTransparent &&
+    return !window.toolbar && !window.titlebarAppearsTransparent && window.movable &&
            window.toolbarStyle == NSWindowToolbarStyleAutomatic &&
            window.titlebarSeparatorStyle == NSTitlebarSeparatorStyleAutomatic;
 }
