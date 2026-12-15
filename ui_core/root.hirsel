@@ -1740,6 +1740,14 @@ fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, 
     )))
 }
 
+fn drag_to[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32) {
+    if rr.drag_node == arena.NONE_NODE && rr.drag_key == 0 { return }
+    let dx = x - rr.last_drag_pos.x
+    let dy = y - rr.last_drag_pos.y
+    rr.last_drag_pos = geom.pt(x, y)
+    emit_drag_signal(mut rr, rr.drag_node, x, y, dx, dy)
+}
+
 // A wheel turn of (`dx`, `dy`) at (`x`, `y`) scrolls what is under it: a text area that
 // overflows, else the nearest scroll view.
 // The scroll view a wheel turn of `delta` along one axis moves: the nearest one, from
@@ -1847,12 +1855,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             rr.mouse_inside = true
             run_hit_test(mut rr)
             // Drag update on a captured Draggable node.
-            if rr.drag_node != arena.NONE_NODE || rr.drag_key != 0 {
-                let dx = x - rr.last_drag_pos.x
-                let dy = y - rr.last_drag_pos.y
-                rr.last_drag_pos = geom.pt(x, y)
-                emit_drag_signal(mut rr, rr.drag_node, x, y, dx, dy)
-            }
+            drag_to(mut rr, x, y)
             // Drag-to-select inside a captured TextInputNode.
             if rr.captured_node != arena.NONE_NODE {
                 let cidx: u64 = int.widen(rr.captured_node)
@@ -2037,11 +2040,18 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             }
             run_rewrite_passes(mut rr)
         },
-        PointerUp(x, y, button: _, mods) => {
+        PointerUp(x, y, button, mods) => {
             rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
-            let _ = end_drag(mut rr, false)
-            rr.captured_node = arena.NONE_NODE
+            if button == BUTTON_PRIMARY {
+                // A host can coalesce the last move into the release. Apply that
+                // delta once, before the receiver commits its drop or resize.
+                if !float.eq(x, rr.last_drag_pos.x) || !float.eq(y, rr.last_drag_pos.y) {
+                    drag_to(mut rr, x, y)
+                }
+                let _ = end_drag(mut rr, false)
+                rr.captured_node = arena.NONE_NODE
+            }
             run_hit_test(mut rr)
             run_rewrite_passes(mut rr)
         },
