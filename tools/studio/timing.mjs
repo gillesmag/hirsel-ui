@@ -34,13 +34,35 @@ export function summary(frames) {
 }
 
 export function perfetto(frames) {
-  const traceEvents = [];
+  // Perfetto requires non-overlapping complete events on a single thread.
+  // A new frame can be in flight while an earlier drawable awaits display.
+  const traceEvents = [{ name:'process_name', ph:'M', pid:1, tid:0, ts:0,
+    args:{name:'Hirsel · Frame trace'} }];
+  const tracks = new Map();
+  let nextTid = 1;
+  function interval(group, name, start, duration, frame) {
+    if (!tracks.has(group)) tracks.set(group, []);
+    const lanes = tracks.get(group);
+    let lane = lanes.find(l => l.free <= start);
+    if (!lane) {
+      lane = { tid:nextTid++ };
+      lanes.push(lane);
+      const label = group + (lanes.length > 1 ? ' ' + lanes.length : '');
+      traceEvents.push({name:'thread_name', ph:'M', pid:1, tid:lane.tid, ts:0, args:{name:label}});
+    }
+    lane.free = start + duration;
+    traceEvents.push({name, cat:'hirsel', pid:1, tid:lane.tid,
+      ph:'X', ts:start, dur:duration, args:{frame:frame.id, inputs:frame.inputs,
+        input_mask:frame.mask, layout:frame.laidOut, paint:frame.painted, reused:frame.reused}});
+  }
   for (const f of frames) {
+    if (f.latency !== null) {
+      interval('Input to display', 'Frame ' + f.id, f.input, f.latency, f);
+    }
     for (const [index, phase] of f.intervals.entries()) {
       if (!phase) continue;
-      traceEvents.push({name:phase.name, cat:'hirsel', pid:1, tid:index + 1,
-        ph:'X', ts:phase.start, dur:phase.duration, args:{frame:f.id, inputs:f.inputs,
-          layout:f.laidOut, paint:f.painted, reused:f.reused}});
+      const group = index === 0 || index === phases.length - 1 ? phase.name : 'UI thread';
+      interval(group, phase.name, phase.start, phase.duration, f);
     }
   }
   return {displayTimeUnit:'ms', traceEvents};

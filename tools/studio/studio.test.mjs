@@ -19,13 +19,28 @@ test('a late or missing present is never replaced with the CPU submit time', () 
   });
   assert.equal(summary(frames.slice(1)).p95, null);
   const {traceEvents} = perfetto(frames);
-  assert.equal(traceEvents.length, 22);
+  const slices = traceEvents.filter(e => e.ph === 'X');
+  assert.equal(slices.length, 23);
+  assert.equal(slices.find(s => s.name === 'Frame 1').dur, 10000);
+  assert.ok(traceEvents.some(e => e.ph === 'M' && e.args.name === 'UI thread'));
   const present = traceEvents.filter(e => e.name === 'Presentation');
   assert.equal(present.length, 2);
   assert.equal(present[0].dur, 9993);
   assert.equal(present[0].ts, 12);
   assert.equal(present[0].args.frame, 1);
-  assert.ok(traceEvents.every(e => e.ph === 'X' && e.dur >= 0));
+  assert.ok(slices.every(e => e.dur >= 0));
+});
+
+test('overlapping Metal presentations get separate lanes in Perfetto', () => {
+  const b = row(2, 20000);
+  for (let j = 3; j <= 10; j++) b[j] += 100;
+  const {traceEvents} = perfetto(readTrace(trace(row(1,10000), b)));
+  const ends = new Map();
+  for (const e of traceEvents.filter(e => e.ph === 'X')) {
+    assert.ok(e.ts >= (ends.get(e.tid) || 0));
+    ends.set(e.tid, e.ts + e.dur);
+  }
+  assert.equal(new Set(traceEvents.filter(e => e.name === 'Presentation').map(e => e.tid)).size,2);
 });
 
 test('nearest-rank quantiles sort numerically and keep chronological order', () => {
