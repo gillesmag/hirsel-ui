@@ -18,6 +18,15 @@ pub type Reading: send {
     to: Sender[Notice],
 }
 
+fn ends_read(frame: std.websocket.Event) -> bool noalloc {
+    match frame {
+        Closed(_) => true,
+        Reject(_) => true,
+        Ended => true,
+        _ => false,
+    }
+}
+
 // Reads until the peer closes or the connection fails, then hands the reader back.
 pub fn read_loop(take job: Reading) -> std.wsock.Reader waits {
     let Reading(reader: initial, to: owner) = take job
@@ -25,12 +34,7 @@ pub fn read_loop(take job: Reading) -> std.wsock.Reader waits {
     loop {
         match std.wsock.read(mut input, Never) {
             Ok(take frame) => {
-                let last = match frame {
-                    Closed(_) => true,
-                    Reject(_) => true,
-                    Ended => true,
-                    _ => false,
-                }
+                let last = ends_read(frame)
                 if let Error(_) = channel.send(owner, Wire(take frame)) {
                     return take input
                 }
@@ -78,4 +82,18 @@ pub fn close_reply(
     std.wsock.encode(mut output, mut frame, true, 8, payload)?
     let _ = std.wsock.stage(mut writer, take frame)
     drain(mut writer, mut output, until)
+}
+
+@test
+fn only_close_reject_and_end_stop_the_reader() -> Result[(), ()] {
+    let empty = std.websocket.Control(data: [0; 125], len: 0)
+    assert(!ends_read(Need))
+    assert(!ends_read(Text(list.new())))
+    assert(!ends_read(Message(list.new())))
+    assert(!ends_read(Ping(empty)))
+    assert(!ends_read(Pong(empty)))
+    assert(ends_read(Closed(empty)))
+    assert(ends_read(Reject(1002)))
+    assert(ends_read(Ended))
+    Ok(())
 }
