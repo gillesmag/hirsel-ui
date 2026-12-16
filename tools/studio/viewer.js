@@ -331,6 +331,9 @@ function showDiagnostics(f) {
   };
   if (f.trigger) metal.append(el('b','hitch', f.trigger === 1 ? 'CPU hitch' : 'Display hitch'));
   if (f.mode) metric(metal,'Presentation',presentationNames[f.mode]);
+  if (f.presentResult !== undefined && f.presentResult !== 2) metric(metal,'Metal',resultNames[f.presentResult]);
+  if (f.commit && f.transactionReady >= f.commit) metric(metal,'Wait until scheduled',ms(f.transactionReady-f.commit));
+  if (f.commit && f.presentCallback >= f.commit) metric(metal,'Callback after submit',ms(f.presentCallback-f.commit));
   if (f.refresh) metric(metal,'Display link',ms(f.refresh));
   else if (f.nominal) metric(metal,'Nominal minimum',ms(f.nominal));
   if (f.inFlight) metric(metal,'Commands in flight',f.inFlight);

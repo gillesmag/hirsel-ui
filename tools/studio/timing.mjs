@@ -11,9 +11,11 @@ const postPhases = ['GPU queue','GPU execution','Display wait'];
 const formats = new Map([
   ['hirsel.frame-trace.v1', fields],
   ['hirsel.frame-trace.v2', metalFields],
-  ['hirsel.frame-trace.v3', [...metalFields,'mode']]
+  ['hirsel.frame-trace.v3', [...metalFields,'mode']],
+  ['hirsel.frame-trace.v4', [...metalFields,'mode','transactionReady','presentCallback','presentResult']]
 ]);
 export const presentationNames = ['Unavailable','Standard','Low latency','Live resize'];
+export const resultNames = ['No submission','Awaiting callback','Timestamp reported','No presentation time'];
 export const isTrace = format => formats.has(format);
 
 export function readTrace(trace) {
@@ -28,7 +30,9 @@ export function readTrace(trace) {
         row.some(n => !Number.isSafeInteger(n) || n < 0) || row[0] <= last ||
         row[1] > 128 || row[2] > 0x7fff || row.slice(3,12).some(t => t > 5_000_000) ||
         (metal && (row.slice(15,20).some(t => t > 5_000_000) || row[21] > 5_000_000 ||
-          row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 || (row[31] && i !== trace.frames.length-1))))
+          row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 ||
+          (row.length === 36 && (row[33] > 5_000_000 || row[34] > 5_000_000 ||
+            row[35] > 3 || (row[11] && row[35] !== 2))) || (row[31] && i !== trace.frames.length-1))))
       throw Error('Invalid frame sample');
     last = row[0];
     const f = Object.fromEntries(names.map((name,j) => [name, row[j]]));
@@ -95,6 +99,12 @@ export function summary(frames) {
         stats.presentation[label] = (stats.presentation[label] || 0) + 1;
       }
     }
+    if (frames[0].presentResult !== undefined) {
+      stats.results = Object.fromEntries(resultNames.map((name,i) =>
+        [name,frames.filter(f => f.presentResult === i).length]));
+      stats.metal.transactionWait = dist(frames.filter(f => f.commit && f.transactionReady >= f.commit)
+        .map(f => f.transactionReady-f.commit));
+    }
     const f = frames.find(r => r.trigger);
     if (f) stats.hitch = { frame:f.id, crossedBy:f.trigger === 1 ? 'CPU' : 'display',
       longestDispatchStep:detailNames[f.longestKind-1] ?? null, duration:f.longestDuration };
@@ -126,6 +136,7 @@ export function perfetto(frames) {
       Object.assign(args, {commands_in_flight:frame.inFlight, older_displays:frame.olderDisplays,
         refresh_us:frame.refresh, nominal_us:frame.nominal, trigger:frame.trigger});
       if (frame.mode) args.presentation = presentationNames[frame.mode];
+      if (frame.presentResult !== undefined) args.present_result = resultNames[frame.presentResult];
       if (name === 'Dispatch') detailKeys.forEach(key => args[key+'_us'] = frame[key]);
     }
     traceEvents.push({name, cat:'hirsel', pid:1, tid:lane.tid,
@@ -139,6 +150,11 @@ export function perfetto(frames) {
         postPhases.includes(phase.name) ? phase.name : 'UI thread';
       interval(group, phase.name, phase.start, phase.duration, f);
     }
+    if (f.commit && f.transactionReady >= f.commit)
+      interval('Resize transaction','Wait until scheduled',f.commit,f.transactionReady-f.commit,f);
+    if (f.presentCallback)
+      interval('Metal callback',f.presentResult === 3 ? 'No presentation time' : 'Presentation callback',
+        f.presentCallback,0,f);
     if (f.scheduled && f.scheduled >= f.commit)
       interval('Metal scheduling', 'Scheduled callback', f.scheduled, 0, f);
     if (f.kernelStart && f.kernelEnd >= f.kernelStart)

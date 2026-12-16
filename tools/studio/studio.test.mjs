@@ -160,3 +160,30 @@ test('v3 shows the actual mode of each presented frame, including synchronized r
   assert.throws(()=>readTrace({format,frames:[metalRow()]}));
   assert.throws(()=>readTrace(metalTrace(frames[0])));
 });
+
+test('v4 separates transaction scheduling, zero-time callbacks and pending frames', () => {
+  const format = 'hirsel.frame-trace.v4';
+  const frames = [
+    [...metalRow(1),3,18,60009,2],
+    [...metalRow(2,0),3,24,50000,3],
+    [...metalRow(3,0),2,0,0,1],
+  ];
+  const samples = readTrace({format,frames});
+  const stats = summary(samples);
+  assert.equal(stats.inputSamples,1);
+  assert.equal(stats.results['Awaiting callback'],1);
+  assert.equal(stats.results['No presentation time'],1);
+  assert.deepEqual(stats.metal.transactionWait,{samples:2,p50:6,p95:12});
+  const events = perfetto(samples).traceEvents.filter(e=>e.ph==='X');
+  assert.equal(events.filter(e=>e.name.startsWith('Frame ')).length,1);
+  assert.deepEqual(events.filter(e=>e.name==='Wait until scheduled').map(e=>e.dur),[6,12]);
+  assert.equal(events.find(e=>e.name==='No presentation time').ts,50000);
+  assert.equal(events.find(e=>e.name==='Presentation callback').ts,60009);
+  assert.equal(events.find(e=>e.args.frame===3).args.present_result,'Awaiting callback');
+  for (const [index,bad] of [[33,5000001],[34,5000001],[35,4],[35,3]]) {
+    const f = [...frames[0]];
+    f[index]=bad;
+    assert.throws(()=>readTrace({format,frames:[f]}));
+  }
+  assert.throws(()=>readTrace({format,frames:[frames[0].slice(0,33)]}));
+});

@@ -79,11 +79,11 @@ switching between `TRACE_ROUTING`, `TRACE_ACTIONS`, `TRACE_RECONCILE` and
 corresponding boundaries. The normal presentation path attaches Metal
 callbacks. Only request `trace_snapshot` or `hitch_snapshot` in response to
 the user's shortcut. Both return arrays of rows. The Mac Studio example
-wraps them in `{"format":"hirsel.frame-trace.v3","frames":[]}`. Apps using
+wraps them in `{"format":"hirsel.frame-trace.v4","frames":[]}`. Apps using
 `pump_into_root` do not allocate a recorder.
 
-Each v3 row contains 33 unsigned integers. Readers also accept v2 files
-with 32 columns and v1 files with the first 15 columns.
+Each v4 row contains 36 unsigned integers. Readers also accept v3 files
+with 33 columns, v2 with 32 columns and v1 with the first 15 columns.
 
 | Index | Meaning |
 | --- | --- |
@@ -103,6 +103,9 @@ with 32 columns and v1 files with the first 15 columns.
 | 28–30 | Longest dispatch step's start, duration in µs and kind (1–4 in the same order, 0 if absent) |
 | 31 | Trigger on final frozen row (1 crossed by CPU, 2 crossed by presentation, 0 otherwise) |
 | 32 | Metal presentation mode at submission (0 unavailable, 1 standard, 2 low latency, 3 synchronized resize) |
+| 33 | Time the CPU returned from `waitUntilScheduled` for a resize transaction |
+| 34 | Time the Metal presentation callback arrived |
+| 35 | Presentation result (0 no submission, 1 awaiting callback, 2 timestamp reported, 3 callback without a presentation time) |
 
 Standard uses display synchronization. An app can call
 `ui_host_darwin.host.set_low_latency(window, true)` on its initial thread
@@ -112,14 +115,30 @@ and can also cause tearing. During live resizing the host temporarily
 synchronizes the layer and presents inside the AppKit transaction. It applies
 the latest requested mode after handing off the final drawable.
 
+During live resize, layout and hit testing follow every geometry change.
+The Metal layer keeps a surface anchored at the upper left to avoid retiring
+a drawable before display. The extra space in either dimension is bounded
+by 256 points and one quarter of the visible dimension. A screen scale
+change or the end of tracking returns to an exact fit. The final adjustment
+carries no input timestamp.
+
+In a traced loop, `ui_host_darwin.host.input_pending(window, limit_us)`
+checks whether the most recent submission carried input and still awaits its
+presentation callback. Use this query only for optional animation updates.
+Always handle new input and required redraws immediately. The query returns
+false once the specified time since submission has elapsed, even if the
+window is occluded.
+
 A timed resize event (mask 256) starts at its geometry notification.
 Startup geometry without a timestamp is excluded. The mode on an earlier
 trace is unknown. The viewer and Perfetto export keep that distinction.
 
 Timestamps are microseconds from the start of the five-second window.
-A zero timestamp means unavailable. Missing presentations can be pending or
-discarded. Only complete input, submit and display times contribute to latency
-percentiles. Several inputs can share one frame. Text input, key codes, pointer
+A zero timestamp means unavailable. Older traces cannot distinguish a
+pending callback from one that returned zero. In v4, check column 35 for
+that distinction. The callback arrival and the wait for scheduling are
+diagnostics and can overlap other phases. Only complete input, submit and
+display times contribute to latency percentiles. Several inputs can share one frame. Text input, key codes, pointer
 coordinates, window titles and pixels are absent.
 
 **GPU queue** spans commit to GPU start. **GPU execution** and **Display wait**

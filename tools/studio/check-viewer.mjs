@@ -109,6 +109,13 @@ try {
   assert.match(await el('#metal').innerText(),/Low latency/);
   await el('#trigger').click();
   assert.match(await el('#metal').innerText(),/Live resize/);
+  metal.format = 'hirsel.frame-trace.v4';
+  metal.frames[0].push(0,20012,2);
+  metal.frames[1].push(80014,110000,3);
+  await load(metal);
+  await el('#metal').getByText('No presentation time').waitFor();
+  assert.match(await el('#metal').innerText(),/Wait until scheduled/);
+  assert.match(await el('#metal').innerText(),/Callback after submit/);
   assert.deepEqual(errors,[]);
   console.log('Offline Studio viewer passed');
 } finally {

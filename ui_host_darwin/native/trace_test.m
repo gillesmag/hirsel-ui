@@ -92,11 +92,14 @@ int main(void) {
         assert(rows.count == 25);
         NSUInteger displayed = 0, measured = 0, sampled = 0;
         for (NSArray<NSNumber *> *row in rows) {
-            assert(row.count == 33 && row[14].intValue == 6 && row[31].intValue == 0);
+            assert(row.count == 36 && row[14].intValue == 6 && row[31].intValue == 0);
             assert(row[21].intValue >= row[8].intValue && row[21].intValue <= row[9].intValue);
             assert(row[20].intValue >= 1);
             int seq = row[0].intValue;
             assert(row[32].intValue == (seq >= 9 && seq <= 16 ? 2 : 1));
+            assert(row[33].intValue == 0);
+            assert(row[35].intValue >= 1 && row[35].intValue <= 3);
+            if (row[11].longLongValue) assert(row[35].intValue == 2 && row[34].longLongValue > 0);
             if (row[22].intValue) sampled++;
             if (row[15].intValue && row[16].intValue && row[17].intValue >= row[16].intValue) measured++;
             assert(row[3].longLongValue && row[3].longLongValue <= row[4].longLongValue);
@@ -108,7 +111,25 @@ int main(void) {
         }
         assert(displayed > 0 && measured > 0 && sampled > 0);
         fprintf(stderr, "Observed %lu Metal presentations, %lu submits\n", displayed, rows.count);
-        printf("{\"format\":\"hirsel.frame-trace.v3\",\"frames\":%.*s}\n", bytes, buf);
+        printf("{\"format\":\"hirsel.frame-trace.v4\",\"frames\":%.*s}\n", bytes, buf);
+        // Test the allocation independently of the compositor's timing.
+        // Narrow, grow past the initial bounds, change screens, then settle.
+        layer.presentsWithTransaction = YES;
+        double scale = meta[2]/120.0;
+        CGSize initial = layer.drawableSize;
+        assert(hdarg_resize(gpu, 400, 200, scale) == 0);
+        assert(CGSizeEqualToSize(layer.drawableSize, initial));
+        assert(hdarg_resize(gpu, 450, 225, scale) == 0);
+        CGSize grown = layer.drawableSize;
+        assert(grown.width >= 450*scale && grown.width <= 578*scale);
+        assert(grown.height >= 225*scale && grown.height <= 353*scale);
+        assert(hdarg_resize(gpu, 451, 226, scale) == 0);
+        assert(CGSizeEqualToSize(layer.drawableSize, grown));
+        assert(hdarg_resize(gpu, 370, 210, scale == 1 ? 2 : 1) == 0);
+        assert(layer.drawableSize.width == 370*(scale == 1 ? 2 : 1));
+        layer.presentsWithTransaction = NO;
+        assert(hdarg_resize(gpu, 381, 201, scale) == 0);
+        assert(CGSizeEqualToSize(layer.drawableSize, CGSizeMake(381*scale,201*scale)));
         hdarg_destroy(gpu);
         hdarw_close(window);
     }

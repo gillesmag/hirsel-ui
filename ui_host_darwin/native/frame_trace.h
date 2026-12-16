@@ -21,12 +21,15 @@ enum TraceField {
     ROUTING_US, ACTIONS_US, RECONCILE_US, HOST_US,
     LONGEST_START_US, LONGEST_DURATION_US, LONGEST_KIND, TRIGGER,
     // v3. Effective mode at submit, including synchronized resize overrides.
-    PRESENTATION_MODE, TRACE_FIELDS
+    PRESENTATION_MODE,
+    // v4. Transaction scheduling is distinct from presentation. A zero
+    // presentedTime on a delivered callback differs from a pending callback.
+    TRANSACTION_READY_US, PRESENT_CALLBACK_US, PRESENT_RESULT, TRACE_FIELDS
 };
 
 typedef struct {
     uint64_t row[TRACE_FIELDS];
-    _Atomic uint64_t display;
+    _Atomic uint64_t display, callback;
     _Atomic uint64_t command[5];
 } TimingSlot;
 
@@ -62,9 +65,23 @@ static uint64_t trace_value(_Atomic uint64_t *field, uint64_t seq) {
 }
 
 static void trace_resolve(TimingSlot *slot, uint64_t *row) {
-    row[DISPLAY_US] = trace_value(&slot->display, row[SEQ]);
+    uint64_t display = atomic_load(&slot->display);
+    int pending = display == ~row[SEQ];
+    row[DISPLAY_US] = pending ? 0 : display;
+    row[PRESENT_CALLBACK_US] = pending ? 0 : trace_value(&slot->callback, row[SEQ]);
+    row[PRESENT_RESULT] = !row[COMMIT_US] ? 0 : pending ? 1 : display ? 2 : 3;
     for (unsigned i = 0; i < 5; ++i)
         row[SCHEDULED_US+i] = trace_value(&slot->command[i], row[SEQ]);
+}
+
+// Only defer animation-only work. The next input always gets its own
+// frame, and an occluded window cannot suppress animation indefinitely.
+static int trace_input_pending(FrameTrace *t, uint64_t now, uint32_t limit_us) {
+    if (!t || !t->frames) return 0;
+    TimingSlot *s = &t->slots[(t->frames - 1) % TRACE_SLOTS];
+    uint64_t commit = s->row[COMMIT_US];
+    return s->row[INPUT_COUNT] && commit && now >= commit && now - commit < limit_us
+        && atomic_load(&s->display) == ~s->row[SEQ];
 }
 
 static uint64_t trace_start(const uint64_t *row) {
@@ -109,6 +126,7 @@ static TimingSlot *trace_frame(FrameTrace *t) {
     memset(t->pending, 0, sizeof(t->pending));
     slot->row[SEQ] = ++t->frames;
     atomic_store(&slot->display, ~t->frames);
+    atomic_store(&slot->callback, ~t->frames);
     for (unsigned i = 0; i < 5; ++i) atomic_store(&slot->command[i], ~t->frames);
     return slot;
 }
@@ -139,7 +157,8 @@ static void trace_detail(FrameTrace *t, unsigned kind, uint64_t now) {
 
 static int trace_stamp(unsigned j) {
     return (j >= INPUT_US && j <= DISPLAY_US) || (j >= SCHEDULED_US && j <= KERNEL_END_US)
-        || j == ACQUIRE_START_US || j == LONGEST_START_US;
+        || j == ACQUIRE_START_US || j == LONGEST_START_US
+        || j == TRANSACTION_READY_US || j == PRESENT_CALLBACK_US;
 }
 
 // Zero means unavailable, including an occluded window or a pending present.

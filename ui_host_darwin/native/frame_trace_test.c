@@ -8,6 +8,9 @@ int main(void) {
     uint8_t bytes[262144];
     assert(trace_dump(t, bytes, sizeof(bytes), 1) == 2);
     uint64_t base = 10000000;
+    assert(!trace_input_pending(NULL, base, 20000));
+    assert(!trace_input_pending(t, base, 20000));
+    t->pending[INPUT_COUNT] = 1;
     t->pending[POLL_US] = base;
     trace_detail(t, 1, base);
     trace_detail(t, 3, base + 5);
@@ -21,20 +24,27 @@ int main(void) {
     trace_detect(t, 1, 0, base + 50001);
     assert(!atomic_load(&t->hitch));
     s->row[COMMIT_US] = base + 62000;
+    assert(trace_input_pending(t, base + 62001, 20000));
+    assert(!trace_input_pending(t, base + 82000, 20000));
     trace_detect(t, 1, base, s->row[COMMIT_US]);
     trace_freeze(t);
     assert(t->frozen_seq == 1 && t->frozen[0][TRIGGER] == 1);
     assert(trace_publish(&s->command[2], 1, base + 63000));
+    assert(t->frozen[0][PRESENT_RESULT] == 1);
+    assert(trace_publish(&s->callback, 1, base + 70100));
     assert(trace_publish(&s->display, 1, base + 70000));
+    assert(!trace_input_pending(t, base + 70100, 20000));
     for (unsigned i = 1; i <= TRACE_SLOTS; i++) {
         t->pending[POLL_US] = base + 70000 + 10000 * i;
         trace_frame(t);
     }
     assert(!trace_publish(&s->display, 1, base + 80000));
+    assert(!trace_publish(&s->callback, 1, base + 80100));
     assert(!trace_publish(&s->command[2], 1, base + 64000));
     assert(trace_dump(t, bytes, sizeof(bytes), 1) > 2);
     assert(t->frozen_count == 1 && t->frozen[0][DISPLAY_US] == base + 70000);
     assert(t->frozen[0][GPU_END_US] == base + 63000);
+    assert(t->frozen[0][PRESENT_RESULT] == 2 && t->frozen[0][PRESENT_CALLBACK_US] == base + 70100);
     assert(trace_dump(t, bytes, 10, 1) == 0);
     uint64_t seq = t->frames;
     uint64_t start = s->row[POLL_US];
@@ -52,6 +62,17 @@ int main(void) {
     trace_commit(t, s, 0);
     assert(s->row[IN_FLIGHT] == 1 && trace_dump(t, bytes, sizeof(bytes), 0) > 2);
     assert(t->frozen_seq == seq);
+    assert(!trace_input_pending(t, s->row[COMMIT_US]+1, 20000));
+    t->pending[INPUT_COUNT] = 1;
+    s = trace_frame(t);
+    trace_commit(t, s, 0);
+    uint64_t at = s->row[COMMIT_US]+10;
+    assert(trace_publish(&s->callback, s->row[SEQ], at));
+    assert(trace_input_pending(t, at, 20000));
+    assert(trace_publish(&s->display, s->row[SEQ], 0));
+    assert(!trace_input_pending(t, at, 20000));
+    trace_resolve(s, s->row);
+    assert(!s->row[DISPLAY_US] && s->row[PRESENT_RESULT] == 3 && s->row[PRESENT_CALLBACK_US] == at);
     trace_release(t);
     return 0;
 }

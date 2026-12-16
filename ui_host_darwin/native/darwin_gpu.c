@@ -114,6 +114,7 @@ typedef struct {
     id outline_buf;
     uint64_t outline_gen;
     id image_buf;
+    // Allocation in points. The view and hit tests keep their exact size.
     uint32_t width;
     uint32_t height;
     float scale;
@@ -228,6 +229,30 @@ static void set_drawable_size(DarwinGpuState *st) {
     if (!st->layer) return;
     CGSize sz = { (CGFloat)st->width * st->scale, (CGFloat)st->height * st->scale };
     MSG1(void, st->layer, SEL_("setDrawableSize:"), CGSize, sz);
+}
+
+// Changing drawableSize on every AppKit notification retires the previous
+// drawable before Metal can show it. Keep a top-left anchored surface during
+// tracking. Grow in modest increments and release slack on large shrinks.
+static uint32_t tracking_extent(uint32_t current, uint32_t needed, float scale) {
+    uint32_t slack = needed / 4u;
+    if (slack > 256u) slack = 256u;
+    if (current >= needed && current - needed <= slack) return current;
+    uint32_t extra = slack / 2u;
+    if (needed > UINT32_MAX - extra || (needed + extra) * scale > 16384.0f) return needed;
+    return needed + extra;
+}
+
+static void fit_drawable(DarwinGpuState *st, uint32_t w, uint32_t h, float scale, BOOL tracking) {
+    if (tracking && scale == st->scale) {
+        w = tracking_extent(st->width, w, scale);
+        h = tracking_extent(st->height, h, scale);
+    }
+    if (st->width == w && st->height == h && st->scale == scale) return;
+    st->width = w;
+    st->height = h;
+    st->scale = scale;
+    set_drawable_size(st);
 }
 
 static id make_color_texture(DarwinGpuState *st, uint64_t w, uint64_t h) {
@@ -465,6 +490,11 @@ void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint
     }
 }
 
+uint32_t hdarg_input_pending(void *gpu, uint32_t limit_us) {
+    DarwinGpuState *st = gpu;
+    return st && trace_input_pending(st->trace, trace_us(), limit_us);
+}
+
 void hdarg_trace_detail(void *gpu, uint32_t kind) {
     DarwinGpuState *st = gpu;
     if (st && st->trace) trace_detail(st->trace, kind, trace_us());
@@ -489,10 +519,9 @@ int32_t hdarg_resize(void *gpu, uint32_t width, uint32_t height, float scale_fac
         objc_autoreleasePoolPop(pool);
         return -1;
     }
-    st->width = width ? width : 1u;
-    st->height = height ? height : 1u;
-    st->scale = scale_factor > 0.0f ? scale_factor : 1.0f;
-    set_drawable_size(st);
+    BOOL tracking = st->layer && MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"));
+    fit_drawable(st, width ? width : 1u, height ? height : 1u,
+                 scale_factor > 0.0f ? scale_factor : 1.0f, tracking);
     objc_autoreleasePoolPop(pool);
     return 0;
 }
@@ -680,12 +709,8 @@ int32_t hdarg_submit_frame(
     // The window opens before its backing scale is known here, so follow what the frame says.
     uint32_t vw = viewport_w >= 1.0f ? (uint32_t)viewport_w : 1u;
     uint32_t vh = viewport_h >= 1.0f ? (uint32_t)viewport_h : 1u;
-    if (scale_factor > 0.0f && (scale_factor != st->scale || vw != st->width || vh != st->height)) {
-        st->scale = scale_factor;
-        st->width = vw;
-        st->height = vh;
-        set_drawable_size(st);
-    }
+    BOOL transaction = MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"));
+    if (scale_factor > 0.0f) fit_drawable(st, vw, vh, scale_factor, transaction);
 
     FrameTrace *history = st->trace;
     TimingSlot *slot = trace_frame(history);
@@ -728,6 +753,9 @@ int32_t hdarg_submit_frame(
         void (^presented)(id) = ^(id shown) {
             double seconds = MSG0(double, shown, SEL_("presentedTime"));
             uint64_t display = seconds > 0 ? (uint64_t)(seconds * 1e6) : 0;
+            // Publish the callback time before the display result. The
+            // sequence guard rejects both writes if the slot has wrapped.
+            trace_publish(&slot->callback, seq, trace_us());
             if (trace_publish(&slot->display, seq, display))
                 trace_detect(history, seq, start, display);
             trace_release(history);
@@ -739,9 +767,14 @@ int32_t hdarg_submit_frame(
     id color_tex = MSG0(id, drawable, SEL_("texture"));
     id depth_tex = depth_texture_for(st, color_tex);
 
+    // The full drawable is the Metal viewport, including for layer and blur
+    // passes. Mapping using the smaller window size would stretch the UI.
+    if (transaction) {
+        viewport_w = (float)st->width;
+        viewport_h = (float)st->height;
+    }
     encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
 
-    BOOL transaction = MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"));
     if (slot) {
         BOOL sync = MSG0(BOOL, st->layer, SEL_("displaySyncEnabled"));
         slot->row[PRESENTATION_MODE] = !sync ? 2 : transaction ? 3 : 1;
@@ -752,6 +785,7 @@ int32_t hdarg_submit_frame(
         trace_commit(history, slot, start);
         MSG0(void, cmd, SEL_("commit"));
         MSG0(void, cmd, SEL_("waitUntilScheduled"));
+        if (slot) slot->row[TRANSACTION_READY_US] = trace_us();
         MSG0(id, drawable, SEL_("retain"));
         void *stale = __atomic_exchange_n(&g_pending_drawable, (void *)drawable, __ATOMIC_ACQ_REL);
         if (stale) MSG0(void, (id)stale, SEL_("release"));

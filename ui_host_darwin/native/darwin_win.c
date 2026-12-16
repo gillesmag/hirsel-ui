@@ -1111,6 +1111,17 @@ static void end_tracking(DarwinWinState *st) {
         present_pending();
         MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
         if (st->low_latency) apply_low_latency(st, 1);
+        st->resized_since_tick = 0;
+        // Reclaim any unused backing area on the first normal redraw. This
+        // is housekeeping, not a second timed geometry notification.
+        CGSize backing = MSG0(CGSize, st->metal_layer, sel_registerName("drawableSize"));
+        if (!st->closed && (backing.width != st->width * st->scale ||
+                            backing.height != st->height * st->scale)) {
+            uint64_t previous = st->event_us;
+            st->event_us = 0;
+            push_event(st, EV_RESIZE, st->width, st->height, 0, 0);
+            st->event_us = previous;
+        }
     }
 }
 
