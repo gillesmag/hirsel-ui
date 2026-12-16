@@ -17,9 +17,6 @@ jobs:
 
   test-linux:
     runs-on: ubuntu-latest
-    env:
-      # Use the same upstream revision for cached and clean compiler builds.
-      HIRSEL_SHA: 677f0ed18d4ef8b2977fdd1589c6c62ddbc759f8
     steps:
       - name: Checkout hirsel-ui
         uses: actions/checkout@v4
@@ -32,54 +29,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm lld zstd libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
 
-      - name: Restore cached Hirsel toolchain and naga-cli
-        id: cache-hirsel
-        uses: actions/cache/restore@v4
+      - name: Install pinned Hirsel Linux release
+        env:
+          HIRSEL_TAG: v0.5.2-pre
+          HIRSEL_SHA256: 3bdfd6aced7f121c259199efb7ca9ed4bca1fdc0d4c52568e412e76272d48103
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="hirsel-$HIRSEL_TAG-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_TAG/$archive" -o "$archive"
+          echo "$HIRSEL_SHA256  $archive" | sha256sum --check -
+          mkdir hirsel
+          tar -xzf "$archive" -C hirsel
+          rm "$archive"
+          "$RUNNER_TEMP/hirsel/hirsel" --version
+          echo "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
+          echo "HIRSEL=$RUNNER_TEMP/hirsel/hirsel" >> "$GITHUB_ENV"
+
+      - name: Cache naga-cli
+        uses: actions/cache@v4
         with:
-          path: |
-            ~/.local/share/hirsel-cargo
-            ~/.cargo/bin/naga
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: ${{ runner.os }}-hirsel-toolchain-${{ env.HIRSEL_SHA }}-v1
+          path: ~/.cargo/bin/naga
+          key: ${{ runner.os }}-${{ runner.arch }}-naga-cli-v1
 
       - name: Install naga-cli for SPIR-V verification
         run: |
           if ! command -v naga >/dev/null 2>&1; then
             cargo install --locked naga-cli
           fi
-
-      - name: Install pinned Hirsel toolchain
-        run: |
-          echo "Pinned Hirsel revision: $HIRSEL_SHA"
-          CACHED_SHA=""
-          if [ -f "$HOME/.local/share/hirsel-cargo/.hirsel-sha" ]; then
-            CACHED_SHA=$(cat "$HOME/.local/share/hirsel-cargo/.hirsel-sha")
-          fi
-          if [ ! -x "$HOME/.local/share/hirsel-cargo/hirsel" ] || [ "$CACHED_SHA" != "$HIRSEL_SHA" ]; then
-            rm -rf "$HOME/.local/share/hirsel-cargo"
-            src=$(mktemp -d "$RUNNER_TEMP/hirsel.XXXXXX")
-            git init -q "$src"
-            cd "$src"
-            git fetch --depth 1 --no-tags https://github.com/hirsel-lang/hirsel.git "$HIRSEL_SHA"
-            git checkout --detach "$HIRSEL_SHA"
-            rustup toolchain install --no-self-update
-            ./tools/install-cargo-toolchain.sh --prefix "$HOME/.local/share/hirsel-cargo"
-            echo "$HIRSEL_SHA" > "$HOME/.local/share/hirsel-cargo/.hirsel-sha"
-          fi
-          echo "$HOME/.local/share/hirsel-cargo" >> "$GITHUB_PATH"
-          "$HOME/.local/share/hirsel-cargo/hirsel" --version
-
-      - name: Save Hirsel toolchain and naga-cli to cache
-        if: steps.cache-hirsel.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.local/share/hirsel-cargo
-            ~/.cargo/bin/naga
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: ${{ runner.os }}-hirsel-toolchain-${{ env.HIRSEL_SHA }}-v1
 
       - name: Verify SPIR-V and WebGPU WGSL shaders compile cleanly
         run: |
