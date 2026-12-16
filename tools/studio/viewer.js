@@ -497,8 +497,20 @@ try {
   }
   for (const run of runs) validate(run);
   selectScene(runs[0]?.scenes[0]?.id);
-  const requested = Number(new URLSearchParams(location.hash.slice(1)).get('frame'));
-  const selected = samples.findIndex(f => f.id === requested);
-  switchView(selected < 0 && (!samples.length || (!!runs.length && !showTrace)));
-  if (selected >= 0) pickFrame(selected);
+  switchView(!samples.length || (!!runs.length && !showTrace));
+  if (trace) {
+    // Following two links into the same report only changes its fragment.
+    // A subsequently imported capture has an unrelated set of frame IDs.
+    const included = samples;
+    const followFrame = () => {
+      if (samples !== included) return;
+      const requested = Number(new URLSearchParams(location.hash.slice(1)).get('frame'));
+      const selected = samples.findIndex(f => f.id === requested);
+      if (selected < 0) return;
+      if (screen()) switchView(false);
+      pickFrame(selected);
+    };
+    followFrame();
+    window.addEventListener('hashchange',followFrame);
+  }
 } catch(e) { showError(e.message); }

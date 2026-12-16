@@ -107,6 +107,10 @@ try {
   await page.goto(pathToFileURL(linked).href+'#frame=1');
   assert.match(await el('#frameLabel').innerText(),/Frame 1/);
   assert.match(await el('#metal').innerText(),/Low latency/);
+  await page.goto(pathToFileURL(linked).href+'#frame=2');
+  await el('#frameLabel').getByText(/Frame 2 ·/).waitFor();
+  await page.goBack();
+  await el('#frameLabel').getByText(/Frame 1 ·/).waitFor();
   await el('#trigger').click();
   assert.match(await el('#metal').innerText(),/Live resize/);
   metal.format = 'hirsel.frame-trace.v4';
