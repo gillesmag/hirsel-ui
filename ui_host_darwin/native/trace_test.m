@@ -26,7 +26,22 @@ int main(void) {
         assert(layer.displaySyncEnabled && !layer.presentsWithTransaction);
         assert(!hdarw_set_low_latency(NULL, 1));
         uint32_t events[128*8];
-        for (int i=0; i<10; i++) hdarw_poll_events(window, 8, events, 128*8);
+        // A poll can return immediately during activation. Wait for the
+        // actual window and a display-link sample before driving input.
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3;
+        BOOL ready = NO;
+        while (NSProcessInfo.processInfo.systemUptime < deadline) {
+            hdarw_poll_events(window, 15, events, 128*8);
+            if ((NSApp.keyWindow.occlusionState & NSWindowOcclusionStateVisible) &&
+                (uint32_t)hdarw_trace_refresh(window, 0)) {
+                ready = YES;
+                break;
+            }
+        }
+        assert(ready);
+        // A display tick can yield the pump between two queued NSEvents.
+        // Test the burst with ticks paused, as for the other key frames.
+        hdarw_set_frame_ticks(window, 0);
         // An entire IME burst can arrive before the first drain. Check order,
         // including separate multi-byte commits after the old eight-slot limit.
         id<NSTextInputClient> client = (id)NSApp.keyWindow.contentView;
@@ -48,9 +63,12 @@ int main(void) {
         sendKey(@"t", 17, 0);
         uint32_t n = hdarw_poll_events(window, 15, events, 128*8);
         int keys = 0;
-        for (int i=0; i<n; i++) if (events[8*i] == 6) keys++;
+        for (int i=0; i<n; i++) {
+            if (events[8*i] != 6) continue;
+            assert(events[8*i+2] == (keys == 0 ? 'K' : 'T'));
+            keys++;
+        }
         assert(keys == 2);
-        hdarw_set_frame_ticks(window, 0);
         for (int frame=0; frame<25; frame++) {
             if (frame) {
                 sendKey(@"x", 7, 0);
