@@ -85,6 +85,12 @@ Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench
 
 ## Commands
 
+Use [Hirsel 0.5.2-pre](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre)
+for this workspace. Linux CI verifies the release archive against the SHA-256
+in `.github/workflows/ci.yml`. Update the tag and checksum together.
+For a side-by-side installation, put its directory first on `PATH` and
+export `HIRSEL="$(command -v hirsel)"` for the native and web build scripts.
+
 Run all deterministic workspace tests (100% cached on repeat runs):
 
 ```bash
