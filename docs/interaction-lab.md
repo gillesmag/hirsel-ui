@@ -70,6 +70,36 @@ and GPUI uses its visual test renderer. The reference panels run a small shared
 Rust model with a fixed result list. Only compare settled appearance and the
 sequence of query states. These images provide no native latency measurement.
 
+## Check an interaction against a performance budget
+
+Use a separate budget for each workload, presentation mode and display
+profile. Pass one array of decoded frames per round. Select the input
+frames that belong to the workload, excluding setup and teardown. Check
+the expected frame count, mode and hardware profile before comparing.
+
+```js
+import { measureInteraction, checkBudget } from './tools/studio/performance.mjs';
+
+const measurement = measureInteraction(rounds, f => f.input && (f.mask & 64));
+const checks = checkBudget(measurement, {
+  p50:42000, p95:60000, gap95:70000, allGap95:70000,
+  coverage:97.5, roundCoverage:95
+});
+for (const check of checks.filter(c => !c.pass)) console.error(check);
+if (checks.some(c => !c.pass)) process.exitCode = 1;
+```
+
+The example limits are illustrative. Time limits are inclusive maxima
+in microseconds. The median and p95 use confirmed inputs. Both gaps
+measure p95 in presentation order within each round. The first uses
+confirmed inputs and the second also includes intervening animation
+frames. Nearest ranks use the pooled observations. Missing timing data
+fails its check. Coverage is the minimum percentage of measured inputs
+with confirmed presentations, both pooled and in the weakest round.
+Each check reports the observed value, limit and units. When possible
+it identifies the one-based round and trace frame at the percentile,
+or the first missing presentation in the weakest round.
+
 ## Native host integration
 
 Opt in with `poll_traced`, consume `trace_requested` and `hitch_requested`,
