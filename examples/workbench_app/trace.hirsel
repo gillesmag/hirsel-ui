@@ -1,4 +1,4 @@
-// A snapshot is frozen on demand. Recording frames never runs a JSON decoder.
+// Decode only on explicit export. Neither live recording nor freezing needs JSON.
 pub type Capture {
     json: String,
     attempts: u64,
@@ -19,14 +19,23 @@ pub fn decode(text: String) -> Option[Capture] {
     if let Ok(take rows) = std.json.from_string(fmt, text, 2097152u64) {
         let n = list.len(rows)
         if n == 0 || n > 640 { return None }
+        let width = list.len(rows[0])
+        if width != 15 && width != 32 { return None }
         let mut c = empty()
         c.attempts = n
         let mut last = 0u64
         for row in rows {
-            if list.len(row) != 15 || row[0] <= last || row[1] > 128 || row[2] > 32767 { return None }
+            if list.len(row) != width || row[0] <= last || row[1] > 128 || row[2] > 32767 { return None }
             last = row[0]
             for j in 3u64 .. 12 {
                 if row[j] > 5000000 { return None }
+            }
+            if width == 32 {
+                for j in 15u64 .. 20 {
+                    if row[j] > 5000000 { return None }
+                }
+                if row[21] > 5000000 || row[28] > 5000000 || row[30] > 4 || row[31] > 2
+                    || (row[31] != 0 && row[0] != rows[n - 1][0]) { return None }
             }
             if row[10] > 0 { c.submitted += 1 }
             if row[11] > 0 { c.displayed += 1 }
@@ -37,7 +46,11 @@ pub fn decode(text: String) -> Option[Capture] {
                 list.push(mut c.timed_ms, us / 1000.0)
             }
         }
-        let mut json = "{\"format\":\"hirsel.frame-trace.v1\",\"frames\":"
+        let mut json = if width == 32 {
+            "{\"format\":\"hirsel.frame-trace.v2\",\"frames\":"
+        } else {
+            "{\"format\":\"hirsel.frame-trace.v1\",\"frames\":"
+        }
         string.push(mut json, text)
         string.push(mut json, "}")
         c.json = take json
@@ -58,6 +71,21 @@ fn excludes_pending_display_and_untimed_polls() -> Result[(), ()] {
     }
     for bad in ["", "[]", "[[1]]", "[[\"private\"]]"] {
         if let Some(_) = decode(bad) { return Error(()) }
+    }
+    Ok(())
+}
+
+@test
+fn metal_trace_keeps_its_version_and_trigger() -> Result[(), ()] {
+    let rows = "[[1,2,64,5,6,7,8,9,10,11,12,70005,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,2]]"
+    if let Some(take sample) = decode(rows) {
+        let mut expected = "{\"format\":\"hirsel.frame-trace.v2\",\"frames\":"
+        string.push(mut expected, rows)
+        string.push(mut expected, "}")
+        assert(sample.json == expected)
+        assert(sample.worst_us == 70000)
+    } else {
+        return Error(())
     }
     Ok(())
 }

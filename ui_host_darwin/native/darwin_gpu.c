@@ -423,7 +423,7 @@ void *hdarg_create(
 
 // Only the traced pump enables this. A draw without a preceding poll can
 // occur on startup, and polls with no draw consume no history slots.
-void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64_t count) {
+void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64_t count, uint64_t refresh) {
     DarwinGpuState *st = gpu;
     if (!st || count > words / 8) return;
     if (!st->trace) {
@@ -431,9 +431,13 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
         if (!st->trace) return;
         atomic_init(&st->trace->refs, 1);
     }
+    trace_freeze(st->trace);
+    st->trace->detail_kind = st->trace->capturing = 0;
     uint64_t *row = st->trace->pending;
     memset(row, 0, TRACE_FIELDS * sizeof(uint64_t));
     row[POLL_US] = trace_us();
+    row[REFRESH_US] = (uint32_t)refresh;
+    row[NOMINAL_US] = refresh >> 32;
     for (uint64_t i = 0; i < count; ++i) {
         const uint32_t *ev = events + 8 * i;
         // Only user actions. Exclude key releases and display-link ticks.
@@ -451,6 +455,7 @@ void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint
     if (!st || !st->trace || phase < DISPATCH_US || phase > PAINT_US) return;
     uint64_t *row = st->trace->pending;
     row[phase] = trace_us();
+    if (phase == DISPATCH_US) trace_detail(st->trace, 0, row[phase]);
     if (phase == PAINT_US) {
         row[LAYOUT_NODES] = layout;
         row[PAINT_NODES] = paint;
@@ -458,9 +463,14 @@ void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint
     }
 }
 
-uint32_t hdarg_trace_read(void *gpu, uint8_t *out, uint64_t cap) {
+void hdarg_trace_detail(void *gpu, uint32_t kind) {
     DarwinGpuState *st = gpu;
-    return trace_dump(st ? st->trace : NULL, out, cap);
+    if (st && st->trace) trace_detail(st->trace, kind, trace_us());
+}
+
+uint32_t hdarg_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen) {
+    DarwinGpuState *st = gpu;
+    return trace_dump(st ? st->trace : NULL, out, cap, frozen);
 }
 
 void hdarg_destroy(void *gpu) {
@@ -677,11 +687,16 @@ int32_t hdarg_submit_frame(
 
     FrameTrace *history = st->trace;
     TimingSlot *slot = trace_frame(history);
+    uint64_t start = slot && !history->capturing ? trace_start(slot->row) : 0;
+    if (slot) slot->row[ACQUIRE_START_US] = trace_us();
     id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
-    if (slot && drawable) slot->row[DRAWABLE_US] = trace_us();
+    // A timeout still has a measured acquisition duration. COMMIT_US remains
+    // zero unless a command buffer is actually submitted.
+    if (slot) slot->row[DRAWABLE_US] = trace_us();
     id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
     if (!cmd) {
-        // No drawable (window occluded or closing): skip the frame.
+        // Preserve a slow acquisition, without manufacturing a submit.
+        if (slot) trace_detect(history, slot->row[SEQ], start, trace_us());
         objc_autoreleasePoolPop(pool);
         return 0;
     }
@@ -689,14 +704,34 @@ int32_t hdarg_submit_frame(
         // A callback can outlive the window. It holds the trace, never the
         // DarwinGpuState or drawable. No waiting on the UI or GPU queue.
         uint64_t seq = slot->row[SEQ];
-        atomic_fetch_add_explicit(&history->refs, 1, memory_order_relaxed);
-        void (^presented)(id) = ^(id shown) {
-            double seconds = MSG0(double, shown, SEL_("presentedTime"));
-            uint64_t pending = ~seq;
-            atomic_compare_exchange_strong(&slot->display, &pending,
-                                           seconds > 0 ? (uint64_t)(seconds * 1e6) : 0);
+        atomic_fetch_add_explicit(&history->refs, 3, memory_order_relaxed);
+        void (^scheduled)(id) = ^(id buffer) {
+            (void)buffer;
+            // Callback arrival can lag the actual start of GPU work.
+            trace_publish(&slot->command[0], seq, trace_us());
             trace_release(history);
         };
+        void (^completed)(id) = ^(id buffer) {
+            atomic_fetch_sub(&history->in_flight, 1);
+            double times[] = {
+                MSG0(double, buffer, SEL_("GPUStartTime")),
+                MSG0(double, buffer, SEL_("GPUEndTime")),
+                MSG0(double, buffer, SEL_("kernelStartTime")),
+                MSG0(double, buffer, SEL_("kernelEndTime"))
+            };
+            for (unsigned i = 0; i < 4; ++i)
+                trace_publish(&slot->command[i+1], seq, times[i] > 0 ? (uint64_t)(times[i]*1e6) : 0);
+            trace_release(history);
+        };
+        void (^presented)(id) = ^(id shown) {
+            double seconds = MSG0(double, shown, SEL_("presentedTime"));
+            uint64_t display = seconds > 0 ? (uint64_t)(seconds * 1e6) : 0;
+            if (trace_publish(&slot->display, seq, display))
+                trace_detect(history, seq, start, display);
+            trace_release(history);
+        };
+        MSG1(void, cmd, SEL_("addScheduledHandler:"), id, (id)scheduled);
+        MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)completed);
         MSG1(void, drawable, SEL_("addPresentedHandler:"), id, (id)presented);
     }
     id color_tex = MSG0(id, drawable, SEL_("texture"));
@@ -704,10 +739,10 @@ int32_t hdarg_submit_frame(
 
     encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
 
-    if (slot) slot->row[COMMIT_US] = trace_us();
     if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
         // frame. Render it now and leave the present to the pump (see g_pending_drawable).
+        trace_commit(history, slot, start);
         MSG0(void, cmd, SEL_("commit"));
         MSG0(void, cmd, SEL_("waitUntilScheduled"));
         MSG0(id, drawable, SEL_("retain"));
@@ -715,6 +750,7 @@ int32_t hdarg_submit_frame(
         if (stale) MSG0(void, (id)stale, SEL_("release"));
     } else {
         MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);
+        trace_commit(history, slot, start);
         MSG0(void, cmd, SEL_("commit"));
     }
 

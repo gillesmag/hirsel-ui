@@ -315,6 +315,30 @@ document.addEventListener('keydown', e => {
 });
 
 const ms = us => us === null ? '—' : (us / 1000).toFixed(2) + ' ms';
+function showDiagnostics(f) {
+  const metal = $('metal'), detail = $('dispatchDetail');
+  metal.replaceChildren();
+  detail.replaceChildren();
+  metal.hidden = f.trigger === undefined;
+  detail.hidden = !f.longestKind;
+  if (metal.hidden) return;
+  const metric = (parent, name, value) => {
+    const item = el('span','',name+' ');
+    item.append(el('b','',value));
+    parent.append(item);
+  };
+  if (f.trigger) metal.append(el('b','hitch', f.trigger === 1 ? 'CPU hitch' : 'Display hitch'));
+  if (f.refresh) metric(metal,'Display link',ms(f.refresh));
+  else if (f.nominal) metric(metal,'Nominal minimum',ms(f.nominal));
+  if (f.inFlight) metric(metal,'Commands in flight',f.inFlight);
+  if (f.olderDisplays !== undefined) metric(metal,'Older frames awaiting display',f.olderDisplays);
+  if (f.commit && f.scheduled >= f.commit) metric(metal,'Scheduled callback',ms(f.scheduled-f.commit));
+  if (f.kernelStart && f.kernelEnd >= f.kernelStart) metric(metal,'Driver',ms(f.kernelEnd-f.kernelStart));
+  if (f.longestKind) {
+    detail.append(el('strong','','Longest dispatch step · '+detailNames[f.longestKind-1]+' · '+ms(f.longestDuration)));
+    detailKeys.forEach((key,i) => metric(detail,detailNames[i],ms(f[key])));
+  }
+}
 function pickFrame(i) {
   const sample = samples[i];
   $('scrub').value = i;
@@ -324,8 +348,11 @@ function pickFrame(i) {
   const base = Math.min(...[sample.input, sample.poll, ...sample.intervals.map(t=>t?.start)].filter(Boolean), 5_000_000);
   const span = Math.max(1,...sample.intervals.map(t=>t ? t.start+t.duration-base:0));
   $('phases').replaceChildren();
-  phases.forEach((name, j) => {
+  showDiagnostics(sample);
+  sample.labels.forEach((name, j) => {
     const row = el('div','phase'), band=el('div'), t=sample.intervals[j];
+    if (name === 'GPU execution') row.classList.add('gpu');
+    if (name === 'Presentation' || name === 'Display wait') row.classList.add('present');
     if (t && t.duration > 0) {
       const strip = el('i');
       strip.style.marginLeft = (t.start-base)*100/span + '%';
@@ -335,7 +362,9 @@ function pickFrame(i) {
     row.append(el('span','',name),band,el('b','',t ? ms(t.duration):'—'));
     $('phases').append(row);
   });
-  $('durations').textContent = 'Queue time starts with the earliest timestamped input in this poll. Presentation ends at Metal’s reported display time.';
+  $('durations').textContent = sample.gpuTimed ?
+    'GPU queue runs from commit to execution. Display wait ends at the reported presentation. Driver and callback timings can overlap these phases.' :
+    'Queue time starts with the earliest timestamped input in this poll. Presentation covers commit to display when GPU timing is unavailable.';
 }
 $('pin').onclick = () => {
   pinned = pinned ? undefined : { stats:summary(samples), name:traceFile, samples };
@@ -370,19 +399,25 @@ function drawTrace() {
   $('bars').classList.toggle('dense',samples.length>240);
   samples.forEach((f,i)=>{
     const b = el('button', f.latency === null ? 'pending':'');
+    if (f.trigger) b.classList.add('hitch');
     b.style.height = f.latency === null ? '4px' : 100*f.latency/Math.max(1,s.max) + '%';
-    b.title = 'Frame ' + f.id + ' · ' + ms(f.latency);
+    b.title = 'Frame ' + f.id + ' · ' + ms(f.latency) + (f.trigger ? ' · Hitch' : '');
     b.setAttribute('aria-label',b.title);
     b.tabIndex = -1;
     b.onclick = () => pickFrame(i);
     $('bars').append(b);
   });
-  $('timingNote').textContent = 'Each bar is one frame, in order. Gray marks frames without a complete timing sample.';
+  const trigger = samples.findIndex(f => f.trigger);
+  $('trigger').hidden = trigger < 0;
+  $('trigger').onclick = () => pickFrame(trigger);
+  $('timingNote').textContent = 'Gray marks frames without a complete timing sample.' +
+    (trigger < 0 ? '' : ' The marked hitch is frame ' + samples[trigger].id + '.');
   $('scrub').max = samples.length-1;
   $('scrub').oninput = () => pickFrame(Number($('scrub').value));
   $('worst').disabled = s.max === null;
   $('worst').onclick = () => pickFrame(samples.findIndex(f=>f.latency === s.max));
-  if (s.max === null) pickFrame(0);
+  if (trigger >= 0) pickFrame(trigger);
+  else if (s.max === null) pickFrame(0);
   else $('worst').onclick();
 }
 $('export').onclick = () => {
@@ -415,7 +450,7 @@ function showError(message) {
 document.addEventListener('paste', e => {
   if (e.target.closest?.('input,textarea,[contenteditable]')) return;
   const text = e.clipboardData?.getData('text/plain') || '';
-  if (text.length > 262144 || !text.includes('hirsel.frame-trace.v1')) return;
+  if (text.length > 262144 || !text.includes('hirsel.frame-trace.v')) return;
   e.preventDefault();
   try {
     samples = readTrace(JSON.parse(text));
@@ -431,7 +466,7 @@ $('file').onchange = async () => {
     for (const file of $('file').files) {
       if (file.size > 64*1024*1024) throw Error('Choose a file smaller than 64 MB.');
       const item = JSON.parse(await file.text());
-      if (item?.format === 'hirsel.frame-trace.v1') {
+      if (isTrace(item?.format)) {
         samples = readTrace(item);
         traceFile = file.name;
         switchView(false);

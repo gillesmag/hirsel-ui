@@ -1,27 +1,43 @@
-// Optional, per-window flight recorder. Only the presentation slot is shared
-// with Metal. No event payload, device identity, text or pixels enter the log.
+// Optional, per-window flight recorder. Only sequence-tagged atomic values
+// cross threads. No event payload, device identity, text or pixels enter the log.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <stdatomic.h>
 
 #define TRACE_SLOTS 640u
-#define TRACE_FIELDS 15u
 #define TRACE_WINDOW_US 5000000ull
+#define TRACE_HITCH_US 50000ull
 enum TraceField {
+    // v1 prefix
     SEQ, INPUT_COUNT, INPUT_MASK, INPUT_US, POLL_US, DISPATCH_US, UPDATE_US,
     LAYOUT_US, PAINT_US, DRAWABLE_US, COMMIT_US, DISPLAY_US,
-    LAYOUT_NODES, PAINT_NODES, REUSED_NODES
+    LAYOUT_NODES, PAINT_NODES, REUSED_NODES,
+    // v2
+    SCHEDULED_US, GPU_START_US, GPU_END_US, KERNEL_START_US, KERNEL_END_US,
+    IN_FLIGHT, ACQUIRE_START_US, REFRESH_US, NOMINAL_US,
+    ROUTING_US, ACTIONS_US, RECONCILE_US, HOST_US,
+    LONGEST_START_US, LONGEST_DURATION_US, LONGEST_KIND, TRIGGER, TRACE_FIELDS
 };
 
 typedef struct {
     uint64_t row[TRACE_FIELDS];
     _Atomic uint64_t display;
+    _Atomic uint64_t command[5];
 } TimingSlot;
 
 typedef struct {
-    _Atomic unsigned refs;
+    _Atomic unsigned refs, in_flight;
+    _Atomic uint64_t hitch;
     uint64_t frames;
     uint64_t pending[TRACE_FIELDS];
+    uint64_t detail_start;
+    unsigned detail_kind, capturing;
     TimingSlot slots[TRACE_SLOTS];
+    uint64_t frozen[TRACE_SLOTS][TRACE_FIELDS];
+    uint64_t frozen_seq, frozen_count;
 } FrameTrace;
 
 static uint64_t trace_us(void) {
@@ -32,36 +48,135 @@ static void trace_release(FrameTrace *t) {
     if (t && atomic_fetch_sub_explicit(&t->refs, 1, memory_order_acq_rel) == 1) free(t);
 }
 
+// A callback may run after the slot has been recycled or the window closed.
+static int trace_publish(_Atomic uint64_t *field, uint64_t seq, uint64_t value) {
+    uint64_t pending = ~seq;
+    return atomic_compare_exchange_strong(field, &pending, value);
+}
+
+static uint64_t trace_value(_Atomic uint64_t *field, uint64_t seq) {
+    uint64_t value = atomic_load(field);
+    return value == ~seq ? 0 : value;
+}
+
+static void trace_resolve(TimingSlot *slot, uint64_t *row) {
+    row[DISPLAY_US] = trace_value(&slot->display, row[SEQ]);
+    for (unsigned i = 0; i < 5; ++i)
+        row[SCHEDULED_US+i] = trace_value(&slot->command[i], row[SEQ]);
+}
+
+static uint64_t trace_start(const uint64_t *row) {
+    return row[INPUT_US] ? row[INPUT_US] : row[POLL_US];
+}
+
+// The callbacks only publish an ID. The UI thread takes the copy before it
+// can overwrite any history. A late presentation cannot replace a newer hitch.
+static void trace_detect(FrameTrace *t, uint64_t seq, uint64_t start, uint64_t end) {
+    if (!start || end <= start + TRACE_HITCH_US) return;
+    uint64_t last = atomic_load(&t->hitch);
+    while (last < seq && !atomic_compare_exchange_weak(&t->hitch, &last, seq)) {}
+}
+
+static void trace_freeze(FrameTrace *t) {
+    uint64_t seq = atomic_load(&t->hitch);
+    if (seq <= t->frozen_seq || seq > t->frames || t->frames - seq >= TRACE_SLOTS) return;
+    uint64_t first = t->frames > TRACE_SLOTS ? t->frames - TRACE_SLOTS : 0;
+    t->frozen_count = 0;
+    t->frozen_seq = seq;
+    for (uint64_t i = first; i < seq; ++i) {
+        TimingSlot *slot = &t->slots[i % TRACE_SLOTS];
+        uint64_t *row = t->frozen[t->frozen_count++];
+        memcpy(row, slot->row, sizeof(slot->row));
+        trace_resolve(slot, row);
+    }
+    uint64_t *last = t->frozen[t->frozen_count-1];
+    // 1 = already slow on the CPU, 2 = crossed the threshold by display.
+    last[TRIGGER] = !last[COMMIT_US] || last[COMMIT_US] > trace_start(last) + TRACE_HITCH_US ? 1 : 2;
+}
+
 static TimingSlot *trace_frame(FrameTrace *t) {
     if (!t) return NULL;
+    trace_freeze(t);
     TimingSlot *slot = &t->slots[t->frames % TRACE_SLOTS];
+    // A CPU hitch can be frozen before Metal is done. Collect its late
+    // timestamps before the ring wraps, even if nobody ever exports it.
+    uint64_t old = slot->row[SEQ];
+    if (old <= t->frozen_seq && t->frozen_seq - old < t->frozen_count)
+        trace_resolve(slot, t->frozen[t->frozen_count - 1 - (t->frozen_seq - old)]);
     memcpy(slot->row, t->pending, sizeof(t->pending));
     memset(t->pending, 0, sizeof(t->pending));
     slot->row[SEQ] = ++t->frames;
-    // A very late callback must never mark a newer frame as displayed.
     atomic_store(&slot->display, ~t->frames);
+    for (unsigned i = 0; i < 5; ++i) atomic_store(&slot->command[i], ~t->frames);
     return slot;
 }
 
-// Relative microseconds in chronological order. Zero means unavailable,
-// including an occluded window, a discarded drawable or a pending present.
-static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap) {
+static void trace_commit(FrameTrace *t, TimingSlot *slot, uint64_t start) {
+    if (!slot) return;
+    slot->row[IN_FLIGHT] = atomic_fetch_add(&t->in_flight, 1) + 1;
+    slot->row[COMMIT_US] = trace_us();
+    trace_detect(t, slot->row[SEQ], start, slot->row[COMMIT_US]);
+}
+
+// Each transition closes the preceding span. Sums may be discontiguous,
+// so only the longest single span carries a timestamp in the exported trace.
+static void trace_detail(FrameTrace *t, unsigned kind, uint64_t now) {
+    uint64_t *row = t->pending;
+    if (t->detail_kind) {
+        uint64_t elapsed = now - t->detail_start;
+        row[ROUTING_US + t->detail_kind - 1] += elapsed;
+        if (elapsed > row[LONGEST_DURATION_US]) {
+            row[LONGEST_START_US] = t->detail_start;
+            row[LONGEST_DURATION_US] = elapsed;
+            row[LONGEST_KIND] = t->detail_kind;
+        }
+    }
+    t->detail_kind = kind <= 4 ? kind : 0;
+    t->detail_start = now;
+}
+
+static int trace_stamp(unsigned j) {
+    return (j >= INPUT_US && j <= DISPLAY_US) || (j >= SCHEDULED_US && j <= KERNEL_END_US)
+        || j == ACQUIRE_START_US || j == LONGEST_START_US;
+}
+
+// Zero means unavailable, including an occluded window or a pending present.
+// Frozen time is anchored to the hitch, independent of when it is saved.
+static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) {
     if (!t || !buf || cap < 4) return 0;
-    uint64_t end = trace_us(), start = end > TRACE_WINDOW_US ? end - TRACE_WINDOW_US : 0;
+    t->capturing = 1;
+    trace_freeze(t);
+    uint64_t end = trace_us();
     uint64_t first = t->frames > TRACE_SLOTS ? t->frames - TRACE_SLOTS : 0;
+    uint64_t count = t->frames - first;
+    if (frozen) {
+        count = t->frozen_count;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t *row = t->frozen[i];
+            TimingSlot *slot = &t->slots[(row[SEQ]-1) % TRACE_SLOTS];
+            if (slot->row[SEQ] == row[SEQ]) trace_resolve(slot, row);
+        }
+        if (count) {
+            uint64_t *last = t->frozen[count-1];
+            end = last[POLL_US];
+            for (unsigned j = 0; j < TRACE_FIELDS; ++j)
+                if (trace_stamp(j) && last[j] > end) end = last[j];
+        }
+    }
+    uint64_t start = end > TRACE_WINDOW_US ? end - TRACE_WINDOW_US : 0;
     size_t pos = 0;
     buf[pos++] = '[';
-    for (uint64_t i = first; i < t->frames; ++i) {
-        TimingSlot *slot = &t->slots[i % TRACE_SLOTS];
-        if (slot->row[POLL_US] < start) continue;
-        uint64_t displayed = atomic_load(&slot->display);
-        if (displayed == ~slot->row[SEQ]) displayed = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        TimingSlot *slot = &t->slots[(first+i) % TRACE_SLOTS];
+        uint64_t *row = frozen ? t->frozen[i] : slot->row;
+        if (row[POLL_US] <= start && !row[TRIGGER]) continue;
+        if (!frozen) trace_resolve(slot, row);
         if (cap - pos < 4) return 0;
         if (pos > 1) buf[pos++] = ',';
         buf[pos++] = '[';
         for (unsigned j = 0; j < TRACE_FIELDS; ++j) {
-            uint64_t v = j == DISPLAY_US ? displayed : slot->row[j];
-            if (j >= INPUT_US && j <= DISPLAY_US) v = v > start && v <= end ? v - start : 0;
+            uint64_t v = row[j];
+            if (trace_stamp(j)) v = v > start && v <= end ? v - start : 0;
             int n = snprintf((char *)buf + pos, cap - pos, "%s%llu", j ? "," : "", (unsigned long long)v);
             if (n <= 0 || (size_t)n + 2 >= cap - pos) return 0;
             pos += (size_t)n;

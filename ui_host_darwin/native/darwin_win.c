@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #include "hdarw_abi.h"
 
@@ -155,6 +156,9 @@ typedef struct {
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL resized_since_tick;
     BOOL ticks_paused;
+    uint32_t nominal_us, interval_us;
+    uint64_t sampled_us;
+    BOOL sample_pending;
 
     // Pointer: whether it is over the view, which buttons the app saw go down (bit per
     // ui_core button), and the press a window drag starts from.
@@ -358,6 +362,8 @@ static void request_full_frame_rate(DarwinWinState *st) {
     if (!st->display_link || !st->window) return;
     id screen = MSG0(id, st->window, sel_registerName("screen"));
     int64_t max_fps = screen ? MSG0(int64_t, screen, sel_registerName("maximumFramesPerSecond")) : 0;
+    st->nominal_us = max_fps > 0 ? (uint32_t)(1000000.0 / max_fps + 0.5) : 0;
+    st->sampled_us = 0;
     if (max_fps < 60) max_fps = 60;
     CAFrameRateRange range = { (float)max_fps * 0.5f, (float)max_fps, (float)max_fps };
     MSG1(void, st->display_link, sel_registerName("setPreferredFrameRateRange:"), CAFrameRateRange, range);
@@ -389,9 +395,18 @@ static void note_geometry(DarwinWinState *st) {
 }
 
 static void view_on_display_link(id self, SEL _cmd, id link) {
-    (void)self; (void)_cmd; (void)link;
+    (void)self; (void)_cmd;
     DarwinWinState *st = g_active_win;
-    if (!st) return;
+    if (!st || st->display_link != link) return;
+    double interval = MSG0(double, link, sel_registerName("targetTimestamp"))
+                    - MSG0(double, link, sel_registerName("timestamp"));
+    st->interval_us = interval > 0 && interval < 1 ? (uint32_t)(interval * 1e6 + 0.5) : 0;
+    st->sampled_us = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    if (st->ticks_paused) {
+        st->sample_pending = 0;
+        MSG1(void, link, sel_registerName("setPaused:"), BOOL, 1);
+        return;
+    }
     push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
     // A tick inside sendEvent means AppKit is in a nested tracking loop (live resize, drag,
     // menu): let the app lay out and draw this frame, then come back here.
@@ -1338,9 +1353,25 @@ void hdarw_set_frame_ticks(void *win, uint32_t on) {
     if (!st || !st->display_link) return;
     BOOL paused = on ? 0 : 1;
     if (paused != st->ticks_paused) {
+        st->sample_pending = 0;
         st->ticks_paused = paused;
         MSG1(void, st->display_link, sel_registerName("setPaused:"), BOOL, paused);
     }
+}
+
+// Pack the most recent display-link interval and the nominal minimum period.
+// A paused link samples at most one tick per 250 ms of activity. That tick
+// never schedules an app frame, and no timer runs while the window is idle.
+uint64_t hdarw_trace_refresh(void *win, uint64_t events) {
+    DarwinWinState *st = win;
+    if (!st || !st->display_link) return 0;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    int fresh = st->sampled_us && now - st->sampled_us <= 250000;
+    if (events && !fresh && st->ticks_paused && !st->sample_pending) {
+        st->sample_pending = 1;
+        MSG1(void, st->display_link, sel_registerName("setPaused:"), BOOL, 0);
+    }
+    return ((uint64_t)st->nominal_us << 32) | (fresh ? st->interval_us : 0);
 }
 
 // Reserve the compact toolbar's height but leave it empty and transparent. AppKit

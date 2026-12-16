@@ -304,7 +304,8 @@ pub fn poll(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
 // history and only serializes it on an explicit request.
 pub fn poll_traced(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
     let n = poll(mut w, timeout_ms)
-    gpu_native.trace_begin(w.gpu_cap, w.gpu, w.ring_buf, n)
+    let refresh = win_native.trace_refresh(w.win_cap, w.win, n)
+    gpu_native.trace_begin(w.gpu_cap, w.gpu, w.ring_buf, n, refresh)
     n
 }
 
@@ -318,9 +319,29 @@ pub fn trace_requested(w: DarwinWindow, i: u64) -> bool noalloc {
     w.ring_buf[base + 4] == 0 && is_trace_chord(w.ring_buf[base], w.ring_buf[base + 2], w.ring_buf[base + 3])
 }
 
+pub fn is_hitch_chord(kind: u32, code: u32, mods: u32) -> bool noalloc {
+    let chord = ui_core.root.MOD_META | ui_core.root.MOD_SHIFT | ui_core.root.MOD_CTRL
+    kind == EV_KEY_DOWN && code == 84 && mods == chord
+}
+
+pub fn hitch_requested(w: DarwinWindow, i: u64) -> bool noalloc {
+    let base = i * EVENT_WORDS
+    w.ring_buf[base + 4] == 0 && is_hitch_chord(w.ring_buf[base], w.ring_buf[base + 2], w.ring_buf[base + 3])
+}
+
 // A key release only updates the modifier state. It never needs a new tree.
 pub fn is_key_release(w: DarwinWindow, i: u64) -> bool noalloc {
     w.ring_buf[i * EVENT_WORDS] == EV_KEY_UP
+}
+
+// Switch the active dispatch timer. trace_dispatch closes the final span.
+pub const TRACE_ROUTING: u32 = 1
+pub const TRACE_ACTIONS: u32 = 2
+pub const TRACE_RECONCILE: u32 = 3
+pub const TRACE_HOST: u32 = 4
+
+pub fn trace_detail(w: DarwinWindow, kind: u32) {
+    gpu_native.trace_detail(w.gpu_cap, w.gpu, kind)
 }
 
 pub fn trace_dispatch(w: DarwinWindow) {
@@ -336,9 +357,17 @@ pub fn trace_layout(w: DarwinWindow) {
 }
 
 pub fn trace_snapshot(w: DarwinWindow) -> String {
-    let mut buf: Bytes = list.with_capacity(131072)
-    list.fill(mut buf, 131072, 0u8)
-    let n = gpu_native.trace_read(w.gpu_cap, w.gpu, mut buf)
+    read_snapshot(w, 0)
+}
+
+pub fn hitch_snapshot(w: DarwinWindow) -> String {
+    read_snapshot(w, 1)
+}
+
+fn read_snapshot(w: DarwinWindow, frozen: u32) -> String {
+    let mut buf: Bytes = list.with_capacity(262144)
+    list.fill(mut buf, 262144, 0u8)
+    let n = gpu_native.trace_read(w.gpu_cap, w.gpu, mut buf, frozen)
     bytes_prefix_to_string(buf, n)
 }
 

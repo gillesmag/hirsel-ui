@@ -46,12 +46,14 @@ int main(void) {
         int keys = 0;
         for (int i=0; i<n; i++) if (events[8*i] == 6) keys++;
         assert(keys == 2);
+        hdarw_set_frame_ticks(window, 0);
         for (int frame=0; frame<25; frame++) {
             if (frame) {
                 sendKey(@"x", 7, 0);
                 n = hdarw_poll_events(window, 12, events, 128*8);
             }
-            hdarg_trace_begin(gpu, events, 128*8, n);
+            hdarg_trace_begin(gpu, events, 128*8, n, hdarw_trace_refresh(window, n));
+            hdarg_trace_detail(gpu, 1);
             for (int phase=5; phase<=8; phase++) hdarg_trace_mark(gpu, phase, 10, 4, 6);
             assert(hdarg_submit_frame(gpu, NULL, 0, 420, 220, meta[2]/120.0, 0x171820ff) == 0);
             hdarw_poll_events(window, 10, events, 128*8);
@@ -65,15 +67,27 @@ int main(void) {
             if (ev[0] == 6 && ev[2] == 84 && ev[3] == (8|4|1)) shortcut = YES;
         }
         assert(shortcut);
-        uint8_t buf[131072];
-        assert(!hdarg_trace_read(gpu, buf, 3));
-        uint32_t bytes = hdarg_trace_read(gpu, buf, sizeof(buf));
+        sendKey(@"T", 17, NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagControl);
+        n = hdarw_poll_events(window, 15, events, 128*8);
+        BOOL hitch = NO;
+        for (int i=0; i<n; i++) {
+            const uint32_t *ev = &events[8*i];
+            if (ev[0] == 6 && ev[2] == 84 && ev[3] == (8|2|1)) hitch = YES;
+        }
+        assert(hitch);
+        uint8_t buf[262144];
+        assert(!hdarg_trace_read(gpu, buf, 3, 0));
+        uint32_t bytes = hdarg_trace_read(gpu, buf, sizeof(buf), 0);
         NSArray *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buf length:bytes]
                                                         options:0 error:nil];
         assert(rows.count == 25);
-        NSUInteger displayed = 0;
+        NSUInteger displayed = 0, measured = 0, sampled = 0;
         for (NSArray<NSNumber *> *row in rows) {
-            assert(row.count == 15 && row[14].intValue == 6);
+            assert(row.count == 32 && row[14].intValue == 6 && row[31].intValue == 0);
+            assert(row[21].intValue >= row[8].intValue && row[21].intValue <= row[9].intValue);
+            assert(row[20].intValue >= 1);
+            if (row[22].intValue) sampled++;
+            if (row[15].intValue && row[16].intValue && row[17].intValue >= row[16].intValue) measured++;
             assert(row[3].longLongValue && row[3].longLongValue <= row[4].longLongValue);
             for (int j=5; j<=10; ++j) assert(row[j].longLongValue >= row[j-1].longLongValue);
             if (row[11].longLongValue) {
@@ -81,9 +95,9 @@ int main(void) {
                 displayed++;
             }
         }
-        assert(displayed > 0);
+        assert(displayed > 0 && measured > 0 && sampled > 0);
         fprintf(stderr, "Observed %lu Metal presentations, %lu submits\n", displayed, rows.count);
-        printf("{\"format\":\"hirsel.frame-trace.v1\",\"frames\":%.*s}\n", bytes, buf);
+        printf("{\"format\":\"hirsel.frame-trace.v2\",\"frames\":%.*s}\n", bytes, buf);
         hdarg_destroy(gpu);
         hdarw_close(window);
     }

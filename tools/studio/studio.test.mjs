@@ -85,3 +85,66 @@ test('failed assertions still produce an inspectable run and release the machine
     assert.deepEqual(JSON.parse(await readFile(join(dir,'run.json'),'utf8')), result);
   } finally { await rm(dir, {recursive:true, force:true}); }
 });
+
+const metalTrace = (...frames) => ({format:'hirsel.frame-trace.v2', frames});
+const metalRow = (id=1, display=60005) => [
+  ...row(id,display), 25,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0
+];
+
+test('Metal intervals partition submission even when the scheduled callback arrives late', () => {
+  const a = metalRow(), b = metalRow(2);
+  b[31] = 2;
+  const frames = readTrace(metalTrace(a, b));
+  const stats = summary(frames);
+  assert.deepEqual(stats.metal.gpuQueue,{samples:2,p50:8,p95:8});
+  assert.equal(stats.metal.gpuExecution.p50,10);
+  assert.equal(stats.metal.displayWait.p50,59975);
+  assert.equal(stats.metal.peakOlderDisplays,1);
+  assert.equal(stats.hitch.crossedBy,'display');
+  assert.equal(frames[0].intervals.reduce((sum,t)=>sum+t.duration,0),60000);
+  const {traceEvents} = perfetto(frames);
+  const slice = name => traceEvents.find(e=>e.ph==='X' && e.name===name);
+  assert.equal(slice('GPU queue').dur,8);
+  assert.equal(slice('Scheduled callback').ts,25);
+  assert.equal(slice('GPU execution').dur,10);
+  assert.equal(slice('Kernel scheduling').dur,3);
+  assert.equal(slice('Display wait').ts,30);
+  assert.equal(slice('Display hitch').args.frame,2);
+  assert.equal(slice('Event routing').ts,6);
+  assert.equal(slice('Dispatch').args.routing_us,1);
+  assert.equal(slice('Presentation'),undefined);
+  const ends = new Map();
+  for (const e of traceEvents.filter(e => e.ph === 'X')) {
+    assert.ok(e.ts >= (ends.get(e.tid) || 0));
+    ends.set(e.tid,e.ts+e.dur);
+  }
+});
+
+test('partial telemetry keeps old presentation semantics and excludes missing displays', () => {
+  const a = metalRow(), b = metalRow(2,0);
+  a[16] = a[17] = 0;
+  b[31] = 1;
+  const frames = readTrace(metalTrace(a,b));
+  const s = summary(frames);
+  assert.equal(s.inputSamples,1);
+  assert.equal(s.metal.displayWait.samples,0);
+  assert.equal(s.metal.displayWait.p50,null);
+  assert.equal(s.hitch.crossedBy,'CPU');
+  const events = perfetto(frames).traceEvents;
+  assert.equal(events.filter(e=>e.name==='Presentation').length,1);
+  assert.equal(events.filter(e=>e.name==='GPU execution').length,1);
+  assert(!events.some(e=>e.name==='Display wait'));
+});
+
+test('v2 rejects mixed widths, invalid detail fields and misplaced triggers', () => {
+  assert.throws(()=>readTrace(trace(metalRow())));
+  assert.throws(()=>readTrace(metalTrace(metalRow(), row(2,100))));
+  for (const [index,n] of [[15,5000001],[21,5000001],[28,5000001],[30,5],[31,3],[24,'text']]) {
+    const bad = metalRow();
+    bad[index] = n;
+    assert.throws(()=>readTrace(metalTrace(bad)));
+  }
+  const hitch = metalRow();
+  hitch[31] = 1;
+  assert.throws(()=>readTrace(metalTrace(hitch, metalRow(2))));
+});

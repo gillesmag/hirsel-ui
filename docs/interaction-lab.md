@@ -6,11 +6,19 @@ needs to contain what somebody typed.
 
 ## Catch a hitch
 
-In the macOS Studio app, press **⌥⇧⌘T** just after the interaction. The recorder
-freezes up to five seconds of completed polls that attempted to draw, up to 640
-frames. **Studio → Interaction lab** shows the last capture. Copy the trace
-there, then paste into the browser viewer. An empty capture leaves the previous
-one in place. The shortcut leaves the active page and clipboard alone.
+In Studio on macOS, use **⌥⇧⌘T** to capture the last five seconds when an
+interaction feels wrong. Use **⌃⇧⌘T** to retrieve the latest frame that took
+more than 50 ms, even if it happened minutes ago. Each capture holds up to
+640 frames. The provisional threshold starts at the earliest timed input,
+or at poll return for a frame with no timed input. Time spent asleep in the
+event pump is excluded for those frames.
+
+The recorder keeps one rolling history and one frozen history per traced
+window. A later hitch replaces the frozen one. Closing the window discards
+both. Only an explicit shortcut serializes a capture. Neither shortcut
+changes the active page or clipboard. **Studio → Interaction lab** shows the
+last retrieved capture. Copy it there, then paste it into the browser viewer.
+An empty capture leaves the previous one in place.
 
 The web Studio status bar links to the viewer. To generate a standalone copy
 from this checkout with Node 22 or newer, run the following command.
@@ -20,7 +28,8 @@ node tools/studio/lab.mjs report --output /tmp/interaction-lab.html
 ```
 
 Open the file locally. Import a trace or paste the JSON copied from Studio.
-**Slowest frame** jumps to the longest input-to-display interval. Use the
+A frozen trace opens at the triggering frame. **Jump to hitch** returns there.
+**Slowest frame** jumps to the longest confirmed input-to-display interval. Use the
 slider and arrow keys to inspect surrounding frames. **Pin baseline** keeps
 the current summary when you import the next capture. Match the build profile,
 hardware, refresh rate, window size and workload. Repeat runs and compare
@@ -63,16 +72,18 @@ sequence of query states. These images provide no native latency measurement.
 
 ## Native host integration
 
-Opt in with `poll_traced`, consume `trace_requested` and dispatch the other
-indices once in order. Call `trace_dispatch`, `trace_update` and
-`trace_layout` at the corresponding boundaries. The normal presentation
-path records rendering and attaches a Metal presented handler. Only call
-`trace_snapshot` on an explicit request. It returns an array of rows.
-The Mac Studio example wraps it in `{"format":"hirsel.frame-trace.v1","frames":[]}`
-and retains the capture in memory. Apps using the existing `pump_into_root`
-do not allocate a recorder.
+Opt in with `poll_traced`, consume `trace_requested` and `hitch_requested`,
+and dispatch the other indices once in order. Call `trace_detail` when
+switching between `TRACE_ROUTING`, `TRACE_ACTIONS`, `TRACE_RECONCILE` and
+`TRACE_HOST`. Call `trace_dispatch`, `trace_update` and `trace_layout` at the
+corresponding boundaries. The normal presentation path attaches Metal
+callbacks. Only request `trace_snapshot` or `hitch_snapshot` in response to
+the user's shortcut. Both return arrays of rows. The Mac Studio example
+wraps them in `{"format":"hirsel.frame-trace.v2","frames":[]}`. Apps using
+`pump_into_root` do not allocate a recorder.
 
-Each row contains fifteen unsigned integers.
+Each v2 row contains 32 unsigned integers. Readers also accept v1 files with
+only the first 15 columns.
 
 | Index | Meaning |
 | --- | --- |
@@ -80,17 +91,39 @@ Each row contains fifteen unsigned integers.
 | 1–2 | Input count and bit mask of event kinds from the [host protocol](../hosts/PROTOCOL.md) |
 | 3–4 | Earliest timed input in this poll and end of poll |
 | 5–8 | End of dispatch, update, layout and CPU paint |
-| 9–11 | Drawable acquired, command buffer about to submit, Metal display time |
+| 9–11 | Return from drawable acquisition, command buffer about to submit, Metal display time |
 | 12–14 | Layout nodes, painted nodes and reused fragments |
+| 15 | Arrival of the scheduled callback |
+| 16–17 | GPU start and end reported by the completed command buffer |
+| 18–19 | Start and end of kernel scheduling |
+| 20 | Submitted commands awaiting a completion callback, including this one |
+| 21 | Start of drawable acquisition, after uploads and accessibility sync |
+| 22–23 | Recent display-link period and nominal minimum screen period in µs |
+| 24–27 | Total µs in event routing, actions and focus, mid-poll layout, host signals |
+| 28–30 | Longest dispatch step's start, duration in µs and kind (1–4 in the same order, 0 if absent) |
+| 31 | Trigger on final frozen row (1 crossed by CPU, 2 crossed by presentation, 0 otherwise) |
 
-Times are microseconds relative to the start of the five-second window.
-Zero means unavailable. A missing presentation may indicate a pending or
-discarded drawable. Only complete input, submit and display times contribute
-to latency percentiles. Several inputs can share one frame. Text input,
-key codes, pointer coordinates, window titles and pixels are absent.
-Dispatch can include a layout needed to route the next input. Upload and
-acquire also includes accessibility synchronization. Presentation includes
-GPU execution and the wait for display. It cannot isolate GPU execution time.
+Timestamps are microseconds from the start of the five-second window.
+A zero timestamp means unavailable. Missing presentations can be pending or
+discarded. Only complete input, submit and display times contribute to latency
+percentiles. Several inputs can share one frame. Text input, key codes, pointer
+coordinates, window titles and pixels are absent.
+
+**GPU queue** spans commit to GPU start. **GPU execution** and **Display wait**
+run from GPU start to end and from GPU end to Metal's reported presentation.
+These three intervals partition the time after submission. A scheduled callback
+can arrive late and driver work can overlap other phases, so neither is added
+to those intervals. Without usable GPU timestamps, the viewer shows a single
+**Presentation** interval. **Older frames awaiting display** counts only
+earlier commits with a confirmed presentation after this commit.
+
+A display-link sample is the target timestamp minus the preceding timestamp.
+The host reuses it for at most 250 ms. Activity on a paused link can request
+a single sample without scheduling another app frame. The nominal period is
+shown separately when a recent sample is unavailable. Neither value measures
+physical scanout. The longest dispatch step has its own Perfetto track. The
+four totals appear as arguments on Dispatch because they can span several
+events in one poll.
 
 ```sh
 node tools/studio/lab.mjs trace --trace "$CAPTURE" --output /tmp/frames.perfetto.json

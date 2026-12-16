@@ -65,6 +65,27 @@ try {
   assert(await el('#worst').isDisabled());
   await el('#scrub').press('End');
   assert.match(await el('#frameLabel').innerText(),/Frame 640/);
+  const metal = trace(2, 20005);
+  metal.format = 'hirsel.frame-trace.v2';
+  for (const f of metal.frames) f.push(14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0);
+  const hitch = metal.frames[1];
+  hitch.splice(5,7,80006,80007,80008,80009,80010,80011,0);
+  hitch.splice(15,5,80015,80020,80030,80013,80016);
+  hitch[21] = 80009;
+  hitch[24] = 0;
+  hitch[26] = hitch[29] = 80000;
+  hitch[30] = 3;
+  hitch[31] = 1;
+  await load(metal);
+  await el('#trigger').waitFor();
+  assert.match(await el('#metal').innerText(),/CPU hitch/);
+  assert.match(await el('#dispatchDetail').innerText(),/Rebuild layout · 80.00 ms/);
+  assert.match(await el('#frameLabel').innerText(),/Frame 2 · Display unconfirmed/);
+  await el('#worst').click();
+  assert.match(await el('#frameLabel').innerText(),/Frame 1/);
+  assert.match(await el('#phases').innerText(),/GPU execution/);
+  await el('#trigger').click();
+  assert.match(await el('#frameLabel').innerText(),/Frame 2/);
   await el('#theme').click();
   for (const width of [1440,900,390,320]) {
     await page.setViewportSize({width,height:820});
