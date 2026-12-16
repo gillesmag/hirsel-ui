@@ -572,6 +572,20 @@ pub fn memo_hash_of[Msg](rr: RenderRoot[Msg], key: u64) -> u64 noalloc {
     0
 }
 
+// A host can batch paint, but an app action can mount an overlay, move focus,
+// capture a drag or switch tabs. Let the app handle it before the next event.
+// Only inspect the signals emitted by this event so long text bursts stay linear.
+pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
+    for i in since .. list.len(rr.signals) {
+        match rr.signals[i] {
+            SigAction(_) | SigKeyAction(_) | SigEscape | SigClipboardRequest
+            | SigRightClick(..) | SigMiddleClick(..) | SigDoubleClick(..) | SigPointerDragEnd(..) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
 pub fn drain_signals[Msg](mut rr: RenderRoot[Msg]) -> List[RenderRootSignal[Msg]] {
     replace(mut rr.signals, list.new())
 }
@@ -1665,6 +1679,7 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
         let next_val = string.from(ed.text)
         rr.tree.edits[idx] = Some(take ed)
         if changed {
+            arena.mark_dirty_a11y(mut rr.tree, fid)
             list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[idx].key, value: take next_val))
             relayout_text_input(mut rr, fid)
             run_rewrite_passes(mut rr)

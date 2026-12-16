@@ -114,8 +114,11 @@ export async function mountHirselApp({
   }
 
   let dims = readSize();
-  const machine = unwrapOutcome('open', binding.open.web.open(dims.cssW, dims.cssH, dims.dpr, LIMITS));
-  if (setup) unwrapOutcome('setup', setup(machine.step.web, LIMITS));
+  // The generated SDK moved module exports under modules.<name>.entries.
+  const open = binding.open.modules?.web?.entries ?? binding.open.web;
+  const machine = unwrapOutcome('open', open.open(dims.cssW, dims.cssH, dims.dpr, LIMITS));
+  const web = machine.step.modules?.web?.entries ?? machine.step.web;
+  if (setup) unwrapOutcome('setup', setup(web, LIMITS));
 
   for (let slot = 0; slot < fonts.length; slot++) {
     onStatus(`Loading font ${slot + 1}/${fonts.length}...`);
@@ -126,9 +129,9 @@ export async function mountHirselApp({
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
     for (let off = 0; off < buf.length; off += FONT_CHUNK_BYTES) {
-      unwrapOutcome('stage_font_chunk', machine.step.web.stage_font_chunk(buf.subarray(off, off + FONT_CHUNK_BYTES), LIMITS));
+      unwrapOutcome('stage_font_chunk', web.stage_font_chunk(buf.subarray(off, off + FONT_CHUNK_BYTES), LIMITS));
     }
-    unwrapOutcome('commit_font', machine.step.web.commit_font(slot, LIMITS));
+    unwrapOutcome('commit_font', web.commit_font(slot, LIMITS));
   }
 
   const queue = [];
@@ -183,7 +186,7 @@ export async function mountHirselApp({
     rafId = 0;
     const batch = queue.splice(0, queue.length);
     const t0 = performance.now();
-    const frame = unwrapOutcome('step', machine.step.web.step(batch, nowMs, LIMITS));
+    const frame = unwrapOutcome('step', web.step(batch, nowMs, LIMITS));
     lastStepMs = performance.now() - t0;
     afterStep(machine);
 

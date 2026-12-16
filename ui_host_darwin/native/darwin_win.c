@@ -121,7 +121,9 @@ enum {
 #define NS_STYLE_FULL_SIZE_CONTENT (1ull << 15)
 
 // Text payloads of IME events, taken by hdarw_ime_take_text in event order.
-#define IME_QUEUE 8u
+// A poll may contain up to 64 keystrokes, with a preedit and commit
+// for one key. Keep their payload queue at least as large as the event ring.
+#define IME_QUEUE RING_CAP
 #define IME_TEXT_MAX 512u
 
 typedef struct { uint64_t location; uint64_t length; } NSRange;
@@ -144,6 +146,7 @@ typedef struct {
     id display_link;
     id sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
+    uint64_t event_us;
 
     uint32_t width;
     uint32_t height;
@@ -308,6 +311,12 @@ static inline uint32_t f32_bits(float v) {
 static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     if (!st) return;
     if (st->ring_count >= RING_CAP) {
+        // Drop text with its event, including when a pointer flood evicts it.
+        uint32_t dropped = st->ring[st->ring_head * EV_WORDS];
+        if ((dropped == EV_IME_COMMIT || dropped == EV_IME_PREEDIT) && st->ime_count) {
+            st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
+            --st->ime_count;
+        }
         st->ring_head = (st->ring_head + 1u) % RING_CAP;
         st->ring_count -= 1u;
     }
@@ -319,8 +328,8 @@ static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t 
     dst[3] = a2;
     dst[4] = a3;
     dst[5] = 0;
-    dst[6] = 0;
-    dst[7] = 0;
+    dst[6] = (uint32_t)st->event_us;
+    dst[7] = (uint32_t)(st->event_us >> 32);
     st->ring_count += 1u;
 }
 
@@ -551,7 +560,14 @@ static void ime_push(DarwinWinState *st, uint32_t kind, id text, uint32_t sel_st
     }
     const char *utf8 = text ? MSG0(const char *, text, sel_registerName("UTF8String")) : NULL;
     size_t len = utf8 ? strlen(utf8) : 0u;
-    if (len >= IME_TEXT_MAX) len = IME_TEXT_MAX - 1u;
+    if (len >= IME_TEXT_MAX) {
+        len = IME_TEXT_MAX - 1u;
+        while (len && ((unsigned char)utf8[len] & 0xc0) == 0x80) --len;
+        if (sel_start > len) sel_start = (uint32_t)len;
+        if (sel_end > len) sel_end = (uint32_t)len;
+    }
+    // Reserve the record first so overflow discards its matching payload once.
+    push_event(st, kind, 0u, sel_start, sel_end, 0u);
     if (st->ime_count >= IME_QUEUE) {
         st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
         st->ime_count -= 1u;
@@ -560,7 +576,6 @@ static void ime_push(DarwinWinState *st, uint32_t kind, id text, uint32_t sel_st
     if (len) memcpy(st->ime_text[slot], utf8, len);
     st->ime_len[slot] = (uint32_t)len;
     st->ime_count += 1u;
-    push_event(st, kind, 0u, sel_start, sel_end, 0u);
 }
 
 // Byte offset in UTF-8 of a UTF-16 index into `str`.
@@ -881,7 +896,11 @@ void *hdarw_open(
     Class ns_app_cls = objc_getClass("NSApplication");
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     if (!app) app = NSApp;
+#ifdef HIRSEL_REPLAY_WINDOW
+    MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 1);
+#else
     MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 0);
+#endif
     // The menu bar has to exist before the app finishes launching, or macOS shows only the
     // app's name there.
     static BOOL menu_installed = 0;
@@ -974,8 +993,14 @@ void *hdarw_open(
     request_full_frame_rate(st);
 
     hdarw_set_title(st, title_ptr, title_len);
+#ifdef HIRSEL_REPLAY_WINDOW
+    // A native replay needs a drawable without taking keyboard or pointer input.
+    MSG1(void, st->window, sel_registerName("setIgnoresMouseEvents:"), BOOL, 1);
+    MSG0(void, st->window, sel_registerName("orderFrontRegardless"));
+#else
     MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
     MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
+#endif
     CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
     if (backing > 0.0) st->scale = (float)backing;
     MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, (CGFloat)st->scale);
@@ -1147,6 +1172,7 @@ static void pump_once(void) {
     Class ns_app_cls = objc_getClass("NSApplication");
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     for (int i = 0; i < 64; i++) {
+        st->event_us = 0;
         g_waiting = 1;
         id ev = MSG4(id, app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"),
                      uint64_t, ~0ull, id, until, id, (id)NSDefaultRunLoopMode, BOOL, 1);
@@ -1156,6 +1182,8 @@ static void pump_once(void) {
         if (!ev) break;
         until = MSG0(id, ns_date, sel_registerName("distantPast"));
 
+        double ts = MSG0(double, ev, sel_registerName("timestamp"));
+        st->event_us = ts > 0 ? (uint64_t)(ts * 1e6) : 0;
         uint64_t etype = MSG0(uint64_t, ev, sel_registerName("type"));
         BOOL is_down = etype == 1u || etype == 3u || etype == 25u;  // Left / Right / Other MouseDown
         BOOL is_up = etype == 2u || etype == 4u || etype == 26u;    // Left / Right / Other MouseUp
@@ -1259,7 +1287,8 @@ static void pump_once(void) {
             uint32_t base = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
             // Text comes from printable characters typed without Control or Command.
             if (cp < 0x20u || cp == 0x7fu || (cp >= 0xf700u && cp <= 0xf8ffu) || (mods & (MOD_CTRL | MOD_META))) cp = 0u;
-            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, virtual_key(kc, base), mods, 0);
+            uint32_t repeat = etype == 10u && MSG0(BOOL, ev, sel_registerName("isARepeat"));
+            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, virtual_key(kc, base), mods, repeat);
         }
         // Key events stay out of the responder chain: the view implements no keyDown:, so
         // AppKit would beep on every key.
@@ -1278,7 +1307,7 @@ static void pump_once(void) {
         }
     }
 
-    if (g_active_win == st) note_geometry(st);
+    if (g_active_win == st) { st->event_us = 0; note_geometry(st); }
     objc_autoreleasePoolPop(pool);
 }
 

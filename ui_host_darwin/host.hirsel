@@ -286,104 +286,154 @@ pub fn pump_into_root[Msg: plain](
     mut rr: ui_core.root.RenderRoot[Msg],
     timeout_ms: u32,
 ) -> bool waits {
-    // Text inputs answer to the Mac's own keys: Cmd, Option and the Emacs Ctrl letters.
-    ui_core.root.set_mac_keys(mut rr, true)
-    let count = win_native.poll_events(w.win_cap, w.win, timeout_ms, mut w.ring_buf)
-    let n: u64 = int.widen(count)
+    let n = poll(mut w, timeout_ms)
     let mut needs_redraw = false
-
     for i in 0 .. n {
-        let base = i * EVENT_WORDS
-        let kind = w.ring_buf[base]
-        let a0 = w.ring_buf[base + 1]
-        let a1 = w.ring_buf[base + 2]
-        let a2 = w.ring_buf[base + 3]
-        let a3 = w.ring_buf[base + 4]
+        if dispatch(mut w, mut rr, i) { needs_redraw = true }
+    }
+    needs_redraw
+}
 
-        if kind == EV_POINTER_MOVE {
-            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: float.from_bits32(a0), y: float.from_bits32(a1)))
-            // A move only needs a frame when it changed something painted, such as a hover style.
-            if rr.needs_redraw { needs_redraw = true }
-        } else if kind == EV_POINTER_DOWN {
-            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32))
-            needs_redraw = true
-        } else if kind == EV_POINTER_UP {
-            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xff))
-            needs_redraw = true
-        } else if kind == EV_POINTER_WHEEL {
-            ui_core.root.set_held_mods(mut rr, w.ring_buf[base + 5])
-            ui_core.root.handle_pointer_event(mut rr, PointerWheel(
-                x: float.from_bits32(a0), y: float.from_bits32(a1),
-                dx: float.from_bits32(a2), dy: float.from_bits32(a3),
-            ))
-            needs_redraw = true
-        } else if kind == EV_POINTER_LEAVE {
-            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
-            needs_redraw = true
-        } else if kind == EV_KEY_DOWN {
-            ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
-            needs_redraw = true
-        } else if kind == EV_KEY_UP {
-            ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
-            needs_redraw = true
-        } else if kind == EV_RESIZE {
-            if a0 > 0 && a1 > 0 {
-                w.width = a0
-                w.height = a1
-                let wf: f32 = float.from_int(a0)
-                let hf: f32 = float.from_int(a1)
-                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
-                let _ = gpu_native.resize(w.gpu_cap, w.gpu, a0, a1, w.scale_factor)
-                needs_redraw = true
-            }
-        } else if kind == EV_SCALE {
-            if a0 > 0 {
-                let s120: f32 = float.from_int(a0)
-                w.scale_factor = s120 / 120.0
-                let wf: f32 = float.from_int(w.width)
-                let hf: f32 = float.from_int(w.height)
-                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
-                let _ = gpu_native.resize(w.gpu_cap, w.gpu, w.width, w.height, w.scale_factor)
-                needs_redraw = true
-            }
-        } else if kind == EV_FRAME_TICK {
-            // A tick only paces the loop. The app redraws when its state or an animation moved.
-        } else if kind == EV_IME_PREEDIT {
-            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-            let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
-            ui_core.root.handle_ime_event(
-                mut rr,
-                ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
-            )
-            needs_redraw = true
-        } else if kind == EV_IME_COMMIT {
-            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-            let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
-            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
-            needs_redraw = true
-        } else if kind == EV_FOCUS {
-            ui_core.root.handle_window_focus(mut rr, a0 != 0)
-            needs_redraw = true
-        } else if kind == EV_WINDOW_STATE {
-            w.chrome = ui_core.window.chrome_from_event(
-                a0,
-                float.from_bits32(a1),
-                float.from_bits32(a2),
-                float.from_bits32(a3),
-            )
-            needs_redraw = true
-        } else if kind == EV_CLOSE_REQ {
-            w.should_close = true
-        } else if kind == EV_NOTIFY_CLICK {
-            let n_bytes = win_native.notify_take_click(w.win_cap, w.win, mut w.io_buf)
-            if let Some(take click) = ui_core.notify.decode_click(w.io_buf, int.widen(n_bytes)) {
-                ui_core.root.handle_notify_click(mut rr, take click)
-                needs_redraw = true
-            }
-        } else if kind == EV_NOTIFY_PERMISSION {
-            ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(a0))
+// Process indices in order, exactly once, before polling again. This split
+// lets an app settle focus changes inside a poll without a second GPU submit.
+pub fn poll(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
+    int.widen(win_native.poll_events(w.win_cap, w.win, timeout_ms, mut w.ring_buf))
+}
+
+// Tracing is opt-in. The native recorder owns a bounded five-second
+// history and only serializes it on an explicit request.
+pub fn poll_traced(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
+    let n = poll(mut w, timeout_ms)
+    gpu_native.trace_begin(w.gpu_cap, w.gpu, w.ring_buf, n)
+    n
+}
+
+pub fn is_trace_chord(kind: u32, code: u32, mods: u32) -> bool noalloc {
+    let chord = ui_core.root.MOD_META | ui_core.root.MOD_SHIFT | ui_core.root.MOD_ALT
+    kind == EV_KEY_DOWN && code == 84 && mods == chord
+}
+
+pub fn trace_requested(w: DarwinWindow, i: u64) -> bool noalloc {
+    let base = i * EVENT_WORDS
+    w.ring_buf[base + 4] == 0 && is_trace_chord(w.ring_buf[base], w.ring_buf[base + 2], w.ring_buf[base + 3])
+}
+
+// A key release only updates the modifier state. It never needs a new tree.
+pub fn is_key_release(w: DarwinWindow, i: u64) -> bool noalloc {
+    w.ring_buf[i * EVENT_WORDS] == EV_KEY_UP
+}
+
+pub fn trace_dispatch(w: DarwinWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 5, 0, 0, 0)
+}
+
+pub fn trace_update(w: DarwinWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 6, 0, 0, 0)
+}
+
+pub fn trace_layout(w: DarwinWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 7, 0, 0, 0)
+}
+
+pub fn trace_snapshot(w: DarwinWindow) -> String {
+    let mut buf: Bytes = list.with_capacity(131072)
+    list.fill(mut buf, 131072, 0u8)
+    let n = gpu_native.trace_read(w.gpu_cap, w.gpu, mut buf)
+    bytes_prefix_to_string(buf, n)
+}
+
+pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg], i: u64) -> bool waits {
+    ui_core.root.set_mac_keys(mut rr, true)
+    let mut needs_redraw = false
+    let base = i * EVENT_WORDS
+    let kind = w.ring_buf[base]
+    let a0 = w.ring_buf[base + 1]
+    let a1 = w.ring_buf[base + 2]
+    let a2 = w.ring_buf[base + 3]
+    let a3 = w.ring_buf[base + 4]
+    if kind == EV_POINTER_MOVE {
+        ui_core.root.handle_pointer_event(mut rr, PointerMove(x: float.from_bits32(a0), y: float.from_bits32(a1)))
+        // A move only needs a frame when it changed something painted, such as a hover style.
+        if rr.needs_redraw { needs_redraw = true }
+    } else if kind == EV_POINTER_DOWN {
+        ui_core.root.handle_pointer_event(mut rr, PointerDown(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32))
+        needs_redraw = true
+    } else if kind == EV_POINTER_UP {
+        ui_core.root.handle_pointer_event(mut rr, PointerUp(x: float.from_bits32(a0), y: float.from_bits32(a1), button: a2, mods: a3 & 0xff))
+        needs_redraw = true
+    } else if kind == EV_POINTER_WHEEL {
+        ui_core.root.set_held_mods(mut rr, w.ring_buf[base + 5])
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(
+            x: float.from_bits32(a0), y: float.from_bits32(a1),
+            dx: float.from_bits32(a2), dy: float.from_bits32(a3),
+        ))
+        needs_redraw = true
+    } else if kind == EV_POINTER_LEAVE {
+        ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+        needs_redraw = true
+    } else if kind == EV_KEY_DOWN {
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
+        needs_redraw = true
+    } else if kind == EV_KEY_UP {
+        ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
+        needs_redraw = true
+    } else if kind == EV_RESIZE {
+        if a0 > 0 && a1 > 0 {
+            w.width = a0
+            w.height = a1
+            let wf: f32 = float.from_int(a0)
+            let hf: f32 = float.from_int(a1)
+            ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+            let _ = gpu_native.resize(w.gpu_cap, w.gpu, a0, a1, w.scale_factor)
             needs_redraw = true
         }
+    } else if kind == EV_SCALE {
+        if a0 > 0 {
+            let s120: f32 = float.from_int(a0)
+            w.scale_factor = s120 / 120.0
+            let wf: f32 = float.from_int(w.width)
+            let hf: f32 = float.from_int(w.height)
+            ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+            let _ = gpu_native.resize(w.gpu_cap, w.gpu, w.width, w.height, w.scale_factor)
+            needs_redraw = true
+        }
+    } else if kind == EV_FRAME_TICK {
+        // A tick only paces the loop. The app redraws when its state or an animation moved.
+    } else if kind == EV_IME_PREEDIT {
+        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+        let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
+        ui_core.root.handle_ime_event(
+            mut rr,
+            ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
+        )
+        needs_redraw = true
+    } else if kind == EV_IME_COMMIT {
+        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+        let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
+        ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+        needs_redraw = true
+    } else if kind == EV_FOCUS {
+        ui_core.root.handle_window_focus(mut rr, a0 != 0)
+        needs_redraw = true
+    } else if kind == EV_WINDOW_STATE {
+        w.chrome = ui_core.window.chrome_from_event(
+            a0,
+            float.from_bits32(a1),
+            float.from_bits32(a2),
+            float.from_bits32(a3),
+        )
+        needs_redraw = true
+    } else if kind == EV_CLOSE_REQ {
+        w.should_close = true
+    } else if kind == EV_NOTIFY_CLICK {
+        let n_bytes = win_native.notify_take_click(w.win_cap, w.win, mut w.io_buf)
+        if let Some(take click) = ui_core.notify.decode_click(w.io_buf, int.widen(n_bytes)) {
+            ui_core.root.handle_notify_click(mut rr, take click)
+            needs_redraw = true
+        }
+    } else if kind == EV_NOTIFY_PERMISSION {
+        ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(a0))
+        needs_redraw = true
     }
     needs_redraw
 }
@@ -441,6 +491,7 @@ fn submit_root[Msg](
     mut rr: ui_core.root.RenderRoot[Msg],
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 8, rr.stats.layout_nodes, rr.stats.painted_nodes, rr.stats.reused_fragments)
     let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {

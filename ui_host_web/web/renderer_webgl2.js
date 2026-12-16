@@ -831,6 +831,9 @@ export function createWebGl2Renderer(canvas) {
         const drawRange = (start, end) => {
           if (end <= start) return;
           gl.bindFramebuffer(gl.FRAMEBUFFER, stack[stack.length - 1].target.fbo);
+          // The previous translucent pass left depth writes disabled.
+          // WebGL applies the mask to clear too, including between frames.
+          gl.depthMask(true);
           gl.clear(gl.DEPTH_BUFFER_BIT);
           gl.useProgram(prog);
           gl.bindVertexArray(vao);

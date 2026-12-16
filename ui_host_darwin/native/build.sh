@@ -59,7 +59,7 @@ rm -f "$OUT_DIR/libhirsel_darwin_text.a"
 "$darwin_kit/foreign-archive.sh" --native "$OUT_DIR/libhirsel_darwin_text.a" "$stage/darwin_text.o"
 
 echo "== Compiling darwin_gpu.c -> libhirsel_darwin_gpu.a =="
-"$darwin_kit/darwin-cc" $CFLAGS -c "$ROOT/native/darwin_gpu.c" -o "$stage/darwin_gpu.o"
+"$darwin_kit/darwin-cc" $CFLAGS -fblocks -I"$ROOT/native" -c "$ROOT/native/darwin_gpu.c" -o "$stage/darwin_gpu.o"
 rm -f "$OUT_DIR/libhirsel_darwin_gpu.a"
 "$darwin_kit/foreign-archive.sh" --native "$OUT_DIR/libhirsel_darwin_gpu.a" "$stage/darwin_gpu.o"
 

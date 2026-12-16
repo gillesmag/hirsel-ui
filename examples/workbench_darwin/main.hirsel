@@ -66,7 +66,18 @@ pub fn main(
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
-        let input = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
+        let n = ui_host_darwin.host.poll_traced(mut win, if animating { 16u32 } else { 500u32 })
+        ui_core.root.reset_stats(mut sess.root)
+        let mut input = false
+        let mut capture = false
+        for i in 0 .. n {
+            if ui_host_darwin.host.trace_requested(win, i) {
+                capture = true
+            } else if ui_host_darwin.host.dispatch(mut win, mut sess.root, i) {
+                input = true
+            }
+        }
+        ui_host_darwin.host.trace_dispatch(win)
         let now_ns = std.clock.boot_ns(clock)
         let now_ns_f: f64 = float.from_int(now_ns)
         workbench.app.set_clock(mut st, now_ns_f / 1000000000.0)
@@ -79,6 +90,10 @@ pub fn main(
 
         let mut changed = dirty
         dirty = false
+        if capture {
+            workbench.app.record_trace(mut st, mut live, ui_host_darwin.host.trace_snapshot(win))
+            changed = true
+        }
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             match workbench.app.on_signal(mut sess.root, mut st, live, take s) {
@@ -102,13 +117,14 @@ pub fn main(
         if animating && workbench.app.tick(mut st, dt_s) { changed = true }
         let springs_moved = animating && ui_core.root.tick_animations(mut sess.root, dt_s)
 
+        ui_host_darwin.host.trace_update(win)
         if changed || springs_moved {
             let anim = workbench.app.animate(mut sess.root, st)
             let v = workbench.app.render_live(sess.root, st, fonts, live, anim)
             ui_core.app.set_view(mut sess, fonts.mono, take v)
         }
         if input || changed || springs_moved {
-            ui_core.root.reset_stats(mut sess.root)
+            ui_host_darwin.host.trace_layout(win)
             let bg_now = if st.light { ui_core.geom.hex(0xEFF1F5) } else { bg }
             ui_host_darwin.host.present_root(mut win, mut sess.root, bg_now)?
             workbench.app.snapshot(sess.root, st, mut live)

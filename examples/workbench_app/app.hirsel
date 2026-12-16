@@ -56,6 +56,7 @@ pub type WorkbenchMsg =
     | ToggleSquircle
     | ToggleMemo
     | RunSuite
+    | CopyTrace
     | ConfirmRun
     | CloseModal
     | ToggleTheme
@@ -215,6 +216,7 @@ pub type TreeRow {
 
 // What the host loop measured about the last frames; the view only reads it.
 pub type Live {
+    capture: trace.Capture,
     fps: u64,
     frame_us: u64,
     instances: u64,
@@ -939,6 +941,7 @@ fn ctx_menu_model() -> ui_widgets.menu.MenuModel {
     let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_OVERVIEW, "Overview")
     let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_TREE, "Scene Tree")
     let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_METRICS, "Pass Metrics")
+    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_LAB, "Interaction Lab")
     let _ = ui_widgets.menu.add_separator(mut m, None)
     let shut = ui_widgets.menu.add_action(mut m, None, CTX_CLOSE, "Close Menu")
     ui_widgets.menu.set_shortcut(mut m, shut, "Esc")
@@ -1259,6 +1262,59 @@ fn stat_tile(st: WorkbenchState, p: Pal, fonts: FontSet, take name: String, valu
     ui_core.vnode.col(take ops, take kids)
 }
 
+pub fn record_trace(mut st: WorkbenchState, mut live: Live, rows: String) {
+    if let Some(take capture) = trace.decode(rows) {
+        live.capture = take capture
+        push_toast(mut st, "Interaction captured", "Review it in Interaction lab", ToastSuccess)
+    } else {
+        push_toast(mut st, "No recent frames", "Capture within five seconds of an interaction", ToastInfo)
+    }
+}
+
+fn lab_tab(st: WorkbenchState, p: Pal, fonts: FontSet, c: trace.Capture) -> List[ui_core.vnode.View[WorkbenchMsg]] {
+    let n = list.len(c.timed_ms)
+    let mut body: List[ui_core.vnode.View[WorkbenchMsg]] = [
+        label("Frame capture", 18.0, fonts.bold, p.th.text),
+        label(if st.mac_keys { "Press Option + Shift + Command + T just after a hitch." } else { "Capture up to five seconds of frame timings in Studio on macOS." }, 14.0, fonts.regular, p.th.text),
+        label("Only timings, input categories and rendering counters are recorded.", 12.5, fonts.regular, p.th.text_muted),
+    ]
+    if c.attempts == 0 {
+        list.push(mut body, label("Review a run", 15.0, fonts.bold, p.th.text))
+        list.push(mut body, label("Open Interaction lab in the Studio web status bar to import a replay or paste a capture.", 13.0, fonts.regular, p.th.text_muted))
+        return [ui_core.vnode.col(panel_ops(st, p), take body)]
+    }
+    let copy_btn: ui_core.vnode.View[WorkbenchMsg] = ui_core.vnode.button(ui_core.vnode.key_str("copy_trace"), "Copy trace",
+        [PadXY(x: 12.0, y: 7.0), Radius(6.0), Bg(p.th.accent), TextColor(p.th.text_inverse), FontId(fonts.bold), FontSize(13.0)],
+        [Bg(p.th.accent_hover)], CopyTrace)
+    list.push(mut body, ui_core.vnode.row([AlignItems(AlignCenter), Gap(12.0)], [
+        take copy_btn, label("Paste into the web viewer to inspect individual frames.", 12.0, fonts.regular, p.th.text_muted),
+    ]))
+    let tiles = ui_core.vnode.row([Gap(12.0)], [
+        stat_tile(st, p, fonts, "SUBMITTED", c.submitted, p.th.accent),
+        stat_tile(st, p, fonts, "DISPLAYED", c.displayed, p.th.success),
+        stat_tile(st, p, fonts, "TIMED INPUTS", n, p.violet),
+    ])
+    let mut graph: List[ui_core.vnode.View[WorkbenchMsg]] = []
+    if n > 0 {
+        let worst: f64 = float.from_int(c.worst_us)
+        let mut heading = "Input to display   ·   Slowest "
+        string.push(mut heading, frame_ms_text(worst / 1000.0))
+        list.push(mut graph, label(take heading, 14.0, fonts.bold, p.th.text))
+        if n > 1 {
+            let mut o = ui_widgets.chart.opts(main_inner_w(st) - 34.0)
+            o.height = 112.0
+            o.readout = false
+            let labels: List[String] = []
+            let hover: Option[u64] = None
+            list.push(mut graph, ui_widgets.chart.line_chart(p.th, ui_core.vnode.key_str("latency_plot"), "Input to display", labels,
+                [ui_widgets.chart.series("", clone(c.timed_ms))], o, hover, frame_ms_text))
+        }
+    } else {
+        list.push(mut graph, label("No input frames with confirmed display times.", 13.0, fonts.regular, p.th.text_muted))
+    }
+    [ui_core.vnode.col(panel_ops(st, p), take body), take tiles, ui_core.vnode.col(panel_ops(st, p), take graph)]
+}
+
 fn metrics_tab(st: WorkbenchState, p: Pal, fonts: FontSet, live: Live) -> List[ui_core.vnode.View[WorkbenchMsg]] {
     let mut tiles_a: List[ui_core.vnode.View[WorkbenchMsg]] = [stat_tile(st, p, fonts, "LAYOUT NODES", live.stats.layout_nodes, p.th.accent),
         stat_tile(st, p, fonts, "COMPOSE NODES", live.stats.compose_nodes, p.th.success),
@@ -1545,6 +1601,8 @@ fn render_with_memos(
         tree_tab(st, p, fonts, live)
     } else if st.page == nav.PAGE_METRICS {
         metrics_tab(st, p, fonts, live)
+    } else if st.page == nav.PAGE_LAB {
+        lab_tab(st, p, fonts, live.capture)
     } else if is_demo_page(st) {
         one_kid(page_view(st, p))
     } else {
@@ -1626,6 +1684,7 @@ pub fn live_new() -> Live {
     let history: List[f32] = list.new()
     let rows: List[TreeRow] = list.new()
     Live(
+        capture: trace.empty(),
         fps: 0u64,
         frame_us: 0u64,
         instances: 0u64,
@@ -2057,6 +2116,12 @@ pub fn on_signal(
 ) -> Routed {
     st.press_mods = ui_core.root.press_mods(rr)
     match take sig {
+        SigAction(CopyTrace) => {
+            if live.capture.json == "" { return RoutedApp(changed: false) }
+            push_toast(mut st, "Trace copied", "Paste into the frame trace viewer", ToastInfo)
+            st.clipboard_out = Some(string.from(live.capture.json))
+            RoutedApp(changed: true)
+        },
         SigAction(m) => {
             apply_msg(mut st, m)
             RoutedApp(changed: true)
@@ -2713,6 +2778,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         ToggleEarlyZ => { st.early_z = !st.early_z },
         ToggleSquircle => { st.squircle_cards = !st.squircle_cards },
         ToggleMemo => { st.memo_enabled = !st.memo_enabled },
+        CopyTrace => {}, // The host signal needs the frozen capture in Live.
         RunSuite => {
             let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
             if st.modal == MODAL_NONE { st.modal = MODAL_CONFIRM }
@@ -3186,6 +3252,28 @@ fn key_down(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], codepoint: u32, key_c
 
 fn mid_x(r: ui_core.geom.Rect) -> f32 { r.x + r.w / 2.0 }
 fn mid_y(r: ui_core.geom.Rect) -> f32 { r.y + r.h / 2.0 }
+
+@test
+fn interaction_lab_copies_the_last_capture_only_on_request() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[WorkbenchMsg] = ui_core.root.root_new(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32, italic: 0u32)
+    let mut st = initial_state()
+    let mut live = live_new()
+    let mut clip = "unchanged"
+    set_mac_keys(mut st, true)
+    record_trace(mut st, mut live, "[[1,2,64,5,6,7,8,9,10,11,12,10005,0,1,1],[2,1,64,7,8,9,10,11,12,13,14,10017,0,1,2]]")
+    assert(st.page == nav.PAGE_OVERVIEW && list.len(live.capture.timed_ms) == 2)
+    apply_msg(mut st, SelectPage(nav.page_of("interaction_lab")))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(clip == "unchanged")
+    let button = rect_of(rr, ui_core.vnode.key_str("copy_trace"))
+    assert(float.gt(button.w, 0.0f32))
+    press(mut rr, mid_x(button), mid_y(button), 0)
+    release(mut rr, mid_x(button), mid_y(button))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(clip == live.capture.json && clip != "")
+    Ok(())
+}
 
 @test
 fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(), ()] {

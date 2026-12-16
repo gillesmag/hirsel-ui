@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "frame_trace.h"
 #include "hdarg_abi.h"
 #include "uber_metal_src.h"
 
@@ -117,6 +118,7 @@ typedef struct {
     uint32_t height;
     float scale;
     uint64_t frames_submitted;
+    FrameTrace *trace;
 } DarwinGpuState;
 
 // A frame drawn during a live resize, rendered but not yet presented. The window archive takes
@@ -359,6 +361,7 @@ static id depth_texture_for(DarwinGpuState *st, id color_tex) {
 }
 
 static void destroy_state(DarwinGpuState *st) {
+    trace_release(st->trace);
     release(&st->image_buf);
     release(&st->outline_buf);
     release(&st->depth_tex);
@@ -416,6 +419,48 @@ void *hdarg_create(
 
     objc_autoreleasePoolPop(pool);
     return st;
+}
+
+// Only the traced pump enables this. A draw without a preceding poll can
+// occur on startup, and polls with no draw consume no history slots.
+void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64_t count) {
+    DarwinGpuState *st = gpu;
+    if (!st || count > words / 8) return;
+    if (!st->trace) {
+        st->trace = calloc(1, sizeof(FrameTrace));
+        if (!st->trace) return;
+        atomic_init(&st->trace->refs, 1);
+    }
+    uint64_t *row = st->trace->pending;
+    memset(row, 0, TRACE_FIELDS * sizeof(uint64_t));
+    row[POLL_US] = trace_us();
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint32_t *ev = events + 8 * i;
+        // Only user actions. Exclude key releases and display-link ticks.
+        if (!((ev[0] >= 1 && ev[0] <= 6) || ev[0] == 13 || ev[0] == 14)) continue;
+        uint64_t when = ((uint64_t)ev[7] << 32) | ev[6];
+        if (when && when <= row[POLL_US] && (!row[INPUT_US] || when < row[INPUT_US]))
+            row[INPUT_US] = when;
+        row[INPUT_MASK] |= 1ull << ev[0];
+        row[INPUT_COUNT]++;
+    }
+}
+
+void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint, uint64_t reuse) {
+    DarwinGpuState *st = gpu;
+    if (!st || !st->trace || phase < DISPATCH_US || phase > PAINT_US) return;
+    uint64_t *row = st->trace->pending;
+    row[phase] = trace_us();
+    if (phase == PAINT_US) {
+        row[LAYOUT_NODES] = layout;
+        row[PAINT_NODES] = paint;
+        row[REUSED_NODES] = reuse;
+    }
+}
+
+uint32_t hdarg_trace_read(void *gpu, uint8_t *out, uint64_t cap) {
+    DarwinGpuState *st = gpu;
+    return trace_dump(st ? st->trace : NULL, out, cap);
 }
 
 void hdarg_destroy(void *gpu) {
@@ -630,18 +675,36 @@ int32_t hdarg_submit_frame(
         set_drawable_size(st);
     }
 
+    FrameTrace *history = st->trace;
+    TimingSlot *slot = trace_frame(history);
     id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
+    if (slot && drawable) slot->row[DRAWABLE_US] = trace_us();
     id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
     if (!cmd) {
         // No drawable (window occluded or closing): skip the frame.
         objc_autoreleasePoolPop(pool);
         return 0;
     }
+    if (slot) {
+        // A callback can outlive the window. It holds the trace, never the
+        // DarwinGpuState or drawable. No waiting on the UI or GPU queue.
+        uint64_t seq = slot->row[SEQ];
+        atomic_fetch_add_explicit(&history->refs, 1, memory_order_relaxed);
+        void (^presented)(id) = ^(id shown) {
+            double seconds = MSG0(double, shown, SEL_("presentedTime"));
+            uint64_t pending = ~seq;
+            atomic_compare_exchange_strong(&slot->display, &pending,
+                                           seconds > 0 ? (uint64_t)(seconds * 1e6) : 0);
+            trace_release(history);
+        };
+        MSG1(void, drawable, SEL_("addPresentedHandler:"), id, (id)presented);
+    }
     id color_tex = MSG0(id, drawable, SEL_("texture"));
     id depth_tex = depth_texture_for(st, color_tex);
 
     encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
 
+    if (slot) slot->row[COMMIT_US] = trace_us();
     if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
         // frame. Render it now and leave the present to the pump (see g_pending_drawable).
