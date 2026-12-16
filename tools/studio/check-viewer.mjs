@@ -94,6 +94,21 @@ try {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width);
     }
   }
+  // A link from a paired report opens the exact input, even when a
+  // different frame triggered the recording.
+  const linked = join(root,'linked.html');
+  metal.format = 'hirsel.frame-trace.v3';
+  metal.frames[0].push(2);
+  metal.frames[1].push(3);
+  await writeFile(json, JSON.stringify(metal));
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL('lab.mjs',import.meta.url)), 'report', '--trace',json,'--output',linked
+  ]);
+  await page.goto(pathToFileURL(linked).href+'#frame=1');
+  assert.match(await el('#frameLabel').innerText(),/Frame 1/);
+  assert.match(await el('#metal').innerText(),/Low latency/);
+  await el('#trigger').click();
+  assert.match(await el('#metal').innerText(),/Live resize/);
   assert.deepEqual(errors,[]);
   console.log('Offline Studio viewer passed');
 } finally {

@@ -79,11 +79,11 @@ switching between `TRACE_ROUTING`, `TRACE_ACTIONS`, `TRACE_RECONCILE` and
 corresponding boundaries. The normal presentation path attaches Metal
 callbacks. Only request `trace_snapshot` or `hitch_snapshot` in response to
 the user's shortcut. Both return arrays of rows. The Mac Studio example
-wraps them in `{"format":"hirsel.frame-trace.v2","frames":[]}`. Apps using
+wraps them in `{"format":"hirsel.frame-trace.v3","frames":[]}`. Apps using
 `pump_into_root` do not allocate a recorder.
 
-Each v2 row contains 32 unsigned integers. Readers also accept v1 files with
-only the first 15 columns.
+Each v3 row contains 33 unsigned integers. Readers also accept v2 files
+with 32 columns and v1 files with the first 15 columns.
 
 | Index | Meaning |
 | --- | --- |
@@ -102,6 +102,19 @@ only the first 15 columns.
 | 24–27 | Total µs in event routing, actions and focus, mid-poll layout, host signals |
 | 28–30 | Longest dispatch step's start, duration in µs and kind (1–4 in the same order, 0 if absent) |
 | 31 | Trigger on final frozen row (1 crossed by CPU, 2 crossed by presentation, 0 otherwise) |
+| 32 | Metal presentation mode at submission (0 unavailable, 1 standard, 2 low latency, 3 synchronized resize) |
+
+Standard uses display synchronization. An app can call
+`ui_host_darwin.host.set_low_latency(window, true)` on its initial thread
+to disable it for that window. Pass `false` to restore it. Check the returned
+boolean before updating the control. This setting can reduce display wait
+and can also cause tearing. During live resizing the host temporarily
+synchronizes the layer and presents inside the AppKit transaction. It applies
+the latest requested mode after handing off the final drawable.
+
+A timed resize event (mask 256) starts at its geometry notification.
+Startup geometry without a timestamp is excluded. The mode on an earlier
+trace is unknown. The viewer and Perfetto export keep that distinction.
 
 Timestamps are microseconds from the start of the five-second window.
 A zero timestamp means unavailable. Missing presentations can be pending or
@@ -129,6 +142,10 @@ events in one poll.
 node tools/studio/lab.mjs trace --trace "$CAPTURE" --output /tmp/frames.perfetto.json
 HIRSEL=hirsel ui_host_darwin/native/test-trace.sh > /tmp/metal-smoke.json
 ```
+
+To open an individual frame, append `#frame=42` to the URL of an offline
+report with an embedded trace. Use the frame number in column 0.
+Reports without a matching frame keep their usual starting selection.
 
 The exported file contains a time interval per observed phase for Perfetto.
 The smoke test checks AppKit timestamps, a shortcut, the bounded buffer and

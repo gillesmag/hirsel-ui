@@ -440,9 +440,11 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
     row[NOMINAL_US] = refresh >> 32;
     for (uint64_t i = 0; i < count; ++i) {
         const uint32_t *ev = events + 8 * i;
-        // Only user actions. Exclude key releases and display-link ticks.
-        if (!((ev[0] >= 1 && ev[0] <= 6) || ev[0] == 13 || ev[0] == 14)) continue;
+        // Include timed resize notifications. Ignore startup geometry,
+        // key releases and display-link ticks.
         uint64_t when = ((uint64_t)ev[7] << 32) | ev[6];
+        if (!((ev[0] >= 1 && ev[0] <= 6) || (ev[0] == 8 && when) ||
+              ev[0] == 13 || ev[0] == 14)) continue;
         if (when && when <= row[POLL_US] && (!row[INPUT_US] || when < row[INPUT_US]))
             row[INPUT_US] = when;
         row[INPUT_MASK] |= 1ull << ev[0];
@@ -739,7 +741,12 @@ int32_t hdarg_submit_frame(
 
     encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
 
-    if (MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"))) {
+    BOOL transaction = MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"));
+    if (slot) {
+        BOOL sync = MSG0(BOOL, st->layer, SEL_("displaySyncEnabled"));
+        slot->row[PRESENTATION_MODE] = !sync ? 2 : transaction ? 3 : 1;
+    }
+    if (transaction) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
         // frame. Render it now and leave the present to the pump (see g_pending_drawable).
         trace_commit(history, slot, start);

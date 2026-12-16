@@ -148,3 +148,15 @@ test('v2 rejects mixed widths, invalid detail fields and misplaced triggers', ()
   hitch[31] = 1;
   assert.throws(()=>readTrace(metalTrace(hitch, metalRow(2))));
 });
+
+test('v3 shows the actual mode of each presented frame, including synchronized resize', () => {
+  const format = 'hirsel.frame-trace.v3';
+  const frames = [1,2,3].map(mode=>[...metalRow(mode),mode]);
+  const samples = readTrace({format,frames});
+  assert.deepEqual(summary(samples).presentation,{'Standard':1,'Low latency':1,'Live resize':1});
+  assert.deepEqual(perfetto(samples).traceEvents.filter(e=>e.name==='GPU execution')
+    .map(e=>e.args.presentation),['Standard','Low latency','Live resize']);
+  assert.throws(()=>readTrace({format,frames:[[...metalRow(),4]]}));
+  assert.throws(()=>readTrace({format,frames:[metalRow()]}));
+  assert.throws(()=>readTrace(metalTrace(frames[0])));
+});

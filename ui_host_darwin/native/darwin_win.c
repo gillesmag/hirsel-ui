@@ -154,6 +154,7 @@ typedef struct {
     float scale;
     BOOL closed;
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
+    BOOL low_latency;  // requested for this window outside live resize
     BOOL resized_since_tick;
     BOOL ticks_paused;
     uint32_t nominal_us, interval_us;
@@ -439,6 +440,32 @@ static void pin_contents_top_left(DarwinWinState *st) {
     MSG0(void, gravity, sel_registerName("release"));
 }
 
+// Only change the window's own layer. During live resize AppKit must commit
+// the size and drawable in one synchronized transaction. Defer mode changes
+// until it has presented the final drawable.
+static BOOL apply_low_latency(DarwinWinState *st, BOOL enabled) {
+    BOOL sync = enabled ? 0 : 1;
+    MSG1(void, st->metal_layer, sel_registerName("setDisplaySyncEnabled:"), BOOL, sync);
+    return MSG0(BOOL, st->metal_layer, sel_registerName("displaySyncEnabled")) == sync;
+}
+
+uint32_t hdarw_set_low_latency(void *win, uint32_t enabled) {
+    DarwinWinState *st = win;
+    if (!st || !st->metal_layer || st->closed) return 0;
+    BOOL requested = enabled != 0;
+    if (!st->sync_present && !apply_low_latency(st, requested)) return 0;
+    st->low_latency = requested;
+    return 1;
+}
+
+static void begin_live_resize(DarwinWinState *st) {
+    if (st->sync_present) return;
+    if (st->low_latency) apply_low_latency(st, 0);
+    st->sync_present = 1;
+    MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 1);
+    pin_contents_top_left(st);
+}
+
 // Sent synchronously for every size step of a live resize, before AppKit commits the new
 // window geometry. Yielding here lets the app lay out and draw at exactly this size first;
 // the frame is then presented in AppKit's transaction, so content and window edge move together.
@@ -447,11 +474,14 @@ static void view_on_window_resize(id self, SEL _cmd, id note) {
     DarwinWinState *st = g_active_win;
     if (!st || st->closed) return;
     if (!st->sync_present && MSG0(BOOL, st->view, sel_registerName("inLiveResize"))) {
-        st->sync_present = 1;
-        MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 1);
-        pin_contents_top_left(st);
+        begin_live_resize(st);
     }
+    // A nested tracking loop can keep the mouse-down timestamp for seconds.
+    // Time each resize from the delivery of its own geometry change.
+    uint64_t previous = st->event_us;
+    if (st->sync_present) st->event_us = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
     note_geometry(st);
+    st->event_us = previous;
     if (g_on_fiber && g_dispatching > 0) {
         st->resized_since_tick = 1;
         fiber_yield();
@@ -1074,12 +1104,13 @@ void hdarw_close(void *win) {
     objc_autoreleasePoolPop(pool);
 }
 
-// A nested tracking loop on the fiber is over: back to ordinary display-paced presents.
+// The nested tracking loop is over. Restore the window’s selected presentation mode.
 static void end_tracking(DarwinWinState *st) {
     if (g_active_win == st && g_dispatching == 0 && st->sync_present) {
         st->sync_present = 0;
         present_pending();
         MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
+        if (st->low_latency) apply_low_latency(st, 1);
     }
 }
 

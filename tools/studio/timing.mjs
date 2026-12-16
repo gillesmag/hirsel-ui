@@ -8,13 +8,19 @@ const metalFields = [...fields, 'scheduled','gpuStart','gpuEnd','kernelStart','k
 const detailNames = ['Event routing','Actions and focus','Rebuild layout','Host signals'];
 const detailKeys = ['routing','actions','reconcile','host'];
 const postPhases = ['GPU queue','GPU execution','Display wait'];
-export const isTrace = format => format === 'hirsel.frame-trace.v1' || format === 'hirsel.frame-trace.v2';
+const formats = new Map([
+  ['hirsel.frame-trace.v1', fields],
+  ['hirsel.frame-trace.v2', metalFields],
+  ['hirsel.frame-trace.v3', [...metalFields,'mode']]
+]);
+export const presentationNames = ['Unavailable','Standard','Low latency','Live resize'];
+export const isTrace = format => formats.has(format);
 
 export function readTrace(trace) {
   if (!isTrace(trace?.format) || !Array.isArray(trace.frames) ||
       !trace.frames.length || trace.frames.length > 640) throw Error('Expected a Hirsel frame trace');
-  const metal = trace.format === 'hirsel.frame-trace.v2';
-  const names = metal ? metalFields : fields;
+  const names = formats.get(trace.format);
+  const metal = names !== fields;
   let last = 0;
   let presentations = [];
   return trace.frames.map((row, i) => {
@@ -22,7 +28,7 @@ export function readTrace(trace) {
         row.some(n => !Number.isSafeInteger(n) || n < 0) || row[0] <= last ||
         row[1] > 128 || row[2] > 0x7fff || row.slice(3,12).some(t => t > 5_000_000) ||
         (metal && (row.slice(15,20).some(t => t > 5_000_000) || row[21] > 5_000_000 ||
-          row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || (row[31] && i !== trace.frames.length-1))))
+          row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 || (row[31] && i !== trace.frames.length-1))))
       throw Error('Invalid frame sample');
     last = row[0];
     const f = Object.fromEntries(names.map((name,j) => [name, row[j]]));
@@ -82,6 +88,13 @@ export function summary(frames) {
       peakCommands: Math.max(0,...timed.map(f => f.inFlight)),
       peakOlderDisplays: Math.max(0,...timed.map(f => f.olderDisplays)),
     };
+    if (frames[0].mode !== undefined) {
+      stats.presentation = {};
+      for (const f of timed) {
+        const label = presentationNames[f.mode];
+        stats.presentation[label] = (stats.presentation[label] || 0) + 1;
+      }
+    }
     const f = frames.find(r => r.trigger);
     if (f) stats.hitch = { frame:f.id, crossedBy:f.trigger === 1 ? 'CPU' : 'display',
       longestDispatchStep:detailNames[f.longestKind-1] ?? null, duration:f.longestDuration };
@@ -112,6 +125,7 @@ export function perfetto(frames) {
     if (frame.trigger !== undefined) {
       Object.assign(args, {commands_in_flight:frame.inFlight, older_displays:frame.olderDisplays,
         refresh_us:frame.refresh, nominal_us:frame.nominal, trigger:frame.trigger});
+      if (frame.mode) args.presentation = presentationNames[frame.mode];
       if (name === 'Dispatch') detailKeys.forEach(key => args[key+'_us'] = frame[key]);
     }
     traceEvents.push({name, cat:'hirsel', pid:1, tid:lane.tid,

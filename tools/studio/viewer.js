@@ -7,6 +7,7 @@ const paths = {
   play:'M7 4v16l12-8z', pause:'M8 5v14m8-14v14', ok:'m5 12 4 4L19 6', fail:'M12 7v6m0 4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   palette:'M9 9h6v6H9z M9 9V6a3 3 0 1 0-3 3h3Zm6 0V6a3 3 0 1 1 3 3h-3Zm0 6v3a3 3 0 1 0 3-3h-3Zm-6 0v3a3 3 0 1 1-3-3h3Z',
   composition:'M4 7V4h16v3m-8-3v16m-4 0h8', scroll:'M5 5h9M5 12h9M5 19h9M19 4v16m-2-2 2 2 2-2m-4-12 2-2 2 2',
+  presentation:'M3 4h18v13H3z M9 21h6 M12 17v4 M6 11h3l2-4 3 7 2-3h2',
   controls:'M3 4h18v16H3zM12 4v16', tabs:'M3 7v12h18V7H3Zm0 0V4h7v3m1 4 3 3-3 3m-5-3h8'
 };
 const $ = id => document.getElementById(id);
@@ -111,6 +112,7 @@ function selectScene(which) {
     composition:'Check committed text, focus restoration and undo.',
     scroll:'Follow the list through momentum and a switch to the keyboard.',
     tabs:'Cancel a drag and immediately reorder the same tab.',
+    presentation:'Switch presentation modes and check both themes at minimum window size.',
     controls:'Press, move outside, release and split the pane.'
   })[id] || 'Inspect the recorded controls at each checkpoint.';
   $('track').replaceChildren();
@@ -328,6 +330,7 @@ function showDiagnostics(f) {
     parent.append(item);
   };
   if (f.trigger) metal.append(el('b','hitch', f.trigger === 1 ? 'CPU hitch' : 'Display hitch'));
+  if (f.mode) metric(metal,'Presentation',presentationNames[f.mode]);
   if (f.refresh) metric(metal,'Display link',ms(f.refresh));
   else if (f.nominal) metric(metal,'Nominal minimum',ms(f.nominal));
   if (f.inFlight) metric(metal,'Commands in flight',f.inFlight);
@@ -491,5 +494,8 @@ try {
   }
   for (const run of runs) validate(run);
   selectScene(runs[0]?.scenes[0]?.id);
-  switchView(!samples.length || (!!runs.length && !showTrace));
+  const requested = Number(new URLSearchParams(location.hash.slice(1)).get('frame'));
+  const selected = samples.findIndex(f => f.id === requested);
+  switchView(selected < 0 && (!samples.length || (!!runs.length && !showTrace)));
+  if (selected >= 0) pickFrame(selected);
 } catch(e) { showError(e.message); }

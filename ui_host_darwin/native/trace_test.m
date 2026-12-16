@@ -1,6 +1,7 @@
 // Verify AppKit timestamps, a burst, the local shortcut and Metal's asynchronous
 // presentation callback using only synthetic input and the shipped host archives.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include "win.h"
 #undef HIRSEL_ABI_TEXT
 #include "gpu.h"
@@ -21,6 +22,9 @@ int main(void) {
         assert(window && meta[0]);
         void *gpu = hdarg_create(meta[0], 420, 220, NULL, 0);
         assert(gpu);
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)(void *)(uintptr_t)meta[0];
+        assert(layer.displaySyncEnabled && !layer.presentsWithTransaction);
+        assert(!hdarw_set_low_latency(NULL, 1));
         uint32_t events[128*8];
         for (int i=0; i<10; i++) hdarw_poll_events(window, 8, events, 128*8);
         // An entire IME burst can arrive before the first drain. Check order,
@@ -51,6 +55,11 @@ int main(void) {
             if (frame) {
                 sendKey(@"x", 7, 0);
                 n = hdarw_poll_events(window, 12, events, 128*8);
+            }
+            if (frame == 8 || frame == 16) {
+                assert(hdarw_set_low_latency(window, frame == 8));
+                assert(layer.displaySyncEnabled == (frame == 16));
+                assert(!layer.presentsWithTransaction);
             }
             hdarg_trace_begin(gpu, events, 128*8, n, hdarw_trace_refresh(window, n));
             hdarg_trace_detail(gpu, 1);
@@ -83,9 +92,11 @@ int main(void) {
         assert(rows.count == 25);
         NSUInteger displayed = 0, measured = 0, sampled = 0;
         for (NSArray<NSNumber *> *row in rows) {
-            assert(row.count == 32 && row[14].intValue == 6 && row[31].intValue == 0);
+            assert(row.count == 33 && row[14].intValue == 6 && row[31].intValue == 0);
             assert(row[21].intValue >= row[8].intValue && row[21].intValue <= row[9].intValue);
             assert(row[20].intValue >= 1);
+            int seq = row[0].intValue;
+            assert(row[32].intValue == (seq >= 9 && seq <= 16 ? 2 : 1));
             if (row[22].intValue) sampled++;
             if (row[15].intValue && row[16].intValue && row[17].intValue >= row[16].intValue) measured++;
             assert(row[3].longLongValue && row[3].longLongValue <= row[4].longLongValue);
@@ -97,7 +108,7 @@ int main(void) {
         }
         assert(displayed > 0 && measured > 0 && sampled > 0);
         fprintf(stderr, "Observed %lu Metal presentations, %lu submits\n", displayed, rows.count);
-        printf("{\"format\":\"hirsel.frame-trace.v2\",\"frames\":%.*s}\n", bytes, buf);
+        printf("{\"format\":\"hirsel.frame-trace.v3\",\"frames\":%.*s}\n", bytes, buf);
         hdarg_destroy(gpu);
         hdarw_close(window);
     }
