@@ -735,6 +735,44 @@ static void auxiliaryMenus(Fixture *a) {
     assert(!item.menu.itemArray.firstObject.enabled);
 }
 
+static void closeShortcut(Fixture *a, Fixture *b, NSWindow *wb) {
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        NSMutableData *data = [NSMutableData data];
+        put32(data, 1); putString(data, @"File"); put32(data, 1);
+        put32(data, 1); put32(data, 129); put32(data, enabled); put32(data, 8);
+        putString(data, @"Close Tab"); putString(data, @"w");
+        assert(hdarw_set_menu(b->host, data.bytes, data.length));
+        NSMenu *bar = NSApp.mainMenu;
+        // A rejected replacement must not leave the shortcut pointing at its discarded menu.
+        put32(data, 0);
+        assert(!hdarw_set_menu(b->host, data.bytes, data.length));
+        assert(NSApp.mainMenu == bar);
+        NSMenu *file = [bar itemWithTitle:@"File"].submenu;
+        assert([file itemWithTitle:@"Close Tab"].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        assert([file itemWithTitle:@"Close Window"].keyEquivalentModifierMask ==
+               (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+        [NSApp postEvent:commandKey(wb, @"w", 13) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(a, Menu) && !record(a, Close));
+        assert(!record(b, Key) && !record(b, Close));
+        if (enabled) assert(record(b, Menu) && record(b, Menu)[1] == 129);
+        else assert(!record(b, Menu));
+    }
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wb.windowNumber
+        context:nil characters:@"W" charactersIgnoringModifiers:@"W" isARepeat:NO keyCode:13] atStart:NO];
+    poll(b); drain(a);
+    assert(record(b, Close) && !record(b, Close)[1] && record(b, Close)[2] && !record(b, Menu));
+    assert(!record(a, Close));
+    uint32_t none = 0;
+    assert(hdarw_set_menu(b->host, (const uint8_t *)&none, 4));
+    [NSApp postEvent:commandKey(wb, @"w", 13) atStart:NO];
+    poll(b);
+    assert(record(b, Close) && !record(b, Close)[1] && record(b, Close)[2] && !record(b, Menu));
+}
+
 static void menus(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
     assert(installMenu(a, @"Project", 321));
     assert(installMenu(b, @"File", 456));
@@ -1220,6 +1258,7 @@ int main(int argc, char **argv) {
         windowAndSettings(&a, wa, &b, wb);
         dialogs(&a, wa, &b, wb);
         menus(&a, wa, &b, wb);
+        closeShortcut(&a, &b, wb);
         auxiliaryMenus(&a);
         drops(&a, wa, &b);
         outgoing(&a, wa, &b);

@@ -80,7 +80,7 @@ for i in 0 .. n {
 }
 ```
 
-Each `SigDesktop(event)` belongs to the window whose root produced it. A protected window stays open on ⌘W or the close button and emits `CloseRequested(quit: false)`. Quit asks every protected window with `quit: true` and closes unprotected windows. Call `request_close(mut win)` to accept. Leave the window alive to decline. `should_close` tells the app when to drop the window or call `close_window(take win)`. Keep at least one hidden window alive and pumping for a status-only app.
+Each `SigDesktop(event)` belongs to the window whose root produced it. By default, a protected window stays open on ⌘W or the close button and emits `CloseRequested(quit: false)`. Quit asks every protected window with `quit: true` and closes unprotected windows. Call `request_close(mut win)` to accept. Leave the window alive to decline. `should_close` tells the app when to drop the window or call `close_window(take win)`. Keep at least one hidden window alive and pumping for a status-only app.
 
 ## Window and system state
 
@@ -130,6 +130,8 @@ let installed = mac.host.set_menu(win, [take file])
 ```
 
 The key window supplies the menu bar. The names `App`, `File`, `Edit` and `Window` extend the built-in groups, which include About, Services and Emoji & Symbols. Other titles create new groups. Send an empty list to restore the standard menu. Use `item` for a command without a shortcut, `menu_command` to set `checked` and `enabled`, `Separator`, or `Submenu`. Shortcut keys are a single printable ASCII character with Command, Control or Option and optional Shift. Use lowercase letters and set Shift explicitly. System and editing shortcuts retain their standard behavior.
+
+For tabbed windows, put `ui_core.desktop.shortcut(43, "Close Tab", "w", ui_core.root.MOD_META)` directly in the File menu. In this window ⌘W sends `MenuAction(43)` and ⇧⌘W closes the window or asks for confirmation. A disabled Close Tab absorbs ⌘W. Removing this command restores the standard shortcut. The red close button always addresses the window.
 
 `popup_menu(win, items, x, y)` schedules a contextual menu in content points. `set_dock_menu(win, items)` supplies commands for the [Dock menu](https://developer.apple.com/documentation/appkit/nsapplicationdelegate/applicationdockmenu(_:)). `set_status_menu(win, title, items)` creates or updates a [status item](https://developer.apple.com/documentation/appkit/nsstatusbar) owned by that window. Empty lists remove either auxiliary menu. The owner receives `MenuAction(id)`. `ShareText(text)` inserts [the system Share item](https://developer.apple.com/documentation/appkit/nssharingservicepicker) for a snapshot of the supplied text. AppKit handles the service the user chooses.
 

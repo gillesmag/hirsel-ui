@@ -172,6 +172,7 @@ typedef struct DarwinWinState {
     BOOL watch_clipboard;
     uint64_t clipboard_count;
     id custom_menu;
+    id close_command; // Borrowed from this window's current menu bar.
     id dock_menu;
     id status_item;
     id popup;
@@ -1426,7 +1427,12 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
     } else if (ch == 'h' && mods == (MOD_META | MOD_ALT)) {
         action = "hideOtherApplications:";
         receiver = app;
-    } else if (ch == 'w' && mods == MOD_META) {
+    } else if (ch == 'w' && mods == MOD_META && st->close_command) {
+        // A disabled Close Tab must never fall through to Close Window.
+        menu_action(NULL, NULL, st->close_command);
+        return 1;
+    } else if (ch == 'w' && (mods == MOD_META ||
+               (st->close_command && mods == (MOD_META | MOD_SHIFT)))) {
         action = "performClose:";
     } else if (ch == 'm' && mods == MOD_META) {
         action = "performMiniaturize:";
