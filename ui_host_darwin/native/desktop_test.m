@@ -735,6 +735,34 @@ static void auxiliaryMenus(Fixture *a) {
     assert(!item.menu.itemArray.firstObject.enabled);
 }
 
+static void shiftedCommands(Fixture *a, Fixture *b, NSWindow *wb) {
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        NSMutableData *data = [NSMutableData data];
+        put32(data, 1); putString(data, @"File"); put32(data, 2);
+        put32(data, 1); put32(data, 110); put32(data, 1); put32(data, 8);
+        putString(data, @"Save"); putString(data, @"s");
+        put32(data, 1); put32(data, 111); put32(data, enabled); put32(data, 9);
+        putString(data, @"Save a Copy…"); putString(data, @"s");
+        assert(hdarw_set_menu(b->host, data.bytes, data.length));
+        [NSApp postEvent:commandKey(wb, @"s", 1) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(a, Menu) && record(b, Menu) && record(b, Menu)[1] == 110);
+        // Shift can be represented in the key text as well as the flags.
+        // Never allow Save a Copy to fall through to Save.
+        for (NSString *key in @[@"S", @"s"]) {
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wb.windowNumber
+                context:nil characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:1] atStart:NO];
+            poll(a); drain(b);
+            assert(!record(a, Menu) && !record(b, Key));
+            if (enabled) assert(record(b, Menu) && record(b, Menu)[1] == 111);
+            else assert(!record(b, Menu));
+        }
+    }
+}
+
 static void closeShortcut(Fixture *a, Fixture *b, NSWindow *wb) {
     [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
     for (int enabled = 1; enabled >= 0; --enabled) {
@@ -1258,6 +1286,7 @@ int main(int argc, char **argv) {
         windowAndSettings(&a, wa, &b, wb);
         dialogs(&a, wa, &b, wb);
         menus(&a, wa, &b, wb);
+        shiftedCommands(&a, &b, wb);
         closeShortcut(&a, &b, wb);
         auxiliaryMenus(&a);
         drops(&a, wa, &b);

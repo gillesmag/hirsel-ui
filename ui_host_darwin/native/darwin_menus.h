@@ -64,7 +64,7 @@ static const char *menu_text(WireIn *in, BOOL allow_empty) {
 }
 
 static BOOL read_items(WireIn *in, DarwinWinState *st, id menu, uint32_t depth, uint32_t *remaining,
-                       id *close_command) {
+                       MenuKeys *keys, BOOL file) {
     uint32_t n = wire_u32(in);
     if (!in->ok || depth > 16 || n > *remaining) return 0;
     *remaining -= n;
@@ -84,10 +84,15 @@ static BOOL read_items(WireIn *in, DarwinWinState *st, id menu, uint32_t depth, 
             uint64_t mask = (mods & MOD_META ? NS_COMMAND : 0) | (mods & MOD_CTRL ? NS_CONTROL : 0)
                           | (mods & MOD_ALT ? NS_OPTION : 0) | (mods & MOD_SHIFT ? NS_SHIFT : 0);
             id item = add_menu_item(menu, title, "hdarwAction:", key, mask, menu_target, action);
+            if (keys && key[0] >= 'a' && key[0] <= 'z') {
+                unsigned index = key[0] - 'a';
+                if (mask == NS_COMMAND) keys->unshifted |= 1u << index;
+                if (mask == (NS_COMMAND | NS_SHIFT) && !keys->shifted[index]) keys->shifted[index] = item;
+            }
             // A top-level File command may claim Command-W. Keep Close Window
             // available with Shift, including when its replacement is disabled.
-            if (close_command && !*close_command && mask == NS_COMMAND && !strcmp(key, "w")) {
-                *close_command = item;
+            if (file && !keys->close && mask == NS_COMMAND && !strcmp(key, "w")) {
+                keys->close = item;
                 // new_standard_bar puts Close Window first in File.
                 id close = MSG1(id, menu, sel_registerName("itemAtIndex:"), int64_t, 0);
                 MSG1(void, close, sel_registerName("setKeyEquivalentModifierMask:"), uint64_t, NS_COMMAND | NS_SHIFT);
@@ -100,7 +105,7 @@ static BOOL read_items(WireIn *in, DarwinWinState *st, id menu, uint32_t depth, 
             MSG1(void, item, sel_registerName("setState:"), int64_t, (flags & 2) != 0);
         } else if (kind == 2) {
             const char *title = menu_text(in, 0);
-            if (!title || !read_items(in, st, add_submenu(menu, title), depth + 1, remaining, NULL)) return 0;
+            if (!title || !read_items(in, st, add_submenu(menu, title), depth + 1, remaining, keys, 0)) return 0;
         } else if (kind == 3) {
             // The native item owns its picker. Only choosing a service in
             // that picker performs a share. Never start a service ourselves.
@@ -125,7 +130,7 @@ uint32_t hdarw_set_menu(void *win, const uint8_t *wire, uint64_t len) {
     uint32_t count = wire_u32(&in);
     uint32_t remaining = 1024;
     BOOL ok = in.ok && count <= 64;
-    id close_command = NULL;
+    MenuKeys keys = {0};
     id bar = ok && count ? new_standard_bar(NSApp, menu_target) : NULL;
     for (uint32_t i = 0; ok && i < count; ++i) {
         const char *name = menu_text(&in, 0);
@@ -140,13 +145,13 @@ uint32_t hdarw_set_menu(void *win, const uint8_t *wire, uint64_t len) {
             break;
         }
         if (!menu) menu = add_submenu(bar, name);
-        ok = read_items(&in, st, menu, 1, &remaining, !strcmp(name, "File") ? &close_command : NULL);
+        ok = read_items(&in, st, menu, 1, &remaining, &keys, !strcmp(name, "File"));
     }
     ok = ok && in.at == in.end;
     if (ok) {
         id old = st->custom_menu;
         st->custom_menu = bar;
-        st->close_command = close_command;
+        st->menu_keys = keys;
         if (front_window() == st || (old && MSG0(id, NSApp, sel_registerName("mainMenu")) == old))
             select_menu(st);
         MSG0(void, old, sel_registerName("release"));
@@ -159,7 +164,7 @@ static id new_item_menu(DarwinWinState *st, const uint8_t *wire, uint64_t len) {
     WireIn in = {wire, 0, len, 1};
     id menu = MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("new"));
     uint32_t remaining = 1024;
-    if (read_items(&in, st, menu, 1, &remaining, NULL) && in.at == in.end) return menu;
+    if (read_items(&in, st, menu, 1, &remaining, NULL, 0) && in.at == in.end) return menu;
     MSG0(void, menu, sel_registerName("release"));
     return NULL;
 }

@@ -131,7 +131,7 @@ let file = ui_core.desktop.Menu(title: "File", items: [
 let installed = mac.host.set_menu(win, [take file])
 ```
 
-The key window supplies the menu bar. The names `App`, `File`, `Edit` and `Window` extend the built-in groups, which include About, Services and Emoji & Symbols. Other titles create new groups. Send an empty list to restore the standard menu. Use `item` for a command without a shortcut, `menu_command` to set `checked` and `enabled`, `Separator`, or `Submenu`. Shortcut keys are a single printable ASCII character with Command, Control or Option and optional Shift. Use lowercase letters and set Shift explicitly. System and editing shortcuts retain their standard behavior.
+The key window supplies the menu bar. The names `App`, `File`, `Edit` and `Window` extend the built-in groups, which include About, Services and Emoji & Symbols. Other titles create new groups. Send an empty list to restore the standard menu. Use `item` for a command without a shortcut, `menu_command` to set `checked` and `enabled`, `Separator`, or `Submenu`. Shortcut keys are a single printable ASCII character with Command, Control or Option and optional Shift. Use lowercase letters and set Shift explicitly. Commands such as ⌘S and ⇧⌘S are distinct even when the shifted item is disabled. System and editing shortcuts retain their standard behavior.
 
 For tabbed windows, put `ui_core.desktop.shortcut(43, "Close Tab", "w", ui_core.root.MOD_META)` directly in the File menu. In this window ⌘W sends `MenuAction(43)` and ⇧⌘W closes the window or asks for confirmation. A disabled Close Tab absorbs ⌘W. Removing this command restores the standard shortcut. The red close button always addresses the window.
 
