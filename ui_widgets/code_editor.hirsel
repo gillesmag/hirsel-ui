@@ -768,16 +768,30 @@ pub fn code_editor_animating(st: CodeEditor, now: f64) -> bool noalloc {
     list.len(st.presses) > 0 || (st.opts.scroll_bars && (scrollbar.animating(st.vbar, now) || scrollbar.animating(st.hbar, now)))
 }
 
-// Puts a press or a drag step where the pointer is.
-fn place[Msg](mut st: CodeEditor, mut rr: ui_core.root.RenderRoot[Msg], rect: ui_core.geom.Rect, look: CodeEditorLook, p: Press) {
+fn hit[Msg](st: CodeEditor, mut rr: ui_core.root.RenderRoot[Msg], rect: ui_core.geom.Rect, look: CodeEditorLook, x: f32, y: f32) -> (u64, u64, bool) {
     let n = ui_edit.edit.line_count(st.area.edit)
     let gutter = code_editor_gutter_width(st, look)
-    let row = to_rows((p.y - rect.y - PAD_Y + st.scroll_y) / pitch(st))
+    let row = to_rows((y - rect.y - PAD_Y + st.scroll_y) / pitch(st))
     let line = if row < n { row } else { n - 1 }
-    let in_gutter = float.lt(p.x, rect.x + gutter)
+    let in_gutter = float.lt(x, rect.x + gutter)
+    let pos = if in_gutter { ui_edit.edit.line_start(st.area.edit, line) } else { textarea.area_stop_at_x(mut rr, st.area, line, look.area, x - rect.x - gutter - PAD_X + st.scroll_x) }
+    (line, pos, in_gutter)
+}
+
+// A text drop needs the same measured UTF-8 stop as a press, without
+// moving the selection or inheriting a preceding double click.
+pub fn code_editor_byte_at[Msg](st: CodeEditor, mut rr: ui_core.root.RenderRoot[Msg], key: u64, look: CodeEditorLook, x: f32, y: f32) -> Option[u64] {
+    let Some(rect) = ui_core.root.rect_of_key(rr, key) else { return None }
+    if !ui_core.geom.rect_contains(rect, ui_core.geom.pt(x, y)) { return None }
+    let (_, pos, _) = hit(st, mut rr, rect, look, x, y)
+    Some(pos)
+}
+
+// Puts a press or a drag step where the pointer is.
+fn place[Msg](mut st: CodeEditor, mut rr: ui_core.root.RenderRoot[Msg], rect: ui_core.geom.Rect, look: CodeEditorLook, p: Press) {
+    let (line, pos, in_gutter) = hit(st, mut rr, rect, look, p.x, p.y)
     let start = ui_edit.edit.line_start(st.area.edit, line)
     let end = ui_edit.edit.line_end(st.area.edit, line)
-    let pos = if in_gutter { start } else { textarea.area_stop_at_x(mut rr, st.area, line, look.area, p.x - rect.x - gutter - PAD_X + st.scroll_x) }
     if p.first {
         let clicks = ui_core.root.press_clicks(rr)
         st.drag_mode = if in_gutter || clicks >= 3 { DragLines } else if clicks == 2 { DragWords } else { DragChars }
