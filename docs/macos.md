@@ -21,7 +21,7 @@ The comparison uses common app tasks from Flutter's [clipboard](https://api.flut
 | Follow the OS | Scale and focus events | Display bounds, work areas, refresh rates, window state, app activation, hide, reopen, appearance, accent, accessibility preferences and locale |
 | Copy and paste | Text through a fixed 64 KiB buffer | Exact-length UTF-8, HTML, RTF, PNG, file URLs, links, type and change queries, optional change events and clearing |
 | Use installed fonts | Each example loaded files from a hard-coded directory | Named static TrueType faces, including faces in collections, and a shared set of UI fonts |
-| Type through an input method | Short composition payloads and no surrounding text | Per-event text, marked and selected ranges, surrounding-text queries and replacements in built-in inputs |
+| Type through an input method | Short composition payloads and no surrounding text | Per-event text, marked and selected ranges, surrounding-text queries and replacements in built-in inputs and opt-in editors |
 | Offer native commands | Fixed application, Edit and Window commands | Per-window menu bars, shortcuts, nested and checked items, contextual menus, a native Share item, Dock menus and status items |
 | Support assistive input | One accessibility event target | Per-window accessibility elements and [press actions](https://developer.apple.com/library/archive/documentation/Accessibility/Conceptual/AccessibilityMacOSX/ImplementingAccessibilityforCustomControls.html) limited to enabled clickable controls and text inputs outside blocked windows |
 | Choose files and ask questions | No common panel API | Nonblocking Open, Save, folder and alert sheets with cancellation and optional file access scoped to the selection |
@@ -112,7 +112,9 @@ Use `mac.host.register_first_font(text_cap, mut rr.fonts, ["ArialMT", "Helvetica
 
 The setters report success. The getters return `Option`, distinguishing absent data from an empty string. Reads snapshot one representation before allocating the exact size. The limit is 64 MiB per representation. `clipboard_clear` removes the contents. The original `clipboard_set` and `clipboard_get(mut win)` text helpers still work.
 
-Built-in inputs handle ⌘X/C/V/A, undo and redo. The input method sees committed text and selection in focused fields up to 1 MiB. The Services menu can send selected plain text and insert a service's response in these fields. Larger fields still accept composition and commits. An unfinished composition never emits `SigTextChanged`. Custom editors using `set_text_entry` receive committed characters as `SigKey` and manage their own surrounding text.
+Built-in inputs handle ⌘X/C/V/A, undo and redo. The input method sees committed text and selection in focused fields up to 1 MiB. The Services menu can send selected plain text and insert a service's response in these fields. Larger fields still accept composition and commits. An unfinished composition never emits `SigTextChanged`. Custom editors using `set_text_entry` receive committed characters as `SigKey` by default.
+
+For surrounding text in a custom editor, call `ui_core.root.set_custom_ime(mut root, owner, edit)` after each layout. Give each document a distinct owner and publish only its focused field. Ordinary single-character commits still reach key bindings. Handle `SigImeInput` for preedit, explicit replacements and multi-character commits. Check the owner and revision before applying the UTF-8 byte range, show marks without editing the saved value, and commit a replacement in one undo step. Call `clear_custom_ime` when switching to a field that accepts keys alone. Blur and `set_text_entry(false)` discard the context.
 
 ## Drag and drop
 

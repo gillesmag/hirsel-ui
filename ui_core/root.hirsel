@@ -31,6 +31,9 @@ pub type RenderRootSignal[Msg] =
     | SigStartIme
     | SigEndIme
     | SigImeMoved(geom.Rect)
+    // An opted-in custom editor owns this composition. Offsets into the
+    // committed document and marks are UTF-8 bytes.
+    | SigImeInput(owner: u64, revision: u64, start: u64, end: u64, event: ui_text.text.ImeEvent)
     | SigClipboardStore(String)
     | SigClipboardRequest
     // Clipboard text arrived while no text input has the focus: for a view that keeps its own
@@ -230,6 +233,8 @@ pub type RenderRoot[Msg] {
     last_ime_rect: Option[geom.Rect],
     // The app takes typed text itself (`set_text_entry`).
     text_entry: bool,
+    custom_ime: Option[CustomIme],
+    custom_ime_generation: u64,
     // While it does, Tab is the app's too (`set_tab_entry`).
     tab_entry: bool,
     // Text inputs answer to the macOS key bindings; see `set_mac_keys`.
@@ -317,6 +322,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
         text_entry: false,
+        custom_ime: None,
+        custom_ime_generation: 0,
         tab_entry: false,
         mac_keys: false,
         verify_cache_purity: true,
@@ -579,7 +586,8 @@ pub fn memo_hash_of[Msg](rr: RenderRoot[Msg], key: u64) -> u64 noalloc {
 pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
     for i in since .. list.len(rr.signals) {
         match rr.signals[i] {
-            SigAction(_) | SigKeyAction(_) | SigEscape | SigClipboardRequest | SigDesktop(_)
+            SigKey(..) => if option.is_some(rr.custom_ime) { return true },
+            SigAction(_) | SigKeyAction(_) | SigEscape | SigClipboardRequest | SigDesktop(_) | SigImeInput(..)
             | SigRightClick(..) | SigMiddleClick(..) | SigDoubleClick(..) | SigPointerDragEnd(..) => return true,
             _ => {},
         }
@@ -1230,6 +1238,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
         return
     }
     let old = rr.focused_node
+    rr.custom_ime = None
     if old != arena.NONE_NODE {
         let oidx: u64 = int.widen(old)
         if oidx < list.len(rr.tree.flags) && rr.tree.links[oidx].alive && rr.tree.links[oidx].generation == rr.focused_gen {
@@ -1575,7 +1584,10 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
         return
     }
     rr.window_focused = focused
-    if !focused { leave_pointer(mut rr) }
+    if !focused {
+        rr.custom_ime = None
+        leave_pointer(mut rr)
+    }
     // A custom editor can take text without a focused tree node.
     if rr.text_entry || focused_is_text_input(rr) {
         list.push(mut rr.signals, if focused { SigStartIme } else { SigEndIme })
@@ -1635,10 +1647,11 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
 // input (an editor it draws and steps). While it does, the host's input method is on as it
 // is for a focused text input, and text it commits (a dead-key pair, a composed word, a
 // picked emoji) comes as one `SigKey` per character, with no key code. Place the input
-// method's window with `set_ime_rect`. The composition itself is not shown.
+// method's window with `set_ime_rect`. Opt in to marks and surrounding text with `set_custom_ime`.
 pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
     if rr.text_entry == on { return }
     rr.text_entry = on
+    if !on { rr.custom_ime = None }
     // A focused text input has the input method on already, and keeps it.
     if !rr.window_focused || focused_is_text_input(rr) { return }
     list.push(mut rr.signals, if on { SigStartIme } else { SigEndIme })
@@ -1666,10 +1679,60 @@ fn focused_is_text_input[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
         && rr.tree.links[idx].kind == KindTextInput
 }
 
+pub type CustomIme {
+    owner: u64,
+    revision: u64,
+    text: String,
+    start: u64,
+    end: u64,
+    composing: bool,
+}
+
+// Optional companion to set_text_entry. Publish the focused custom field
+// after each layout. Use a distinct owner for each document. Single keys
+// retain ordinary editor bindings; marks, replacements and multi-character
+// commits arrive intact as SigImeInput. Never publish secret or remote text.
+pub fn set_custom_ime[Msg](mut rr: RenderRoot[Msg], owner: u64, ed: ui_edit.edit.TextEdit) {
+    if !rr.text_entry || !rr.window_focused || focused_is_text_input(rr) || ed.read_only {
+        rr.custom_ime = None
+        return
+    }
+    let (a, b) = ui_edit.edit.selection(ed)
+    if let Some(take previous) = replace(mut rr.custom_ime, None) {
+        if previous.owner == owner && previous.revision == ed.revision && previous.text == ed.text {
+            let mut context = take previous
+            context.start = a
+            context.end = b
+            context.composing = ui_edit.edit.is_composing(ed)
+            rr.custom_ime = Some(take context)
+            return
+        }
+        if previous.owner != owner && previous.composing {
+            list.push(mut rr.signals, SigEndIme)
+            list.push(mut rr.signals, SigStartIme)
+        }
+    }
+    rr.custom_ime_generation += 1
+    rr.custom_ime = Some(CustomIme(
+        owner: owner, revision: ed.revision, text: string.from(ed.text),
+        start: a, end: b, composing: ui_edit.edit.is_composing(ed),
+    ))
+}
+
+pub fn clear_custom_ime[Msg](mut rr: RenderRoot[Msg]) {
+    rr.custom_ime = None
+}
+
 // A host implementing surrounding-text queries borrows the committed value,
-// its revision and the UTF-8 selection. Custom editors own their own context.
+// its change token and the UTF-8 selection.
 pub fn ime_context[Msg](rr: RenderRoot[Msg]) -> Option[(View[String], u64, u64, u64)] in rr noalloc {
-    if !rr.window_focused || !focused_is_text_input(rr) { return None }
+    if !rr.window_focused { return None }
+    if !focused_is_text_input(rr) {
+        if let Some(ctx) = rr.custom_ime {
+            return Some((view ctx.text, rr.custom_ime_generation, ctx.start, ctx.end))
+        }
+        return None
+    }
     let Some(ed) = rr.tree.edits[int.widen(rr.focused_node)] else { return None }
     let (lo, hi) = ui_edit.edit.selection(ed)
     Some((view ed.text, ed.revision, lo, hi))
@@ -1695,7 +1758,18 @@ fn abandon_composition[Msg](mut rr: RenderRoot[Msg], node: u32) {
 pub fn handle_ime_replacement[Msg](
     mut rr: RenderRoot[Msg], start: u64, end: u64, take ev: ui_text.text.ImeEvent,
 ) {
-    if !rr.window_focused || !focused_is_text_input(rr) || start > end { return }
+    if !rr.window_focused || start > end { return }
+    if !focused_is_text_input(rr) {
+        if let Some(ctx) = rr.custom_ime {
+            if end <= string.byte_len(ctx.text) && std.string.is_boundary(ctx.text, start)
+                && std.string.is_boundary(ctx.text, end) {
+                list.push(mut rr.signals, SigImeInput(
+                    owner: ctx.owner, revision: ctx.revision, start: start, end: end, event: take ev,
+                ))
+            }
+        }
+        return
+    }
     input_ime_event(mut rr, Some((start, end)), take ev)
 }
 
@@ -1703,6 +1777,28 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
     if !rr.window_focused { return }
     if !focused_is_text_input(rr) {
         if !rr.text_entry { return }
+        if let Some(ctx) = rr.custom_ime {
+            let mut key = false
+            if let ImeCommit(text: s) = ev {
+                if let Some((_, end)) = string.next_scalar(s, 0) {
+                    key = !ctx.composing && end == string.byte_len(s)
+                }
+                if s == "" {
+                    if ctx.composing {
+                        list.push(mut rr.signals, SigImeInput(
+                            owner: ctx.owner, revision: ctx.revision, start: ctx.start, end: ctx.end, event: ImeDisable,
+                        ))
+                    }
+                    return
+                }
+            }
+            if !key {
+                list.push(mut rr.signals, SigImeInput(
+                    owner: ctx.owner, revision: ctx.revision, start: ctx.start, end: ctx.end, event: take ev,
+                ))
+                return
+            }
+        }
         match take ev {
             ImeCommit(text: take s) => {
                 let mut at: u64 = 0

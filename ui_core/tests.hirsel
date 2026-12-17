@@ -3044,3 +3044,43 @@ fn composition_updates_reach_accessibility_without_a_followup_key() -> Result[()
     }
     fail("Expected the focused input in the accessibility tree")
 }
+
+@test
+fn custom_ime_preserves_replacements_and_ordinary_key_bindings() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 240.0, 1.0)
+    root.set_text_entry(mut rr, true)
+    let mut ed = ui_edit.edit.new("a😀café!")
+    ui_edit.edit.set_selection(mut ed, 5, 10)
+    root.set_custom_ime(mut rr, 17, ed)
+    let _ = root.drain_signals(mut rr)
+    let first = {
+        let Some((text, version, start, end)) = root.ime_context(rr) else { return Error(()) }
+        assert(text == "a😀café!" && start == 5 && end == 10)
+        version
+    }
+    root.handle_ime_replacement(mut rr, 2, 10, ImeCommit(text: "bad"))
+    assert(list.len(rr.signals) == 0)
+    root.handle_ime_event(mut rr, ImeCommit(text: "("))
+    let signals = root.drain_signals(mut rr)
+    if let SigKey(codepoint: cp, key_code: _, mods: _) = signals[0] { assert(cp == 40) }
+    else { return Error(()) }
+    root.handle_ime_replacement(mut rr, 1, 5, ImeCommit(text: "π"))
+    assert(root.needs_input_sync(rr, 0))
+    let edit = root.drain_signals(mut rr)
+    if let SigImeInput(owner: id, revision: rev, start: a, end: b, event: ImeCommit(text: value)) = edit[0] {
+        assert(id == 17 && rev == ed.revision && a == 1 && b == 5 && value == "π")
+    } else { return Error(()) }
+    root.set_custom_ime(mut rr, 18, ed)
+    {
+        let Some((_, next, _, _)) = root.ime_context(rr) else { return Error(()) }
+        assert(next != first)
+    }
+    root.handle_window_focus(mut rr, false)
+    if let Some(_) = root.ime_context(rr) { return Error(()) }
+    root.handle_window_focus(mut rr, true)
+    if let Some(_) = root.ime_context(rr) { return Error(()) }
+    root.set_custom_ime(mut rr, 18, ed)
+    root.set_text_entry(mut rr, false)
+    assert(!option.is_some(rr.custom_ime))
+    Ok(())
+}
