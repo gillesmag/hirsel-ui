@@ -53,19 +53,68 @@ fn copy_into(t: tool.Tools, from: String, to: String) -> Result[(), String] wait
     tool.run(t, "cp", take args, false)
 }
 
-// Stages, signs and registers the bundle of `app`, whose executable is at `binary` and whose
-// package is at `pkg`; both are relative to `cwd`, the absolute path of `work`. Returns the
-// bundle's path relative to `cwd`.
-pub fn bundle(t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App, sign: bool) -> Result[String, String] waits {
-    let bundle_rel = bundle_path(app)
-    let contents = "\(bundle_rel)/Contents"
-    match host.remove_tree(work, bundle_rel) {
-        Ok(()) => (),
-        Error(NotFound) => (),
-        Error(e) => return Error("cannot remove the old \(bundle_rel): \(io_text(e))"),
+// The Exec profile allows copying one fixed library from the install
+// directory. Its signing identifier pins the SHA-256 of those exact bytes.
+fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: manifest.App) -> Result[(), String] waits {
+    let name = if app.google_sign_in { "google" } else { "swift" }
+    let lib = "libHirselAppleServices.dylib"
+    let path = "\(contents)/Frameworks/\(lib)"
+    make_dirs(work, "\(contents)/Frameworks")?
+    let mut copy_args: List[Bytes] = list.new()
+    tool.arg(mut copy_args, lib)
+    tool.arg(mut copy_args, join(cwd, path))
+    tool.run(t, "copy-\(name)", take copy_args, false)?
+    if app.google_sign_in {
+        let mut resources: List[Bytes] = list.new()
+        tool.arg(mut resources, "-R")
+        tool.arg(mut resources, "Resources/.")
+        tool.arg(mut resources, join(cwd, "\(contents)/Resources"))
+        tool.run(t, "copy-google-resources", take resources, false)?
     }
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(work, mut data, path, 33554432) {
+        return Error("cannot read the installed Swift host")
+    }
+    let hash = std.sha256.hash(data)
+    let mut hex: Bytes = list.with_capacity(64)
+    for b in inline.as_list(hash) {
+        let (hi, lo) = std.hex.encode_byte(b, false)
+        list.push(mut hex, hi)
+        list.push(mut hex, lo)
+    }
+    let Ok(take digest) = string.from_utf8(take hex) else { return Error("invalid Swift host digest") }
+    let mut args: List[Bytes] = list.new()
+    tool.arg(mut args, "--force")
+    tool.arg(mut args, "--sign")
+    tool.arg(mut args, app.identity)
+    tool.arg(mut args, "--identifier")
+    tool.arg(mut args, "dev.hirsel.\(name).\(digest)")
+    tool.arg(mut args, join(cwd, path))
+    tool.run(t, "codesign", take args, false)
+}
+
+// Build and sign in an empty directory. A missing resource, unavailable
+// identity or changed Swift host must leave the last successful app intact.
+fn assemble(
+    t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
+    sign: bool, bundle_rel: String,
+) -> Result[(), String] waits {
+    let mut profile: Bytes = list.new()
+    if string.byte_len(app.provisioning_profile) != 0 {
+        let path = join(pkg, app.provisioning_profile)
+        if let Error(_) = std.file.read_bounded(work, mut profile, path, 16777216) {
+            return Error("cannot read provisioning profile \(path) (16 MiB limit)")
+        }
+        if list.len(profile) == 0 { return Error("empty provisioning profile \(path)") }
+    }
+    let contents = "\(bundle_rel)/Contents"
     make_dirs(work, "\(contents)/MacOS")?
     make_dirs(work, "\(contents)/Resources")?
+    if list.len(profile) > 0 {
+        if let Error(e) = std.file.write(work, "\(contents)/embedded.provisionprofile", profile) {
+            return Error("cannot embed provisioning profile: \(io_text(e))")
+        }
+    }
 
     let mut icon_file = string.new()
     if string.byte_len(app.icon) > 0 {
@@ -85,18 +134,72 @@ pub fn bundle(t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String
 
     let bundle_abs = join(cwd, bundle_rel)
     if sign {
+        if app.swift_services { install_swift(t, work, cwd, contents, app)? }
         // The signature binds Info.plist, and with it the identifier, to the executable.
         let mut sign_args: List[Bytes] = list.new()
         tool.arg(mut sign_args, "--force")
         tool.arg(mut sign_args, "--sign")
         tool.arg(mut sign_args, app.identity)
+        if list.len(app.entitlements) > 0 {
+            let path = "target/bundle/macos/\(app.name).entitlements"
+            let xml = plist.render(app.entitlements)
+            match std.file.write(work, path, string.as_bytes(xml)) {
+                Ok(()) => (),
+                Error(e) => return Error("cannot write \(path): \(io_text(e))"),
+            }
+            tool.arg(mut sign_args, "--entitlements")
+            tool.arg(mut sign_args, join(cwd, path))
+        }
         tool.arg(mut sign_args, bundle_abs)
         tool.run(t, "codesign", take sign_args, false)?
     }
-    // Launch Services learns of the bundle now, not at its first `open`.
-    let mut register_args: List[Bytes] = list.new()
-    tool.arg(mut register_args, "-f")
-    tool.arg(mut register_args, bundle_abs)
-    tool.run(t, LSREGISTER, take register_args, false)?
+    Ok(())
+}
+
+// Keep the previous app in the staging directory during the two renames.
+// rename_dir never overwrites an existing entry or follows symlinks.
+pub fn bundle(
+    t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
+    sign: bool, register: bool,
+) -> Result[String, String] waits {
+    let parent = "target/bundle/macos"
+    make_dirs(work, parent)?
+    let stage = "\(parent)/.\(app.name).pyra"
+    if let Error(e) = host.mkdir(work, stage) {
+        return Error("cannot reserve \(stage): \(io_text(e)). Check for a concurrent or interrupted build.")
+    }
+    let bundle_rel = bundle_path(app)
+    let fresh = "\(stage)/\(app.name).app"
+    let previous = "\(stage)/previous"
+    if let Error(take message) = assemble(t, work, cwd, pkg, binary, app, sign, fresh) {
+        let _ = host.remove_tree(work, stage)
+        return Error(take message)
+    }
+    let replacing = match host.rename_dir(work, bundle_rel, previous) {
+        Ok(()) => true,
+        Error(NotFound) => false,
+        Error(e) => {
+            let _ = host.remove_tree(work, stage)
+            return Error("cannot move the old \(bundle_rel): \(io_text(e))")
+        },
+    }
+    if let Error(e) = host.rename_dir(work, fresh, bundle_rel) {
+        if replacing {
+            if let Error(_) = host.rename_dir(work, previous, bundle_rel) {
+                return Error("cannot publish \(bundle_rel). The old bundle is at \(previous)")
+            }
+        }
+        let _ = host.remove_tree(work, stage)
+        return Error("cannot publish \(bundle_rel): \(io_text(e))")
+    }
+    if let Error(e) = host.remove_tree(work, stage) {
+        return Error("built \(bundle_rel) but cannot remove \(stage): \(io_text(e))")
+    }
+    if register {
+        let mut register_args: List[Bytes] = list.new()
+        tool.arg(mut register_args, "-f")
+        tool.arg(mut register_args, join(cwd, bundle_rel))
+        tool.run(t, LSREGISTER, take register_args, false)?
+    }
     Ok(take bundle_rel)
 }

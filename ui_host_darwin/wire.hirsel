@@ -8,19 +8,33 @@ pub const PB_PNG: u32 = 8
 pub const PB_FILES: u32 = 16
 pub const PB_URL: u32 = 32
 
-fn put_u32(mut out: Bytes, value: u32) {
+pub fn put_u32(mut out: Bytes, value: u32) {
     for shift in 0u32 .. 4u32 {
         list.push(mut out, int.narrow((value >> (shift * 8)) & 255))
     }
 }
 
-fn put_text(mut out: Bytes, s: String) {
+pub fn put_text(mut out: Bytes, s: String) {
     put_u32(mut out, int.narrow(string.byte_len(s)))
     list.append(mut out, string.as_bytes(s))
 }
 
-fn get_u32(buf: Bytes, mut at: u64) -> Option[u32] noalloc {
-    if at + 4 > list.len(buf) { return None }
+pub fn put_blob(mut out: Bytes, data: Bytes) {
+    put_u32(mut out, int.narrow(list.len(data)))
+    list.append(mut out, data)
+}
+
+pub fn put_u64(mut out: Bytes, n: u64) {
+    put_u32(mut out, int.narrow(n & 4294967295))
+    put_u32(mut out, int.narrow(n >> 32u64))
+}
+
+pub fn put_bool(mut out: Bytes, value: bool) {
+    put_u32(mut out, if value { 1 } else { 0 })
+}
+
+pub fn get_u32(buf: Bytes, mut at: u64) -> Option[u32] noalloc {
+    if at > list.len(buf) || list.len(buf) - at < 4 { return None }
     let mut value: u32 = 0
     for shift in 0u32 .. 4u32 {
         let byte: u32 = int.widen(buf[at])
@@ -30,11 +44,36 @@ fn get_u32(buf: Bytes, mut at: u64) -> Option[u32] noalloc {
     Some(value)
 }
 
+pub fn get_u64(buf: Bytes, mut at: u64) -> Option[u64] noalloc {
+    let low: u64 = int.widen(get_u32(buf, mut at)?)
+    let high: u64 = int.widen(get_u32(buf, mut at)?)
+    Some(low | (high << 32u64))
+}
+
+pub fn get_bool(buf: Bytes, mut at: u64) -> Option[bool] noalloc {
+    let n = get_u32(buf, mut at)?
+    if n > 1 { return None }
+    Some(n != 0)
+}
+
 pub fn encode_strings(values: List[String]) -> Bytes {
     let mut out: Bytes = list.new()
     put_u32(mut out, int.narrow(list.len(values)))
     for s in values { put_text(mut out, s) }
     out
+}
+
+pub fn get_blob(buf: Bytes, mut at: u64) -> Option[Bytes] {
+    let n: u64 = int.widen(get_u32(buf, mut at)?)
+    if n > list.len(buf) - at { return None }
+    let mut raw: Bytes = list.with_capacity(n)
+    list.append(mut raw, list.slice(buf, at, at + n))
+    at += n
+    Some(take raw)
+}
+
+pub fn get_text(buf: Bytes, mut at: u64) -> Option[String] {
+    decode_text(get_blob(buf, mut at)?)
 }
 
 pub fn decode_strings(buf: Bytes) -> Option[List[String]] {
@@ -43,15 +82,7 @@ pub fn decode_strings(buf: Bytes) -> Option[List[String]] {
     if count > 65536 || count * 4 > list.len(buf) - at { return None }
     let mut out: List[String] = list.with_capacity(count)
     for _ in 0u64 .. count {
-        let n: u64 = int.widen(get_u32(buf, mut at)?)
-        if n > list.len(buf) - at { return None }
-        let mut raw: Bytes = list.with_capacity(n)
-        list.append(mut raw, list.slice(buf, at, at + n))
-        match string.from_utf8(take raw) {
-            Ok(take s) => list.push(mut out, take s),
-            Error(_) => return None,
-        }
-        at += n
+        list.push(mut out, get_text(buf, mut at)?)
     }
     if at != list.len(buf) { return None }
     Some(take out)
@@ -61,7 +92,38 @@ pub fn decode_text(take data: Bytes) -> Option[String] {
     match string.from_utf8(take data) { Ok(take text) => Some(take text), Error(_) => None }
 }
 
+pub fn accessible_edit(command: u32, take data: Bytes) -> Option[ui_core.root.AccessibleEdit] {
+    match command {
+        1 => {
+            let mut at = 0u64
+            let start: u64 = int.widen(get_u32(data, mut at)?)
+            let end: u64 = int.widen(get_u32(data, mut at)?)
+            if at != list.len(data) || start > end { return None }
+            Some(SelectBytes(start, end))
+        },
+        2 => Some(ReplaceSelection(decode_text(take data)?)),
+        3 => Some(ReplaceValue(decode_text(take data)?)),
+        _ => None,
+    }
+}
+
 pub fn desktop_event(kind: u32, a0: u32, a1: u32, a2: u32, take data: Bytes) -> Option[ui_core.desktop.Event] {
+    if kind == host.EV_PLATFORM_REPLY {
+        let result: ui_core.desktop.PlatformResult = match a2 {
+            0 => PlatformSuccess(take data),
+            0xffffffff => PlatformUnsupported,
+            0xfffffffe => PlatformCancelled,
+            0xfffffffd => PlatformOverflow,
+            _ => PlatformError(code: a2, details: take data),
+        }
+        return Some(PlatformReply(channel: a0, id: a1, result: take result))
+    }
+    if kind == host.EV_PLATFORM_EVENT {
+        return Some(PlatformEvent(channel: a0, topic: a1, data: take data))
+    }
+    if kind == host.EV_PLATFORM_FRAME && a0 != 0 && a1 > 0 && a1 <= 4096 && a2 > 0 && a2 <= 4096 {
+        return Some(PlatformFrame(channel: a0, width: a1, height: a2))
+    }
     if kind == host.EV_WINDOW_CHANGED { return Some(WindowChanged) }
     if kind == host.EV_APP_STATE {
         if a2 != 0 { return Some(AppReopened) }
@@ -82,7 +144,9 @@ pub fn desktop_event(kind: u32, a0: u32, a1: u32, a2: u32, take data: Bytes) -> 
                 Some(take files) => FilesChosen(take files),
                 None => DialogFailed,
             }
-        } else if a1 == 2 { ButtonChosen(a2) } else { DialogFailed }
+        } else if a1 == 2 { ButtonChosen(a2) }
+        else if a1 == 4 && a2 <= 1 { PrintFinished(completed: a2 != 0) }
+        else { DialogFailed }
         return Some(DialogFinished(id: a0, result: take result))
     }
     if kind == host.EV_OPEN {
@@ -180,6 +244,27 @@ pub fn encode_alert(alert: ui_core.desktop.Alert) -> Bytes {
     out
 }
 
+pub fn encode_typed_panel(panel: ui_core.desktop.FileDialog, types: List[ui_core.desktop.FileType]) -> Option[Bytes] {
+    if list.len(types) + list.len(panel.extensions) > 256 { return None }
+    let mut out = encode_panel(panel)
+    if list.len(types) == 0 { return Some(take out) }
+    if let OpenFolder = panel.kind { return None }
+    put_u32(mut out, int.narrow(list.len(types)))
+    for kind in types {
+        match kind {
+            UniformType(uti) => {
+                put_u32(mut out, 1)
+                put_text(mut out, uti)
+            },
+            MimeType(mime) => {
+                put_u32(mut out, 2)
+                put_text(mut out, mime)
+            },
+        }
+    }
+    Some(take out)
+}
+
 // Menu nesting and total item counts are checked again by the native host.
 fn put_items(mut out: Bytes, items: List[ui_core.desktop.MenuItem], depth: u32) -> bool {
     if depth > 16 || list.len(items) > 1024 { return false }
@@ -225,4 +310,38 @@ pub fn encode_popup(items: List[ui_core.desktop.MenuItem]) -> Option[Bytes] {
     let mut out: Bytes = list.new()
     if !put_items(mut out, items, 1) { return None }
     Some(take out)
+}
+
+// Gesture word 5 holds the kind, NSEventPhase, momentum bit and modifiers.
+// Keep the two delta words independent, including for sideways panning.
+pub fn input_event(
+    kind: u32, a0: u32, a1: u32, a2: u32, a3: u32, flags: u32,
+) -> Option[ui_core.desktop.Event] noalloc {
+    if kind == host.EV_PHYSICAL_KEY {
+        let phase: ui_core.desktop.KeyPhase = match a0 {
+            1 => Press, 2 => Repeat, 3 => Release, 4 => ModifiersChanged, _ => return None,
+        }
+        return Some(PhysicalKey(ui_core.desktop.HardwareKey(
+            phase: phase, scan_code: a1, key_code: a3, mods: a2 & 15,
+            caps_lock: (a2 & 16) != 0, function: (a2 & 32) != 0,
+        )))
+    }
+    if kind != host.EV_GESTURE { return None }
+    let phase: ui_core.desktop.GesturePhase = match (flags >> 8u32) & 255 {
+        0 => GestureDiscrete, 1 => GestureBegan, 2 => GestureStationary, 4 => GestureChanged,
+        8 => GestureEnded, 16 => GestureCancelled, 32 => GestureMayBegin, _ => return None,
+    }
+    let x = float.from_bits32(a0)
+    let y = float.from_bits32(a1)
+    let dx = float.from_bits32(a2)
+    let dy = float.from_bits32(a3)
+    if !float.is_finite(float.widen(x)) || !float.is_finite(float.widen(y)) ||
+        !float.is_finite(float.widen(dx)) || !float.is_finite(float.widen(dy)) { return None }
+    let gesture: ui_core.desktop.Gesture = match flags >> 16u32 {
+        1 => Pan(dx: dx, dy: dy), 2 => Magnify(delta: dx), 3 => Rotate(radians: dx),
+        4 => SmartMagnify, 5 => Swipe(dx: dx, dy: dy), _ => return None,
+    }
+    Some(Trackpad(ui_core.desktop.GestureEvent(
+        x: x, y: y, phase: phase, momentum: (flags & 16) != 0, mods: flags & 15, gesture: gesture,
+    )))
 }

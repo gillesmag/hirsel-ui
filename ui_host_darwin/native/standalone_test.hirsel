@@ -1,0 +1,130 @@
+// Compiled in a disposable workspace with no window, GPU or text grant.
+// The service test runs this executable in a fresh, seeded app bundle.
+pub type Failure = Preferences | Bookmarks | FirstOpen | Mode | FirstRead | Contents | SecondOpen | SecondRead | AfterForget
+    | AppFiles | FileIsolation | FileRestart | RawAccess | Folders | FolderList | FolderAccess
+pub opaque type TestFixture {}
+
+fn create_files(files: Foreign[mac.storage.DarwinStorage]) -> Result[(), Failure] waits {
+    let bad = ["", "a/b", "/absolute", "a:b", ".hidden", ".", "..", "../escape"]
+    for name in bad {
+        let Error(InvalidName) = mac.storage.write(files, Support, name, b"value") else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.read(files, Cache, name, 5) else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.remove(files, Cache, name) else { return Error(FileIsolation) }
+    }
+    let Ok(items) = mac.storage.names(files, Support) else { return Error(AppFiles) }
+    if list.len(items) != 0 { return Error(FileIsolation) }
+    let Ok(None) = mac.storage.read(files, Support, "entry", 5) else { return Error(AppFiles) }
+    if let Error(_) = mac.storage.write(files, Support, "entry", b"first") { return Error(AppFiles) }
+    if let Error(_) = mac.storage.write(files, Support, "entry", b"last") { return Error(AppFiles) }
+    if let Error(_) = mac.storage.write(files, Cache, "entry", b"") { return Error(AppFiles) }
+    let Error(TooLarge) = mac.storage.read(files, Support, "entry", 3) else { return Error(AppFiles) }
+    Ok(())
+}
+
+fn check_files(files: Foreign[mac.storage.DarwinStorage]) -> Result[(), Failure] waits {
+    let Ok(Some(value)) = mac.storage.read(files, Support, "entry", 4) else { return Error(FileRestart) }
+    let Ok(Some(blank)) = mac.storage.read(files, Cache, "entry", 0) else { return Error(FileRestart) }
+    if value != b"last" || blank != b"" { return Error(FileRestart) }
+    let Ok(items) = mac.storage.names(files, Support) else { return Error(FileRestart) }
+    if items != ["entry"] { return Error(FileIsolation) }
+    for name in ["link", "hard", "folder"] {
+        let Error(Unavailable) = mac.storage.read(files, Support, name, 64) else { return Error(FileIsolation) }
+        let Error(Unavailable) = mac.storage.write(files, Support, name, b"change") else { return Error(FileIsolation) }
+        let Error(Unavailable) = mac.storage.remove(files, Support, name) else { return Error(FileIsolation) }
+    }
+    let areas: List[mac.storage.Area] = [Support, Cache]
+    for area in areas {
+        if let Error(_) = mac.storage.remove(files, area, "entry") { return Error(AppFiles) }
+        if let Error(_) = mac.storage.remove(files, area, "entry") { return Error(AppFiles) }
+        let Ok(None) = mac.storage.read(files, area, "entry", 5) else { return Error(AppFiles) }
+    }
+    Ok(())
+}
+
+fn check_folder(
+    folders: Foreign[mac.document.DarwinFolders], bookmarks: Foreign[mac.document.DarwinBookmarks],
+    docs: Foreign[mac.document.DarwinDocuments],
+) -> Result[(), Failure] waits {
+    let Error(CannotReopen) = mac.document.reopen(bookmarks, docs, "assets") else { return Error(Folders) }
+    let Error(CannotReopen) = mac.document.reopen_folder(bookmarks, folders, "fixture") else { return Error(Folders) }
+    let Ok(take root) = mac.document.reopen_folder(bookmarks, folders, "assets") else { return Error(Folders) }
+    let Ok(entries) = mac.document.folder_entries(root, "") else { return Error(FolderList) }
+    let mut found = false
+    let mut nested = false
+    for entry in entries {
+        if entry.name == "test.txt" {
+            let RegularFile(size) = entry.kind else { return Error(FolderList) }
+            found = size == 5
+        } else if entry.name == "2.0x" {
+            let Subfolder = entry.kind else { return Error(FolderList) }
+            nested = true
+        } else if entry.name == "link" || entry.name == "3x" { return Error(FolderList) }
+    }
+    if !found || !nested { return Error(FolderList) }
+    let Ok(children) = mac.document.folder_entries(root, "2.0x") else { return Error(FolderList) }
+    if list.len(children) != 2 { return Error(FolderList) }
+    let Error(ExceedsLimit) = mac.document.read_in_folder(root, "test.txt", 4) else { return Error(FolderAccess) }
+    let Error(InvalidPath) = mac.document.read_in_folder(root, "../guide.html", 9999) else { return Error(FolderAccess) }
+    let Error(MissingChild) = mac.document.read_in_folder(root, "missing", 5) else { return Error(FolderAccess) }
+    if let Ok(_) = mac.document.read_in_folder(root, "link", 5) { return Error(FolderAccess) }
+    if let Ok(_) = mac.document.read_in_folder(root, "3x/test.txt", 30) { return Error(FolderAccess) }
+    if let Error(_) = mac.document.remember_folder(bookmarks, "another", root) { return Error(Folders) }
+    if let Error(_) = mac.document.forget(bookmarks, "assets") { return Error(Folders) }
+    let Ok(take again) = mac.document.reopen_folder(bookmarks, folders, "another") else { return Error(Folders) }
+    if let Error(_) = mac.document.forget(bookmarks, "another") { return Error(Folders) }
+    let Ok(data) = mac.document.read_in_folder(again, "2.0x/test.txt", 10) else { return Error(FolderAccess) }
+    if data != b"retina" { return Error(FolderAccess) }
+    Ok(())
+}
+
+pub fn main(
+    auth: Foreign[mac.auth.DarwinAuthentication],
+    prefs: Foreign[mac.preferences.DarwinPreferences],
+    files: Foreign[mac.storage.DarwinStorage],
+    bookmarks: Foreign[mac.document.DarwinBookmarks],
+    docs: Foreign[mac.document.DarwinDocuments],
+    folders: Foreign[mac.document.DarwinFolders],
+    seed: Foreign[TestFixture], argv: Args,
+) -> Result[(), Failure] waits {
+    for i in 0 .. args.len(argv) {
+        if let Some(word) = args.get(argv, i) {
+            if word == "--seed" {
+                if fixture.seed(seed) == 0 { return Error(Bookmarks) }
+                return create_files(files)
+            }
+            if word == "--raw" {
+                let Error(Unavailable) = mac.storage.names(files, Cache) else { return Error(RawAccess) }
+                return Ok(())
+            }
+            if word == "--redirected" {
+                let Error(Unavailable) = mac.storage.write(files, Cache, "entry", b"escape") else {
+                    return Error(FileIsolation)
+                }
+                return Ok(())
+            }
+        }
+    }
+    let _ = mac.auth.capabilities(auth)
+    check_files(files)?
+    let Ok(Some(PrefStrings(text))) = mac.preferences.get(prefs, "persist") else { return Error(Preferences) }
+    if text != ["Café", "", "🦊"] { return Error(Preferences) }
+    if let Error(_) = mac.preferences.clear(prefs) { return Error(Preferences) }
+    let Ok(keys) = mac.preferences.keys(prefs) else { return Error(Preferences) }
+    if list.len(keys) != 0 { return Error(Preferences) }
+
+    check_folder(folders, bookmarks, docs)?
+    let Ok(names) = mac.document.remembered(bookmarks) else { return Error(Bookmarks) }
+    if names != ["fixture"] { return Error(Bookmarks) }
+    let Ok(take doc) = mac.document.reopen(bookmarks, docs, "fixture") else { return Error(FirstOpen) }
+    let Error(WrongMode) = mac.document.write(doc, b"change") else { return Error(Mode) }
+    let Ok(data) = mac.document.read(doc, 10) else { return Error(FirstRead) }
+    if data != b"hello" { return Error(Contents) }
+    if let Error(_) = mac.document.remember(bookmarks, "second", doc) { return Error(Bookmarks) }
+    if let Error(_) = mac.document.forget(bookmarks, "fixture") { return Error(Bookmarks) }
+    let Error(NotFound) = mac.document.reopen(bookmarks, docs, "fixture") else { return Error(Bookmarks) }
+    let Ok(take again) = mac.document.reopen(bookmarks, docs, "second") else { return Error(SecondOpen) }
+    if let Error(_) = mac.document.forget(bookmarks, "second") { return Error(Bookmarks) }
+    let Ok(still_open) = mac.document.read(again, 10) else { return Error(SecondRead) }
+    if still_open != b"hello" { return Error(AfterForget) }
+    Ok(())
+}

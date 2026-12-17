@@ -90,9 +90,17 @@ typedef struct {
     float depth_scale;
 } Globals;
 
+#define FRAME_SLOTS 8u // fs_frames in shaders/uber.metal
+typedef struct DirectFrame DirectFrame;
+
 typedef struct DarwinGpuState {
     struct DarwinGpuState *next;
     _Atomic(void *) pending;
+    atomic_uint refs;
+    atomic_uint uses_frames;
+    DirectFrame *frames[FRAME_SLOTS];
+    id pipe_frames;
+    void *frame_cache;
     id device;
     id queue;
     id layer;
@@ -310,10 +318,14 @@ static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex) {
     return 1;
 }
 
+#include "darwin_textures.h"
+
 typedef struct {
     id instances;
     id outlines;
     id images;
+    BOOL has_frames;
+    FrameBindings frames;
 } FrameBuffers;
 
 // One render pass over instances [base, base + count) into `target`: the early-Z opaque
@@ -352,7 +364,13 @@ static void encode_batch(
         MSG5(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
              uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
 
-        MSG1(void, enc, SEL_("setRenderPipelineState:"), id, st->pipe_alpha);
+        if (bufs->has_frames) {
+            MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, bufs->frames.posters,
+                 size_t, sizeof(bufs->frames.posters), uint64_t, 4ull);
+            for (uint32_t i = 0; i < FRAME_SLOTS * 2; ++i)
+                MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, bufs->frames.textures[i], uint64_t, i);
+        }
+        MSG1(void, enc, SEL_("setRenderPipelineState:"), id, bufs->has_frames ? st->pipe_frames : st->pipe_alpha);
         MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_alpha);
         MSG5(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
              uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
@@ -406,6 +424,9 @@ static id depth_texture_for(DarwinGpuState *st, id color_tex) {
 
 static void destroy_state(DarwinGpuState *st) {
     trace_release(st->trace);
+    for (uint32_t i = 0; i < FRAME_SLOTS; ++i) release_frame(st->frames[i]);
+    if (st->frame_cache) CFRelease(st->frame_cache);
+    release(&st->pipe_frames);
     release(&st->image_buf);
     release(&st->outline_buf);
     release(&st->depth_tex);
@@ -435,6 +456,8 @@ void *hdarg_create(
         objc_autoreleasePoolPop(pool);
         return NULL;
     }
+    atomic_init(&st->refs, 1);
+    atomic_init(&st->uses_frames, 0);
     st->device = MTLCreateSystemDefaultDevice();
     if (!st->device) {
         free(st);
@@ -542,7 +565,7 @@ void hdarg_destroy(void *gpu) {
         id pending = atomic_exchange(&st->pending, NULL);
         release(&pending);
     }
-    if (st) destroy_state(st);
+    release_gpu(st);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -560,40 +583,41 @@ int32_t hdarg_resize(void *gpu, uint32_t width, uint32_t height, float scale_fac
     return 0;
 }
 
+// A frame still in flight keeps its own reference to the previous buffer.
+// Only commit the replacement after a successful allocation. In particular,
+// an atlas update must never silently replace a real image with a placeholder.
+static int32_t replace_words(id device, id *slot, const uint32_t *words, uint64_t count) {
+    if (!device || !slot || (count && !words)) return -1;
+    id replacement = NULL;
+    if (count) {
+        uint64_t limit = MSG0(uint64_t, device, SEL_("maxBufferLength"));
+        if (count > limit / sizeof(uint32_t)) return -2;
+        // MTLResourceStorageModeShared = 0
+        replacement = MSG3(id, device, SEL_("newBufferWithBytes:length:options:"),
+                           const void *, words, size_t, (size_t)(count * sizeof(uint32_t)), uint64_t, 0ull);
+        if (!replacement) return -2;
+    }
+    release(slot);
+    *slot = replacement;
+    return 0;
+}
+
 int32_t hdarg_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t texels_len, uint64_t generation) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (!st || !st->device) {
-        objc_autoreleasePoolPop(pool);
-        return -1;
-    }
-    // A frame still in flight keeps its own reference to the previous buffer.
-    release(&st->outline_buf);
-    if (texels_len > 0u) {
-        // MTLResourceStorageModeShared = 0
-        st->outline_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
-                               const void *, texels_ptr, size_t, (size_t)(texels_len * sizeof(uint32_t)), uint64_t, 0ull);
-    }
-    st->outline_gen = generation;
+    int32_t rc = st ? replace_words(st->device, &st->outline_buf, texels_ptr, texels_len) : -1;
+    if (!rc) st->outline_gen = generation;
     objc_autoreleasePoolPop(pool);
-    return 0;
+    return rc;
 }
 
 // Packed premultiplied RGBA8 words of ui_core.image.ImageStore, sampled by KIND_IMAGE instances.
 int32_t hdarg_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (!st || !st->device) {
-        objc_autoreleasePoolPop(pool);
-        return -1;
-    }
-    release(&st->image_buf);
-    if (pixels_len > 0u) {
-        st->image_buf = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
-                             const void *, pixels_ptr, size_t, (size_t)(pixels_len * sizeof(uint32_t)), uint64_t, 0ull);
-    }
+    int32_t rc = st ? replace_words(st->device, &st->image_buf, pixels_ptr, pixels_len) : -1;
     objc_autoreleasePoolPop(pool);
-    return 0;
+    return rc;
 }
 
 // Encodes one whole frame of the instance stream into `color_tex`.
@@ -611,9 +635,10 @@ static void encode_frame(
     };
     uint64_t inst_count = instances_len / 32u;
 
-    FrameBuffers bufs = { NULL, st->outline_buf, st->image_buf };
+    FrameBuffers bufs = {.outlines = st->outline_buf, .images = st->image_buf};
     id placeholder = NULL;
     if (inst_count > 0u) {
+        bufs.has_frames = capture_frames(st, cmd, &bufs.frames);
         // MTLResourceStorageModeShared = 0. The command buffer retains the buffers until it completes.
         bufs.instances = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
                               const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
@@ -845,7 +870,8 @@ int32_t hdarg_render_offscreen(
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
     uint64_t need = (uint64_t)width * (uint64_t)height * 4u;
-    if (!st || !st->queue || !st->pipe_opaque || width == 0u || height == 0u || out_rgba_len < need) {
+    if (!st || !st->queue || !st->pipe_opaque || !width || !height || width > 16384 || height > 16384 ||
+        !out_rgba_ptr || out_rgba_len < need) {
         objc_autoreleasePoolPop(pool);
         return -1;
     }

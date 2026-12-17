@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Exercises the window archive in a local AppKit session without moving the mouse.
 set -euo pipefail
+case "${1:-}" in
+    ""|--build-only) ;;
+    *) echo "usage: $0 [--build-only]" >&2; exit 2 ;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -16,6 +20,7 @@ cat > "$contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 xcrun clang -Wall -Werror -I"$stage" "$root/native/pointer_test.m" \
-    "$root/native/aarch64-apple-darwin/libhirsel_darwin_win.a" \
-    -framework AppKit -framework QuartzCore -o "$contents/MacOS/test-pointer"
+    "$root/native/aarch64-apple-darwin"/libhirsel_darwin_{win,gpu}.a \
+    -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo -o "$contents/MacOS/test-pointer"
+if [ "${1:-}" = --build-only ]; then exit 0; fi
 "$contents/MacOS/test-pointer"

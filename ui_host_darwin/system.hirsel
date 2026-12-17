@@ -1,0 +1,109 @@
+// Read-only Foundation queries, including in an app without an open window.
+// A returned path neither creates a directory nor grants file access.
+pub opaque type DarwinSystem {}
+pub opaque type DarwinResources {}
+
+pub type Directory =
+    Temporary | ApplicationSupport | ApplicationCache | Library | Documents
+    | Downloads | Desktop | Pictures | Movies | Music | BundleResources
+
+pub type AppInfo {
+    name: String,
+    identifier: String,
+    version: String,
+    build: String,
+    os_version: String,
+}
+
+pub type RegionalSettings {
+    locale: String,
+    time_zone: String,
+    use_24_hour_clock: bool,
+    metric: bool,
+    // In order of preference, as returned by NSLocale.
+    languages: List[String],
+}
+
+fn query(cap: Foreign[DarwinSystem], kind: u32) -> Option[Bytes] waits {
+    let mut out: Bytes = list.new()
+    list.fill(mut out, 256, 0u8)
+    let mut n: u64 = int.widen(foundation_native.query(cap, kind, mut out))
+    if n > list.len(out) {
+        list.clear(mut out)
+        list.fill(mut out, n, 0u8)
+        n = int.widen(foundation_native.query(cap, kind, mut out))
+    }
+    if n == 0 || n > list.len(out) { return None }
+    list.truncate(mut out, n)
+    Some(take out)
+}
+
+// Support and cache paths end in the bundle identifier when there is one.
+// BundleResources is unavailable for unbundled executables.
+pub fn directory(cap: Foreign[DarwinSystem], kind: Directory) -> Option[String] waits {
+    let code: u32 = match kind {
+        Temporary => 0, Library => 5, Documents => 9, Desktop => 12, ApplicationCache => 13,
+        ApplicationSupport => 14, Downloads => 15, Movies => 17, Music => 18, Pictures => 19,
+        BundleResources => 100,
+    }
+    wire.decode_text(query(cap, code)?)
+}
+
+// A raw executable has a process name and OS version but no bundle id,
+// marketing version or build number. Missing fields are empty strings.
+pub fn app_info(cap: Foreign[DarwinSystem]) -> Option[AppInfo] waits {
+    let fields = wire.decode_strings(query(cap, 101)?)?
+    if list.len(fields) != 5 { return None }
+    Some(AppInfo(
+        name: string.from(fields[0]), identifier: string.from(fields[1]),
+        version: string.from(fields[2]), build: string.from(fields[3]),
+        os_version: string.from(fields[4]),
+    ))
+}
+
+// Query again on SigDesktop(SettingsChanged).
+pub fn regional_settings(cap: Foreign[DarwinSystem]) -> Option[RegionalSettings] waits {
+    let fields = wire.decode_strings(query(cap, 102)?)?
+    if list.len(fields) < 4 { return None }
+    let mut languages: List[String] = list.new()
+    for i in 4 .. list.len(fields) { list.push(mut languages, string.from(fields[i])) }
+    Some(RegionalSettings(
+        locale: string.from(fields[0]), time_zone: string.from(fields[1]),
+        use_24_hour_clock: fields[2] == "1", metric: fields[3] == "1",
+        languages: take languages,
+    ))
+}
+
+// Read a resource installed by Pyra from Contents/Resources. Only regular
+// files below this app's resource directory, without following symlinks.
+pub fn read_resource(cap: Foreign[DarwinResources], name: String, max_bytes: u64) -> Option[Bytes] waits {
+    let mut data: Bytes = list.new()
+    let size = bundle_native.read(cap, string.as_bytes(name), mut data)
+    if size < 0 || int.unsigned_abs(size) > max_bytes { return None }
+    if size != 0 {
+        list.fill(mut data, int.unsigned_abs(size), 0u8)
+        if bundle_native.read(cap, string.as_bytes(name), mut data) != size { return None }
+    }
+    Some(take data)
+}
+
+pub type ResourceVariant {
+    name: String,
+    scale: f32,
+}
+
+// Resolve a nominal 1x resource for a window's backing scale. Accept
+// both icons/2.0x/open.png and icons/open@2x.png. The returned path
+// is still relative to Contents/Resources. Re-resolve on scale changes.
+pub fn resolve_resource(cap: Foreign[DarwinResources], name: String, scale: f32) -> Option[ResourceVariant] waits {
+    let mut out: Bytes = list.new()
+    list.fill(mut out, 1032, 0u8)
+    let n: u64 = int.widen(bundle_native.variant(cap, string.as_bytes(name), scale, mut out))
+    if n < 9 || n > list.len(out) { return None }
+    list.truncate(mut out, n)
+    let mut at = 0u64
+    let density = float.from_bits32(wire.get_u32(out, mut at)?)
+    let path = wire.get_text(out, mut at)?
+    if at != n || !float.is_finite(float.widen(density)) || !float.gt(density, 0.0) { return None }
+    Some(ResourceVariant(name: take path, scale: density))
+}

@@ -1,6 +1,6 @@
 // pyra: builds an app of this UI framework and packages it for the system it runs on.
 //
-//     pyra build [DIR] [--release] [--no-sign]    compile DIR and bundle it
+//     pyra build [DIR] [--release] [--no-sign] [--no-register]    compile DIR and bundle it
 //     pyra run   [DIR] [--release] [--no-sign]    build, then open the bundle
 //
 // DIR is a package with a hirsel.hcfg and a pyra.toml (see manifest.hirsel), relative to the
@@ -16,6 +16,8 @@ fn usage() -> String {
     #|  pyra help                                  Show this text
     #|  pyra version                               Show pyra's version
     #|
+    #|Use --no-register to skip macOS Launch Services registration during a build.
+    #|
     #|DIR defaults to the current directory. It holds a hirsel.hcfg and a pyra.toml.
     #|
 }
@@ -29,11 +31,12 @@ pub type Request {
     dir: String,
     release: bool,
     sign: bool,
+    register: bool,
 }
 
 // `words` are the arguments after `pyra`.
 pub fn parse_args(words: List[String]) -> Result[Request, String] {
-    let mut req = Request(command: Help, dir: string.new(), release: false, sign: true)
+    let mut req = Request(command: Help, dir: string.new(), release: false, sign: true, register: true)
     let mut have_command = false
     let mut have_dir = false
     for w in words {
@@ -41,6 +44,8 @@ pub fn parse_args(words: List[String]) -> Result[Request, String] {
             req.release = true
         } else if w == "--no-sign" {
             req.sign = false
+        } else if w == "--no-register" {
+            req.register = false
         } else if w == "--help" || w == "-h" {
             req.command = Help
             return Ok(take req)
@@ -105,6 +110,9 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     let hcfg = read_text(work, macos.join(req.dir, "hirsel.hcfg"))?
     let dir_name = if string.byte_len(req.dir) > 0 { string.from(std.path.name(req.dir)) } else { string.from(std.path.name(cwd)) }
     let app = manifest.parse(toml_text, dir_name, hcfg)?
+    if target.os == Macos && app.swift_services && !req.sign {
+        return Error("swift_services requires signing the embedded library and the app")
+    }
     let release = req.release || app.release
 
     let binary = "target/\(app.binary)"
@@ -116,14 +124,17 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     if release { tool.arg(mut args, "--release") }
     tool.arg(mut args, "-o")
     tool.arg(mut args, macos.join(cwd, binary))
-    tool.run(t, "hirsel", take args, true)?
+    let compiler = if target.os == Macos && app.google_sign_in { "hirsel-google" }
+        else if target.os == Macos && app.swift_services { "hirsel-swift" }
+        else if target.os == Macos && app.native_services { "hirsel-macos" } else { "hirsel" }
+    tool.run(t, compiler, take args, true)?
 
     if target.os != Macos {
         say(t, "Built \(binary)\n")
         return Ok(take binary)
     }
     say(t, "Bundling \(app.name).app (\(app.identifier) \(app.version))\n")
-    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign)?
+    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign, req.register)?
     say(t, "Built \(bundle)\n")
     Ok(take bundle)
 }

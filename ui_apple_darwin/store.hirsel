@@ -1,0 +1,128 @@
+// StoreKit 2. Install early and keep one channel alive for the lifetime
+// of the store. Treat events as a prompt to reconcile with StoreKit.
+// Only verified transactions are delivered. The app decides what access
+// an item grants and explicitly finishes it after durable delivery.
+pub opaque type DarwinStore {}
+
+pub type Product: codec {
+    product_id: String,
+    kind: String,
+    name: String,
+    description: String,
+    display_price: String,
+    price: String,
+    currency: String,
+}
+
+pub type Transaction: codec {
+    id: String,
+    original_id: String,
+    product_id: String,
+    kind: String,
+    account_token: String,
+    environment: String,
+    jws: String,
+    // Unix milliseconds. Zero for absent expiration and revocation.
+    purchased_ms: u64,
+    expires_ms: u64,
+    revoked_ms: u64,
+    upgraded: bool,
+}
+
+pub type Snapshot: codec {
+    verified: List[Transaction],
+    unverified: u32,
+}
+
+pub type Purchase = Purchased(Transaction) | Pending
+pub type Event = Updated(Transaction) | VerificationFailed | RefreshNeeded
+
+pub fn install(cap: Foreign[DarwinStore], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, store_native.register(cap), channel, b"")
+}
+
+pub fn can_make_payments(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn allowed(take result: ui_core.desktop.PlatformResult) -> Result[bool, service.Failure] {
+    let data = service.payload(take result)?
+    if list.len(data) != 1 || data[0] > 1 { return Error(InvalidReply) }
+    Ok(data[0] == 1)
+}
+
+// The latest completed query replaces the channel's product catalog.
+pub fn query_products(win: mac.host.DarwinWindow, channel: u32, id: u32, ids: List[String]) -> bool waits {
+    if list.len(ids) == 0 || list.len(ids) > 100 { return false }
+    for product in ids { if !service.valid_name(product) { return false } }
+    mac.host.call_plugin(win, channel, id, 2, mac.wire.encode_strings(ids))
+}
+
+pub fn products(take result: ui_core.desktop.PlatformResult) -> Result[List[Product], service.Failure] {
+    service.parse(service.payload(take result)?)
+}
+
+// Invoke on a user action, using a previously displayed product from the
+// catalog. Pass a UUID as the optional app account token, or "" to omit.
+pub fn purchase(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, product_id: String, account_token: String,
+) -> bool waits {
+    if !service.valid_name(product_id) || string.byte_len(account_token) > 36 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, product_id)
+    mac.wire.put_text(mut args, account_token)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+fn valid_transaction(t: Transaction) -> bool noalloc {
+    service.valid_name(t.id) && service.valid_name(t.original_id) && service.valid_name(t.product_id) &&
+        t.jws != "" && t.kind != "" && t.environment != ""
+}
+
+pub fn purchase_result(take result: ui_core.desktop.PlatformResult) -> Result[Purchase, service.Failure] {
+    let data = service.payload(take result)?
+    if list.len(data) == 0 { return Ok(Pending) }
+    let t: Transaction = service.parse(take data)?
+    if !valid_transaction(t) { return Error(InvalidReply) }
+    Ok(Purchased(take t))
+}
+
+pub fn entitlements(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 4, b"")
+}
+
+pub fn unfinished(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 5, b"")
+}
+
+// AppStore.sync can prompt. Call only from an explicit Restore action.
+pub fn restore(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 6, b"")
+}
+
+// For entitlements, unfinished and restore. Never grant access based on
+// unverified items. Check revocations, expiry and upgrades for each type.
+pub fn snapshot(take result: ui_core.desktop.PlatformResult) -> Result[Snapshot, service.Failure] {
+    let items: Snapshot = service.parse(service.payload(take result)?)?
+    for item in items.verified { if !valid_transaction(item) { return Error(InvalidReply) } }
+    Ok(take items)
+}
+
+// Finish only after delivering the entitlement or handling the revocation.
+// The host rechecks the verified unfinished list before acknowledging it.
+pub fn finish(win: mac.host.DarwinWindow, channel: u32, id: u32, transaction_id: String) -> bool waits {
+    if !service.valid_name(transaction_id) || string.byte_len(transaction_id) > 20 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, transaction_id)
+    mac.host.call_plugin(win, channel, id, 7, args)
+}
+
+pub fn event(topic: u32, take data: Bytes) -> Option[Event] {
+    if topic == 2 && list.len(data) == 0 { return Some(VerificationFailed) }
+    if topic == 3 && list.len(data) == 0 { return Some(RefreshNeeded) }
+    if topic != 1 { return None }
+    let item: Result[Transaction, service.Failure] = service.parse(take data)
+    let Ok(take t) = take item else { return Some(RefreshNeeded) }
+    if !valid_transaction(t) { return Some(RefreshNeeded) }
+    Some(Updated(take t))
+}

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Build a macOS application with an explicit Apple host link profile.
+
+Hirsel 0.5.2's --cc driver cannot resolve the installed FFI stubs. Keep the
+original compiler, runtime, symbol allowlists, and archive checks intact.
+Supply a separate relocatable host recipe containing the Apple frameworks
+that the app requests. Only the OS loader loads those frameworks.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TARGET = "aarch64-apple-darwin"
+FRAMEWORKS = (
+    "AVFoundation", "AVKit", "AuthenticationServices", "CoreImage",
+    "LocalAuthentication", "PDFKit", "UniformTypeIdentifiers",
+    "UserNotifications", "WebKit",
+)
+
+
+def prepare(directory, swift_digest=None):
+    if swift_digest is not None and (len(swift_digest) != 64 or
+                                     any(c not in "0123456789abcdef" for c in swift_digest)):
+        raise SystemExit("Expected the SHA-256 of the installed Swift services library.")
+    executable = shutil.which(os.environ.get("HIRSEL", "hirsel"))
+    if not executable:
+        raise SystemExit("Install Hirsel or set HIRSEL to the packaged compiler.")
+    compiler = Path(executable).resolve()
+    root = compiler.parent
+    out = Path(directory).resolve()
+    if root == out or root in out.parents:
+        raise SystemExit("Use a separate directory outside the Hirsel installation.")
+    recipe = Path("link") / (TARGET + ".json")
+    if compiler.name != "hirsel" or not (root / "hirsel-core-toolchain.json").is_file() or not (root / recipe).is_file():
+        raise SystemExit("The macOS host requires a packaged Apple Silicon Hirsel toolchain.")
+    original = json.loads((root / recipe).read_text())
+    if (original.get("schema") != 5 or original.get("target") != TARGET
+            or original.get("native_foreign") is not None
+            or not isinstance(original.get("args"), list)
+            or "AppKit" not in original.get("system", {})):
+        raise SystemExit("Unknown Hirsel link recipe. Expected the macOS 0.5.2 layout.")
+    if out.exists():
+        raise SystemExit("The output directory must be new.")
+    out.mkdir(mode=0o700, parents=True)
+    # Copy-on-write on APFS. Only the private app profile receives new
+    # operands. Include the installation records to retain identity checks.
+    for entry in ("hirsel", "hirsel-build.json", "hirsel-core-toolchain.json",
+                  "bin", "lib", "link", "runtime", "core-packages"):
+        src = root / entry
+        if entry == "hirsel-build.json" and not src.exists():
+            continue
+        if src.is_symlink():
+            raise SystemExit(f"Expected a self-contained toolchain at {src}")
+        subprocess.run(["/bin/cp", "-cR", str(src), str(out)], check=True)
+    kit = Path("link/kit") / TARGET
+    if (out / kit).resolve() != out / kit or (out / recipe).is_symlink():
+        raise SystemExit("Expected a self-contained macOS link kit.")
+    # These are host dependencies only. Empty export lists add no native
+    # import permissions. Hirsel hashes the profile and each link input.
+    libraries = [(name, f"/System/Library/Frameworks/{name}.framework/Versions/A/{name}")
+                 for name in FRAMEWORKS]
+    if swift_digest:
+        # A separate, explicitly selected Pyra profile. The application
+        # bundles and signs this exact host alongside its executable.
+        libraries.append(("HirselAppleServices-" + swift_digest,
+                          "@executable_path/../Frameworks/libHirselAppleServices.dylib"))
+    for name, install_name in libraries:
+        path = kit / ("host-" + name + ".tbd")
+        with (out / path).open("x") as stub:
+            stub.write(f"""--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: '{install_name}'
+current-version: 1
+exports: []
+...
+""")
+        original["args"].extend(["-needed_library", str(path)])
+    (out / recipe).write_text(json.dumps(original) + "\n")
+    return out / "hirsel"
+
+
+def main(args):
+    if len(args) == 3 and args[0] == "--prepare-swift":
+        print(prepare(args[1], args[2]))
+        return 0
+    if len(args) == 2 and args[0] == "--prepare":
+        print(prepare(args[1]))
+        return 0
+    if not args or args[0] not in ("build", "run", "test"):
+        raise SystemExit("usage: tools/pyra/macos-host {build|run|test} [hirsel arguments...]")
+    with tempfile.TemporaryDirectory(prefix="hirsel-macos-") as directory:
+        compiler = prepare(Path(directory) / "host")
+        # A compiler resident is keyed to the toolchain path. No later
+        # invocation can reuse the resident of this one-shot profile.
+        env = dict(os.environ, HIRSEL_NO_RESIDENT="1")
+        return subprocess.run([str(compiler), *args], env=env).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -6,9 +6,6 @@
 enum { MouseMove = 1, MouseDown = 2, MouseUp = 3, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
 enum { WindowState = 15, BeginMove = 5, SystemTitlebar = 8, CompactTitlebar = 10 };
 
-// The window archive gets its drawing surface from the renderer in the app.
-void *hdarg_take_pending_drawable(void *layer) { return NULL; }
-
 static NSInteger front(NSWindow *window, NSPoint location) {
     return [NSWindow windowNumberAtPoint:[window convertPointToScreen:location]
             belowWindowWithWindowNumber:0];

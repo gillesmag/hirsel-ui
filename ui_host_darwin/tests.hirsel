@@ -159,3 +159,129 @@ fn panels_and_menus_encode_native_options_and_limit_depth() -> Result[(), ()] {
     if let Some(_) = wire.encode_popup(items) { return Error(()) }
     Ok(())
 }
+@test
+fn accessibility_edits_reject_invalid_offsets_and_utf8() -> Result[(), ()] {
+    let Some(SelectBytes(start: 1, end: 5)) = wire.accessible_edit(1, [1, 0, 0, 0, 5, 0, 0, 0]) else { return Error(()) }
+    let None = wire.accessible_edit(1, [5, 0, 0, 0, 0, 0, 0, 0]) else { return Error(()) }
+    let None = wire.accessible_edit(1, [1, 0, 0, 0]) else { return Error(()) }
+    let None = wire.accessible_edit(2, [255]) else { return Error(()) }
+    let Some(ReplaceSelection(text)) = wire.accessible_edit(2, b"abc") else { return Error(()) }
+    assert(text == "abc")
+    let Some(ReplaceValue(value)) = wire.accessible_edit(3, []) else { return Error(()) }
+    assert(value == "")
+    Ok(())
+}
+
+@test
+fn raw_input_preserves_phases_and_separates_hardware_from_text() -> Result[(), ()] {
+    let x = float.to_bits32(40.0)
+    let y = float.to_bits32(3.0)
+    let flags = (1u32 << 16) | (4u32 << 8) | 16 | ui_core.root.MOD_META
+    let Some(Trackpad(g)) = wire.input_event(28, x, y, x, y, flags) else { return Error(()) }
+    assert(g.phase == GestureChanged && g.momentum && g.mods == ui_core.root.MOD_META)
+    let Pan(dx, dy) = g.gesture else { return Error(()) }
+    assert(float.eq(dx, 40.0) && float.eq(dy, 3.0))
+    let Some(PhysicalKey(k)) = wire.input_event(29, 2, 39, 49, 65, 0) else { return Error(()) }
+    assert(k.phase == Repeat && k.scan_code == 39 && k.key_code == 65 && k.mods == 1 && k.caps_lock && k.function)
+    if let Some(_) = wire.input_event(28, x, y, x, y, 0) { return Error(()) }
+    if let Some(_) = wire.input_event(28, x, y, 0x7f800000, y, flags) { return Error(()) }
+    if let Some(_) = wire.input_event(29, 0, 39, 49, 0, 0) { return Error(()) }
+    Ok(())
+}
+
+@test
+fn media_types_extend_existing_panels_without_changing_folder_selection() -> Result[(), ()] {
+    let filters: List[ui_core.desktop.FileType] = [UniformType("public.image"), MimeType("video/mp4")]
+    let panel = ui_core.desktop.file_dialog(OpenFile)
+    let Some(data) = wire.encode_typed_panel(panel, filters) else { return Error(()) }
+    let n = list.len(wire.encode_panel(panel))
+    assert(data[n] == 2 && data[n + 4] == 1 && data[n + 8] == 12 && data[n + 24] == 2)
+    if let Some(_) = wire.encode_typed_panel(ui_core.desktop.file_dialog(OpenFolder), filters) { return Error(()) }
+    Ok(())
+}
+@test
+fn plugin_messages_preserve_ids_status_and_arbitrary_bytes() -> Result[(), ()] {
+    assert(host.EV_PLATFORM_REPLY == 31 && host.EV_PLATFORM_EVENT == 32)
+    let reply = host.EV_PLATFORM_REPLY
+    let Some(PlatformReply(channel: 7, id: 42, result: PlatformSuccess(data))) =
+        wire.desktop_event(reply, 7, 42, 0, [0, 255, 0]) else { return Error(()) }
+    assert(list.len(data) == 3 && data[1] == 255)
+    let Some(PlatformReply(channel: 8, id: 41, result: PlatformError(code: 13, details: detail))) =
+        wire.desktop_event(reply, 8, 41, 13, b"text") else { return Error(()) }
+    assert(detail == b"text")
+    let Some(PlatformReply(channel: 9, id: 0, result: PlatformUnsupported)) =
+        wire.desktop_event(reply, 9, 0, 0xffffffff, b"") else { return Error(()) }
+    let Some(PlatformReply(channel: 9, id: 1, result: PlatformCancelled)) =
+        wire.desktop_event(reply, 9, 1, 0xfffffffe, b"") else { return Error(()) }
+    let Some(PlatformReply(channel: 9, id: 2, result: PlatformOverflow)) =
+        wire.desktop_event(reply, 9, 2, 0xfffffffd, b"") else { return Error(()) }
+    let Some(PlatformEvent(channel: 4, topic: 3, data: event)) =
+        wire.desktop_event(host.EV_PLATFORM_EVENT, 4, 3, 0, b"hello") else { return Error(()) }
+    assert(event == b"hello")
+    let mut at = 18446744073709551615u64
+    let None = wire.get_u32(data, mut at) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn authentication_never_accepts_a_malformed_reply() -> Result[(), ()] {
+    assert(auth.outcome(PlatformSuccess([1])) == Authenticated)
+    assert(auth.outcome(PlatformSuccess([1, 0])) == AuthFailed)
+    assert(auth.outcome(PlatformSuccess([])) == AuthFailed)
+    assert(auth.outcome(PlatformSuccess([0])) == AuthFailed)
+    assert(auth.outcome(PlatformError(code: 8, details: [])) == LockedOut)
+    assert(auth.outcome(PlatformError(code: 2001, details: [])) == AuthBusy)
+    assert(auth.outcome(PlatformError(code: 2002, details: [])) == InvalidReason)
+    assert(auth.outcome(PlatformError(code: 777, details: [1])) == AuthFailed)
+    assert(auth.outcome(PlatformCancelled) == AuthCancelled)
+    assert(auth.outcome(PlatformOverflow) == AuthFailed)
+    Ok(())
+}
+
+@test
+fn web_navigation_and_controls_decode_only_complete_payloads() -> Result[(), ()] {
+    let fields = wire.encode_strings(["https://example.org", "Hi ☁", "0", "1", "0"])
+    let Some(Finished(page)) = webview.navigation(2, take fields) else { return Error(()) }
+    assert(page.title == "Hi ☁" && !page.loading && page.can_go_back && !page.can_go_forward)
+    let None = webview.navigation(1, wire.encode_strings(["", "", "2", "0", "0"])) else { return Error(()) }
+    let None = webview.navigation(2, wire.encode_strings(["", ""])) else { return Error(()) }
+    let None = webview.navigation(4, [255]) else { return Error(()) }
+    let None = webview.navigation(5, [0]) else { return Error(()) }
+    let Some(ProcessTerminated) = webview.navigation(5, []) else { return Error(()) }
+    let None = webview.navigation(6, [255]) else { return Error(()) }
+    let Some(ScriptMessage(text)) = webview.navigation(6, b"ready") else { return Error(()) }
+    assert(text == "ready")
+    let Some(Blocked(url)) = webview.navigation(4, b"file:///private") else { return Error(()) }
+    assert(url == "file:///private")
+    let mut text: Bytes = [3, 0, 0, 0]
+    wire.put_text(mut text, "🦊")
+    let Some(Editing(edit)) = controls.event(2, text) else { return Error(()) }
+    assert(edit == "🦊")
+    list.push(mut text, 0)
+    let None = controls.event(2, text) else { return Error(()) }
+    let None = controls.event(2, [1, 0, 0, 0]) else { return Error(()) }
+    let None = controls.event(1, [2, 0, 0, 0, 2, 0, 0, 0]) else { return Error(()) }
+    let None = controls.event(1, [4, 0, 0, 0, 0, 0, 128, 127]) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn playback_handles_unknown_duration_and_rejects_bad_flags_or_nan() -> Result[(), ()] {
+    let mut data: Bytes = list.new()
+    let words: List[u32] = [2, 2, 123, 4294967295, float.to_bits32(0.5), float.to_bits32(1.0), 3]
+    for word in words { wire.put_u32(mut data, word) }
+    let Some(Changed(play)) = video.event(1, data) else { return Error(()) }
+    assert(play.transport == Playing && play.state == Ready && play.muted && play.looping)
+    assert(play.position_ms == 123 && float.eq(play.volume, 0.5))
+    let None = play.duration_ms else { return Error(()) }
+    for i in 0 .. list.len(data) {
+        let None = video.event(1, list.slice(data, 0, i)) else { return Error(()) }
+    }
+    data[24] = 4
+    let None = video.event(2, data) else { return Error(()) }
+    data[24] = 0
+    data[18] = 192
+    data[19] = 127
+    let None = video.event(3, data) else { return Error(()) }
+    Ok(())
+}

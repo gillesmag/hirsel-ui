@@ -2507,6 +2507,52 @@ fn text_input_takes_the_mac_keys_when_the_host_says_so() -> Result[(), ()] {
 }
 
 @test
+fn assistive_text_requests_respect_the_live_field_and_unicode_boundaries() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 80.0, 1.0)
+    let key = vnode.key_str("accessible field")
+    let field: vnode.View[TestMsg] = vnode.text_input(key, "a😀café!", "Type", [W(240.0), H(36.0)], [], None)
+    root.set_view(mut rr, vnode.keyed_box(1, [], [take field]))
+    root.redraw(mut rr)
+    assert(root.focus_key(mut rr, key))
+    let _ = root.sync_a11y(mut rr)
+    let id = rr.focused_node
+    assert(!root.edit_accessible(mut rr, id + 1, ReplaceValue("wrong")))
+    assert(!root.edit_accessible(mut rr, id, SelectBytes(start: 2, end: 5)))
+    assert(!root.edit_accessible(mut rr, id, SelectBytes(start: 5, end: 23)))
+    assert(root.edit_accessible(mut rr, id, SelectBytes(start: 1, end: 5)))
+    assert(caret_of(rr) == 5)
+    assert(root.edit_accessible(mut rr, id, ReplaceSelection("p")))
+    assert(root.text_input_value(rr, id) == "apcafé!")
+    // The old AX mirror still contained a four-byte emoji.
+    assert(!root.edit_accessible(mut rr, id, SelectBytes(start: 1, end: 5)))
+    let _ = root.sync_a11y(mut rr)
+    let mut count = 0u32
+    for sig in root.drain_signals(mut rr) {
+        if let SigTextChanged(key: _, value) = sig {
+            assert(value == "apcafé!")
+            count += 1
+        }
+    }
+    assert(count == 1)
+    assert(root.edit_accessible(mut rr, id, ReplaceValue("")))
+    assert(root.text_input_value(rr, id) == "")
+    root.set_mac_keys(mut rr, true)
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_Z, mods: root.MOD_META))
+    assert(root.text_input_value(rr, id) == "apcafé!")
+    let _ = root.sync_a11y(mut rr)
+    rr.tree.sems[int.widen(id)].read_only = true
+    assert(root.edit_accessible(mut rr, id, SelectBytes(start: 0, end: 0)))
+    assert(!root.edit_accessible(mut rr, id, ReplaceSelection("x")))
+    rr.tree.sems[int.widen(id)].read_only = false
+    root.handle_ime_event(mut rr, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1))
+    assert(!root.edit_accessible(mut rr, id, ReplaceValue("x")))
+    root.handle_window_focus(mut rr, false)
+    assert(!root.edit_accessible(mut rr, id, ReplaceValue("x")))
+    assert(root.text_input_value(rr, id) == "apcafé!")
+    Ok(())
+}
+
+@test
 fn ime_replacements_commit_once_and_abandon_unfinished_compositions_on_blur() -> Result[(), ()] {
     let mut rr = focused_input("a😀café!")
     root.handle_ime_replacement(mut rr, 2, 10, ImeCommit(text: "bad"))
@@ -3043,4 +3089,70 @@ fn composition_updates_reach_accessibility_without_a_followup_key() -> Result[()
         }
     }
     fail("Expected the focused input in the accessibility tree")
+}
+@test
+fn native_children_use_logical_clip_and_composed_opacity() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 300.0, 2.0)
+    root.set_view(mut rr, vnode.col([W(400.0), H(300.0), AlignItems(AlignStart)], [
+        vnode.box_v([W(120.0), H(80.0), Clip, Opacity(0.5)], [
+            vnode.keyed_box(17, [W(100.0), H(70.0), Offset(x: -10.0, y: 30.0), Opacity(0.5)], []),
+        ]),
+        vnode.keyed_box(18, [W(50.0), H(50.0), NoPointer], []),
+        vnode.keyed_box(19, [W(50.0), H(50.0), Opacity(0.0)], []),
+    ]))
+    root.redraw(mut rr)
+    let Some((frame, clip, opacity)) = root.native_placement(rr, 17) else { return Error(()) }
+    assert(float.eq(frame.x, -10.0) && float.eq(frame.y, 30.0))
+    assert(float.eq(frame.w, 100.0) && float.eq(frame.h, 70.0))
+    assert(float.eq(clip.x, 0.0) && float.eq(clip.y, 30.0))
+    assert(float.eq(clip.w, 90.0) && float.eq(clip.h, 50.0))
+    assert(float.eq(opacity, 0.25))
+    let None = root.native_placement(rr, 18) else { return Error(()) }
+    let None = root.native_placement(rr, 19) else { return Error(()) }
+    let None = root.native_placement(rr, 20) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn native_children_yield_to_modals_and_overlapping_popups() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 300.0, 1.0)
+    root.set_view(mut rr, modal_probe(false))
+    root.redraw(mut rr)
+    let Some(_) = root.native_placement(rr, vnode.key_str("a")) else { return Error(()) }
+    root.set_view(mut rr, modal_probe(true))
+    root.redraw(mut rr)
+    let None = root.native_placement(rr, vnode.key_str("a")) else { return Error(()) }
+    let Some(_) = root.native_placement(rr, vnode.key_str("ok")) else { return Error(()) }
+    root.set_view(mut rr, outside_probe())
+    root.redraw(mut rr)
+    let None = root.native_placement(rr, vnode.key_str("under")) else { return Error(()) }
+    let Some(_) = root.native_placement(rr, vnode.key_str("trigger")) else { return Error(()) }
+    Ok(())
+}
+@test
+fn native_tab_stops_share_the_rendered_focus_order() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 300.0, 1.0)
+    root.set_view(mut rr, vnode.row([], [
+        vnode.focusable(10, 0, 0, vnode.box_v([W(80.0), H(28.0)], [])),
+        vnode.focusable(11, -1, 0, vnode.box_v([W(30.0), H(28.0)], [])),
+        vnode.focusable(12, 0, 0, vnode.box_v([W(80.0), H(28.0)], [])),
+        vnode.keyed_box(13, [W(30.0), H(28.0)], []),
+        vnode.focusable(14, 0, 0, vnode.box_v([W(80.0), H(28.0)], [])),
+    ]))
+    root.redraw(mut rr)
+    assert(root.native_tab_stop(rr, 12))
+    assert(!root.native_tab_stop(rr, 11) && !root.native_tab_stop(rr, 13))
+    assert(root.focus_key(mut rr, 10))
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_TAB, mods: 0))
+    assert(root.focused_key(rr) == 12 && root.focused_by_keyboard(rr))
+    assert(root.tab_from_native(mut rr, 12, false) && root.focused_key(rr) == 14)
+    // Clicks in AppKit need not have moved the previous rendered focus.
+    assert(root.tab_from_native(mut rr, 12, true) && root.focused_key(rr) == 10)
+    assert(!root.tab_from_native(mut rr, 11, false) && root.focused_key(rr) == 10)
+    assert(root.tab_from_native(mut rr, 14, false) && root.focused_key(rr) == 10)
+    root.set_view(mut rr, modal_probe(true))
+    root.redraw(mut rr)
+    assert(!root.tab_from_native(mut rr, 12, false))
+    assert(!root.tab_from_native(mut rr, vnode.key_str("a"), false))
+    Ok(())
 }

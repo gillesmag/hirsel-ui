@@ -1,7 +1,7 @@
 // Nonblocking AppKit sheets. A completion block holds only integer ids,
 // never a borrowed Hirsel buffer, Objective-C pointer or DarwinWinState.
 enum { PANEL_OPEN = 1, PANEL_FOLDER, PANEL_SAVE, PANEL_ALERT };
-enum { DIALOG_CANCELLED, DIALOG_FILES, DIALOG_BUTTON, DIALOG_FAILED };
+enum { DIALOG_CANCELLED, DIALOG_FILES, DIALOG_BUTTON, DIALOG_FAILED, DIALOG_PRINT };
 
 static id new_alert(WireIn *in) {
     uint32_t style = wire_u32(in);
@@ -32,6 +32,26 @@ static BOOL plain_component(id text) {
         && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, "..");
 }
 
+// UTI or concrete MIME type, without wildcards, parameters or paths.
+// Reject an unrecognized identifier instead of accidentally offering
+// an unrestricted panel when the caller supplied a bad filter.
+static id content_type(uint32_t format, id text) {
+    const char *s = SEND0(const char *, text, "UTF8String");
+    if (!s || !*s || strlen(s) > 256 || strlen(s) != SEND1(uint64_t, text, "lengthOfBytesUsingEncoding:", uint64_t, 4))
+        return NULL;
+    int slash = 0;
+    for (const char *p = s; *p; ++p) {
+        if (*p == '/' && p != s && p[1] && !slash) { slash = 1; continue; }
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= '0' && *p <= '9') || strchr(".+-_", *p)) continue;
+        return NULL;
+    }
+    Class uti = objc_getClass("UTType");
+    if (format == 1 && !slash) return SEND1(id, uti, "typeWithIdentifier:", id, text);
+    if (format == 2 && slash) return SEND1(id, uti, "typeWithMIMEType:", id, text);
+    return NULL;
+}
+
 static id new_panel(WireIn *in, uint32_t kind) {
     uint32_t multiple = wire_u32(in);
     uint32_t hidden = wire_u32(in);
@@ -56,6 +76,18 @@ static id new_panel(WireIn *in, uint32_t kind) {
         id type = MSG1(id, (id)objc_getClass("UTType"), sel_registerName("typeWithFilenameExtension:"), id, ext);
         if (!type) return NULL;
         MSG1(void, types, sel_registerName("addObject:"), id, type);
+    }
+    // Optional tagged filters follow the original list of extensions.
+    if (in->at < in->end) {
+        uint32_t extra = wire_u32(in);
+        if (!in->ok || kind == PANEL_FOLDER || !extra || extra > 256 - count) return NULL;
+        for (uint32_t i = 0; i < extra; ++i) {
+            uint32_t format = wire_u32(in);
+            id type = content_type(format, wire_text(in));
+            if (!in->ok || !type) return NULL;
+            SEND1(void, types, "addObject:", id, type);
+        }
+        count += extra;
     }
     id panel;
     if (kind == PANEL_SAVE) {
@@ -94,19 +126,20 @@ static void dialog_finished(uint32_t window_id, uint32_t request, uint64_t gener
             urls = MSG0(id, sheet, sel_registerName("URLs"));
         }
         id data = encode_paths(urls, 1);
-        if (!data || !push_bytes(st, EV_DIALOG, request, DIALOG_FILES, 0,
+        Selection *selection = data ? calloc(1, sizeof(*selection)) : NULL;
+        if (!selection || !push_bytes(st, EV_DIALOG, request, DIALOG_FILES, 0,
                                   MSG0(const void *, data, sel_registerName("bytes")),
                                   MSG0(uint64_t, data, sel_registerName("length")))) {
+            end_panel_access(urls);
+            free(selection);
             push_event(st, EV_DIALOG, request, DIALOG_FAILED, 0, 0);
-        } else if (kind != PANEL_FOLDER) {
-            Selection *selection = calloc(1, sizeof(*selection));
-            if (selection) {
-                selection->window_id = st->window_id;
-                selection->request = request;
-                selection->writable = kind == PANEL_SAVE;
-                selection->urls = MSG0(id, urls, sel_registerName("copy"));
-                st->queued[ring_slot(st, st->ring_count - 1)].selection = selection;
-            }
+        } else {
+            selection->window_id = st->window_id;
+            selection->request = request;
+            selection->writable = kind == PANEL_SAVE;
+            selection->folder = kind == PANEL_FOLDER;
+            selection->urls = MSG0(id, urls, sel_registerName("copy"));
+            st->queued[ring_slot(st, st->ring_count - 1)].selection = selection;
         }
     } else {
         push_event(st, EV_DIALOG, request, response == 0 ? DIALOG_CANCELLED : DIALOG_FAILED, 0, 0);
@@ -115,20 +148,27 @@ static void dialog_finished(uint32_t window_id, uint32_t request, uint64_t gener
     if (g_waiting) notify_wake();
 }
 
-uint32_t hdarw_begin_dialog(void *win, uint32_t request, const uint8_t *options, uint64_t len) {
-    DarwinWinState *st = win;
-    if (!st || st->closed || st->sheet || !options || len > PAYLOAD_LIMIT) return 0;
+static BOOL sheet_available(DarwinWinState *st, uint32_t request) {
+    if (!st || st->closed || st->sheet || SEND0(id, st->window, "attachedSheet")) return 0;
     // A later poll must never contain two responses (and, potentially,
     // two different user-selected files) under the same request id.
+    uint32_t completed = 0;
     for (uint32_t i = 0; i < st->ring_count; ++i) {
         const uint32_t *record = st->ring + ring_slot(st, i) * EV_WORDS;
-        if (record[0] == EV_DIALOG && record[1] == request) return 0;
+        if (record[0] == EV_DIALOG && (record[1] == request || ++completed >= 32)) return 0;
     }
+    return 1;
+}
+
+uint32_t hdarw_begin_dialog(void *win, uint32_t request, const uint8_t *options, uint64_t len) {
+    DarwinWinState *st = win;
+    if (!options || len > PAYLOAD_LIMIT) return 0;
     void *pool = objc_autoreleasePoolPush();
+    if (!sheet_available(st, request)) { objc_autoreleasePoolPop(pool); return 0; }
     WireIn in = {options, 0, len, 1};
     uint32_t kind = wire_u32(&in);
     id sheet = kind == PANEL_ALERT ? new_alert(&in) : new_panel(&in, kind);
-    if (!sheet || !in.ok || in.at != in.end || MSG0(id, st->window, sel_registerName("attachedSheet"))) {
+    if (!sheet || !in.ok || in.at != in.end) {
         MSG0(void, sheet, sel_registerName("release"));
         objc_autoreleasePoolPop(pool);
         return 0;
@@ -147,7 +187,11 @@ uint32_t hdarw_cancel_dialog(void *win) {
     DarwinWinState *st = win;
     if (!st || !st->sheet) return 0;
     void *pool = objc_autoreleasePoolPush();
-    if (MSG1(BOOL, st->sheet, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAlert"))) {
+    if (instance_of(st->sheet, "NSPrintOperation")) {
+        id panel = SEND0(id, st->window, "attachedSheet");
+        if (!panel) { objc_autoreleasePoolPop(pool); return 0; }
+        SEND2(void, st->window, "endSheet:returnCode:", id, panel, int64_t, 0);
+    } else if (MSG1(BOOL, st->sheet, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAlert"))) {
         id panel = MSG0(id, st->sheet, sel_registerName("window"));
         MSG2(void, st->window, sel_registerName("endSheet:returnCode:"), id, panel, int64_t, 0);
     } else {

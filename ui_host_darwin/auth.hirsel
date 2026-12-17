@@ -1,0 +1,69 @@
+// Apple LocalAuthentication. Never receives a password or biometric data.
+// Registration alone does not display a prompt.
+pub opaque type DarwinAuthentication {}
+
+pub type Policy: key = BiometricsOnly | DeviceOwner | CompanionOnly | BiometricsOrCompanion
+pub type Biometry: key = NoBiometry | TouchId | FaceId | OpticId | OtherBiometry
+
+pub type Capabilities {
+    biometry: Biometry,
+    biometrics_available: bool,
+    device_owner_available: bool,
+    companion_available: bool,
+    biometrics_or_companion_available: bool,
+}
+
+pub type Outcome: key =
+    Authenticated | AuthFailed | AuthCancelled | AuthInterrupted | AuthFallback
+    | NoPasscode | AuthUnavailable | NotEnrolled | LockedOut | NotInteractive
+    | AuthBusy | InvalidReason
+
+pub fn capabilities(cap: Foreign[DarwinAuthentication]) -> Capabilities waits {
+    let code = auth_native.capabilities(cap)
+    let kind: Biometry = match code >> 8u32 {
+        0 => NoBiometry, 1 => TouchId, 2 => FaceId, 4 => OpticId, _ => OtherBiometry,
+    }
+    Capabilities(
+        biometry: kind, biometrics_available: (code & 1) != 0,
+        device_owner_available: (code & 2) != 0, companion_available: (code & 4) != 0,
+        biometrics_or_companion_available: (code & 8) != 0,
+    )
+}
+
+pub fn install(cap: Foreign[DarwinAuthentication], w: host.DarwinWindow, channel: u32) -> bool waits {
+    host.install_plugin(w, auth_native.register(cap), channel, b"")
+}
+
+// Supply a localized reason following a user action. Handle PlatformReply
+// for this channel and id. To stop the prompt use host.cancel_plugin_call.
+pub fn authenticate(
+    w: host.DarwinWindow, channel: u32, id: u32, policy: Policy, reason: String,
+) -> bool waits {
+    let method: u32 = match policy {
+        BiometricsOnly => 1, DeviceOwner => 2, CompanionOnly => 3, BiometricsOrCompanion => 4,
+    }
+    host.call_plugin(w, channel, id, method, string.as_bytes(reason))
+}
+
+// Only for replies from the authentication channel. No unknown or
+// malformed reply is ever interpreted as an authentication success.
+pub fn outcome(result: ui_core.desktop.PlatformResult) -> Outcome noalloc {
+    match result {
+        PlatformSuccess(data) => if list.len(data) == 1 && data[0] == 1 { Authenticated } else { AuthFailed },
+        PlatformCancelled => AuthCancelled,
+        PlatformError(code, details: _) => match code {
+            2 | 9 => AuthCancelled,
+            3 => AuthFallback,
+            4 => AuthInterrupted,
+            5 => NoPasscode,
+            6 | 11 | 12 | 13 => AuthUnavailable,
+            7 => NotEnrolled,
+            8 => LockedOut,
+            1004 => NotInteractive,
+            2001 => AuthBusy,
+            2002 => InvalidReason,
+            _ => AuthFailed,
+        },
+        _ => AuthFailed,
+    }
+}

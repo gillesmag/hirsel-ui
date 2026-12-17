@@ -9,15 +9,23 @@
 //
 //     [macos]
 //     minimum_system_version = "11.0"
+//     native_services = true                   # link the full macOS host
+//     swift_services = true                    # include the signed Swift host, implies native_services
+//     google_sign_in = true                    # separate build with the Google SDK and Swift services
 //     category = "public.app-category.developer-tools"
 //     icon = "icon.icns"                      # relative to the package directory
 //     signing_identity = "-"                  # default: ad hoc
+//     provisioning_profile = "App.provisionprofile"
 //     resources = ["fonts", "about.txt"]      # copied into Contents/Resources
 //     url_schemes = ["hirsel-demo"]            # optional custom deep links
 //     document_types = ["public.plain-text"]   # existing UTIs to open as a viewer
 //
 //     [macos.info]                            # more Info.plist keys; these win
 //     NSHumanReadableCopyright = "..."
+//
+//     [macos.entitlements]                    # opt in explicitly, quote dotted keys
+//     "com.apple.security.app-sandbox" = true
+//     "com.apple.security.files.user-selected.read-only" = true
 
 pub type App {
     name: String,
@@ -25,14 +33,19 @@ pub type App {
     version: String,
     binary: String,
     release: bool,
+    native_services: bool,
+    swift_services: bool,
+    google_sign_in: bool,
     min_system: String,
     category: String,
     icon: String,
     identity: String,
+    provisioning_profile: String,
     resources: List[String],
     url_schemes: List[String],
     document_types: List[String],
     info: List[plist.Entry],
+    entitlements: List[plist.Entry],
 }
 
 fn text_at(doc: toml.Document, table: u64, key: String) -> Result[Option[String], String] {
@@ -86,7 +99,7 @@ fn plain_name(s: String, spaces: bool) -> bool {
     !std.string.starts_with(s, ".")
 }
 
-fn extra_info(doc: toml.Document, table: u64) -> Result[List[plist.Entry], String] {
+fn plist_table(doc: toml.Document, table: u64, section: String) -> Result[List[plist.Entry], String] {
     let mut out: List[plist.Entry] = list.new()
     match toml.value(doc, table) {
         Some(Table(entries)) => {
@@ -95,11 +108,15 @@ fn extra_info(doc: toml.Document, table: u64) -> Result[List[plist.Entry], Strin
                     Some(Text(s)) => plist.set(mut out, e.key, Str(string.from(s))),
                     Some(Boolean(b)) => plist.set(mut out, e.key, Bool(b)),
                     Some(Integer(n)) => plist.set(mut out, e.key, Int(n)),
-                    _ => return Error("pyra.toml: [macos.info] `\(e.key)` must be a string, a boolean or an integer"),
+                    Some(Array(_)) => {
+                        let values = text_list(doc, table, e.key)?
+                        plist.set(mut out, e.key, plist.strings(values))
+                    },
+                    _ => return Error("pyra.toml: [macos.\(section)] `\(e.key)` must be a string, boolean, integer or list of strings. Quote dotted keys"),
                 }
             }
         },
-        _ => return Error("pyra.toml: [macos.info] must be a table"),
+        _ => return Error("pyra.toml: [macos.\(section)] must be a table"),
     }
     Ok(take out)
 }
@@ -121,6 +138,12 @@ fn text_list(doc: toml.Document, table: u64, key: String) -> Result[List[String]
     Ok(take out)
 }
 
+// The leaf becomes a destination under Contents/Resources.
+fn resource_name(path: String) -> bool noalloc {
+    let leaf = std.path.name(path)
+    leaf != "" && leaf != "." && leaf != ".."
+}
+
 // Only bare scheme names belong in CFBundleURLSchemes (no colon or URL).
 fn valid_scheme(s: String) -> bool noalloc {
     let mut first = true
@@ -132,6 +155,15 @@ fn valid_scheme(s: String) -> bool noalloc {
         first = false
     }
     !first
+}
+
+fn feature(doc: toml.Document, macos: Option[u64], key: String) -> Result[bool, String] {
+    let Some(table) = macos else { return Ok(false) }
+    let Some(i) = toml.child(doc, table, key) else { return Ok(false) }
+    match toml.value(doc, i) {
+        Some(Boolean(b)) => Ok(b),
+        _ => Error("pyra.toml: [macos] `\(key)` must be true or false"),
+    }
 }
 
 // `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hcfg.
@@ -168,16 +200,39 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         },
     }
     let macos = toml.child(doc, 0, "macos")
-    let min_system = text_or(doc, macos, "minimum_system_version", "11.0")?
+    let native_services = feature(doc, macos, "native_services")?
+    let swift_services = feature(doc, macos, "swift_services")?
+    let google_sign_in = feature(doc, macos, "google_sign_in")?
+    let full_host = native_services || swift_services || google_sign_in
+    let min_system = text_or(doc, macos, "minimum_system_version", if full_host { "26.0" } else { "11.0" })?
     let category = text_or(doc, macos, "category", "")?
     let icon = text_or(doc, macos, "icon", "")?
+    if string.byte_len(icon) != 0 && !resource_name(icon) {
+        return Error("pyra.toml: icon must have a file name")
+    }
     let identity = text_or(doc, macos, "signing_identity", "-")?
+    let profile = text_or(doc, macos, "provisioning_profile", "")?
+    if string.byte_len(profile) > 0 {
+        let mut at = 0u64
+        while let Some((part, next)) = std.string.next_split(profile, at, "/") {
+            if part == "" || part == "." || part == ".." {
+                return Error("pyra.toml: provisioning_profile must be relative to the app directory")
+            }
+            at = next
+        }
+    }
     let mut resources: List[String] = list.new()
     let mut schemes: List[String] = list.new()
     let mut types: List[String] = list.new()
     let mut info: List[plist.Entry] = list.new()
+    let mut entitlements: List[plist.Entry] = list.new()
     if let Some(m) = macos {
         resources = text_list(doc, m, "resources")?
+        for path in resources {
+            if !resource_name(path) {
+                return Error("pyra.toml: each resource must have a file or directory name")
+            }
+        }
         schemes = text_list(doc, m, "url_schemes")?
         for scheme in schemes {
             if !valid_scheme(scheme) { return Error("pyra.toml: `url_schemes` must hold bare URL schemes") }
@@ -189,7 +244,10 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
             }
         }
         if let Some(t) = toml.child(doc, m, "info") {
-            info = extra_info(doc, t)?
+            info = plist_table(doc, t, "info")?
+        }
+        if let Some(t) = toml.child(doc, m, "entitlements") {
+            entitlements = plist_table(doc, t, "entitlements")?
         }
     }
     Ok(App(
@@ -198,14 +256,19 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         version: take version,
         binary: take binary,
         release: release,
+        native_services: full_host,
+        swift_services: swift_services || google_sign_in,
+        google_sign_in,
         min_system: take min_system,
         category: take category,
         icon: take icon,
         identity: take identity,
+        provisioning_profile: take profile,
         resources: take resources,
         url_schemes: take schemes,
         document_types: take types,
         info: take info,
+        entitlements: take entitlements,
     ))
 }
 

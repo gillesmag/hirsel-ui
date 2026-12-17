@@ -1,0 +1,122 @@
+// AVPlayer and AVPlayerView. Install once per channel and bind to a keyed
+// box with host.bind_native_view. For FrameOutput, skip the view binding
+// and request frames on display ticks. Loading a new source starts paused.
+pub opaque type DarwinVideo {}
+
+pub type Controls: key = NoControls | InlineControls | FloatingControls | MinimalControls | FrameOutput
+pub type State: key = NoMedia | Preparing | Ready | PlaybackFailed
+pub type Transport: key = Paused | Buffering | Playing
+
+pub type Playback {
+    state: State,
+    transport: Transport,
+    position_ms: u32,
+    duration_ms: Option[u32],
+    volume: f32,
+    rate: f32,
+    muted: bool,
+    looping: bool,
+}
+
+pub type Event = Changed(Playback) | Ended(Playback) | Failed(Playback)
+
+pub type Command =
+    Play | Pause | Seek(milliseconds: u32) | Volume(f32) | Rate(f32) | Mute(bool)
+    | Loop(bool) | QueryPlayback | Unload | RequestFrame
+
+pub fn install(
+    cap: Foreign[DarwinVideo], w: host.DarwinWindow, channel: u32, controls: Controls,
+) -> bool waits {
+    let kind: u8 = match controls {
+        NoControls => 0, InlineControls => 1, FloatingControls => 2, MinimalControls => 3, FrameOutput => 4,
+    }
+    host.install_plugin(w, video_native.register(cap), channel, [kind])
+}
+
+// Accepts HTTPS media URLs without credentials. Applications using the
+// App Sandbox need the outgoing network client entitlement.
+pub fn load_https(w: host.DarwinWindow, channel: u32, id: u32, url: String) -> bool waits {
+    host.call_plugin(w, channel, id, 1, string.as_bytes(url))
+}
+
+// Play a self-contained movie or audio file in Contents/Resources.
+// The name is bundle-relative and must not traverse symlinks.
+pub fn load_resource(w: host.DarwinWindow, channel: u32, id: u32, name: String) -> bool waits {
+    host.call_plugin(w, channel, id, 13, string.as_bytes(name))
+}
+
+// Only an Open result delivered in the current event batch can be used.
+// The player keeps its own file access until unload, replacement or close.
+pub fn load_selected(
+    w: host.DarwinWindow, channel: u32, id: u32, dialog_id: u32, index: u32,
+) -> bool waits {
+    let mut data: Bytes = list.new()
+    wire.put_u32(mut data, dialog_id)
+    wire.put_u32(mut data, index)
+    host.call_plugin(w, channel, id, 2, data)
+}
+
+// Commands return an acknowledgement, except QueryPlayback which returns
+// a snapshot. Seek acknowledges submission. Rate accepts 0.25 to 4.0,
+// Volume accepts 0 to 1. Errors are PlatformError on the same channel.
+pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> bool waits {
+    let mut data: Bytes = list.new()
+    let method: u32 = match cmd {
+        Play => 3, Pause => 4,
+        Seek(milliseconds: ms) => {
+            wire.put_u32(mut data, ms)
+            5
+        },
+        Volume(value) => {
+            wire.put_u32(mut data, float.to_bits32(value))
+            6
+        },
+        Rate(value) => {
+            wire.put_u32(mut data, float.to_bits32(value))
+            7
+        },
+        Mute(value) => {
+            list.push(mut data, if value { 1 } else { 0 })
+            8
+        },
+        Loop(value) => {
+            list.push(mut data, if value { 1 } else { 0 })
+            9
+        },
+        QueryPlayback => 10, Unload => 11, RequestFrame => 12,
+    }
+    host.call_plugin(w, channel, id, method, data)
+}
+
+fn decode(data: Bytes) -> Option[Playback] noalloc {
+    if list.len(data) != 28 { return None }
+    let mut at = 0u64
+    let state: State = match wire.get_u32(data, mut at)? {
+        0 => NoMedia, 1 => Preparing, 2 => Ready, 3 => PlaybackFailed, _ => return None,
+    }
+    let transport: Transport = match wire.get_u32(data, mut at)? {
+        0 => Paused, 1 => Buffering, 2 => Playing, _ => return None,
+    }
+    let position_ms = wire.get_u32(data, mut at)?
+    let duration = wire.get_u32(data, mut at)?
+    let volume = float.from_bits32(wire.get_u32(data, mut at)?)
+    let rate = float.from_bits32(wire.get_u32(data, mut at)?)
+    let flags = wire.get_u32(data, mut at)?
+    if flags > 3 || !float.is_finite(float.widen(volume)) || !float.is_finite(float.widen(rate)) { return None }
+    Some(Playback(
+        state, transport, position_ms, duration_ms: if duration == 4294967295 { None } else { Some(duration) },
+        volume, rate, muted: (flags & 1) != 0, looping: (flags & 2) != 0,
+    ))
+}
+
+pub fn playback(result: ui_core.desktop.PlatformResult) -> Option[Playback] noalloc {
+    let PlatformSuccess(data) = result else { return None }
+    decode(data)
+}
+
+pub fn event(topic: u32, data: Bytes) -> Option[Event] noalloc {
+    match topic {
+        1 => Some(Changed(decode(data)?)), 2 => Some(Ended(decode(data)?)),
+        3 => Some(Failed(decode(data)?)), _ => None,
+    }
+}

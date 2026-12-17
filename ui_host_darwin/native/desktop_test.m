@@ -3,12 +3,19 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UserNotifications/UserNotifications.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #import "hdarw_abi.h"
 #undef HIRSEL_ABI_TEXT
 #import "hdarg_abi.h"
 #undef HIRSEL_ABI_TEXT
 #import "hdard_abi.h"
+#undef HIRSEL_ABI_TEXT
+#import "hdarfo_abi.h"
+#undef HIRSEL_ABI_TEXT
+#import "hdarr_abi.h"
+#undef HIRSEL_ABI_TEXT
+#import "hdarp_abi.h"
 extern void *hdarg_take_pending_drawable(void *layer);
 
 enum { Words = 8, Capacity = 128, Key = 6, Resize = 8, Close = 11, Focus = 12, Preedit = 13, Commit = 14,
@@ -524,7 +531,7 @@ static id<NSAccessibility> accessibleElement(Fixture *f, NSWindow *window, uint3
     uint32_t nodes[40] = {[0] = 1, [11] = 1, [20] = 2, [21] = role, [22] = flags, [28] = 5};
     float frame[] = {7, 9, 40, 26};
     memcpy(nodes + 23, frame, sizeof frame);
-    assert(hdarw_sync_a11y(f->host, 1, 0, nodes, 40, (const uint8_t *)"Print", 5) == 1);
+    assert(hdarw_sync_a11y(f->host, 1, 0, 0x30000000aull, nodes, 40, (const uint8_t *)"Print", 5) == 1);
     return window.contentView.accessibilityChildren.firstObject;
 }
 
@@ -550,6 +557,25 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
     drain(a); drain(b);
     assert(record(a, 2) && record(a, 3) && !record(b, 2));
     assert(scalar(record(a, 2)[1]) == 27 && scalar(record(a, 2)[2]) == 22);
+    SEL increment = @selector(accessibilityPerformIncrement);
+    SEL decrement = @selector(accessibilityPerformDecrement);
+    assert(![button isAccessibilitySelectorAllowed:increment] && ![button accessibilityPerformShowMenu]);
+    id<NSAccessibility> popup = accessibleElement(a, wa, 15, clickable | (1u << 11));
+    assert([popup accessibilityPerformShowMenu]);
+    drain(a);
+    assert(record(a, 2) && record(a, 3));
+    uint32_t range = (1u << 15) | (1u << 18) | (1u << 19);
+    id<NSAccessibility> slider = accessibleElement(a, wa, 12, range);
+    assert([slider isAccessibilitySelectorAllowed:increment] && [slider isAccessibilitySelectorAllowed:decrement]);
+    assert(![slider accessibilityPerformPress]);
+    assert([slider accessibilityPerformIncrement] && [slider accessibilityPerformDecrement]);
+    drain(a); drain(b);
+    uint32_t *step = record(a, 34);
+    assert(step && step[1] == 2 && step[2] == 1 && step[3] == 10 && step[4] == 3 && !record(b, 34));
+    assert(step[Words] == 34 && step[Words + 2] == 2 && !record(a, 2));
+    slider = accessibleElement(a, wa, 12, range | (1u << 13));
+    assert(![slider isAccessibilitySelectorAllowed:decrement] && ![slider accessibilityPerformIncrement]);
+    button = accessibleElement(a, wa, 2, clickable);
     assert(!begin(a, 0, panelWire(3, @"relative", @"", @[])));
     assert(!begin(a, 0, panelWire(3, @"", @"../bad", @[])));
     assert(!begin(a, 0, panelWire(1, @"", @"", @[@".png"])));
@@ -590,7 +616,15 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
         Method present = class_getInstanceMethod(cls, sel);
         IMP previous = method_setImplementation(present, (IMP)captureSheet);
         NSArray *ext = kind == 2 ? @[] : @[@"txt", @"md"];
-        NSData *data = panelWire(kind, @"/tmp", kind == 3 ? @"save me.txt" : @"", ext);
+        NSMutableData *data = [panelWire(kind, @"/tmp", kind == 3 ? @"save me.txt" : @"", ext) mutableCopy];
+        if (kind == 1) {
+            NSMutableData *invalid = [data mutableCopy];
+            put32(invalid, 1); put32(invalid, 2); putString(invalid, @"image/*");
+            assert(!begin(a, 0, invalid));
+            put32(data, 2);
+            put32(data, 1); putString(data, @"public.image");
+            put32(data, 2); putString(data, @"video/mp4");
+        }
         sheet = nil;
         assert(begin(a, 40 + kind, data));
         assert(sheet && owner == wa);
@@ -603,7 +637,12 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
             assert(open.canChooseFiles == (kind == 1));
             assert(open.allowsMultipleSelection == (kind == 1));
         }
-        if (kind != 2) assert(panel.allowedContentTypes.count == 2);
+        if (kind == 1) {
+            assert(panel.allowedContentTypes.count == 4);
+            assert([panel.allowedContentTypes[2].identifier isEqual:@"public.image"]);
+            assert([panel.allowedContentTypes[3].preferredMIMEType isEqual:@"video/mp4"]);
+        }
+        if (kind == 3) assert(panel.allowedContentTypes.count == 2);
         Method urls = class_getInstanceMethod(cls, kind == 3 ? @selector(URL) : @selector(URLs));
         IMP oldURLs = method_setImplementation(urls, kind == 3 ? (IMP)testURL : (IMP)testURLs);
         completion(kind == 2 ? NSModalResponseCancel : NSModalResponseOK);
@@ -904,6 +943,9 @@ static BOOL interceptURL(NSWorkspace *self, SEL cmd, NSURL *url) {
     opened = url;
     return YES;
 }
+static NSURL *interceptURLCheck(NSWorkspace *self, SEL cmd, NSURL *url) {
+    return [url.scheme isEqual:@"tel"] ? [NSURL fileURLWithPath:@"/unused"] : nil;
+}
 static void interceptFinder(NSWorkspace *self, SEL cmd, NSArray<NSURL *> *urls) {
     opened = urls.firstObject;
 }
@@ -917,14 +959,25 @@ static void services(Fixture *a, NSWindow *wa, Fixture *b) {
     // Exercise parsing and handoff, never open an external app.
     Class cls = NSWorkspace.sharedWorkspace.class;
     Method openURL = class_getInstanceMethod(cls, @selector(openURL:));
+    Method queryURL = class_getInstanceMethod(cls, @selector(URLForApplicationToOpenURL:));
     Method finder = class_getInstanceMethod(cls, @selector(activateFileViewerSelectingURLs:));
     IMP oldURL = method_setImplementation(openURL, (IMP)interceptURL);
+    IMP oldQuery = method_setImplementation(queryURL, (IMP)interceptURLCheck);
     IMP oldFinder = method_setImplementation(finder, (IMP)interceptFinder);
     for (NSString *s in @[@"", @"not a URL", @"file:///tmp/test", @"myapp:command",
                          @"https:///missing-host", @"https://user:pw@example.org/", @"https://example.org/a b"])
         assert(!performAction(a, 2, s));
     assert(!performAction(b, 3, @"a relative path"));
+    assert(!performAction(a, 2, @"tel:123"));
+    for (NSString *s in @[@"not-approved:here", @"file:///tmp/test", @"javascript:alert(0)", @"data:,x",
+                         @"hirsel-demo://user:pass@other", @"tel:123%0Aabc", @"https://example.test"])
+        assert(!performAction(a, 7, s));
+    BOOL bundled = [NSBundle.mainBundle.bundlePath.pathExtension isEqualToString:@"app"];
+    assert(performAction(a, 6, @"tel:123") == bundled);
+    assert(!performAction(a, 6, @"hirsel-demo:open"));
     assert(!opened);
+    assert(performAction(a, 7, @"hirsel-demo:open/abc") == bundled);
+    if (bundled) assert([opened.absoluteString isEqual:@"hirsel-demo:open/abc"]);
     for (NSString *s in @[@"https://example.org/a%20b", @"http://example.org", @"mailto:test@example.org"]) {
         assert(performAction(a, 2, s));
         assert([opened.absoluteString isEqual:s]);
@@ -932,6 +985,7 @@ static void services(Fixture *a, NSWindow *wa, Fixture *b) {
     assert(performAction(b, 3, @"/tmp/one 🌳"));
     assert([opened.path isEqual:@"/tmp/one 🌳"]);
     method_setImplementation(openURL, oldURL);
+    method_setImplementation(queryURL, oldQuery);
     method_setImplementation(finder, oldFinder);
     assert(!performAction(a, 4, @"relative"));
     assert(performAction(a, 4, @"/tmp/one 🌳"));
@@ -988,11 +1042,41 @@ static void selectFile(Fixture *f, NSWindow *window, uint32_t req, unsigned kind
     sheet = nil;
     owner = nil;
     assert(!hdard_selected((uint32_t)f->meta[3], req, 0));
+    assert(!hdarfo_selected((uint32_t)f->meta[3], req, 0));
     drain(f);
     uint32_t *r = record(f, Dialog);
     assert(r && r[1] == req && r[2] == 1);
     assert([payload(f, r) isEqual:strings(@[temporaryURL.path])]);
 }
+
+static const uint8_t recent[] = "recent";
+
+static void checkRestored(BOOL forget) {
+    assert([NSBundle.mainBundle.bundleIdentifier hasPrefix:@"local.hirsel.desktop-fixture-"]);
+    uint8_t data[8192];
+    int64_t n = hdarr_fetch(NULL, 0, data, sizeof data);
+    NSData *keys = strings(@[@"recent"]);
+    assert(n == keys.length && !memcmp(data, keys.bytes, n));
+    n = hdarr_fetch(recent, 6, data, sizeof data);
+    assert(n > 0 && n <= sizeof data);
+    uint32_t stale = 0;
+    void *restored = hdard_reopen(data, n, &stale, 1);
+    assert(restored && !hdard_writable(restored));
+    assert(!hdard_write(restored, recent, 6));
+    assert(hdard_read(restored, data, sizeof data) == 6 && !memcmp(data, recent, 6));
+    if (forget) {
+        assert(hdarr_save(recent, 6, NULL, 0, NULL, 0));
+        assert(!hdarr_fetch(recent, 6, data, sizeof data));
+        // A late stale refresh should never bring a forgotten entry back.
+        n = hdard_bookmark(restored, data, sizeof data);
+        assert(n > 0 && n <= sizeof data);
+        assert(!hdarr_save(recent, 6, data, n, data, n));
+        assert(!hdarr_fetch(recent, 6, data, sizeof data));
+    }
+    hdard_release(restored);
+}
+
+#include "folder_test.h"
 
 static void documents(NSString *scratch) {
     Fixture c = {0};
@@ -1009,6 +1093,7 @@ static void documents(NSString *scratch) {
     assert(!hdard_selected(window, 101, 1));
     void *reader = hdard_selected(window, 101, 0);
     assert(reader && !hdard_writable(reader));
+    assert(hdard_bookmark(reader, NULL, 0));
     assert(hdard_size(reader) == initial.length);
     assert(!hdard_write(reader, (const uint8_t *)"bad", 3));
     uint8_t data[32];
@@ -1022,6 +1107,7 @@ static void documents(NSString *scratch) {
     selectFile(&c, wc, 103, 3);
     void *writer = hdard_selected(window, 103, 0);
     assert(writer && hdard_writable(writer));
+    assert(!hdard_bookmark(writer, NULL, 0));
     assert(hdard_size(writer) < 0 && hdard_read(writer, data, sizeof data) < 0);
     hdarw_close(c.host);
     assert(!hdard_selected(window, 103, 0));
@@ -1031,6 +1117,7 @@ static void documents(NSString *scratch) {
     // The Open resource still refers to the original file after replacement.
     assert(hdard_read(reader, data, sizeof data) == initial.length);
     assert(!memcmp(data, initial.bytes, initial.length));
+    assert(!hdard_bookmark(reader, NULL, 0));
     hdard_release(writer);
     hdard_release(reader);
     NSURL *original = temporaryURL;
@@ -1053,6 +1140,21 @@ static void documents(NSString *scratch) {
     reader = hdard_selected(window, 107, 0);
     assert(reader && !hdard_size(reader) && !hdard_read(reader, NULL, 0));
     hdard_release(reader);
+    if (NSBundle.mainBundle.bundleIdentifier) {
+        assert([NSBundle.mainBundle.bundleIdentifier hasPrefix:@"local.hirsel.desktop-fixture-"]);
+        assert([utf8(@"recent") writeToURL:temporaryURL atomically:YES]);
+        selectFile(&d, wd, 108, 1);
+        reader = hdard_selected(window, 108, 0);
+        uint8_t blob[8192];
+        uint32_t n = hdard_bookmark(reader, blob, sizeof blob);
+        assert(n && n <= sizeof blob);
+        assert(hdarr_save(recent, 6, blob, n, NULL, 0));
+        assert(!hdarr_save(recent, 6, NULL, 0, recent, 6));
+        hdard_release(reader);
+        assert(hdarp_set_preference(recent, 6, 1, 1, NULL, 0) == 1);
+        assert(hdarp_clear_preferences());
+        checkRestored(NO);
+    } else assert(hdarr_fetch(NULL, 0, data, sizeof data) < 0);
     hdarw_close(d.host);
     temporaryURL = nil;
 }
@@ -1196,8 +1298,19 @@ static void notifications(Fixture *a, Fixture *b) {
     localCenter.settings = nil;
 }
 
+#include "plugin_test.h"
+#include "input_test.h"
+#include "print_test.h"
+#include "image_test.h"
+#include "web_test.h"
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--reopen")) {
+            checkRestored(YES);
+            puts("Restored a read-only bookmark across launches");
+            return 0;
+        }
         localCenter = [LocalCenter new];
         localCenter.authorizations = [NSMutableArray array];
         localCenter.requests = [NSMutableArray array];
@@ -1240,8 +1353,20 @@ int main(int argc, char **argv) {
         hdarw_close(a.host);
         pendingLaunch();
         configuredWindows();
+        pluginCalls();
+        nativeViews();
+        nativeControls();
+        gesturesAndKeys();
+        accessibleEditing();
+        authentication();
+        printingTests();
+        imageTests();
+        websiteDataTests();
         assert(argc == 2);
         documents([NSString stringWithUTF8String:argv[1]]);
+        folderTests([NSString stringWithUTF8String:argv[1]]);
+        playback([NSString stringWithUTF8String:argv[1]]);
+        videoFrames([NSString stringWithUTF8String:argv[1]]);
         method_setImplementation(general, old);
         method_setImplementation(center, oldCenter);
         [board releaseGlobally];

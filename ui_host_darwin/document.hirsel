@@ -2,7 +2,11 @@
 // Resolve a file before polling the same window again. The resulting
 // resource owns the selection independently of that window's lifetime.
 pub opaque type DarwinDocuments {}
+pub opaque type DarwinFolders {}
+pub opaque type DarwinBookmarks {}
 pub opaque type DocumentHandle {}
+pub opaque type FolderHandle {}
+pub opaque type FolderData {}
 
 pub opaque resource type Document {
     cap: Foreign[DarwinDocuments],
@@ -12,12 +16,24 @@ pub opaque resource type Document {
         document_native.release(d.cap, take d.file)
     }
 
+pub opaque resource type Folder {
+    cap: Foreign[DarwinFolders],
+    dir: foreign.Ptr[FolderHandle],
+}
+    drop(d) {
+        folder_native.release(d.cap, take d.dir)
+    }
+
+pub type FolderError = FolderUnavailable | InvalidPath | MissingChild | ExceedsLimit | ChangedChild | ReadFailed
+pub type EntryKind = RegularFile(size: u64) | Subfolder
+pub type FolderEntry { name: String, kind: EntryKind }
+
 // SelectionUnavailable includes an expired result, an invalid index and
 // an Open selection that is no longer an accessible regular file.
 pub type DocumentError = SelectionUnavailable | WrongMode | TooLarge | ChangedDuringRead | IoFailed
 
-// index is zero-based in the corresponding FilesChosen list. Folder
-// selections, arbitrary file drops and deep links do not grant file I/O.
+// index is zero-based in the corresponding FilesChosen list. Only
+// OpenFile and SaveFile grant individual documents.
 pub fn selected(
     cap: Foreign[DarwinDocuments],
     w: host.DarwinWindow,
@@ -27,6 +43,12 @@ pub fn selected(
     let Some(take file) = document_native.selected(cap, host.window_id(w), request_id, index) else {
         return Error(SelectionUnavailable)
     }
+    wrap(cap, take file)
+}
+
+fn wrap(
+    cap: Foreign[DarwinDocuments], take file: foreign.Ptr[DocumentHandle],
+) -> Result[Document, DocumentError] waits {
     match Document(cap: cap, file: take file) {
         Ok(take doc) => Ok(take doc),
         Error((_, (c, take f))) => {
@@ -59,5 +81,226 @@ pub fn read(doc: Document, max_bytes: u64) -> Result[Bytes, DocumentError] waits
 pub fn write(doc: Document, data: Bytes) -> Result[(), DocumentError] waits {
     if !writable(doc) { return Error(WrongMode) }
     if document_native.write(doc.cap, doc.file, data) == 0 { return Error(IoFailed) }
+    Ok(())
+}
+
+// OpenFolder grants access to the selected directory only. Use this in
+// the same poll batch as FilesChosen, just like selected above.
+pub fn selected_folder(
+    cap: Foreign[DarwinFolders], w: host.DarwinWindow, request_id: u32, index: u32,
+) -> Result[Folder, FolderError] waits {
+    let Some(take dir) = folder_native.selected(cap, host.window_id(w), request_id, index) else {
+        return Error(FolderUnavailable)
+    }
+    wrap_folder(cap, take dir)
+}
+
+fn wrap_folder(
+    cap: Foreign[DarwinFolders], take dir: foreign.Ptr[FolderHandle],
+) -> Result[Folder, FolderError] waits {
+    match Folder(cap: cap, dir: take dir) {
+        Ok(take folder) => Ok(take folder),
+        Error((_, (c, take f))) => {
+            folder_native.release(c, take f)
+            Error(FolderUnavailable)
+        },
+    }
+}
+
+fn folder_data(
+    folder: Folder, relative: String, listing: u32, max_bytes: u64,
+) -> Result[Bytes, FolderError] waits {
+    let mut size: List[i64] = [0i64]
+    let Some(take data) = folder_native.snapshot(
+        folder.cap, folder.dir, string.as_bytes(relative), listing, max_bytes, mut size,
+    ) else {
+        if size[0] == -2 { return Error(InvalidPath) }
+        if size[0] == -3 { return Error(MissingChild) }
+        if size[0] == -4 { return Error(ExceedsLimit) }
+        return Error(ReadFailed)
+    }
+    let n = int.unsigned_abs(size[0])
+    let mut result: Bytes = list.with_capacity(n)
+    list.fill(mut result, n, 0u8)
+    let got = folder_native.read(folder.cap, data, mut result)
+    folder_native.close_snapshot(folder.cap, take data)
+    if got == -2 { return Error(ChangedChild) }
+    if got < 0 { return Error(ReadFailed) }
+    if got != size[0] { return Error(ChangedChild) }
+    Ok(take result)
+}
+
+fn decode_entries(buf: Bytes) -> Option[List[FolderEntry]] {
+    let mut at = 0u64
+    let count: u64 = int.widen(wire.get_u32(buf, mut at)?)
+    if count > 65536 || count * 9 > list.len(buf) - at { return None }
+    let mut entries: List[FolderEntry] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let name = wire.get_text(buf, mut at)?
+        if string.byte_len(name) == 0 || name == "." || name == ".." { return None }
+        for byte in string.as_bytes(name) { if byte == 0 || byte == 47 { return None } }
+        let kind: EntryKind = match wire.get_u32(buf, mut at)? {
+            1 => RegularFile(size: wire.get_u64(buf, mut at)?),
+            2 => Subfolder,
+            _ => return None,
+        }
+        list.push(mut entries, FolderEntry(name: take name, kind))
+    }
+    if at != list.len(buf) { return None }
+    Some(take entries)
+}
+
+// A snapshot of one level, in filesystem order. The empty relative name
+// means the chosen folder. Directory entries confer no extra access.
+pub fn folder_entries(folder: Folder, relative: String) -> Result[List[FolderEntry], FolderError] waits {
+    let data = folder_data(folder, relative, 1, 1048576)?
+    let Some(take entries) = decode_entries(data) else { return Error(ReadFailed) }
+    Ok(take entries)
+}
+
+// Open relative to the selected descriptor and read from that same file.
+// The smaller of max_bytes and 64 MiB limits allocation.
+pub fn read_in_folder(folder: Folder, relative: String, max_bytes: u64) -> Result[Bytes, FolderError] waits {
+    folder_data(folder, relative, 0, max_bytes)
+}
+
+// Durable access is opt-in. Bookmarks share one app-specific namespace
+// across files and folders. Saving a bookmark never persists write access.
+pub type BookmarkError = InvalidName | NotFound | StoreUnavailable | CannotRemember | CannotReopen
+
+fn valid_name(name: String) -> bool noalloc {
+    if string.byte_len(name) == 0 || string.byte_len(name) > 1024 { return false }
+    for byte in string.as_bytes(name) { if byte == 0 { return false } }
+    true
+}
+
+fn save_bookmark(
+    cap: Foreign[DarwinBookmarks], name: String, doc: Document, expected: Bytes,
+) -> Result[(), BookmarkError] waits {
+    if !valid_name(name) { return Error(InvalidName) }
+    if writable(doc) { return Error(CannotRemember) }
+    let mut data: Bytes = list.new()
+    list.fill(mut data, 4096, 0u8)
+    let mut size: u64 = int.widen(document_native.bookmark(doc.cap, doc.file, mut data))
+    if size > list.len(data) {
+        list.clear(mut data)
+        list.fill(mut data, size, 0u8)
+        size = int.widen(document_native.bookmark(doc.cap, doc.file, mut data))
+    }
+    if size == 0 || size > list.len(data) { return Error(CannotRemember) }
+    list.truncate(mut data, size)
+    if restore_native.save(cap, string.as_bytes(name), data, expected) == 0 { return Error(StoreUnavailable) }
+    Ok(())
+}
+
+pub fn remember(cap: Foreign[DarwinBookmarks], name: String, doc: Document) -> Result[(), BookmarkError] waits {
+    save_bookmark(cap, name, doc, b"")
+}
+
+pub fn forget(cap: Foreign[DarwinBookmarks], name: String) -> Result[(), BookmarkError] waits {
+    if !valid_name(name) { return Error(InvalidName) }
+    if restore_native.save(cap, string.as_bytes(name), b"", b"") == 0 { return Error(StoreUnavailable) }
+    Ok(())
+}
+
+fn fetch(cap: Foreign[DarwinBookmarks], key: Bytes) -> Result[Bytes, BookmarkError] waits {
+    let mut data: Bytes = list.new()
+    list.fill(mut data, 4096, 0u8)
+    let mut size = restore_native.fetch(cap, key, mut data)
+    if size > 4096 {
+        list.clear(mut data)
+        list.fill(mut data, int.unsigned_abs(size), 0u8)
+        size = restore_native.fetch(cap, key, mut data)
+    }
+    if size == 0 { return Error(NotFound) }
+    if size < 0 || int.unsigned_abs(size) > list.len(data) { return Error(StoreUnavailable) }
+    list.truncate(mut data, int.unsigned_abs(size))
+    Ok(take data)
+}
+
+pub fn remembered(cap: Foreign[DarwinBookmarks]) -> Result[List[String], BookmarkError] waits {
+    let names = fetch(cap, b"")?
+    match wire.decode_strings(names) {
+        Some(take result) => Ok(take result),
+        None => Error(StoreUnavailable),
+    }
+}
+
+// Resolve without UI or mounting another volume. A stale but usable
+// bookmark is refreshed only if its stored value is still the same.
+pub fn reopen(
+    bookmarks: Foreign[DarwinBookmarks], docs: Foreign[DarwinDocuments], name: String,
+) -> Result[Document, BookmarkError] waits {
+    if !valid_name(name) { return Error(InvalidName) }
+    let data = fetch(bookmarks, string.as_bytes(name))?
+    let mut stale: List[u32] = [0u32]
+    let Some(take file) = document_native.reopen(docs, data, mut stale) else { return Error(CannotReopen) }
+    let Ok(take doc) = wrap(docs, take file) else { return Error(CannotReopen) }
+    if stale[0] != 0 { let _ = save_bookmark(bookmarks, name, doc, data) }
+    Ok(take doc)
+}
+
+fn save_folder_bookmark(
+    cap: Foreign[DarwinBookmarks], name: String, folder: Folder, expected: Bytes,
+) -> Result[(), BookmarkError] waits {
+    if !valid_name(name) { return Error(InvalidName) }
+    let mut data: Bytes = list.new()
+    list.fill(mut data, 4096, 0u8)
+    let mut size: u64 = int.widen(folder_native.bookmark(folder.cap, folder.dir, mut data))
+    if size > list.len(data) {
+        list.clear(mut data)
+        list.fill(mut data, size, 0u8)
+        size = int.widen(folder_native.bookmark(folder.cap, folder.dir, mut data))
+    }
+    if size == 0 || size > list.len(data) { return Error(CannotRemember) }
+    list.truncate(mut data, size)
+    if restore_native.save(cap, string.as_bytes(name), data, expected) == 0 { return Error(StoreUnavailable) }
+    Ok(())
+}
+
+pub fn remember_folder(
+    bookmarks: Foreign[DarwinBookmarks], name: String, folder: Folder,
+) -> Result[(), BookmarkError] waits {
+    save_folder_bookmark(bookmarks, name, folder, b"")
+}
+
+pub fn reopen_folder(
+    bookmarks: Foreign[DarwinBookmarks], folders: Foreign[DarwinFolders], name: String,
+) -> Result[Folder, BookmarkError] waits {
+    if !valid_name(name) { return Error(InvalidName) }
+    let data = fetch(bookmarks, string.as_bytes(name))?
+    let mut stale: List[u32] = [0u32]
+    let Some(take dir) = folder_native.reopen(folders, data, mut stale) else { return Error(CannotReopen) }
+    let Ok(take folder) = wrap_folder(folders, take dir) else { return Error(CannotReopen) }
+    if stale[0] != 0 { let _ = save_folder_bookmark(bookmarks, name, folder, data) }
+    Ok(take folder)
+}
+
+@test
+fn folder_entries_check_kinds_names_lengths_and_trailing_data() -> Result[(), ()] {
+    let mut blob: Bytes = list.new()
+    wire.put_u32(mut blob, 2)
+    wire.put_text(mut blob, "assets")
+    wire.put_u32(mut blob, 2)
+    wire.put_text(mut blob, "café 📷")
+    wire.put_u32(mut blob, 1)
+    wire.put_u64(mut blob, 4294967299)
+    let Some(entries) = decode_entries(blob) else { return Error(()) }
+    let Subfolder = entries[0].kind else { return Error(()) }
+    let RegularFile(size) = entries[1].kind else { return Error(()) }
+    assert(entries[0].name == "assets" && entries[1].name == "café 📷" && size == 4294967299)
+    for i in 0 .. list.len(blob) {
+        if let Some(_) = decode_entries(list.slice(blob, 0, i)) { return Error(()) }
+    }
+    list.push(mut blob, 0u8)
+    if let Some(_) = decode_entries(blob) { return Error(()) }
+    for name in ["", ".", "..", "a/b"] {
+        list.clear(mut blob)
+        wire.put_u32(mut blob, 1)
+        wire.put_text(mut blob, name)
+        wire.put_u32(mut blob, 2)
+        if let Some(_) = decode_entries(blob) { return Error(()) }
+    }
+    if let Some(_) = decode_entries([1,0,0,0, 1,0,0,0, 65, 3,0,0,0]) { return Error(()) }
     Ok(())
 }

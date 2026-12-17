@@ -34,6 +34,15 @@ pub const EV_OPEN: u32 = 24
 pub const EV_DRAG: u32 = 25
 pub const EV_CLIPBOARD_CHANGED: u32 = 26
 pub const EV_DRAG_FINISHED: u32 = 27
+pub const EV_GESTURE: u32 = 28
+pub const EV_PHYSICAL_KEY: u32 = 29
+pub const EV_MODIFIERS: u32 = 30
+pub const EV_PLATFORM_REPLY: u32 = 31
+pub const EV_PLATFORM_EVENT: u32 = 32
+pub const EV_PLATFORM_FRAME: u32 = 33
+pub const EV_ACCESSIBILITY_STEP: u32 = 34
+pub const EV_ACCESSIBILITY_EDIT: u32 = 35
+pub const EV_NATIVE_TAB: u32 = 36
 
 pub const EVENT_WORDS: u64 = 8
 pub const RING_CAP_EVENTS: u64 = 128
@@ -55,6 +64,8 @@ pub opaque resource type DarwinWindow {
     scale_factor: f32,
     ring_buf: List[u32],
     sublayer_buf: List[u32],
+    native_views: List[(u32, u64)],
+    native_tab_key: u64,
     uploaded_outline_gen: u64,
     uploaded_image_words: u64,
     window_id: u32,
@@ -176,6 +187,8 @@ pub fn open_window_with_options(
         scale_factor: scale,
         ring_buf: take ring_buf,
         sublayer_buf: take sublayer_buf,
+        native_views: list.new(),
+        native_tab_key: 0,
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
         window_id: int.narrow(meta[3]),
@@ -186,7 +199,7 @@ pub fn open_window_with_options(
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -211,7 +224,7 @@ pub fn set_frame_ticks(w: DarwinWindow, on: bool) waits {
     win_native.set_frame_ticks(w.win_cap, w.win, if on { 1 } else { 0 })
 }
 
-// `cursor_kind` is ui_core.style.cursor_to_u32: default, pointer, text, col-resize, row-resize, grab.
+// Use ui_core.style.cursor_to_u32, or set the Cursor style on a view.
 pub fn set_cursor(w: DarwinWindow, cursor_kind: u32) waits {
     win_native.set_cursor(w.win_cap, w.win, cursor_kind)
 }
@@ -360,8 +373,46 @@ pub fn show_file_dialog(w: DarwinWindow, id: u32, panel: ui_core.desktop.FileDia
     win_native.begin_dialog(w.win_cap, w.win, id, wire.encode_panel(panel)) != 0
 }
 
+// Accepted types are the union of extensions, UTIs and MIME types.
+pub fn show_file_dialog_for(
+    w: DarwinWindow, id: u32, panel: ui_core.desktop.FileDialog, types: List[ui_core.desktop.FileType],
+) -> bool waits {
+    let Some(take data) = wire.encode_typed_panel(panel, types) else { return false }
+    win_native.begin_dialog(w.win_cap, w.win, id, data) != 0
+}
+
+// The same completion and scoped selection as any Open panel.
+pub fn pick_media(w: DarwinWindow, id: u32, kind: ui_core.desktop.MediaKind, multiple: bool) -> bool waits {
+    let mut panel = ui_core.desktop.file_dialog(OpenFile)
+    panel.multiple = multiple
+    let types: List[ui_core.desktop.FileType] = match kind {
+        Images => [UniformType("public.image")],
+        Movies => [UniformType("public.movie")],
+        ImagesAndMovies => [UniformType("public.image"), UniformType("public.movie")],
+    }
+    show_file_dialog_for(w, id, panel, types)
+}
+
 pub fn show_alert(w: DarwinWindow, id: u32, alert: ui_core.desktop.Alert) -> bool waits {
     win_native.begin_dialog(w.win_cap, w.win, id, wire.encode_alert(alert)) != 0
+}
+
+// Always present the system print sheet. A false completion combines
+// cancellation and printing errors, as reported by NSPrintOperation.
+pub fn print_text(w: DarwinWindow, id: u32, title: String, text: String) -> bool waits {
+    win_native.print_document(w.win_cap, w.win, id, 1, string.as_bytes(title), string.as_bytes(text)) != 0
+}
+
+pub fn print_pdf(w: DarwinWindow, id: u32, title: String, pdf: Bytes) -> bool waits {
+    win_native.print_document(w.win_cap, w.win, id, 2, string.as_bytes(title), pdf) != 0
+}
+
+pub fn print_image(
+    w: DarwinWindow, id: u32, title: String, store: ui_core.image.ImageStore, image: u32,
+) -> bool waits {
+    let Some(record) = ui_core.image.lookup(store, image) else { return false }
+    win_native.print_image(w.win_cap, w.win, id, string.as_bytes(title), store.pixels,
+        record.pixel_base, record.width, record.height) != 0
 }
 
 pub fn cancel_dialog(w: DarwinWindow) -> bool waits {
@@ -406,6 +457,16 @@ pub fn open_url(w: DarwinWindow, url: String) -> bool waits {
     win_native.workspace_action(w.win_cap, w.win, 2, string.as_bytes(url)) != 0
 }
 
+// Only for custom schemes listed in the app's HirselExternalURLSchemes.
+// Validate the full URL for your use case and launch on a user action.
+pub fn can_open_app_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 6, string.as_bytes(url)) != 0
+}
+
+pub fn open_app_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 7, string.as_bytes(url)) != 0
+}
+
 pub fn reveal_file(w: DarwinWindow, path: String) -> bool waits {
     win_native.workspace_action(w.win_cap, w.win, 3, string.as_bytes(path)) != 0
 }
@@ -426,6 +487,261 @@ pub fn request_attention(w: DarwinWindow) -> i64 waits {
 
 pub fn cancel_attention(w: DarwinWindow, request: i64) waits {
     win_native.cancel_attention(w.win_cap, w.win, request)
+}
+
+// Same close negotiation as Command-Q, including protected windows.
+pub fn request_quit(w: DarwinWindow) waits {
+    win_native.request_quit(w.win_cap, w.win)
+}
+
+// Availability reflects the frameworks linked into the current process.
+// Check the operation result separately for permissions and device support.
+pub type NativeServices {
+    web_view: bool,
+    video_view: bool,
+    video_frames: bool,
+    local_auth: bool,
+    core_image: bool,
+    file_types: bool,
+    notifications: bool,
+    pdf: bool,
+    web_auth: bool,
+}
+
+pub fn native_services(w: DarwinWindow) -> NativeServices waits {
+    let bits = win_native.native_services(w.win_cap)
+    NativeServices(
+        web_view: (bits & 1) != 0, video_view: (bits & 2) != 0, video_frames: (bits & 4) != 0,
+        local_auth: (bits & 8) != 0, core_image: (bits & 16) != 0, file_types: (bits & 32) != 0,
+        notifications: (bits & 64) != 0, pdf: (bits & 128) != 0, web_auth: (bits & 256) != 0,
+    )
+}
+
+pub fn safe_area(w: DarwinWindow) -> ui_core.geom.Edges waits {
+    let mut edges: List[u32] = [0u32, 0u32, 0u32, 0u32]
+    if win_native.safe_area(w.win_cap, w.win, mut edges) == 0 { return ui_core.geom.edges_zero() }
+    ui_core.geom.Edges(
+        top: float.from_bits32(edges[0]), right: float.from_bits32(edges[1]),
+        bottom: float.from_bits32(edges[2]), left: float.from_bits32(edges[3]),
+    )
+}
+
+pub type AnnouncementPriority = Polite | Assertive
+
+// Ask assistive technology to speak a localized message without moving focus.
+pub fn announce(w: DarwinWindow, message: String, priority: AnnouncementPriority) -> bool waits {
+    let code: u32 = match priority { Polite => 1, Assertive => 2 }
+    win_native.feedback(w.win_cap, w.win, code, string.as_bytes(message)) != 0
+}
+
+pub fn alert_sound(w: DarwinWindow) waits {
+    let _ = win_native.feedback(w.win_cap, w.win, 3, b"")
+}
+
+pub type HapticPattern = Generic | Alignment | LevelChange
+
+// Accepted by AppKit. A device without a haptic engine may do nothing.
+pub fn haptic(w: DarwinWindow, pattern: HapticPattern) -> bool waits {
+    let code: u32 = match pattern { Generic => 4, Alignment => 5, LevelChange => 6 }
+    win_native.feedback(w.win_cap, w.win, code, b"") != 0
+}
+
+// Opt in per window. Precise pan and pinch then arrive as Trackpad
+// instead of wheel events. Ordinary scroll wheels are unaffected.
+pub fn set_trackpad_gestures(w: DarwinWindow, enabled: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 12, if enabled { 1.0 } else { 0.0 }, 0.0)
+}
+
+// Observe physical events in this window in addition to normal key and
+// IME handling. Never use these for text entry or global shortcuts.
+pub fn watch_keyboard(w: DarwinWindow, enabled: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 13, if enabled { 1.0 } else { 0.0 }, 0.0)
+}
+
+pub type KeyMapping {
+    key_code: u32,
+    unmodified: String,
+    shift: String,
+    option: String,
+    shift_option: String,
+    command: String,
+}
+
+// For shortcut labels on the selected input source. Characters may be
+// empty or non-printing. Refresh on SettingsChanged. Actual committed
+// text is delivered by the input method, independently of this lookup.
+pub fn keyboard_mapping(w: DarwinWindow, scan_code: u32) -> Option[KeyMapping] waits {
+    let mut data: Bytes = list.new()
+    list.fill(mut data, 1024, 0u8)
+    let n: u64 = int.widen(win_native.keyboard_mapping(w.win_cap, w.win, scan_code, mut data))
+    if n == 0 || n > list.len(data) { return None }
+    list.truncate(mut data, n)
+    let mut at = 0u64
+    let code = wire.get_u32(data, mut at)?
+    let plain = wire.get_text(data, mut at)?
+    let shift = wire.get_text(data, mut at)?
+    let option = wire.get_text(data, mut at)?
+    let both = wire.get_text(data, mut at)?
+    let command = wire.get_text(data, mut at)?
+    if at != n { return None }
+    Some(KeyMapping(key_code: code, unmodified: take plain, shift: take shift,
+        option: take option, shift_option: take both, command: take command))
+}
+
+// Monochrome SF Symbol at a physical pixel size of 1 through 512. The
+// returned image id can be used with ui_core.vnode.image. Cache it like
+// any other asset. A name missing from this macOS release returns None.
+pub fn register_symbol(
+    w: DarwinWindow, mut store: ui_core.image.ImageStore, name: String, side: u32, tint: ui_core.geom.Color,
+) -> Option[u32] waits {
+    if side == 0 || side > 512 || list.len(store.records) >= 4294967295 { return None }
+    let n: u64 = int.widen(side * side)
+    let base = list.len(store.pixels)
+    if base + n > 4294967295 { return None }
+    let mut pixels: List[u32] = list.new()
+    list.fill(mut pixels, n, 0u32)
+    if win_native.symbol(w.win_cap, string.as_bytes(name), side, [tint.r, tint.g, tint.b, tint.a], mut pixels) == 0 {
+        return None
+    }
+    let id: u32 = int.narrow(list.len(store.records) + 1)
+    list.append(mut store.pixels, pixels)
+    list.push(mut store.records, ui_core.image.ImageRecord(id, width: side, height: side, pixel_base: int.narrow(base)))
+    Some(id)
+}
+
+// Construct a plugin registered by a statically linked foreign module.
+// Only the window host calls the factory, always on the AppKit thread.
+pub fn install_plugin(w: DarwinWindow, factory: u32, channel: u32, options: Bytes) -> bool waits {
+    win_native.install_plugin(w.win_cap, w.win, factory, channel, options) != 0
+}
+
+// One reply via SigDesktop(PlatformReply) for each accepted call. An
+// unregistered channel, duplicate outstanding id or full queue returns false.
+// A plugin can additionally send PlatformEvent without an outstanding call.
+pub fn call_plugin(w: DarwinWindow, channel: u32, id: u32, method: u32, data: Bytes) -> bool waits {
+    win_native.plugin_call(w.win_cap, w.win, channel, id, method, data) != 0
+}
+
+pub fn cancel_plugin_call(w: DarwinWindow, channel: u32, id: u32) -> bool waits {
+    win_native.plugin_cancel(w.win_cap, w.win, channel, id) != 0
+}
+
+pub fn remove_plugin(mut w: DarwinWindow, channel: u32) -> bool waits {
+    if win_native.plugin_remove(w.win_cap, w.win, channel) == 0 { return false }
+    for i in 0 .. list.len(w.native_views) {
+        if w.native_views[i].0 == channel {
+            let _ = std.list.remove(mut w.native_views, i)
+            break
+        }
+    }
+    true
+}
+
+// Bind an installed NSView to a unique, keyed layout box. The next present
+// synchronizes its size, clip, opacity and visibility. Missing or obscured
+// boxes hide the native view without destroying its state.
+pub fn bind_native_view(mut w: DarwinWindow, channel: u32, key: u64) -> bool waits {
+    if key == 0 || win_native.plugin_view(w.win_cap, w.win, channel, []) == 0 { return false }
+    for (other, slot) in w.native_views {
+        if other != channel && slot == key { return false }
+    }
+    for i in 0 .. list.len(w.native_views) {
+        if w.native_views[i].0 == channel {
+            w.native_views[i] = (channel, key)
+            return true
+        }
+    }
+    list.push(mut w.native_views, (channel, key))
+    true
+}
+
+// Draw a Core Video frame directly in place of a poster in this window.
+// The poster controls layout and remains unchanged in the ImageStore.
+// On failure the pending frame remains available to take_plugin_frame.
+pub fn take_plugin_texture(
+    w: DarwinWindow, store: ui_core.image.ImageStore,
+    channel: u32, width: u32, height: u32, poster: u32,
+) -> bool waits {
+    let Some(record) = ui_core.image.lookup(store, poster) else { return false }
+    if record.width == 0 || record.height == 0 || record.width > 4096 || record.height > 4096 { return false }
+    let x: u64 = int.widen(record.width)
+    let y: u64 = int.widen(record.height)
+    let base: u64 = int.widen(record.pixel_base)
+    if base + x * y > list.len(store.pixels) { return false }
+    let dims = record.width | (record.height << 16)
+    win_native.take_texture(w.win_cap, w.win, channel, width, height, record.pixel_base, dims) != 0
+}
+
+// Restore the poster. Release bindings before switching image stores.
+pub fn release_plugin_texture(w: DarwinWindow, channel: u32) -> bool waits {
+    win_native.release_texture(w.win_cap, w.win, channel) != 0
+}
+
+// Consume the most recent PlatformFrame into the renderer's image store.
+// Use image 0 for the first frame. Reusing the returned id on subsequent
+// frames of the same size updates the pixels without growing the atlas.
+pub fn take_plugin_frame(
+    mut w: DarwinWindow, mut store: ui_core.image.ImageStore,
+    channel: u32, width: u32, height: u32, image: u32,
+) -> Option[u32] waits {
+    if width == 0 || width > 4096 || height == 0 || height > 4096 { return None }
+    let mut base: u32 = 0
+    let old_len = list.len(store.pixels)
+    if image == 0 {
+        let x: u64 = int.widen(width)
+        let y: u64 = int.widen(height)
+        if list.len(store.records) >= 4294967295 || old_len + x * y > 4294967295 { return None }
+        base = int.narrow(old_len)
+        list.fill(mut store.pixels, x * y, 0u32)
+    } else {
+        let record = ui_core.image.lookup(store, image)?
+        if record.width != width || record.height != height { return None }
+        base = record.pixel_base
+    }
+    if win_native.take_frame(w.win_cap, w.win, channel, width, height, base, mut store.pixels) == 0 {
+        list.truncate(mut store.pixels, old_len)
+        return None
+    }
+    invalidate_images(mut w)
+    if image != 0 { return Some(image) }
+    let id: u32 = int.narrow(list.len(store.records) + 1)
+    list.push(mut store.records, ui_core.image.ImageRecord(id, width, height, pixel_base: base))
+    Some(id)
+}
+
+// Channel 0 returns keyboard focus to the Hirsel surface.
+pub fn focus_native_view(w: DarwinWindow, channel: u32) -> bool waits {
+    win_native.plugin_focus(w.win_cap, w.win, channel) != 0
+}
+
+// Includes AppKit's shared field editor while it serves a plugin.
+pub fn focused_native_view(w: DarwinWindow) -> Option[u32] waits {
+    let channel = win_native.focused_plugin(w.win_cap, w.win)
+    if channel == 0 { None } else { Some(channel) }
+}
+
+fn sync_native_views[Msg](mut w: DarwinWindow, rr: ui_core.root.RenderRoot[Msg]) waits {
+    let pending = w.native_tab_key
+    w.native_tab_key = 0
+    for (channel, key) in w.native_views {
+        let mut placement: List[u32] = match ui_core.root.native_placement(rr, key) {
+            Some((r, c, opacity)) => [
+                float.to_bits32(r.x), float.to_bits32(r.y), float.to_bits32(r.w), float.to_bits32(r.h),
+                float.to_bits32(c.x), float.to_bits32(c.y), float.to_bits32(c.w), float.to_bits32(c.h),
+                float.to_bits32(opacity),
+            ],
+            None => [0u32],
+        }
+        let tab = list.len(placement) == 9 && ui_core.root.native_tab_stop(rr, key)
+        if tab {
+            list.push(mut placement, int.narrow(key & 4294967295u64))
+            list.push(mut placement, int.narrow(key >> 32u64))
+        }
+        let placed = win_native.plugin_view(w.win_cap, w.win, channel, placement) != 0
+        if placed && tab && key == pending && key == ui_core.root.focused_key(rr) {
+            let _ = focus_native_view(w, channel)
+        }
+    }
 }
 
 pub fn set_ime_active(w: DarwinWindow, active: bool) waits {
@@ -855,6 +1171,9 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
         needs_redraw = true
     } else if kind == EV_KEY_DOWN {
         ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
+        if a1 == ui_core.root.KEY_TAB && list.len(w.native_views) > 0 && ui_core.root.focused_by_keyboard(rr) {
+            w.native_tab_key = ui_core.root.focused_key(rr)
+        }
         needs_redraw = true
     } else if kind == EV_KEY_UP {
         ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
@@ -896,6 +1215,7 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
         }
         needs_redraw = true
     } else if kind == EV_FOCUS {
+        if a0 == 0 { ui_core.root.set_held_mods(mut rr, 0) }
         ui_core.root.handle_window_focus(mut rr, a0 != 0)
         needs_redraw = true
     } else if kind == EV_WINDOW_STATE {
@@ -922,8 +1242,42 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
     } else if kind == EV_NOTIFY_PERMISSION {
         ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(a0))
         needs_redraw = true
-    } else if kind >= EV_WINDOW_CHANGED && kind <= EV_DRAG_FINISHED {
-        let data = if kind == EV_DIALOG || kind == EV_DROP || kind == EV_OPEN { event_payload(w, i) } else { list.new() }
+    } else if kind == EV_NATIVE_TAB {
+        let hi: u64 = int.widen(a3)
+        let source = (hi << 32u64) | int.widen(a2)
+        for (channel, key) in w.native_views {
+            if channel == a0 && key == source && a1 <= 1 && ui_core.root.tab_from_native(mut rr, key, a1 == 1) {
+                w.native_tab_key = ui_core.root.focused_key(rr)
+                needs_redraw = true
+                break
+            }
+        }
+    } else if kind == EV_ACCESSIBILITY_STEP {
+        let hi: u64 = int.widen(a3)
+        let version = (hi << 32u64) | int.widen(a2)
+        if version == rr.a11y.update_count && (a1 == 1 || a1 == 2) {
+            needs_redraw = ui_core.root.adjust_accessible(mut rr, a0, a1 == 1)
+        }
+    } else if kind == EV_ACCESSIBILITY_EDIT {
+        let hi: u64 = int.widen(a3)
+        let version = (hi << 32u64) | int.widen(a2)
+        if version == rr.a11y.update_count {
+            let Some(take edit) = wire.accessible_edit(a1, event_payload(w, i)) else { return false }
+            needs_redraw = ui_core.root.edit_accessible(mut rr, a0, take edit)
+            if needs_redraw { w.ime_dirty = true }
+        }
+    } else if kind == EV_MODIFIERS {
+        ui_core.root.set_held_mods(mut rr, a0)
+    } else if kind == EV_GESTURE || kind == EV_PHYSICAL_KEY {
+        if let Some(take ev) = wire.input_event(kind, a0, a1, a2, a3, w.ring_buf[base + 5]) {
+            ui_core.root.set_held_mods(mut rr, if kind == EV_GESTURE { w.ring_buf[base + 5] & 15 } else { a2 & 15 })
+            ui_core.root.handle_desktop_event(mut rr, take ev)
+            needs_redraw = true
+        }
+    } else if (kind >= EV_WINDOW_CHANGED && kind <= EV_DRAG_FINISHED) ||
+        kind == EV_PLATFORM_REPLY || kind == EV_PLATFORM_EVENT || kind == EV_PLATFORM_FRAME {
+        let data = if kind == EV_DIALOG || kind == EV_DROP || kind == EV_OPEN ||
+            kind == EV_PLATFORM_REPLY || kind == EV_PLATFORM_EVENT { event_payload(w, i) } else { list.new() }
         if let Some(take ev) = wire.desktop_event(kind, a0, a1, a2, take data) {
             ui_core.root.handle_desktop_event(mut rr, take ev)
             needs_redraw = true
@@ -955,7 +1309,7 @@ pub fn sync_a11y_tree[Msg](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[
         return 0
     }
     let wire = ui_core.a11y.pack_wire(rr.a11y)
-    let cnt = win_native.sync_a11y(w.win_cap, w.win, wire.root_id, wire.focused_id, wire.words, wire.utf8)
+    let cnt = win_native.sync_a11y(w.win_cap, w.win, wire.root_id, wire.focused_id, rr.a11y.update_count, wire.words, wire.utf8)
     w.uploaded_a11y_update = rr.a11y.update_count
     cnt
 }
@@ -1046,6 +1400,12 @@ pub fn present_root[Msg](
     submit_root(mut w, mut rr, bg)
 }
 
+// The normal atlas is append-only. Call after replacing its contents
+// in place or swapping the store, even for an image with the same size.
+pub fn invalidate_images(mut w: DarwinWindow) {
+    w.uploaded_image_words = 18446744073709551615
+}
+
 fn submit_root[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -1053,6 +1413,7 @@ fn submit_root[Msg](
 ) -> Result[(), HostError] waits {
     gpu_native.trace_mark(w.gpu_cap, w.gpu, 8, rr.stats.layout_nodes, rr.stats.painted_nodes, rr.stats.reused_fragments)
     sync_ime_context(mut w, rr)
+    sync_native_views(mut w, rr)
     let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {
@@ -1063,7 +1424,7 @@ fn submit_root[Msg](
         w.uploaded_outline_gen = gen
     }
 
-    // The image store only grows, so its length says whether the GPU copy is current.
+    // Appends change the length. In-place updates explicitly invalidate it.
     let img_words = list.len(rr.images.pixels)
     if img_words != w.uploaded_image_words {
         let rc = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels)
@@ -1123,13 +1484,24 @@ pub fn render_offscreen_rgba[Msg](
     bg: ui_core.geom.Color,
     metallib_bytes: Bytes,
 ) -> Result[Bytes, HostError] waits {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Error(FrameSubmitFailed(-1))
+    }
     let gpu = match gpu_native.create(gpu_cap, 0u64, width, height, metallib_bytes) {
         Some(g) => g,
         None => return Error(GpuInitFailed),
     }
     ui_core.root.redraw(mut rr)
-    let _ = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels, rr.fonts.outlines.generation)
-    let _ = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
+    let outlines = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels, rr.fonts.outlines.generation)
+    if outlines != 0 {
+        gpu_native.destroy(gpu_cap, take gpu)
+        return Error(FrameSubmitFailed(outlines))
+    }
+    let images = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
+    if images != 0 {
+        gpu_native.destroy(gpu_cap, take gpu)
+        return Error(FrameSubmitFailed(images))
+    }
 
     let w64: u64 = int.widen(width)
     let h64: u64 = int.widen(height)

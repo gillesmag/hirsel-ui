@@ -50,6 +50,10 @@ fn args_build_with_dir_and_flags() -> Result[(), String] {
     assert(req.dir == "examples/demo")
     assert(req.release)
     assert(req.sign)
+    assert(req.register)
+    let local = main.parse_args(words("build", "--no-register", "examples/demo"))?
+    assert(!local.register)
+    assert(local.sign)
     Ok(())
 }
 
@@ -73,9 +77,34 @@ fn manifest_defaults_come_from_the_package() -> Result[(), String] {
     assert(app.version == "0.3.1")
     assert(app.binary == "demo_darwin")
     assert(app.identity == "-")
+    assert(app.provisioning_profile == "")
     assert(app.min_system == "11.0")
     assert(!app.release)
+    assert(!app.native_services)
     assert(list.len(app.resources) == 0)
+    Ok(())
+}
+
+@test
+fn native_services_requires_an_explicit_boolean() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\nnative_services = "
+    let app = manifest.parse("\(base)true\n", "demo", HCFG)?
+    assert(app.native_services)
+    assert(app.min_system == "26.0")
+    assert(!std.string.contains(manifest.info_plist(app, ""), "native_services"))
+    assert(std.string.contains(manifest_error("\(base)\"true\"\n", HCFG), "must be true or false"))
+    Ok(())
+}
+
+@test
+fn provisioned_apps_use_a_package_relative_profile() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\nprovisioning_profile = "
+    let app = manifest.parse("\(base)\"profiles/Dev.provisionprofile\"\n", "demo", HCFG)?
+    assert(app.provisioning_profile == "profiles/Dev.provisionprofile")
+    assert(!std.string.contains(manifest.info_plist(app, ""), "provisionprofile"))
+    for bad in ["../bad", "sub/../bad", "a//b", "/tmp/file", "./test"] {
+        assert(std.string.contains(manifest_error("\(base)\"\(bad)\"\n", HCFG), "relative"))
+    }
     Ok(())
 }
 
@@ -156,5 +185,61 @@ fn launch_services_registration_is_explicit_and_structured() -> Result[(), Strin
     assert(std.string.contains(xml, "<string>Alternate</string>"))
     assert(std.string.contains(manifest_error("\(base)url_schemes = [\"bad://\"]\n", HCFG), "bare URL schemes"))
     assert(std.string.contains(manifest_error("\(base)document_types = [\".txt\"]\n", HCFG), "uniform type"))
+    Ok(())
+}
+@test
+fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n"
+    let plain = manifest.parse(base, "demo", HCFG)?
+    assert(list.len(plain.entitlements) == 0)
+    let extra =
+        #|[macos.info]
+        #|LSApplicationQueriesSchemes = ["demo"]
+        #|[macos.entitlements]
+        #|"com.apple.security.app-sandbox" = true
+        #|"com.apple.developer.associated-domains" = ["webcredentials:demo.test"]
+        #|
+    let app = manifest.parse("\(base)\(extra)", "demo", HCFG)?
+    let xml = plist.render(app.entitlements)
+    let info = manifest.info_plist(app, "")
+    assert(std.string.contains(xml, "<key>com.apple.security.app-sandbox</key>"))
+    assert(std.string.contains(xml, "<true/>"))
+    assert(std.string.contains(xml, "<string>webcredentials:demo.test</string>"))
+    assert(!std.string.contains(info, "com.apple.security"))
+    assert(std.string.contains(info, "<string>demo</string>"))
+    let bad = "\(base)[macos.entitlements]\n\"test\" = [true, false]\n"
+    assert(std.string.contains(manifest_error(bad, HCFG), "must hold strings"))
+    Ok(())
+}
+@test
+fn swift_services_require_an_explicit_opt_in() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
+    let plain = manifest.parse("\(base)native_services = true\n", "demo", HCFG)?
+    assert(plain.native_services && !plain.swift_services)
+    let app = manifest.parse("\(base)swift_services = true\n", "demo", HCFG)?
+    assert(app.native_services && app.swift_services)
+    assert(std.string.contains(manifest_error("\(base)swift_services = 1\n", HCFG), "must be true or false"))
+    Ok(())
+}
+@test
+fn google_sdk_is_separate_from_both_platform_profiles() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
+    let plain = manifest.parse("\(base)swift_services = true\n", "demo", HCFG)?
+    assert(!plain.google_sign_in)
+    let google = manifest.parse("\(base)google_sign_in = true\n", "demo", HCFG)?
+    assert(google.google_sign_in && google.swift_services && google.native_services)
+    assert(std.string.contains(manifest_error("\(base)google_sign_in = 1\n", HCFG), "must be true or false"))
+    Ok(())
+}
+@test
+fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
+    for path in ["", ".", "..", "fonts/", "art/.", "art/.."] {
+        let config = "\(base)resources = [\"\(path)\"]\n"
+        assert(std.string.contains(manifest_error(config, HCFG), "resource"))
+    }
+    assert(std.string.contains(manifest_error("\(base)icon = \"art/..\"\n", HCFG), "icon"))
+    let ok = manifest.parse("\(base)resources = [\"../shared/fonts\", \"art/photo.png\"]\n", "demo", HCFG)?
+    assert(list.len(ok.resources) == 2)
     Ok(())
 }

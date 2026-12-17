@@ -1,0 +1,65 @@
+pub opaque type Probe {}
+
+pub type Failure = Window | Install | Call | BadReply | Timeout
+
+pub fn main(
+    windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu], service: Foreign[Probe],
+) -> Result[(), Failure] waits {
+    let mut opts = mac.host.window_options(400, 200)
+    opts.visible = false
+    let Ok(take opened) = mac.host.open_window_with_options(windows, gpu, "Generated", opts, []) else {
+        return Error(Window)
+    }
+    let mut win = take opened
+    mac.host.set_frame_ticks(win, false)
+    if !mac.host.install_plugin(win, fixture.register(service), 6, b"") { return Error(Install) }
+    let mut values = probe_api.RoundTripArgs(
+        enabled: true, count: 4294967295, offset: -4294967297, sequence: 18446744073709551615,
+        fraction: 0.125, time: -98765.75, title: "☁️ café", payload: [0, 1, 255, 0],
+    )
+    if !probe_api.send_round_trip(win, 6, 1, values) || !probe_api.send_ping(win, 6, 2) ||
+        !probe_api.send_too_large(win, 6, 3) { return Error(Call) }
+    list.fill(mut values.payload, 96, 42u8)
+    if probe_api.send_round_trip(win, 6, 4, values) { return Error(Call) }
+    if !mac.host.call_plugin(win, 6, 4, 13, [1, 0, 0, 0]) || !mac.host.call_plugin(win, 6, 5, 4, [1]) ||
+        !mac.host.call_plugin(win, 6, 6, 14, []) { return Error(Call) }
+    let mut root: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(400.0, 200.0, 1.0)
+    let mut seen = 0u32
+    for _ in 0u64 .. 10u64 {
+        let (_, take events) = mac.host.pump_app(mut win, mut root, 5)
+        for take item in take events {
+            match take item {
+                SigDesktop(PlatformReply(channel: 6, id: 1, result: PlatformSuccess(take data))) => {
+                    let Some(v) = probe_api.decode_round_trip(data) else { return Error(BadReply) }
+                    if !v.enabled || v.count != 4294967295 || v.sequence != 18446744073709551615 ||
+                        v.offset != -4294967297 || !float.eq(v.fraction, 0.125) || !float.eq(v.time, -98765.75) ||
+                        v.title != "☁️ café" || v.payload != [0, 1, 255, 0] { return Error(BadReply) }
+                    let mut malformed = take data
+                    malformed[0] = 2
+                    if let Some(_) = probe_api.decode_round_trip(malformed) { return Error(BadReply) }
+                    malformed[0] = 1
+                    list.push(mut malformed, 0u8)
+                    if let Some(_) = probe_api.decode_round_trip(malformed) { return Error(BadReply) }
+                    seen = seen | 1
+                },
+                SigDesktop(PlatformReply(channel: 6, id: 2, result: PlatformSuccess(take data))) => {
+                    let Some(()) = probe_api.decode_ping(data) else { return Error(BadReply) }
+                    seen = seen | 2
+                },
+                SigDesktop(PlatformReply(channel: 6, id: 3, result: PlatformOverflow)) => { seen = seen | 4 },
+                SigDesktop(PlatformReply(channel: 6, id: 4, result: PlatformError(code: 1, details: _))) => { seen = seen | 8 },
+                SigDesktop(PlatformReply(channel: 6, id: 5, result: PlatformError(code: 1, details: _))) => { seen = seen | 16 },
+                SigDesktop(PlatformReply(channel: 6, id: 6, result: PlatformUnsupported)) => { seen = seen | 32 },
+                SigDesktop(PlatformEvent(channel: 6, topic, data: take data)) => {
+                    if let Some(v) = probe_api.decode_updated(topic, data) {
+                        if v.title != "☁️ café" || v.count != 4294967295 { return Error(BadReply) }
+                        seen = seen | 64
+                    } else if let Some(()) = probe_api.decode_done(topic, data) { seen = seen | 128 }
+                },
+                _ => {},
+            }
+        }
+        if seen == 255 { return Ok(()) }
+    }
+    Error(Timeout)
+}

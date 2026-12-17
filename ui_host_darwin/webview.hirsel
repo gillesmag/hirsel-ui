@@ -1,0 +1,130 @@
+// In-process AppKit child backed by WebKit's WKWebView. The default is
+// a nonpersistent website data store with no JavaScript message handler.
+pub opaque type DarwinWebView {}
+pub type Scripts: key = ScriptsDisabled | ScriptsEnabled
+pub type Storage = Ephemeral | Persistent
+pub type Messages = NoMessages | LocalMessages | SecureMessages(hostname: String)
+pub type Options {
+    scripts: Scripts,
+    storage: Storage,
+    messages: Messages,
+}
+pub type Command = GoBack | GoForward | Reload | StopLoading | QueryPage
+pub type WebsiteData = CachedFiles | Cookies | WebStorage | AllWebsiteData
+
+pub type Page {
+    url: String,
+    title: String,
+    loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+}
+
+pub type Navigation =
+    Started(Page) | Finished(Page) | Failed(message: String) | Blocked(url: String) | ProcessTerminated
+    | ScriptMessage(text: String)
+
+// Install once, then bind the channel to a keyed box with bind_native_view.
+// Even in ScriptsDisabled mode a page can make network requests.
+pub fn install(
+    cap: Foreign[DarwinWebView], w: host.DarwinWindow, channel: u32, scripts: Scripts,
+) -> bool waits {
+    install_with_options(cap, w, channel, Options(scripts, storage: Ephemeral, messages: NoMessages))
+}
+
+// Message handlers require scripts and restrict navigation to app-provided
+// HTML or to HTTPS on one exact ASCII hostname (default port). Only main
+// frames can post strings via window.webkit.messageHandlers.hirsel.
+// Use Persistent only when sharing the app's website data is intentional.
+pub fn install_with_options(
+    cap: Foreign[DarwinWebView], w: host.DarwinWindow, channel: u32, options: Options,
+) -> bool waits {
+    let scripts: u8 = if options.scripts == ScriptsEnabled { 1 } else { 0 }
+    let storage: u8 = match options.storage { Ephemeral => 0, Persistent => 1 }
+    let mut args: Bytes = [scripts, storage]
+    match options.messages {
+        NoMessages => { list.push(mut args, 0) },
+        LocalMessages => { list.push(mut args, 1) },
+        SecureMessages(hostname) => {
+            if string.byte_len(hostname) == 0 || string.byte_len(hostname) > 253 { return false }
+            list.push(mut args, 2)
+            list.append(mut args, string.as_bytes(hostname))
+        },
+    }
+    host.install_plugin(w, html_native.register(cap), channel, args)
+}
+
+// Command replies acknowledge submission. Actual navigation progress is
+// reported via PlatformEvent on the same channel.
+pub fn load_html(w: host.DarwinWindow, channel: u32, id: u32, html: String) -> bool waits {
+    host.call_plugin(w, channel, id, 1, string.as_bytes(html))
+}
+
+pub fn load_url(w: host.DarwinWindow, channel: u32, id: u32, url: String) -> bool waits {
+    host.call_plugin(w, channel, id, 2, string.as_bytes(url))
+}
+
+pub fn command(w: host.DarwinWindow, channel: u32, id: u32, action: Command) -> bool waits {
+    let code: u32 = match action {
+        GoBack => 3, GoForward => 4, Reload => 5, StopLoading => 6, QueryPage => 7,
+    }
+    host.call_plugin(w, channel, id, code, b"")
+}
+
+// ScriptsEnabled only. Accept trusted program text, never page-supplied
+// script. The success payload is UTF-8 JSON. Undefined returns JSON null.
+pub fn evaluate(w: host.DarwinWindow, channel: u32, id: u32, script: String) -> bool waits {
+    host.call_plugin(w, channel, id, 8, string.as_bytes(script))
+}
+
+// Erases the specified data for the entire view's website data store.
+// Persistent views share that store across the application. Wait for the
+// reply before navigating. Cancellation cannot reverse a deletion.
+pub fn clear_data(w: host.DarwinWindow, channel: u32, id: u32, kind: WebsiteData) -> bool waits {
+    let code: u8 = match kind { CachedFiles => 1, Cookies => 2, WebStorage => 3, AllWebsiteData => 4 }
+    host.call_plugin(w, channel, id, 9, [code])
+}
+
+// A host-only HTTPS session cookie, with Secure, HttpOnly and SameSite=Strict.
+// Pass an ASCII hostname without a port. Use a URL-safe base64 token. No
+// cookie read API is exposed. Never log the arguments.
+pub fn set_session_cookie(
+    w: host.DarwinWindow, channel: u32, id: u32, hostname: String, name: String, value: String,
+) -> bool waits {
+    // Three length-prefixed strings share the 4,000-byte request limit.
+    if string.byte_len(hostname) + string.byte_len(name) + string.byte_len(value) > 3988 { return false }
+    let mut args: Bytes = list.new()
+    wire.put_text(mut args, hostname)
+    wire.put_text(mut args, name)
+    wire.put_text(mut args, value)
+    host.call_plugin(w, channel, id, 10, args)
+}
+
+fn decode_page(data: Bytes) -> Option[Page] {
+    let fields = wire.decode_strings(data)?
+    if list.len(fields) != 5 { return None }
+    for i in 2u64 .. 5u64 {
+        if fields[i] != "0" && fields[i] != "1" { return None }
+    }
+    Some(Page(
+        url: string.from(fields[0]), title: string.from(fields[1]), loading: fields[2] == "1",
+        can_go_back: fields[3] == "1", can_go_forward: fields[4] == "1",
+    ))
+}
+
+pub fn page(result: ui_core.desktop.PlatformResult) -> Option[Page] {
+    let PlatformSuccess(data) = result else { return None }
+    decode_page(data)
+}
+
+pub fn navigation(topic: u32, take data: Bytes) -> Option[Navigation] {
+    match topic {
+        1 => Some(Started(decode_page(data)?)),
+        2 => Some(Finished(decode_page(data)?)),
+        3 => Some(Failed(message: wire.decode_text(take data)?)),
+        4 => Some(Blocked(url: wire.decode_text(take data)?)),
+        5 => if list.len(data) == 0 { Some(ProcessTerminated) } else { None },
+        6 => if list.len(data) <= 65536 { Some(ScriptMessage(text: wire.decode_text(take data)?)) } else { None },
+        _ => None,
+    }
+}

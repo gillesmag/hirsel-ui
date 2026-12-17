@@ -432,6 +432,7 @@ static void app_open_urls(id self, SEL cmd, id app, id urls) {
     for (uint64_t i = 0; i < n; ++i) {
         id url = array_at(urls, i);
         if (MSG0(BOOL, url, sel_registerName("isFileURL"))) continue;
+        if (plugin_open_url(url)) continue;
         id str = MSG0(id, url, sel_registerName("absoluteString"));
         id data = MSG1(id, str, sel_registerName("dataUsingEncoding:"), uint64_t, 4);
         if (data) app_payload(EV_OPEN, PB_URL, MSG0(const void *, data, sel_registerName("bytes")),

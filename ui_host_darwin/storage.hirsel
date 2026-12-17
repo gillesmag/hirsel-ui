@@ -1,0 +1,69 @@
+// Files owned by this bundle. The app supplies a single filename inside
+// the Hirsel subdirectory of its support or cache directory. macOS can
+// discard cache files. Use document for items chosen by the user.
+pub opaque type DarwinStorage {}
+pub type Area = Support | Cache
+pub type StorageError = InvalidName | Unavailable | TooLarge | Changed
+
+fn kind(area: Area) -> u32 noalloc {
+    match area { Support => 14, Cache => 13 }
+}
+
+fn failure(status: i64) -> StorageError noalloc {
+    if status == -2 { return InvalidName }
+    if status == -3 { return TooLarge }
+    if status == -4 { return Changed }
+    Unavailable
+}
+
+// Names are nonempty UTF-8 filenames up to 255 bytes without a leading
+// dot, slash, colon or NUL. The underlying filesystem's case rules apply.
+fn collect(
+    cap: Foreign[DarwinStorage], area: Area, name: String, limit: u64,
+) -> Result[Option[Bytes], StorageError] waits {
+    let mut dst: Bytes = list.new()
+    let size = storage_native.read(cap, kind(area), string.as_bytes(name), mut dst)
+    if size == -5 { return Ok(None) }
+    if size < 0 { return Error(failure(size)) }
+    if int.unsigned_abs(size) > limit { return Error(TooLarge) }
+    if size > 0 {
+        list.fill(mut dst, int.unsigned_abs(size), 0u8)
+        let actual = storage_native.read(cap, kind(area), string.as_bytes(name), mut dst)
+        if actual != size { return Error(Changed) }
+    }
+    Ok(Some(take dst))
+}
+
+// A missing file is Ok(None). Single reads and writes have a 64 MiB ceiling.
+pub fn read(
+    cap: Foreign[DarwinStorage], area: Area, name: String, max_bytes: u64,
+) -> Result[Option[Bytes], StorageError] waits {
+    if name == "" { return Error(InvalidName) }
+    collect(cap, area, name, max_bytes)
+}
+
+// Enumerate regular, single-link files in filesystem order.
+pub fn names(cap: Foreign[DarwinStorage], area: Area) -> Result[List[String], StorageError] waits {
+    let Some(take raw) = collect(cap, area, "", 1048576)? else { return Ok(list.new()) }
+    match wire.decode_strings(raw) {
+        Some(take items) => Ok(take items),
+        None => Error(Unavailable),
+    }
+}
+
+// Create the app directory as needed and atomically replace an existing
+// file. Completion means the rename succeeded, without a durability fence.
+pub fn write(
+    cap: Foreign[DarwinStorage], area: Area, name: String, data: Bytes,
+) -> Result[(), StorageError] waits {
+    let status = storage_native.write(cap, kind(area), string.as_bytes(name), data)
+    if status < 0 { return Error(failure(status)) }
+    Ok(())
+}
+
+// Removing an absent item succeeds.
+pub fn remove(cap: Foreign[DarwinStorage], area: Area, name: String) -> Result[(), StorageError] waits {
+    let status = storage_native.remove(cap, kind(area), string.as_bytes(name))
+    if status < 0 && status != -5 { return Error(failure(status)) }
+    Ok(())
+}

@@ -1,0 +1,98 @@
+// Run only in the temporary ad-hoc app built by test-services.sh.
+// No provisioned access group, payment confirmation or product lookup.
+pub type Failure = Window | Install | Call | BadReply | Timeout
+
+pub fn main(
+    windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],
+    shop: Foreign[apple.store.DarwinStore], vault: Foreign[apple.keychain.DarwinKeychain],
+    google: Foreign[apple.google.DarwinGoogleSignIn], photos: Foreign[apple.photos.DarwinPhotos], argv: Args,
+) -> Result[(), Failure] waits {
+    let mut bundled = false
+    let mut sdk = false
+    let mut library = false
+    for i in 0 .. args.len(argv) {
+        if let Some(word) = args.get(argv, i) {
+            if word == "--bundle" { bundled = true }
+            if word == "--google" { sdk = true }
+            if word == "--photos" { library = true }
+        }
+    }
+    let mut opts = mac.host.window_options(400, 200)
+    opts.visible = false
+    let Ok(take opened) = mac.host.open_window_with_options(windows, gpu, "Apple", opts, []) else {
+        return Error(Window)
+    }
+    let mut w = take opened
+    mac.host.set_frame_ticks(w, false)
+    let installed = apple.store.install(shop, w, 1)
+    if installed != bundled || apple.keychain.install(vault, w, 2) != bundled { return Error(Install) }
+    if apple.google.install(google, w, 3) != sdk { return Error(Install) }
+    if apple.photos.install(photos, w, 5) != bundled { return Error(Install) }
+    if !bundled { return Ok(()) }
+    if !apple.photos.check_access(w, 5, 1) || !apple.photos.pick(w, 5, 2, Images, 1024) ||
+        apple.photos.pick(w, 5, 3, Movies, 0) || apple.photos.open_asset(w, 5, 4, "", 12, false) {
+        return Error(Call)
+    }
+    if sdk && (apple.google.install(google, w, 4) || !apple.google.restore(w, 3, 7) ||
+        apple.google.sign_in(w, 3, 8, ["invalid scope"], "") ||
+        apple.google.add_scopes(w, 3, 9, "test", []) || apple.google.refresh_tokens(w, 3, 10, "") ||
+        apple.google.sign_out(w, 3, 11, "") || apple.google.disconnect(w, 3, 12, "")) {
+        return Error(Call)
+    }
+    if !apple.store.can_make_payments(w, 1, 1) ||
+        !apple.keychain.read(w, 2, 1, "fixture") ||
+        !apple.store.query_products(w, 1, 2, ["duplicate", "duplicate"]) ||
+        !apple.store.purchase(w, 1, 3, "missing", "invalid-uuid") ||
+        !apple.store.finish(w, 1, 4, "invalid") ||
+        apple.keychain.write(w, 2, 8, "", b"") || apple.keychain.remove(w, 2, 9, "") {
+        return Error(Call)
+    }
+    // Prove cancellation invalidates the ticket before the main queue runs.
+    if !apple.store.can_make_payments(w, 1, 5) || !mac.host.cancel_plugin_call(w, 1, 5) {
+        return Error(Call)
+    }
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(400.0, 200.0, mac.host.scale_factor(w))
+    let mut received = 0u32
+    for _ in 0u64 .. 100u64 {
+        let (_, take events) = mac.host.pump_app(mut w, mut rr, 40)
+        for take ev in take events {
+            if let SigDesktop(PlatformReply(channel, id, result: take result)) = take ev {
+                if channel == 5 && id == 1 {
+                    let Ok(access) = apple.photos.access(take result) else { return Error(BadReply) }
+                    if library {
+                        let MissingDescription = access else { return Error(BadReply) }
+                    } else {
+                        let NotLinked = access else { return Error(BadReply) }
+                    }
+                } else if channel == 5 {
+                    // This window is hidden. No picker or permission dialog can appear.
+                    let Error(Unavailable) = apple.photos.item(take result) else { return Error(BadReply) }
+                } else if channel == 3 {
+                    let Error(Denied) = apple.google.account(take result) else { return Error(BadReply) }
+                } else if channel == 2 {
+                    let Error(Denied) = apple.keychain.value(take result) else { return Error(BadReply) }
+                } else if id == 1 {
+                    if let Error(_) = apple.store.allowed(take result) { return Error(BadReply) }
+                } else if id == 2 {
+                    let Error(InvalidRequest) = apple.store.products(take result) else { return Error(BadReply) }
+                } else if id == 3 {
+                    let Error(InvalidRequest) = apple.store.purchase_result(take result) else { return Error(BadReply) }
+                } else if id == 4 {
+                    let Error(InvalidRequest) = apple.service.complete(take result) else { return Error(BadReply) }
+                } else {
+                    let Error(Cancelled) = apple.store.allowed(take result) else { return Error(BadReply) }
+                }
+                received += 1
+            }
+        }
+        if received == (if sdk { 9 } else { 8 }) {
+            if !mac.host.remove_plugin(mut w, 1) || !mac.host.remove_plugin(mut w, 2) { return Error(Install) }
+            if !mac.host.remove_plugin(mut w, 5) { return Error(Install) }
+            if sdk && (!mac.host.remove_plugin(mut w, 3) || !apple.google.install(google, w, 4)) {
+                return Error(Install)
+            }
+            return Ok(())
+        }
+    }
+    Error(Timeout)
+}

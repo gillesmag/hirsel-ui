@@ -1,0 +1,97 @@
+fn data(value: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(value))
+    take out
+}
+
+@test
+fn parsed_store_products_and_transactions_keep_exact_ids_and_prices() -> Result[(), ()] {
+    let catalog =
+        #|[{"product_id":"app.plus","kind":"NonConsumable","name":"Plus","description":"Extra tools","display_price":"€ 1,29","price":"1.29","currency":"EUR"}]
+    let Ok(items) = store.products(PlatformSuccess(data(catalog))) else { return Error(()) }
+    assert(list.len(items) == 1 && items[0].display_price == "€ 1,29" && items[0].price == "1.29")
+    let order =
+        #|{"id":"18446744073709551614","original_id":"123","product_id":"app.plus","kind":"NonConsumable","account_token":"","environment":"Xcode","jws":"fixture","purchased_ms":1790000000000,"expires_ms":0,"revoked_ms":0,"upgraded":false}
+    let Ok(Purchased(t)) = store.purchase_result(PlatformSuccess(data(order))) else { return Error(()) }
+    assert(t.id == "18446744073709551614" && t.purchased_ms == 1790000000000)
+    let Some(Updated(u)) = store.event(1, data(order)) else { return Error(()) }
+    assert(u.original_id == "123" && !u.upgraded)
+    let snapshot = "{\"verified\":[\(order)],\"unverified\":1}"
+    let Ok(s) = store.snapshot(PlatformSuccess(data(snapshot))) else { return Error(()) }
+    assert(list.len(s.verified) == 1 && s.verified[0].id == t.id && s.unverified == 1)
+    Ok(())
+}
+
+@test
+fn malformed_pending_and_unverified_results_never_grant_a_purchase() -> Result[(), ()] {
+    let Ok(Pending) = store.purchase_result(PlatformSuccess(b"")) else { return Error(()) }
+    let Error(Cancelled) = store.purchase_result(PlatformCancelled) else { return Error(()) }
+    let Error(Unverified) = store.purchase_result(PlatformError(code: 5, details: b"")) else { return Error(()) }
+    let Error(InvalidReply) = store.purchase_result(PlatformSuccess(b"{}")) else { return Error(()) }
+    let Error(InvalidReply) = store.snapshot(PlatformSuccess(b"[]")) else { return Error(()) }
+    let Error(InvalidReply) = store.allowed(PlatformSuccess([2])) else { return Error(()) }
+    let Some(VerificationFailed) = store.event(2, b"") else { return Error(()) }
+    let Some(RefreshNeeded) = store.event(1, [255]) else { return Error(()) }
+    let Some(RefreshNeeded) = store.event(3, b"") else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn keychain_keeps_empty_items_missing_items_and_access_errors_distinct() -> Result[(), ()] {
+    let Ok(None) = keychain.value(PlatformError(code: 6, details: b"")) else { return Error(()) }
+    let Ok(Some(empty)) = keychain.value(PlatformSuccess(b"")) else { return Error(()) }
+    assert(list.len(empty) == 0)
+    let Error(Locked) = keychain.value(PlatformError(code: 9, details: b"")) else { return Error(()) }
+    let Error(Denied) = keychain.value(PlatformError(code: 8, details: b"")) else { return Error(()) }
+    let Error(InvalidReply) = service.complete(PlatformSuccess(b"unexpected")) else { return Error(()) }
+    assert(!service.valid_name(""))
+    Ok(())
+}
+
+@test
+fn google_keeps_identity_tokens_and_permission_failures_distinct() -> Result[(), ()] {
+    let identity =
+        #|{"user_id":"123","email":"a@example.invalid","display_name":"Fixture","picture":"","id_token":"fixture","server_auth_code":"","scopes":["email","openid"]}
+    let access =
+        #|{"user_id":"123","access_token":"sample","id_token":"fixture","expires_ms":1790000000000}
+    let Ok(a) = google.account(PlatformSuccess(data(identity))) else { return Error(()) }
+    let Ok(t) = google.tokens(PlatformSuccess(data(access))) else { return Error(()) }
+    assert(a.user_id == t.user_id && a.scopes == ["email", "openid"] && t.expires_ms == 1790000000000)
+    let Error(InvalidReply) = google.account(PlatformSuccess(data(access))) else { return Error(()) }
+    let Error(InvalidReply) = google.tokens(PlatformSuccess(data(identity))) else { return Error(()) }
+    let Error(Cancelled) = google.account(PlatformCancelled) else { return Error(()) }
+    let Error(Denied) = google.account(PlatformError(code: 8, details: b"")) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn photo_revisions_and_chunks_stay_bounded_and_in_order() -> Result[(), ()] {
+    let source =
+        #|{"revision":7,"local_identifier":"","filename":"📷.png","type_identifier":"public.png","byte_count":4}
+    let Ok(selection) = photos.item(PlatformSuccess(data(source))) else { return Error(()) }
+    assert(selection.filename == "📷.png" && selection.byte_count == 4 && selection.revision == 7)
+    let mut dst: Bytes = list.new()
+    let Ok(false) = photos.append_chunk(mut dst, selection, 0, 2, PlatformSuccess([0, 1])) else { return Error(()) }
+    let Error(InvalidReply) = photos.append_chunk(mut dst, selection, 0, 2, PlatformSuccess([0, 1])) else {
+        return Error(())
+    }
+    let Error(InvalidReply) = photos.append_chunk(mut dst, selection, 2, 1, PlatformSuccess([2, 3])) else {
+        return Error(())
+    }
+    let Error(InvalidReply) = photos.append_chunk(mut dst, selection, 2, 3, PlatformSuccess([2, 3, 4])) else {
+        return Error(())
+    }
+    let Error(Cancelled) = photos.append_chunk(mut dst, selection, 2, 2, PlatformCancelled) else {
+        return Error(())
+    }
+    assert(dst == [0, 1])
+    let Ok(true) = photos.append_chunk(mut dst, selection, 2, 2, PlatformSuccess([2, 255])) else { return Error(()) }
+    assert(dst == [0, 1, 2, 255])
+    let bad =
+        #|{"revision":0,"local_identifier":"","filename":"a","type_identifier":"public.jpeg","byte_count":67108865}
+    let Error(InvalidReply) = photos.item(PlatformSuccess(data(bad))) else { return Error(()) }
+    let Ok(Limited) = photos.access(PlatformSuccess([5])) else { return Error(()) }
+    let Error(InvalidReply) = photos.access(PlatformSuccess([7])) else { return Error(()) }
+    let Error(InvalidReply) = photos.access(PlatformSuccess([6, 0])) else { return Error(()) }
+    Ok(())
+}

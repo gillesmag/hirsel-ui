@@ -1,0 +1,172 @@
+// AppKit controls for keyed native child views. Install each control once,
+// then bind its channel to a layout box with host.bind_native_view.
+pub opaque type DarwinControls {}
+
+// AppKit AutoFill hints. Passwords and one-time codes use NSSecureTextField.
+pub type ContentType =
+    Username | Password | NewPassword | OneTimeCode | EmailAddress | FullName
+    | GivenName | FamilyName | TelephoneNumber | PostalCode | FullStreetAddress | CountryName
+
+pub type Control =
+    Button(title: String)
+    | CheckBox(title: String, checked: bool)
+    | ToggleSwitch(checked: bool)
+    | SearchField(placeholder: String, text: String)
+    | TextField(placeholder: String, text: String)
+    | Slider(minimum: f32, maximum: f32, value: f32)
+    | PopUp(items: List[String], selected: u32)
+    | Segments(items: List[String], selected: u32)
+    | DatePicker(unix_seconds: f64, include_time: bool)
+    | FormField(placeholder: String, content: ContentType)
+
+pub type Value =
+    Clicked | Checked(bool) | Text(String) | Number(f32) | Selected(u32) | Date(f64)
+
+pub type Command =
+    SetEnabled(bool) | SetAccessibilityLabel(String) | SetValue(Value) | ReadValue
+
+// Action is a click, a value change, or committing a text field.
+// FormField emits only Submitted, without the entered text. Use ReadValue
+// explicitly when needed. Never log the result or store it in preferences.
+pub type Event = Action(Value) | Editing(String) | Submitted
+
+fn encode(control: Control) -> Bytes {
+    let mut out: Bytes = list.new()
+    match control {
+        Button(title) => {
+            wire.put_u32(mut out, 1)
+            wire.put_text(mut out, title)
+        },
+        CheckBox(title, checked) => {
+            wire.put_u32(mut out, 2)
+            wire.put_text(mut out, title)
+            wire.put_bool(mut out, checked)
+        },
+        ToggleSwitch(checked) => {
+            wire.put_u32(mut out, 3)
+            wire.put_bool(mut out, checked)
+        },
+        SearchField(placeholder, text) | TextField(placeholder, text) => {
+            wire.put_u32(mut out, match control { SearchField(..) => 4, _ => 5 })
+            wire.put_text(mut out, placeholder)
+            wire.put_text(mut out, text)
+        },
+        Slider(minimum, maximum, value) => {
+            wire.put_u32(mut out, 6)
+            wire.put_u32(mut out, float.to_bits32(minimum))
+            wire.put_u32(mut out, float.to_bits32(maximum))
+            wire.put_u32(mut out, float.to_bits32(value))
+        },
+        PopUp(items, selected) | Segments(items, selected) => {
+            wire.put_u32(mut out, match control { PopUp(..) => 7, _ => 8 })
+            wire.put_u32(mut out, selected)
+            list.append(mut out, wire.encode_strings(items))
+        },
+        DatePicker(unix_seconds, include_time) => {
+            wire.put_u32(mut out, 9)
+            wire.put_u64(mut out, float.to_bits64(unix_seconds))
+            wire.put_bool(mut out, include_time)
+        },
+        FormField(placeholder, content) => {
+            wire.put_u32(mut out, 10)
+            wire.put_u32(mut out, match content {
+                Username => 1, Password => 2, NewPassword => 3, OneTimeCode => 4,
+                EmailAddress => 5, FullName => 6, GivenName => 7, FamilyName => 8,
+                TelephoneNumber => 9, PostalCode => 10, FullStreetAddress => 11, CountryName => 12,
+            })
+            wire.put_text(mut out, placeholder)
+        },
+    }
+    take out
+}
+
+pub fn install(
+    cap: Foreign[DarwinControls], w: host.DarwinWindow, channel: u32, control: Control,
+) -> bool waits {
+    host.install_plugin(w, controls_native.register(cap), channel, encode(control))
+}
+
+pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> bool waits {
+    let mut data: Bytes = list.new()
+    let method: u32 = match cmd {
+        SetEnabled(enabled) => {
+            wire.put_bool(mut data, enabled)
+            1
+        },
+        SetAccessibilityLabel(label) => {
+            wire.put_text(mut data, label)
+            2
+        },
+        SetValue(value) => {
+            match value {
+                Clicked => return false,
+                Checked(checked) => {
+                    wire.put_u32(mut data, 2)
+                    wire.put_bool(mut data, checked)
+                },
+                Text(text) => {
+                    wire.put_u32(mut data, 3)
+                    wire.put_text(mut data, text)
+                },
+                Number(n) => {
+                    wire.put_u32(mut data, 4)
+                    wire.put_u32(mut data, float.to_bits32(n))
+                },
+                Selected(i) => {
+                    wire.put_u32(mut data, 5)
+                    wire.put_u32(mut data, i)
+                },
+                Date(seconds) => {
+                    wire.put_u32(mut data, 6)
+                    wire.put_u64(mut data, float.to_bits64(seconds))
+                },
+            }
+            3
+        },
+        ReadValue => 4,
+    }
+    host.call_plugin(w, channel, id, method, data)
+}
+
+fn decode(data: Bytes) -> Option[Value] {
+    let mut at = 0u64
+    let kind = wire.get_u32(data, mut at)?
+    if kind == 1 && list.len(data) == 4 { return Some(Clicked) }
+    if kind == 3 {
+        let text = wire.get_text(data, mut at)?
+        if at != list.len(data) { return None }
+        return Some(Text(take text))
+    }
+    if kind == 6 && list.len(data) == 12 {
+        let seconds = float.from_bits64(wire.get_u64(data, mut at)?)
+        if !float.is_finite(seconds) { return None }
+        return Some(Date(seconds))
+    }
+    if list.len(data) != 8 { return None }
+    let v = wire.get_u32(data, mut at)?
+    match kind {
+        2 => if v <= 1 { Some(Checked(v != 0)) } else { None },
+        4 => {
+            let number = float.from_bits32(v)
+            if !float.is_finite(float.widen(number)) { return None }
+            Some(Number(number))
+        },
+        5 => Some(Selected(v)),
+        _ => None,
+    }
+}
+
+pub fn value(result: ui_core.desktop.PlatformResult) -> Option[Value] {
+    let PlatformSuccess(data) = result else { return None }
+    decode(data)
+}
+
+pub fn event(topic: u32, data: Bytes) -> Option[Event] {
+    if topic == 3 && list.len(data) == 0 { return Some(Submitted) }
+    if topic == 1 { return Some(Action(decode(data)?)) }
+    if topic == 2 {
+        let Text(text) = decode(data)? else { return None }
+        return Some(Editing(string.from(text)))
+    }
+    None
+}

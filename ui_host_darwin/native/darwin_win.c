@@ -4,7 +4,7 @@
 // - Compiled with `-fno-objc-msgsend-selector-stubs -fno-autolink` (no selector stubs, no LC_LINKER_OPTION).
 // - Explicit objc_autoreleasePoolPush / objc_autoreleasePoolPop on every entry.
 // - Uses [NSView displayLinkWithTarget:selector:] (macOS 14+ CADisplayLink) instead of CVDisplayLink.
-// - Imports only FFI-3 listed symbols of AppKit, CoreFoundation, CoreGraphics and objc; every
+// - Imports FFI-3 listed symbols of AppKit, CoreFoundation, CoreGraphics, CoreVideo and objc. Every
 //   other class is looked up at run time with objc_getClass.
 
 #include <stdint.h>
@@ -22,28 +22,8 @@ HIRSEL_ABI_TEXT
 // Frozen Apple Objective-C / CoreFoundation / CoreGraphics C ABI declarations
 // ============================================================================
 
-typedef void *id;
-typedef void *Class;
-typedef void *SEL;
-typedef void (*IMP)(void);
-typedef signed char BOOL;
-typedef double CGFloat;
-
-typedef struct { CGFloat x; CGFloat y; } CGPoint;
-typedef struct { CGFloat width; CGFloat height; } CGSize;
-typedef struct { CGPoint origin; CGSize size; } CGRect;
-
-// objc
-extern Class objc_getClass(const char *name);
-extern SEL sel_registerName(const char *name);
-extern Class objc_allocateClassPair(Class superclass, const char *name, size_t extraBytes);
-extern void objc_registerClassPair(Class cls);
-extern BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types);
-extern BOOL class_addProtocol(Class cls, void *protocol);
-extern void *objc_getProtocol(const char *name);
-extern id objc_msgSend(id self, SEL op, ...);
-extern void *objc_autoreleasePoolPush(void);
-extern void objc_autoreleasePoolPop(void *pool);
+#include "darwin_objc.h"
+#include "darwin_symbols.h"
 
 // AppKit / CoreFoundation / CoreGraphics direct symbol refs. Every one is on the toolchain's
 // FFI-3 system library list for aarch64-apple-darwin; anything else is refused at admission.
@@ -58,13 +38,6 @@ extern const void *NSWindowDidExitFullScreenNotification;
 extern const void *kCGColorSpaceSRGB;
 extern void *CGColorSpaceCreateWithName(const void *name);
 extern void CGColorSpaceRelease(void *cs);
-
-// Helper typed msgSend casts (arm64 ABI requires exact signature casts for objc_msgSend!)
-#define MSG0(ret, obj, sel) ((ret (*)(id, SEL))(void *)objc_msgSend)((obj), (sel))
-#define MSG1(ret, obj, sel, t1, a1) ((ret (*)(id, SEL, t1))(void *)objc_msgSend)((obj), (sel), (a1))
-#define MSG2(ret, obj, sel, t1, a1, t2, a2) ((ret (*)(id, SEL, t1, t2))(void *)objc_msgSend)((obj), (sel), (a1), (a2))
-#define MSG3(ret, obj, sel, t1, a1, t2, a2, t3, a3) ((ret (*)(id, SEL, t1, t2, t3))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3))
-#define MSG4(ret, obj, sel, t1, a1, t2, a2, t3, a3, t4, a4) ((ret (*)(id, SEL, t1, t2, t3, t4))(void *)objc_msgSend)((obj), (sel), (a1), (a2), (a3), (a4))
 
 enum {
     EV_POINTER_MOVE  = 1,
@@ -94,6 +67,15 @@ enum {
     EV_DRAG          = 25, // position and pasteboard types, or drag exit
     EV_CLIPBOARD_CHANGED = 26, // low and high halves of changeCount
     EV_DRAG_FINISHED = 27, // whether the outgoing drag was copied
+    EV_GESTURE = 28, // x, y, delta x, delta y, flags
+    EV_PHYSICAL_KEY = 29, // phase, scan code, modifiers
+    EV_MODIFIERS = 30, // modifiers when not observing physical keys
+    EV_PLATFORM_REPLY = 31, // channel, request, status, binary payload
+    EV_PLATFORM_EVENT = 32, // channel, topic, binary payload
+    EV_PLATFORM_FRAME = 33, // channel, pixel width and height
+    EV_ACCESSIBILITY_STEP = 34, // node, increment/decrement, tree version low/high
+    EV_ACCESSIBILITY_EDIT = 35, // node, text action, tree version low/high
+    EV_NATIVE_TAB = 36, // channel, reverse, layout key low/high
 };
 
 // EV_WINDOW_STATE a0 bits (ui_core.window).
@@ -167,6 +149,14 @@ typedef struct DarwinWinState {
     float scale;
     BOOL closed;
     BOOL prevent_close;
+    BOOL trackpad_gestures;
+    uint8_t gesture_owner[3]; // scroll, pinch, rotation
+    BOOL watch_keyboard;
+    uint32_t pressed_keys[128]; // scan code to logical key for held keys
+    struct NativePlugin *plugins;
+    struct PluginCall *plugin_calls;
+    BOOL native_focus;
+    BOOL native_cursor;
     uint32_t drop_types;
     id clipboard_data;
     BOOL watch_clipboard;
@@ -222,10 +212,12 @@ typedef struct DarwinWinState {
     // across syncs by node id so assistive clients see stable elements.
     id a11y_elems[A11Y_MAX];
     uint32_t a11y_ids[A11Y_MAX];
-    BOOL a11y_pressable[A11Y_MAX];
+    uint32_t a11y_actions[A11Y_MAX];
+    uint64_t a11y_version;
     CGRect a11y_rects[A11Y_MAX]; // node bounds in view points, for frames and for presses
     uint32_t a11y_count;
     id a11y_focused;
+    id a11y_roots;
     uint32_t a11y_focused_id;
     CGRect ime_rect;
 
@@ -287,7 +279,6 @@ static DarwinWinState *front_window(void) {
 #define FIBER_STACK_BYTES (4u << 20)
 #define FIBER_FRAME_WORDS 22u // x19..x30, d8..d15, padded to 176 bytes
 
-static id make_nsstring(const uint8_t *ptr, uint64_t len);
 static void notify_wake(void);
 
 // Defined by the GPU archive (darwin_gpu.c): the frame it rendered while the layer presents
@@ -408,28 +399,32 @@ static BOOL snapshot(uint32_t kind) {
            kind == EV_SCALE || kind == EV_WINDOW_STATE || kind == EV_CLIPBOARD_CHANGED;
 }
 
-static void push_record(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1,
+static BOOL push_record(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1,
                         uint32_t a2, uint32_t a3, Payload payload) {
-    if (!st || st->closed) { free_payload(&payload); return; }
+    if (!st || st->closed) { free_payload(&payload); return 0; }
     if (st->ring_count && (snapshot(kind) || kind == EV_FRAME_TICK || kind == EV_DRAG)) {
         uint32_t tail = ring_slot(st, st->ring_count - 1);
         if (st->ring[tail * EV_WORDS] == kind) --st->ring_count;
     }
     if (st->ring_count >= RING_CAP) {
-        // A window can be idle while another one pumps. Evict redundant
-        // snapshots and motion first, preserving dialog and close results.
+        // A window can be idle while another one pumps. Walk backwards
+        // so the last snapshot of each type survives. Even a ring full of
+        // alternating resize and window changes must keep every reply.
+        // Calls and sheets each reserve at most 32 outstanding replies.
         uint32_t i = RING_CAP, oldest = RING_CAP;
-        for (uint32_t j = 0; j < RING_CAP; ++j) {
+        uint64_t seen = 0;
+        if (snapshot(kind) || kind == EV_CLOSE_REQ) seen |= UINT64_C(1) << kind;
+        for (uint32_t j = RING_CAP; j-- > 0;) {
             uint32_t old = st->ring[ring_slot(st, j) * EV_WORDS];
-            if (old == kind && (snapshot(kind) || kind == EV_CLOSE_REQ)) { i = j; break; }
-            if (i == RING_CAP && motion(old)) i = j;
-            if (oldest == RING_CAP && !snapshot(old) && old != EV_CLOSE_REQ && old != EV_DIALOG)
-                oldest = j;
+            if (snapshot(old) || old == EV_CLOSE_REQ) {
+                uint64_t bit = UINT64_C(1) << old;
+                if (seen & bit) i = j;
+                seen |= bit;
+            } else if (motion(old)) i = j;
+            else if (old != EV_DIALOG && old != EV_PLATFORM_REPLY) oldest = j;
         }
-        if (i == RING_CAP) {
-            if (motion(kind)) { free_payload(&payload); return; }
-            i = oldest == RING_CAP ? 0 : oldest;
-        }
+        if (i == RING_CAP && !motion(kind)) i = oldest;
+        if (i == RING_CAP) { free_payload(&payload); return 0; }
         st->queued_bytes -= st->queued[ring_slot(st, i)].len;
         free_payload(&st->queued[ring_slot(st, i)]);
         for (; i > 0; --i) {
@@ -453,10 +448,11 @@ static void push_record(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t
     dst[5] = 0;
     dst[6] = (uint32_t)st->event_us;
     dst[7] = (uint32_t)(st->event_us >> 32);
+    return 1;
 }
 
-static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-    push_record(st, kind, a0, a1, a2, a3, (Payload){0});
+static BOOL push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return push_record(st, kind, a0, a1, a2, a3, (Payload){0});
 }
 
 static BOOL push_bytes(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1,
@@ -465,8 +461,7 @@ static BOOL push_bytes(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t 
     uint8_t *copy = len ? malloc((size_t)len) : NULL;
     if (len && !copy) return 0;
     if (len) memcpy(copy, bytes, (size_t)len);
-    push_record(st, kind, a0, a1, a2, 0, (Payload){copy, (uint32_t)len, kind, NULL});
-    return 1;
+    return push_record(st, kind, a0, a1, a2, 0, (Payload){copy, (uint32_t)len, kind, NULL});
 }
 
 // A short buffer is a size query. Never return a damaged string or a
@@ -500,6 +495,20 @@ static BOOL view_accepts_first_responder(id self, SEL _cmd) {
 static BOOL view_is_flipped(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return 1;
+}
+
+#include "darwin_plugins.h"
+#include "darwin_services.h"
+
+extern Class object_getClass(id object);
+
+static const DarwinServicesV1 *host_services(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    static const DarwinServicesV1 table = {
+        hdarw_copy_selected_url, hdarw_register_factory_v1, hdarw_register_plugin_v1, hdarw_plugin_reply,
+        copy_folder_url,
+    };
+    return &table;
 }
 
 // One non-opaque Metal view contains both controls and blank drag regions.
@@ -717,7 +726,8 @@ static void view_on_become_key(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     DarwinWinState *st = for_view(self);
     select_menu(st);
-    push_event(st, EV_FOCUS, 1, 0, 0, 0);
+    if (st) st->native_focus = focused_plugin(st) != NULL;
+    push_event(st, EV_FOCUS, st && !st->native_focus, 0, 0, 0);
     push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
 }
 
@@ -731,6 +741,8 @@ static void view_on_resign_key(id self, SEL _cmd, id note) {
     DarwinWinState *st = for_view(self);
     if (!st) return;
     st->buttons_down = 0;
+    memset(st->gesture_owner, 0, sizeof st->gesture_owner);
+    memset(st->pressed_keys, 0, sizeof st->pressed_keys);
     clear_drag_event(st);
     st->control_click = 0;
     st->pointer_inside = 0;
@@ -739,12 +751,28 @@ static void view_on_resign_key(id self, SEL _cmd, id note) {
 }
 
 static void apply_cursor(uint32_t cursor_kind) {
-    static const char *const names[6] = {
+    static const char *const names[] = {
         "arrowCursor", "pointingHandCursor", "IBeamCursor",
         "resizeLeftRightCursor", "resizeUpDownCursor", "openHandCursor",
+        "closedHandCursor", "crosshairCursor", "operationNotAllowedCursor",
+        "dragCopyCursor", "dragLinkCursor", "contextualMenuCursor",
+        "disappearingItemCursor", "IBeamCursorForVerticalLayout",
+        "resizeLeftCursor", "resizeRightCursor", "resizeUpCursor", "resizeDownCursor",
+        "zoomInCursor", "zoomOutCursor",
     };
-    const char *name = names[cursor_kind < 6u ? cursor_kind : 0u];
-    id cursor = MSG0(id, (id)objc_getClass("NSCursor"), sel_registerName(name));
+    // A clear cursor works like any other shape, without unbalancing
+    // NSCursor's process-wide hide/unhide count on focus or capture loss.
+    static id clear;
+    if (cursor_kind == 20 && !clear) {
+        CGSize size = {1, 1};
+        CGPoint origin = {0, 0};
+        id image = SEND1(id, SEND0(id, objc_getClass("NSImage"), "alloc"), "initWithSize:", CGSize, size);
+        clear = SEND2(id, SEND0(id, objc_getClass("NSCursor"), "alloc"), "initWithImage:hotSpot:",
+                      id, image, CGPoint, origin);
+        SEND0(void, image, "release");
+    }
+    const char *name = names[cursor_kind < sizeof(names) / sizeof(*names) ? cursor_kind : 0];
+    id cursor = cursor_kind == 20 && clear ? clear : SEND0(id, objc_getClass("NSCursor"), name);
     if (cursor) MSG0(void, cursor, sel_registerName("set"));
 }
 
@@ -774,6 +802,11 @@ static void view_on_quit(id self, SEL _cmd, id sender) {
         push_event(st, EV_CLOSE_REQ, 1, st->prevent_close, 0, 0);
 }
 
+void hdarw_request_quit(void *win) {
+    DarwinWinState *st = win;
+    if (st && !st->closed) view_on_quit(NULL, NULL, NULL);
+}
+
 // A protected window stays alive until the app explicitly closes its
 // DarwinWindow. This covers the traffic light and performClose: (Command-W).
 static BOOL view_should_close(id self, SEL _cmd, id window) {
@@ -801,7 +834,7 @@ static void view_on_edit(id self, SEL _cmd, id sender) {
     int64_t tag = MSG0(int64_t, sender, sel_registerName("tag"));
     uint32_t key = (uint32_t)tag & 0xffffu;
     uint32_t mods = MOD_META | (((uint32_t)tag >> 16) & MOD_SHIFT);
-    if (st->sheet || !for_window(MSG0(id, NSApp, sel_registerName("keyWindow")))) {
+    if (st->sheet || focused_plugin(st) || !for_window(MSG0(id, NSApp, sel_registerName("keyWindow")))) {
         const char *op = key == 'A' ? "selectAll:" : key == 'C' ? "copy:" : key == 'X' ? "cut:" :
                          key == 'V' ? "paste:" : (mods & MOD_SHIFT) ? "redo:" : "undo:";
         MSG3(BOOL, NSApp, sel_registerName("sendAction:to:from:"), SEL, sel_registerName(op), id, NULL, id, sender);
@@ -848,6 +881,7 @@ static void view_do_command(id self, SEL _cmd, SEL command) {
 static id view_a11y_focused(id self, SEL _cmd) {
     (void)_cmd;
     DarwinWinState *st = for_view(self);
+    if (st && focused_plugin(st)) return SEND0(id, st->window, "firstResponder");
     return (st && st->a11y_focused) ? st->a11y_focused : self;
 }
 
@@ -866,6 +900,7 @@ static void ensure_view_class(void) {
     // Prefix matches module symbol prefix `hdarw_` (FFI-3 Objective-C naming rule).
     Class cls = objc_allocateClassPair(ns_view, "hdarw_HirselView", 0);
     if (!cls) return;
+    class_addMethod(object_getClass(cls), sel_registerName("hdarwServicesV1"), (IMP)host_services, "^v@:");
     class_addMethod(cls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first_responder, "B@:");
     class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
     class_addMethod(cls, sel_registerName("mouseDownCanMoveWindow"), (IMP)view_mouse_down_can_move_window, "B@:");
@@ -897,13 +932,6 @@ static void ensure_view_class(void) {
     add_transfer_methods(cls);
     objc_registerClassPair(cls);
     g_view_cls = cls;
-}
-
-static id make_nsstring(const uint8_t *ptr, uint64_t len) {
-    Class ns_str = objc_getClass("NSString");
-    id alloc = MSG0(id, ns_str, sel_registerName("alloc"));
-    return MSG3(id, alloc, sel_registerName("initWithBytes:length:encoding:"),
-                const void *, ptr, size_t, (size_t)len, uint64_t, 4ull /* NSUTF8StringEncoding */);
 }
 
 // First Unicode scalar of an NSString, or 0.
@@ -944,6 +972,8 @@ static uint32_t virtual_key(uint16_t kc, uint32_t base) {
     if (base >= 0x20u && base < 0x7fu) return base;
     return 0x1000u + (uint32_t)kc;
 }
+
+#include "darwin_keyboard.h"
 
 static uint32_t event_mods(id ev) {
     uint64_t flags = MSG0(uint64_t, ev, sel_registerName("modifierFlags"));
@@ -1303,6 +1333,8 @@ void hdarw_close(void *win) {
         DarwinWinState **link = &g_windows;
         while (*link && *link != st) link = &(*link)->next;
         if (*link) *link = st->next;
+        while (st->plugins) remove_plugin(st, st->plugins, 0);
+        SEND0(void, st->a11y_roots, "release");
         if (st->custom_menu && MSG0(id, NSApp, sel_registerName("mainMenu")) == st->custom_menu)
             select_menu(front_window());
         MSG0(void, st->custom_menu, sel_registerName("release"));
@@ -1467,6 +1499,70 @@ static void hover_at(DarwinWinState *st, CGPoint loc, CGPoint p) {
     push_event(st, EV_POINTER_MOVE, f32_bits((float)p.x), f32_bits((float)p.y), 0, 0);
 }
 
+static BOOL is_gesture(uint64_t type) {
+    return type == 18 || type == 22 || type == 30 || type == 31 || type == 32;
+}
+
+// A gesture stays on the surface where it began. The cursor may cross
+// a view boundary and a pan can continue through inertial scrolling.
+static BOOL native_gesture(DarwinWinState *st, id ev, uint64_t type, BOOL hit) {
+    if (type != 22 && type != 30 && type != 18) return hit;
+    uint64_t phase = SEND0(uint64_t, ev, "phase");
+    uint64_t momentum = type == 22 ? SEND0(uint64_t, ev, "momentumPhase") : 0;
+    if (!phase && !momentum) return hit;
+    uint8_t *owner = &st->gesture_owner[type == 22 ? 0 : type == 30 ? 1 : 2];
+    if (!*owner || (phase & (1 | 32))) *owner = hit ? 2 : 1;
+    BOOL native = *owner == 2;
+    if ((phase & 16) || (momentum & (8 | 16)) || (type != 22 && (phase & 8))) *owner = 0;
+    return native;
+}
+
+// Use the original event's coordinates and deltas. Apps can consume raw
+// gesture phases without also zooming twice via the legacy Ctrl+wheel.
+static void gesture_event(DarwinWinState *st, id ev, uint64_t type) {
+    CGPoint loc = SEND0(CGPoint, ev, "locationInWindow");
+    CGPoint p = content_point(st, loc);
+    uint32_t mods = event_mods(ev);
+    uint32_t phase = 0, momentum = 0, kind = 0;
+    float dx = 0, dy = 0;
+    if (type == 22) {
+        phase = (uint32_t)SEND0(uint64_t, ev, "phase");
+        momentum = (uint32_t)SEND0(uint64_t, ev, "momentumPhase");
+        if (!st->buttons_down && (phase == 0 || phase == 1) && !momentum)
+            hover_at(st, loc, p);
+        dx = SEND0(CGFloat, ev, "scrollingDeltaX");
+        dy = SEND0(CGFloat, ev, "scrollingDeltaY");
+        if (!SEND0(BOOL, ev, "hasPreciseScrollingDeltas")) {
+            dx *= 10;
+            dy *= 10;
+        } else if (st->trackpad_gestures && (phase || momentum)) kind = 1;
+    } else if (type == 30) {
+        float delta = SEND0(CGFloat, ev, "magnification");
+        if (st->trackpad_gestures) {
+            kind = 2;
+            phase = (uint32_t)SEND0(uint64_t, ev, "phase");
+            dx = delta;
+        } else {
+            mods = MOD_CTRL;
+            dy = delta * 100;
+        }
+    } else if (!st->trackpad_gestures) return;
+    else if (type == 18) {
+        kind = 3;
+        phase = (uint32_t)SEND0(uint64_t, ev, "phase");
+        dx = -SEND0(float, ev, "rotation") * (3.14159265358979323846 / 180.0);
+    } else if (type == 32) kind = 4;
+    else {
+        kind = 5;
+        dx = SEND0(CGFloat, ev, "deltaX");
+        dy = SEND0(CGFloat, ev, "deltaY");
+    }
+    if (!push_event(st, kind ? EV_GESTURE : EV_POINTER_WHEEL,
+                    f32_bits(p.x), f32_bits(p.y), f32_bits(dx), f32_bits(dy))) return;
+    st->ring[ring_slot(st, st->ring_count - 1) * EV_WORDS + 5] =
+        mods | (kind << 16) | (kind ? (momentum ? (momentum << 8) | 16 : phase << 8) : 0);
+}
+
 // A single pass serves every window. Do not retain the polling window as
 // the input target: a key, pointer event or callback may belong to a sibling.
 static void pump_once(void) {
@@ -1506,7 +1602,7 @@ static void pump_once(void) {
         double ts = MSG0(double, ev, sel_registerName("timestamp"));
         uint64_t etype = MSG0(uint64_t, ev, sel_registerName("type"));
         id target = MSG0(id, ev, sel_registerName("window"));
-        if (!target && (etype == 10u || etype == 11u))
+        if (!target && (etype == 10u || etype == 11u || etype == 12u))
             target = MSG0(id, app, sel_registerName("keyWindow"));
         DarwinWinState *st = for_window(target);
         if (st) st->event_us = ts > 0 ? (uint64_t)(ts * 1e6) : 0;
@@ -1518,17 +1614,54 @@ static void pump_once(void) {
         BOOL pointer = etype == 5u || is_down || is_up || is_drag;
         // A windowless event has screen coordinates. Never interpret those,
         // or coordinates in a panel, as positions in our content view.
-        if (pointer || etype == 22u || etype == 30u) {
+        if (pointer || is_gesture(etype)) {
             for (DarwinWinState *other = g_windows; other; other = other->next)
                 if (other != st && !other->buttons_down) pointer_left(other);
         }
-        if (!st || st->sheet) {
-            // Let AppKit own its panels, field editors and their shortcuts.
+        BOOL native = 0, suppress_child = 0;
+        if (st && st->plugins && !st->sheet) {
+            if (pointer || is_gesture(etype)) {
+                CGPoint loc = SEND0(CGPoint, ev, "locationInWindow");
+                BOOL hit = !st->buttons_down && native_hit(st, content_point(st, loc));
+                native = pointer ? hit : native_gesture(st, ev, etype, hit);
+                suppress_child = !pointer && hit && !native;
+                if (native) pointer_left(st);
+                native_cursor(st, hit);
+                if (!native && is_down && focused_plugin(st))
+                    SEND1(BOOL, st->window, "makeFirstResponder:", id, st->view);
+            } else if (etype == 10 || etype == 11 || etype == 12) {
+                NativePlugin *first = focused_plugin(st);
+                native = first != NULL;
+                if (first && etype == 10 && plugin_tab(st, first, ev, event_mods(ev))) {
+                    // Finish the handoff before routing any following keys.
+                    st->event_us = 0;
+                    break;
+                }
+            }
+            sync_native_focus(st);
+        }
+        if (!st || st->sheet || native) {
+            // Let AppKit own its panels, embedded children and field editors.
             g_dispatching += 1;
             MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
             g_dispatching -= 1;
+            end_tracking(st);
+            if (st && st->closed) break;
+            if (native) sync_native_focus(st);
             if (st) st->event_us = 0;
             continue;
+        }
+        uint32_t logical_key = 0;
+        if (etype == 10 || etype == 11 || etype == 12) {
+            uint16_t scan = SEND0(uint16_t, ev, "keyCode");
+            if (etype != 12) logical_key = event_key_code(st, ev, scan, etype == 11);
+            if (st->watch_keyboard) {
+                uint64_t flags = SEND0(uint64_t, ev, "modifierFlags");
+                uint32_t mods = event_mods(ev) | ((flags & (1ull << 16)) ? 16 : 0)
+                    | ((flags & (1ull << 23)) ? 32 : 0);
+                uint32_t phase = etype == 12 ? 4 : etype == 11 ? 3 : SEND0(BOOL, ev, "isARepeat") ? 2 : 1;
+                push_event(st, EV_PHYSICAL_KEY, phase, scan, mods, logical_key);
+            } else if (etype == 12) push_event(st, EV_MODIFIERS, event_mods(ev), 0, 0, 0);
         }
         if (pointer) {
             CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
@@ -1582,34 +1715,8 @@ static void pump_once(void) {
                 push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), button, event_mods(ev));
                 if (!st->buttons_down && (!inside || !pointer_over_window(st, loc))) pointer_left(st);
             }
-        } else if (etype == 22u) { // ScrollWheel
-            CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-            CGPoint p = content_point(st, loc);
-            // A wheel may arrive before the first move. During a gesture and
-            // its momentum AppKit keeps sending the original scroll target,
-            // even as the pointer moves elsewhere. Only sample at the start.
-            uint64_t phase = MSG0(uint64_t, ev, sel_registerName("phase"));
-            if (!st->buttons_down && (phase == 0 || phase == 1) && !MSG0(uint64_t, ev, sel_registerName("momentumPhase"))) {
-                hover_at(st, loc, p);
-            }
-            CGFloat dx = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaX"));
-            CGFloat dy = MSG0(CGFloat, ev, sel_registerName("scrollingDeltaY"));
-            // scrollingDelta already follows the system's scroll direction setting, and ui_core
-            // moves content by the delta, so it passes through as it is. A wheel that
-            // reports lines instead of points is scaled to a comparable step.
-            if (!MSG0(BOOL, ev, sel_registerName("hasPreciseScrollingDeltas"))) {
-                dx *= 10.0;
-                dy *= 10.0;
-            }
-            push_event(st, EV_POINTER_WHEEL, f32_bits((float)p.x), f32_bits((float)p.y), f32_bits((float)dx), f32_bits((float)dy));
-            // The modifiers held ride in the record's sixth word.
-            st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = event_mods(ev);
-        } else if (etype == 30u) { // Magnify: a pinch, sent on as a wheel with Ctrl held, as browsers do
-            CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
-            CGPoint p = content_point(st, loc);
-            CGFloat mag = MSG0(CGFloat, ev, sel_registerName("magnification"));
-            push_event(st, EV_POINTER_WHEEL, f32_bits((float)p.x), f32_bits((float)p.y), f32_bits(0.0f), f32_bits((float)(mag * 100.0)));
-            st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = MOD_CTRL;
+        } else if (is_gesture(etype)) {
+            gesture_event(st, ev, etype);
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint32_t mods = event_mods(ev);
             if (etype == 10u && (mods & (MOD_META | MOD_CTRL | MOD_ALT))) {
@@ -1628,17 +1735,19 @@ static void pump_once(void) {
                 if (st->closed) break;
                 if (st->ime_consumed || (handled && was_marked)) { st->event_us = 0; continue; }
             }
-            uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
             uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
-            uint32_t base = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
             // Text comes from printable characters typed without Control or Command.
             if (cp < 0x20u || cp == 0x7fu || (cp >= 0xf700u && cp <= 0xf8ffu) || (mods & (MOD_CTRL | MOD_META))) cp = 0u;
             uint32_t repeat = etype == 10u && MSG0(BOOL, ev, sel_registerName("isARepeat"));
-            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, virtual_key(kc, base), mods, repeat);
+            push_event(st, (etype == 10u) ? EV_KEY_DOWN : EV_KEY_UP, cp, logical_key, mods, repeat);
+            if (etype == 10 && logical_key == 9 && st->plugins) {
+                st->event_us = 0;
+                break;
+            }
         }
         // Key events stay out of the responder chain: the view implements no keyDown:, so
         // AppKit would beep on every key.
-        if (etype != 10u && etype != 11u) {
+        if (etype != 10u && etype != 11u && !suppress_child) {
             g_dispatching += 1;
             MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
             g_dispatching -= 1;
@@ -1832,7 +1941,7 @@ void hdarw_set_min_size(void *win, uint32_t width, uint32_t height) {
     objc_autoreleasePoolPop(pool);
 }
 
-// ui_core.style cursor kinds: 0 default, 1 pointer, 2 text, 3 col-resize, 4 row-resize, 5 grab.
+// ui_core.style.cursor_to_u32
 void hdarw_set_cursor(void *win, uint32_t cursor_kind) {
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
@@ -1875,6 +1984,8 @@ static float a11y_f32(uint32_t bits) {
 #define A11Y_RANGE      (1u << 15)
 #define A11Y_VERTICAL   (1u << 16)
 #define A11Y_CLICKABLE  (1u << 17)
+#define A11Y_INCREMENT  (1u << 18)
+#define A11Y_DECREMENT  (1u << 19)
 
 // ui_core.a11y.role_to_u32.
 enum {
@@ -1991,19 +2102,33 @@ static void a11y_update_frames(DarwinWinState *st) {
     }
 }
 
-// -accessibilityPerformPress of an element (VoiceOver's VO+Space, Switch Control, ...): a click
-// at the centre of the node, delivered through the ordinary pointer events.
-static BOOL a11y_press(id self, BOOL perform) {
+static uint32_t a11y_action(SEL selector) {
+    if (selector == sel_registerName("accessibilityPerformPress")) return A11Y_CLICKABLE;
+    if (selector == sel_registerName("accessibilityPerformShowMenu")) return A11Y_POPUP;
+    if (selector == sel_registerName("accessibilityPerformIncrement")) return A11Y_INCREMENT;
+    if (selector == sel_registerName("accessibilityPerformDecrement")) return A11Y_DECREMENT;
+    return 0;
+}
+
+static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
     for (DarwinWinState *st = g_windows; st; st = st->next) {
         if (st->closed || st->sheet) continue;
         for (uint32_t k = 0; k < st->a11y_count; k++) {
             if (st->a11y_elems[k] != self) continue;
-            if (!st->a11y_pressable[k] || !MSG0(BOOL, self, sel_registerName("isAccessibilityEnabled"))) return 0;
+            if (!(st->a11y_actions[k] & action) || !SEND0(BOOL, self, "isAccessibilityEnabled")) return 0;
             CGRect r = st->a11y_rects[k];
             double cx = r.origin.x + r.size.width * 0.5, cy = r.origin.y + r.size.height * 0.5;
             if (!(r.size.width > 0 && r.size.height > 0 &&
                   cx >= 0 && cx < st->width && cy >= 0 && cy < st->height)) return 0;
+            if (native_hit(st, (CGPoint){cx, cy})) return 0;
             if (!perform) return 1;
+            if (action == A11Y_INCREMENT || action == A11Y_DECREMENT) {
+                push_event(st, EV_ACCESSIBILITY_STEP, st->a11y_ids[k], action == A11Y_INCREMENT ? 1 : 2,
+                           (uint32_t)st->a11y_version, (uint32_t)(st->a11y_version >> 32));
+                if (g_waiting) notify_wake();
+                return 1;
+            }
+            // Press and Show Menu use the control's ordinary click.
             uint32_t x = f32_bits((float)cx), y = f32_bits((float)cy);
             push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
             push_event(st, EV_POINTER_DOWN, x, y, 0, 1u << 8);
@@ -2016,27 +2141,35 @@ static BOOL a11y_press(id self, BOOL perform) {
     return 0;
 }
 
-static BOOL a11y_perform_press(id self, SEL cmd) {
-    (void)cmd;
-    return a11y_press(self, 1);
+static BOOL a11y_perform(id self, SEL cmd) {
+    return a11y_activate(self, a11y_action(cmd), 1);
 }
+
+#include "darwin_accessibility_text.h"
 
 // A label can share its bounds with a real control. Do not offer a press
 // on passive text, images or containers just because the class implements it.
 static IMP a11y_base_allows;
 static BOOL a11y_allows(id self, SEL cmd, SEL selector) {
-    if (selector == sel_registerName("accessibilityPerformPress")) return a11y_press(self, 0);
+    uint32_t action = a11y_action(selector);
+    if (action) return a11y_activate(self, action, 0);
+    uint32_t text = ax_text_action(selector);
+    if (text) return ax_text_target(self, text) != NULL;
     return ((BOOL (*)(id, SEL, SEL))a11y_base_allows)(self, cmd, selector);
 }
 
-// NSAccessibilityElement with a press action. Created on first use, like the view class.
+// Only advertise actions that the current live control can perform.
 static Class a11y_element_class(void) {
     static Class cls = NULL;
     if (cls) return cls;
     Class base = objc_getClass("NSAccessibilityElement");
     Class made = objc_allocateClassPair(base, "hdarw_A11yElement", 0);
     if (!made) return base;
-    class_addMethod(made, sel_registerName("accessibilityPerformPress"), (IMP)a11y_perform_press, "B@:");
+    class_addMethod(made, sel_registerName("accessibilityPerformPress"), (IMP)a11y_perform, "B@:");
+    class_addMethod(made, sel_registerName("accessibilityPerformShowMenu"), (IMP)a11y_perform, "B@:");
+    class_addMethod(made, sel_registerName("accessibilityPerformIncrement"), (IMP)a11y_perform, "B@:");
+    class_addMethod(made, sel_registerName("accessibilityPerformDecrement"), (IMP)a11y_perform, "B@:");
+    ax_text_methods(base, made);
     SEL allowed = sel_registerName("isAccessibilitySelectorAllowed:");
     a11y_base_allows = MSG1(IMP, base, sel_registerName("instanceMethodForSelector:"), SEL, allowed);
     if (a11y_base_allows) class_addMethod(made, allowed, (IMP)a11y_allows, "B@::");
@@ -2054,7 +2187,7 @@ static Class a11y_element_class(void) {
 // control), so every node gets an element. The one exception is the root: the NSWindow is
 // the accessibility window, and the root's children attach directly to the view.
 uint32_t hdarw_sync_a11y(
-    void *win, uint32_t root_id, uint32_t focused_id,
+    void *win, uint32_t root_id, uint32_t focused_id, uint64_t version,
     const uint32_t *nodes_ptr, uint64_t nodes_len,
     const uint8_t *utf8_ptr, uint64_t utf8_len)
 {
@@ -2068,7 +2201,8 @@ uint32_t hdarw_sync_a11y(
 
     static id elems[A11Y_MAX];
     static uint32_t ids[A11Y_MAX];
-    static BOOL pressable[A11Y_MAX];
+    static uint32_t actions[A11Y_MAX];
+    static uint8_t changed[A11Y_MAX];
     static CGRect rects[A11Y_MAX];
     static id kids[A11Y_MAX];            // NSMutableArray of an element's children, or NULL
     static uint32_t el_role[A11Y_MAX];
@@ -2130,7 +2264,17 @@ uint32_t hdarw_sync_a11y(
         count += 1u;
         elems[idx] = el;
         ids[idx] = node_id;
-        pressable[idx] = (flags & A11Y_CLICKABLE) || role == AR_TEXT_INPUT;
+        actions[idx] = (flags & A11Y_CLICKABLE) || role == AR_TEXT_INPUT ? A11Y_CLICKABLE : 0;
+        if (flags & A11Y_CLICKABLE) actions[idx] |= flags & A11Y_POPUP;
+        if ((flags & (A11Y_RANGE | A11Y_READ_ONLY)) == A11Y_RANGE)
+            actions[idx] |= flags & (A11Y_INCREMENT | A11Y_DECREMENT);
+        if (role == AR_TEXT_INPUT) {
+            actions[idx] |= AX_TEXT_READ;
+            if (node_id == focused_id && (flags & A11Y_FOCUSED) && !(flags & A11Y_DISABLED)) {
+                actions[idx] |= AX_TEXT_SELECT;
+                if (!(flags & A11Y_READ_ONLY)) actions[idx] |= AX_TEXT_EDIT;
+            }
+        }
         kids[idx] = NULL;
         el_role[idx] = role;
         el_parent[idx] = parent;
@@ -2179,7 +2323,9 @@ uint32_t hdarw_sync_a11y(
         } else if (static_text && w[10] == 0u) {
             value = label;
         }
-        MSG1(void, el, sel_registerName("setAccessibilityValue:"), id, value);
+        id old_value = ((flags & A11Y_RANGE) || role == AR_TEXT_INPUT) ? SEND0(id, el, "accessibilityValue") : NULL;
+        changed[idx] = old_value && !SEND1(BOOL, old_value, "isEqual:", id, value);
+        ax_publish_value(el, value);
         MSG1(void, el, sel_registerName("setAccessibilityValueDescription:"), id, value_text);
         MSG1(void, el, sel_registerName("setAccessibilityMinValue:"), id, min_value);
         MSG1(void, el, sel_registerName("setAccessibilityMaxValue:"), id, max_value);
@@ -2209,14 +2355,16 @@ uint32_t hdarw_sync_a11y(
         if ((role == AR_ROW || role == AR_TREE_ITEM) && w[16] > 0u) {
             MSG1(void, el, sel_registerName("setAccessibilityIndex:"), long, (long)w[16] - 1);
         }
-        if (role == AR_TEXT_INPUT && w[9] + w[10] <= utf8_len) {
+        if (role == AR_TEXT_INPUT && (uint64_t)w[9] + w[10] <= utf8_len) {
             const uint8_t *val = utf8_ptr + w[9];
             uint64_t a = a11y_utf16_units(val, w[10], w[18]);
             uint64_t f = a11y_utf16_units(val, w[10], w[19]);
             NSRange sel;
             sel.location = a < f ? a : f;
             sel.length = a < f ? f - a : a - f;
-            MSG1(void, el, sel_registerName("setAccessibilitySelectedTextRange:"), NSRange, sel);
+            NSRange old = SEND0(NSRange, el, "accessibilitySelectedTextRange");
+            if (old_value && (old.location != sel.location || old.length != sel.length)) changed[idx] |= 2;
+            ax_publish_range(el, sel);
             MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, (long)a11y_utf16_units(val, w[10], w[10]));
         }
 
@@ -2272,16 +2420,23 @@ uint32_t hdarw_sync_a11y(
     for (uint32_t i = 0; i < count; i++) {
         st->a11y_elems[i] = elems[i];
         st->a11y_ids[i] = ids[i];
-        st->a11y_pressable[i] = pressable[i];
+        st->a11y_actions[i] = actions[i];
         st->a11y_rects[i] = rects[i];
     }
     st->a11y_count = count;
+    st->a11y_version = version;
     st->a11y_focused = focused;
     a11y_update_frames(st);
 
     // The view itself is only a container.
     MSG1(void, st->view, sel_registerName("setAccessibilityElement:"), BOOL, 0);
-    MSG1(void, st->view, sel_registerName("setAccessibilityChildren:"), id, top_level);
+    SEND0(void, st->a11y_roots, "release");
+    st->a11y_roots = SEND0(id, top_level, "copy");
+    plugin_accessibility(st);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (changed[i] & 1) NSAccessibilityPostNotification(elems[i], a11y_cstring("AXValueChanged"));
+        if (changed[i] & 2) NSAccessibilityPostNotification(elems[i], a11y_cstring("AXSelectedTextChanged"));
+    }
 
     if (focused_id != st->a11y_focused_id) {
         st->a11y_focused_id = focused_id;
@@ -2297,7 +2452,7 @@ void hdarw_set_ime_active(void *win, uint32_t active) {
     DarwinWinState *st = (DarwinWinState *)win;
     if (st && !st->closed) {
         BOOL on = active ? 1 : 0;
-        if (on && !st->sheet && MSG0(id, st->window, sel_registerName("firstResponder")) != st->view)
+        if (on && !st->sheet && !focused_plugin(st) && MSG0(id, st->window, sel_registerName("firstResponder")) != st->view)
             MSG1(BOOL, st->window, sel_registerName("makeFirstResponder:"), id, st->view);
         if (!on) {
             clear_mark(st);
@@ -2320,6 +2475,7 @@ uint32_t hdarw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
 
 #include "darwin_transfer.h"
 #include "darwin_panels.h"
+#include "darwin_print.h"
 
 // ============================================================================
 // System notifications (UNUserNotificationCenter), ported from Rune's rune-notify
@@ -2413,12 +2569,6 @@ static BOOL notify_bundled(void) {
     id path = bundle ? MSG0(id, bundle, sel_registerName("bundlePath")) : NULL;
     if (!ident || !path) return 0;
     if (!MSG1(BOOL, path, sel_registerName("hasSuffix:"), id, auto_nsstring((const uint8_t *)".app", 4u))) return 0;
-    if (!objc_getClass("UNUserNotificationCenter")) {
-        const char *fw = "/System/Library/Frameworks/UserNotifications.framework";
-        id fw_bundle = MSG1(id, (id)objc_getClass("NSBundle"), sel_registerName("bundleWithPath:"),
-                            id, auto_nsstring((const uint8_t *)fw, strlen(fw)));
-        if (fw_bundle) MSG0(BOOL, fw_bundle, sel_registerName("load"));
-    }
     g_notify_bundled = objc_getClass("UNUserNotificationCenter") != NULL
         && objc_getClass("UNMutableNotificationContent") != NULL
         && objc_getClass("UNNotificationRequest") != NULL;

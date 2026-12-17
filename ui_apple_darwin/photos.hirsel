@@ -1,0 +1,116 @@
+// PhotosUI picker and optional direct reads by local PhotoKit identifier.
+// One selection per window channel. A successful replacement retires
+// the previous revision. The host never returns a temporary file URL.
+pub opaque type DarwinPhotos {}
+
+pub type Access: key =
+    NotLinked | MissingDescription | NotDetermined | Restricted | AccessDenied | Limited | Authorized
+
+pub type Item: codec {
+    revision: u32,
+    local_identifier: String,
+    filename: String,
+    type_identifier: String,
+    byte_count: u32,
+}
+
+pub const MAX_ITEM_BYTES: u32 = 67108864
+pub const MAX_CHUNK_BYTES: u32 = 1048576
+
+pub fn install(cap: Foreign[DarwinPhotos], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, photos_native.register(cap), channel, b"")
+}
+
+// A user action opens a one-item system picker. It needs no general
+// photo library permission. Decode the reply with item.
+pub fn pick(
+    w: mac.host.DarwinWindow, channel: u32, id: u32, kind: ui_core.desktop.MediaKind, max_bytes: u32,
+) -> bool waits {
+    if max_bytes == 0 || max_bytes > MAX_ITEM_BYTES { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, max_bytes)
+    mac.wire.put_u32(mut args, match kind { Images => 1, Movies => 2, ImagesAndMovies => 3 })
+    mac.host.call_plugin(w, channel, id, 1, args)
+}
+
+// The two authorization queries concern open_asset only. Check status
+// before offering a request. Only request_access can trigger a prompt.
+pub fn check_access(w: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(w, channel, id, 2, b"")
+}
+
+pub fn request_access(w: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(w, channel, id, 3, b"")
+}
+
+pub fn access(take result: ui_core.desktop.PlatformResult) -> Result[Access, service.Failure] {
+    let code = service.payload(take result)?
+    if list.len(code) != 1 { return Error(InvalidReply) }
+    match code[0] {
+        0 => Ok(NotLinked),
+        1 => Ok(MissingDescription),
+        2 => Ok(NotDetermined),
+        3 => Ok(Restricted),
+        4 => Ok(AccessDenied),
+        5 => Ok(Limited),
+        6 => Ok(Authorized),
+        _ => Error(InvalidReply),
+    }
+}
+
+// Read one authorized image or video original. Set allow_network only
+// to let PhotoKit download an iCloud resource that is missing locally.
+pub fn open_asset(
+    w: mac.host.DarwinWindow, channel: u32, id: u32, local_identifier: String,
+    max_bytes: u32, allow_network: bool,
+) -> bool waits {
+    if max_bytes == 0 || max_bytes > MAX_ITEM_BYTES ||
+        string.byte_len(local_identifier) == 0 || string.byte_len(local_identifier) > 1024 { return false }
+    for ch in string.as_bytes(local_identifier) { if ch == 0 { return false } }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, max_bytes)
+    mac.wire.put_bool(mut args, allow_network)
+    mac.wire.put_text(mut args, local_identifier)
+    mac.host.call_plugin(w, channel, id, 4, args)
+}
+
+pub fn item(take result: ui_core.desktop.PlatformResult) -> Result[Item, service.Failure] {
+    let selection: Item = service.parse(service.payload(take result)?)?
+    if selection.revision == 0 || selection.byte_count == 0 || selection.byte_count > MAX_ITEM_BYTES ||
+        string.byte_len(selection.type_identifier) == 0 { return Error(InvalidReply) }
+    Ok(take selection)
+}
+
+pub fn read_chunk(
+    w: mac.host.DarwinWindow, channel: u32, id: u32, selection: Item, offset: u32, count: u32,
+) -> bool waits {
+    if selection.revision == 0 || count == 0 || count > MAX_CHUNK_BYTES ||
+        offset > selection.byte_count || count > selection.byte_count - offset { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, selection.revision)
+    mac.wire.put_u32(mut args, offset)
+    mac.wire.put_u32(mut args, count)
+    mac.host.call_plugin(w, channel, id, 5, args)
+}
+
+// For streaming, consume each reply with service.payload. To assemble
+// one image, request the next chunk at list.len(dst) and use append_chunk.
+// Returns true on the last chunk. A rejected chunk leaves dst intact.
+pub fn append_chunk(
+    mut dst: Bytes, selection: Item, offset: u32, count: u32,
+    take result: ui_core.desktop.PlatformResult,
+) -> Result[bool, service.Failure] {
+    let data = service.payload(take result)?
+    if int.widen(offset) != list.len(dst) || int.widen(count) != list.len(data) ||
+        count == 0 || count > MAX_CHUNK_BYTES || selection.byte_count > MAX_ITEM_BYTES ||
+        offset > selection.byte_count || count > selection.byte_count - offset { return Error(InvalidReply) }
+    list.append(mut dst, data)
+    Ok(list.len(dst) == int.widen(selection.byte_count))
+}
+
+pub fn release(w: mac.host.DarwinWindow, channel: u32, id: u32, selection: Item) -> bool waits {
+    if selection.revision == 0 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, selection.revision)
+    mac.host.call_plugin(w, channel, id, 6, args)
+}

@@ -1,0 +1,304 @@
+pub type Failure = SystemQuery | Preferences | Assets | Window | Browser | Navigation | Script | Auth | Player | Controls | Images
+
+pub fn check_images(cap: Foreign[mac.images.DarwinImages]) -> Result[(), Failure] waits {
+    let mut store = ui_core.image.store_new()
+    let pattern: Bytes = [
+        255, 0, 0, 255, 0, 255, 0, 128,
+        0, 0, 255, 255, 0, 0, 0, 0,
+    ]
+    let Ok(a) = ui_core.image.register_rgba8(mut store, 2, 2, pattern) else { return Error(Images) }
+    let Ok(png) = mac.images.png(cap, store, a) else { return Error(Images) }
+    let Ok(b) = mac.images.register(cap, mut store, png, 10) else { return Error(Images) }
+    if b != a + 1 || list.len(store.pixels) != 8 { return Error(Images) }
+    for i in 0u64 .. 4u64 {
+        if store.pixels[i] != store.pixels[i + 4] { return Error(Images) }
+    }
+    let Ok(c) = mac.images.register(cap, mut store, png, 1) else { return Error(Images) }
+    let Some(record) = ui_core.image.lookup(store, c) else { return Error(Images) }
+    if record.width != 1 || record.height != 1 || record.pixel_base != 8 { return Error(Images) }
+    let Error(DecodeFailed) = mac.images.register(cap, mut store, b"wrong", 32) else { return Error(Images) }
+    if list.len(store.pixels) != 9 || list.len(store.records) != 3 { return Error(Images) }
+    Ok(())
+}
+
+pub fn check_foundation(
+    sys: Foreign[mac.system.DarwinSystem], prefs: Foreign[mac.preferences.DarwinPreferences],
+    assets: Foreign[mac.system.DarwinResources], fixture: bool,
+) -> Result[(), Failure] waits {
+    let Some(info) = mac.system.app_info(sys) else { return Error(SystemQuery) }
+    if info.name == "" || info.os_version == "" { return Error(SystemQuery) }
+    let Some(regional) = mac.system.regional_settings(sys) else { return Error(SystemQuery) }
+    if regional.locale == "" || regional.time_zone == "" || list.len(regional.languages) == 0 { return Error(SystemQuery) }
+    let dirs: List[mac.system.Directory] = [Temporary, ApplicationSupport, ApplicationCache, Library, Documents,
+        Downloads, Desktop, Pictures, Movies, Music]
+    for kind in dirs {
+        let Some(path) = mac.system.directory(sys, kind) else { return Error(SystemQuery) }
+        if !std.string.starts_with(path, "/") { return Error(SystemQuery) }
+    }
+    if let Some(_) = mac.system.read_resource(assets, "../Info.plist", 10000) { return Error(Assets) }
+    // Only the temporary fixture bundle may change preferences during smoke tests.
+    if !fixture { return Ok(()) }
+    if !std.string.starts_with(info.identifier, "local.hirsel.native-fixture-") ||
+        info.name != "Native Fixture" || info.version != "1.2.3" || info.build != "7" { return Error(SystemQuery) }
+    let Some(support) = mac.system.directory(sys, ApplicationSupport) else { return Error(SystemQuery) }
+    if !std.string.ends_with(support, info.identifier) { return Error(SystemQuery) }
+    let Some(raw) = mac.system.read_resource(assets, "assets/test.txt", 5) else { return Error(Assets) }
+    if raw != b"hello" { return Error(Assets) }
+    if let Some(_) = mac.system.read_resource(assets, "assets/test.txt", 4) { return Error(Assets) }
+    if let Some(_) = mac.system.read_resource(assets, "assets/link", 1000) { return Error(Assets) }
+    if let Some(_) = mac.system.read_resource(assets, "other/test.txt", 1000) { return Error(Assets) }
+    let variants: List[(f32, f32, String)] = [
+        (0.5, 1.0, "assets/test.txt"), (1.0, 1.0, "assets/test.txt"),
+        (1.1, 1.5, "assets/1.5x/test.txt"), (1.5, 1.5, "assets/1.5x/test.txt"),
+        (1.75, 2.0, "assets/test@2x.txt"), (2.0, 2.0, "assets/test@2x.txt"),
+        (3.0, 2.0, "assets/test@2x.txt"), (3.5, 4.0, "assets/4x/test.txt"),
+        (5.0, 4.0, "assets/4x/test.txt"),
+    ]
+    for (scale, density, path) in variants {
+        let Some(v) = mac.system.resolve_resource(assets, "assets/test.txt", scale) else { return Error(Assets) }
+        if v.name != path || !float.eq(v.scale, density) { return Error(Assets) }
+    }
+    let Some(only) = mac.system.resolve_resource(assets, "assets/only.txt", 1.0) else { return Error(Assets) }
+    let Some(content) = mac.system.read_resource(assets, only.name, 16) else { return Error(Assets) }
+    if content != b"only" { return Error(Assets) }
+    let Some(logo) = mac.system.resolve_resource(assets, "logo", 2.0) else { return Error(Assets) }
+    if logo.name != "logo@2x" { return Error(Assets) }
+    if let Some(_) = mac.system.resolve_resource(assets, "assets/test.txt", 0.0) { return Error(Assets) }
+    for name in ["assets/link", "other/test.txt", "/etc/hosts", "../Info.plist", "assets/../guide.html"] {
+        if let Some(_) = mac.system.resolve_resource(assets, name, 2.0) { return Error(Assets) }
+    }
+    let Error(InvalidKey) = mac.preferences.set(prefs, "", PrefText("")) else { return Error(Preferences) }
+    let Error(InvalidKey) = mac.preferences.remove(prefs, "") else { return Error(Preferences) }
+    let key = "test ☁"
+    let values: List[mac.preferences.Value] = [
+        PrefBool(true), PrefBool(false), PrefInt(-4000000007), PrefInt(1), PrefDouble(1.125),
+        PrefText(""), PrefText("ñ☀"), PrefStrings(["Café", "", "🦊"]), PrefData([0, 1, 255]),
+    ]
+    for v in values {
+        if let Error(_) = mac.preferences.set(prefs, key, v) { return Error(Preferences) }
+        let Ok(Some(value)) = mac.preferences.get(prefs, key) else { return Error(Preferences) }
+        let same = match (v, value) {
+            (PrefBool(a), PrefBool(b)) => a == b,
+            (PrefInt(a), PrefInt(b)) => a == b,
+            (PrefDouble(a), PrefDouble(b)) => float.eq(a, b),
+            (PrefText(a), PrefText(b)) => a == b,
+            (PrefStrings(a), PrefStrings(b)) => a == b,
+            (PrefData(a), PrefData(b)) => a == b,
+            _ => false,
+        }
+        if !same { return Error(Preferences) }
+    }
+    let Ok(keys) = mac.preferences.keys(prefs) else { return Error(Preferences) }
+    if list.len(keys) != 1 || keys[0] != key { return Error(Preferences) }
+    if let Error(_) = mac.preferences.remove(prefs, key) { return Error(Preferences) }
+    let Ok(None) = mac.preferences.get(prefs, key) else { return Error(Preferences) }
+    if let Error(_) = mac.preferences.set(prefs, "persist", PrefStrings(["Café", "", "🦊"])) {
+        return Error(Preferences)
+    }
+    Ok(())
+}
+
+fn control_fixtures(cap: Foreign[mac.controls.DarwinControls], w: mac.host.DarwinWindow) -> bool waits {
+    let controls: List[mac.controls.Control] = [
+        Button(title: "Hello"), CheckBox(title: "Check", checked: true), ToggleSwitch(checked: false),
+        SearchField(placeholder: "Filter", text: "Find"), TextField(placeholder: "", text: ""),
+        Slider(minimum: 1.0, maximum: 3.0, value: 1.5), PopUp(items: ["A", "B"], selected: 1),
+        Segments(items: ["A", "B"], selected: 0), DatePicker(unix_seconds: 1700000000.0, include_time: true),
+        FormField(placeholder: "Passphrase", content: Password),
+    ]
+    for i in 0 .. list.len(controls) {
+        let channel: u32 = int.narrow(i + 10)
+        if !mac.controls.install(cap, w, channel, controls[i]) { return false }
+        if channel == 13 && !mac.controls.command(w, channel, 1, SetValue(Text("Hirsel ☁"))) { return false }
+        if !mac.controls.command(w, channel, 2, ReadValue) { return false }
+    }
+    !mac.controls.install(cap, w, 20, PopUp(items: [], selected: 0))
+}
+
+fn expected(channel: u32, result: ui_core.desktop.PlatformResult) -> bool {
+    match (channel, mac.controls.value(result)) {
+        (10, Some(Clicked)) | (11, Some(Checked(true))) | (12, Some(Checked(false))) => true,
+        (13, Some(Text(s))) => s == "Hirsel ☁",
+        (14, Some(Text(s))) | (19, Some(Text(s))) => s == "",
+        (15, Some(Number(value))) => float.eq(value, 1.5),
+        (16, Some(Selected(1))) | (17, Some(Selected(0))) => true,
+        (18, Some(Date(value))) => float.eq(value, 1700000000.0),
+        _ => false,
+    }
+}
+
+// Exercise all three message policies without loading a network resource.
+fn browser_fixtures(cap: Foreign[mac.webview.DarwinWebView], win: mac.host.DarwinWindow) -> bool waits {
+    if mac.webview.install_with_options(cap, win, 4,
+        mac.webview.Options(scripts: ScriptsDisabled, storage: Ephemeral, messages: LocalMessages)) { return false }
+    if !mac.webview.install(cap, win, 4, ScriptsDisabled) ||
+        !mac.webview.evaluate(win, 4, 50, "2+2") ||
+        !mac.webview.clear_data(win, 4, 54, CachedFiles) { return false }
+    for name in ["", "example.test@other.test", "some.test/", "site.test:443", ".test", "x-.test", "a..b"] {
+        if mac.webview.install_with_options(cap, win, 5, mac.webview.Options(
+            scripts: ScriptsEnabled, storage: Ephemeral, messages: SecureMessages(hostname: string.from(name)),
+        )) { return false }
+    }
+    if !mac.webview.install_with_options(cap, win, 5, mac.webview.Options(
+        scripts: ScriptsEnabled, storage: Ephemeral, messages: SecureMessages(hostname: "example.test"),
+    )) { return false }
+    if !mac.webview.load_url(win, 5, 51, "https://other.invalid/") ||
+        !mac.webview.load_url(win, 5, 52, "http://example.test/") ||
+        !mac.webview.load_html(win, 5, 53, "<p>Not the authorized origin</p>") ||
+        !mac.webview.set_session_cookie(win, 5, 55, "other.test", "name", "fixture") { return false }
+    mac.webview.install_with_options(cap, win, 1, mac.webview.Options(
+        scripts: ScriptsEnabled, storage: Ephemeral, messages: LocalMessages,
+    ))
+}
+
+pub fn check_views(
+    windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],
+    auth: Foreign[mac.auth.DarwinAuthentication], web: Foreign[mac.webview.DarwinWebView],
+    video: Foreign[mac.video.DarwinVideo], controls: Foreign[mac.controls.DarwinControls], require_all: bool,
+) -> Result[(), Failure] waits {
+    let mut opts = mac.host.window_options(440, 340)
+    opts.visible = false
+    let Ok(take opened) = mac.host.open_window_with_options(windows, gpu, "Native test", opts, list.new()) else {
+        return Error(Window)
+    }
+    let mut win = take opened
+    mac.host.set_frame_ticks(win, false)
+    let Some(left) = mac.host.keyboard_mapping(win, 123) else { return Error(SystemQuery) }
+    if left.key_code != ui_core.root.KEY_LEFT { return Error(SystemQuery) }
+    if let Some(_) = mac.host.keyboard_mapping(win, 128) { return Error(SystemQuery) }
+    let available = mac.host.native_services(win)
+    if require_all && (!available.web_view || !available.video_view || !available.video_frames ||
+        !available.local_auth || !available.core_image || !available.file_types ||
+        !available.notifications || !available.pdf || !available.web_auth) { return Error(SystemQuery) }
+    if !control_fixtures(controls, win) { return Error(Controls) }
+    let mut read_controls = 0u32
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(440.0, 340.0, mac.host.scale_factor(win))
+    let Some(_) = mac.host.register_symbol(win, mut rr.images, "star.fill", 32, ui_core.geom.hex(0xff0000)) else {
+        return Error(Images)
+    }
+    let mut ink = false
+    for pixel in rr.images.pixels {
+        if pixel == 0xff0000ff { ink = true }
+        if (pixel & 0x00ffff00) != 0 { return Error(Images) }
+    }
+    if !ink { return Error(Images) }
+    let key = ui_core.vnode.key_str("browser")
+    if available.web_view && (!browser_fixtures(web, win) ||
+        !mac.host.bind_native_view(mut win, 1, key) || mac.host.bind_native_view(mut win, 10, key)) {
+        return Error(Browser)
+    }
+    if mac.host.take_plugin_texture(win, rr.images, 10, 4, 4, 0) ||
+        mac.host.take_plugin_texture(win, rr.images, 10, 4, 4, 1) ||
+        mac.host.release_plugin_texture(win, 10) { return Error(Images) }
+    if let Some(_) = mac.host.take_plugin_frame(mut win, mut rr.images, 10, 4, 4, 0) { return Error(Images) }
+    if list.len(rr.images.pixels) != 1024 || list.len(rr.images.records) != 1 { return Error(Images) }
+    // A blank reason must fail before invoking system authentication.
+    if available.local_auth && (!mac.auth.install(auth, win, 2) ||
+        !mac.auth.authenticate(win, 2, 1, DeviceOwner, "")) { return Error(Auth) }
+    if available.video_view && (!mac.video.install(video, win, 3, InlineControls) ||
+        !mac.video.command(win, 3, 1, Mute(true)) || !mac.video.command(win, 3, 2, QueryPlayback) ||
+        !mac.video.load_https(win, 3, 3, "file:///etc/hosts") ||
+        !mac.video.load_resource(win, 3, 4, "../Info.plist")) { return Error(Player) }
+    ui_core.root.set_view(mut rr, ui_core.vnode.keyed_box(key, [W(440.0), H(340.0)], []))
+    if let Error(_) = mac.host.present_root(mut win, mut rr, ui_core.geom.hex(0xffffff)) { return Error(Window) }
+    if available.web_view && !mac.webview.load_url(win, 1, 1, "file:///etc/hosts") { return Error(Browser) }
+    if available.web_view && !mac.webview.load_html(win, 1, 2,
+        "<title>Hirsel</title><p id='greeting'>Hello!</p><iframe id='child'></iframe>") {
+        return Error(Browser)
+    }
+    let mut blocked = false
+    let mut auth_checked = false
+    let mut muted = false
+    let mut rejected = false
+    let mut invalid_clip = false
+    let mut loaded = false
+    let mut script_done = false
+    let mut message = false
+    let mut disabled = false
+    let mut cleared = false
+    let mut denied = 0u32
+    for _ in 0u64 .. 200u64 {
+        let (_, take events) = mac.host.pump_app(mut win, mut rr, 50)
+        for take ev in take events {
+            match take ev {
+                SigDesktop(PlatformReply(channel: 3, id: 2, result: take result)) => {
+                    if let Some(state) = mac.video.playback(result) {
+                        muted = state.muted && state.state == NoMedia && state.transport == Paused
+                    }
+                },
+                SigDesktop(PlatformReply(channel: 3, id: 3, result: PlatformError(code: 1, details: _))) => {
+                    rejected = true
+                },
+                SigDesktop(PlatformReply(channel: 3, id: 4, result: PlatformError(code: 2, details: _))) => {
+                    invalid_clip = true
+                },
+                SigDesktop(PlatformReply(channel: 4, id: 50, result: PlatformError(code: 3, details: _))) => {
+                    disabled = true
+                },
+                SigDesktop(PlatformReply(channel: 4, id: 54, result: PlatformSuccess(_))) => {
+                    cleared = true
+                },
+                SigDesktop(PlatformReply(channel: 5, id, result: PlatformError(code: 1, details: _))) => {
+                    if (id >= 51 && id <= 53) || id == 55 { denied += 1 }
+                },
+                SigDesktop(PlatformReply(channel, id: 2, result: take result)) => {
+                    if channel >= 10 && channel <= 19 {
+                        if !expected(channel, result) { return Error(Controls) }
+                        read_controls += 1
+                    }
+                },
+                SigDesktop(PlatformReply(channel: 2, id: 1, result: take result)) => {
+                    auth_checked = mac.auth.outcome(result) == InvalidReason
+                },
+                SigDesktop(PlatformReply(channel: 1, id: 1, result: PlatformError(code: 1, details: _))) => {
+                    blocked = true
+                },
+                SigDesktop(PlatformEvent(channel: 1, topic, data: take data)) => {
+                    match mac.webview.navigation(topic, take data) {
+                        Some(Finished(page)) => {
+                            if !loaded {
+                                loaded = true
+                                if !mac.webview.evaluate(win, 1, 3,
+                                    "frames[0].eval(\"webkit.messageHandlers.hirsel.postMessage('child')\");webkit.messageHandlers.hirsel.postMessage(123);webkit.messageHandlers.hirsel.postMessage('x'.repeat(65537));webkit.messageHandlers.hirsel.postMessage('ready');document.getElementById('greeting').textContent") {
+                                    return Error(Script)
+                                }
+                            }
+                        },
+                        Some(ScriptMessage(text)) => {
+                            if message || text != "ready" { return Error(Script) }
+                            message = true
+                        },
+                        Some(Failed(..)) | Some(ProcessTerminated) => return Error(Navigation),
+                        _ => {},
+                    }
+                },
+                SigDesktop(PlatformReply(channel: 1, id: 3, result: PlatformSuccess(take data))) => {
+                    script_done = data == b"\"Hello!\""
+                },
+                _ => {},
+            }
+        }
+        if (!available.web_view || (loaded && blocked && script_done && message && disabled && cleared && denied == 4)) &&
+            (!available.local_auth || auth_checked) && (!available.video_view || (muted && rejected && invalid_clip)) &&
+            read_controls == 10 {
+            if available.web_view && !mac.host.remove_plugin(mut win, 1) { return Error(Browser) }
+            let field = ui_core.vnode.key_str("native-search")
+            if !mac.host.bind_native_view(mut win, 13, field) { return Error(Controls) }
+            ui_core.root.set_view(mut rr, ui_core.vnode.focusable(field, 0, 0,
+                ui_core.vnode.box_v([W(250.0), H(30.0)], [])))
+            if let Error(_) = mac.host.present_root(mut win, mut rr, ui_core.geom.hex(0xffffff)) { return Error(Window) }
+            if !mac.host.focus_native_view(win, 13) { return Error(Controls) }
+            let Some(13) = mac.host.focused_native_view(win) else { return Error(Controls) }
+            ui_core.root.set_view(mut rr, ui_core.vnode.box_v([], []))
+            if let Error(_) = mac.host.present_root(mut win, mut rr, ui_core.geom.hex(0xffffff)) { return Error(Window) }
+            if let Some(_) = mac.host.focused_native_view(win) { return Error(Controls) }
+            return Ok(())
+        }
+    }
+    if read_controls != 10 { return Error(Controls) }
+    if available.video_view && (!muted || !rejected || !invalid_clip) { return Error(Player) }
+    if available.local_auth && !auth_checked { return Error(Auth) }
+    if !loaded { return Error(Navigation) }
+    if !script_done || !message || !disabled { return Error(Script) }
+    Error(Browser)
+}

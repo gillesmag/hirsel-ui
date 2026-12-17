@@ -1,0 +1,53 @@
+// Decode on the Any lane, then use an ordinary ui_core image id.
+// Register an asset once and reuse the id when rebuilding a view.
+pub opaque type DarwinImages {}
+pub opaque type BitmapHandle {}
+pub opaque type PngHandle {}
+
+pub type ImageError = InvalidSize | DecodeFailed | EncodeFailed | UnknownImage
+
+// Apply orientation metadata, keep aspect ratio and never upscale. The
+// native decoder accepts at most 64 MiB of encoded data and 100 MP of input.
+// max_edge is in physical pixels, between 1 and 4096 inclusive.
+pub fn register(
+    cap: Foreign[DarwinImages], mut store: ui_core.image.ImageStore, encoded: Bytes, max_edge: u32,
+) -> Result[u32, ImageError] waits {
+    let count = list.len(store.records)
+    let base = list.len(store.pixels)
+    if max_edge == 0 || max_edge > 4096 || list.len(encoded) > 67108864 ||
+        count >= 4294967295 || base + int.widen(max_edge) * int.widen(max_edge) > 4294967295 {
+        return Error(InvalidSize)
+    }
+    let mut dims: List[u32] = [0u32, 0u32]
+    let Some(take bitmap) = images_native.decode(cap, encoded, max_edge, mut dims) else {
+        return Error(DecodeFailed)
+    }
+    let n: u64 = int.widen(dims[0]) * int.widen(dims[1])
+    list.fill(mut store.pixels, n, 0u32)
+    let ok = images_native.copy_pixels(cap, bitmap, int.narrow(base), mut store.pixels)
+    images_native.release_pixels(cap, take bitmap)
+    if ok == 0 {
+        list.truncate(mut store.pixels, base)
+        return Error(DecodeFailed)
+    }
+    let id: u32 = int.narrow(count + 1)
+    list.push(mut store.records, ui_core.image.ImageRecord(
+        id, width: dims[0], height: dims[1], pixel_base: int.narrow(base),
+    ))
+    Ok(id)
+}
+
+// Encode a registered image for clipboard_set_png or document.write.
+pub fn png(cap: Foreign[DarwinImages], store: ui_core.image.ImageStore, id: u32) -> Result[Bytes, ImageError] waits {
+    let Some(record) = ui_core.image.lookup(store, id) else { return Error(UnknownImage) }
+    let mut size: List[u32] = [0u32]
+    let Some(take encoded) = images_native.encode(
+        cap, store.pixels, record.pixel_base, record.width, record.height, mut size,
+    ) else { return Error(EncodeFailed) }
+    let mut result: Bytes = list.new()
+    list.fill(mut result, int.widen(size[0]), 0u8)
+    let ok = images_native.copy_png(cap, encoded, mut result)
+    images_native.release_png(cap, take encoded)
+    if ok == 0 { return Error(EncodeFailed) }
+    Ok(take result)
+}

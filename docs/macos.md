@@ -1,5 +1,7 @@
 # Building a native macOS app with Hirsel UI
 
+For a source-linked comparison of the current host with Flutter's engine and first-party packages, see [macOS parity](macos-parity.md). The [native services and plugin guide](macos-plugins.md) explains how to add AppKit controls, a WebKit page, video, authentication, settings and app files. [Hirsel Preview](../examples/native_darwin) combines those services in one app.
+
 [Hirsel Notes](../examples/desktop_darwin/main.hirsel) is a runnable example. Each note has its own AppKit window, Metal renderer, editor and menu. Try ⌘N, ⌘O, ⌘S, Window → Keep on Top and closing an edited note. Drop text into a note or drag the footer's **Drag text** label to another app. Open accepts UTF-8 text or Markdown up to 128 KiB in this example. Save As asks for the destination every time.
 
 ```sh
@@ -10,11 +12,11 @@ hirsel build examples/desktop_darwin -o target/desktop_darwin
 
 The smoke run opens two hidden windows, draws both, sends a menu action and text drop to one editor, resizes it, then closes the first and keeps pumping the second. It needs a macOS GUI session with Metal. The checked-in archives target Apple Silicon. The current Hirsel toolchain sets the executable's minimum macOS version to 26.0.
 
-## What the host covers
+## Desktop host background
 
-The comparison uses common app tasks from Flutter's [clipboard](https://api.flutter.dev/flutter/services/Clipboard-class.html), [platform menus](https://api.flutter.dev/flutter/widgets/PlatformMenuBar-class.html) and [platform events](https://api.flutter.dev/flutter/dart-ui/PlatformDispatcher-class.html), plus its [file selector](https://pub.dev/packages/file_selector), [URL launcher](https://pub.dev/packages/url_launcher) and the community [window manager](https://pub.dev/packages/window_manager). [React Native macOS](https://github.com/microsoft/react-native-macos) and [Appearance](https://reactnative.dev/docs/appearance) are additional references for desktop integration. The table describes Hirsel UI's own APIs.
+The comparison uses common app tasks from Flutter's [clipboard](https://api.flutter.dev/flutter/services/Clipboard-class.html), [platform menus](https://api.flutter.dev/flutter/widgets/PlatformMenuBar-class.html) and [platform events](https://api.flutter.dev/flutter/dart-ui/PlatformDispatcher-class.html), plus its [file selector](https://pub.dev/packages/file_selector), [URL launcher](https://pub.dev/packages/url_launcher) and the community [window manager](https://pub.dev/packages/window_manager). [React Native macOS](https://github.com/microsoft/react-native-macos) and [Appearance](https://reactnative.dev/docs/appearance) are additional references for desktop integration. This table records the earlier transition to a multi-window desktop host. The [current comparison](macos-parity.md) uses that host at `fff219c` as its starting point.
 
-| Task | Previous macOS host | Available now |
+| Task | Earlier single-window host | Multi-window host at `fff219c` |
 |---|---|---|
 | Run multiple windows | One active event target and one pending resize drawable | Independent input, menus, sheets, display links and drawables with one shared event pump |
 | Control a window | Title, minimum size, zoom, minimize, fullscreen and title bars | Also size, maximum size, positioning, centering, visibility, floating level, opacity, resize policy, document proxy, edited indicator and close confirmation |
@@ -39,6 +41,7 @@ Use the [example package](../examples/desktop_darwin/hirsel.hcfg) for dependency
 | `Foreign("local/ui_host_darwin@0/host/DarwinGpu")` | Metal rendering and waking the pump |
 | `Foreign("local/ui_host_darwin@0/host/DarwinText")` | Optional installed font lookup and color emoji rasterization |
 | `Foreign("local/ui_host_darwin@0/document/DarwinDocuments")` | Optional I/O for Open and Save selections |
+| `Foreign("local/ui_host_darwin@0/document/DarwinFolders")` | Optional read-only access to user-selected folders |
 
 Notes needs no directory grant. The types in [`ui_core.desktop`](../ui_core/desktop.hirsel) are pure values. No additional authority is required for shared view code or its tests.
 
@@ -89,7 +92,7 @@ Each `SigDesktop(event)` belongs to the window whose root produced it. A protect
 * `show` orders a window forward without taking focus. `activate` also brings the app forward. `hide`, `restore`, `minimize`, `center`, `toggle_maximize` and `set_fullscreen` operate on that window. Use `set_opacity` with a value from 0 to 1.
 * `system_settings` includes light or dark appearance, sRGB accent, increased contrast, reduced motion and transparency, differentiation without color, VoiceOver, app activity, visibility and locale. Requery settings and screens on `SettingsChanged`. `AppStateChanged(active, hidden)` and `AppReopened` report application lifecycle events. Apps decide how these preferences affect their views and animations.
 * `set_dock_badge` sets the application badge, with an empty string clearing it. Keep the token from `request_attention` to call `cancel_attention` later.
-* Use `ui_core.root.notify_post` for system notifications in a signed bundle. Clicks return to the window that posted them. If that window has closed or the app relaunched, the front window receives the click. Permission checks return only to the requesting window.
+* Use `ui_core.root.notify_post` for system notifications in a signed bundle. Set [`native_services = true`](macos-plugins.md#build-and-run) in the app’s `[macos]` table to link UserNotifications explicitly. [Hirsel Chat](../examples/chat_darwin/pyra.toml) and [Hirsel Studio](../examples/workbench_darwin/pyra.toml) use this option. Clicks return to the window that posted them. If that window has closed or the app relaunched, the front window receives the click. Permission checks return only to the requesting window.
 
 ## Installed fonts and emoji
 
@@ -144,9 +147,9 @@ panel.extensions = ["txt", "md"]
 let started = mac.host.show_file_dialog(win, 42, panel)
 ```
 
-Use `OpenFolder` without extension filters, or `SaveFile` with a single `suggested_name`. `directory` must be an absolute path when supplied. File extensions omit the leading dot. `show_alert(win, id, alert)` uses `ui_core.desktop.alert(title, message)` with optional style, buttons and zero-based cancel button index.
+Use `show_file_dialog_for` to add uniform type identifiers or MIME types, or `pick_media` for a photo and movie chooser. Use `OpenFolder` without extension filters, or `SaveFile` with a single `suggested_name`. `directory` must be an absolute path when supplied. File extensions omit the leading dot. `show_alert(win, id, alert)` uses `ui_core.desktop.alert(title, message)` with optional style, buttons and zero-based cancel button index.
 
-One sheet can be open per window. Reuse an id only after receiving its result. If the function returns `false` the request failed to start and there will be no completion. Otherwise keep pumping. `DialogFinished(id, result)` carries `FilesChosen(paths)`, `ButtonChosen(index)`, `DialogCancelled` or `DialogFailed`. `cancel_dialog` requests cancellation. Closing the window discards pending callbacks.
+One sheet can be open per window. Reuse an id only after receiving its result. If the function returns `false` the request failed to start and there will be no completion. Otherwise keep pumping. `DialogFinished(id, result)` carries `FilesChosen(paths)`, `ButtonChosen(index)`, `PrintFinished(completed)`, `DialogCancelled` or `DialogFailed`. The [print APIs](macos-plugins.md#files-media-and-settings) use the same sheet slot. `cancel_dialog` requests cancellation. Closing the window discards pending callbacks.
 
 ### Reading and writing a selected document
 
@@ -161,7 +164,9 @@ fn read_first(
 }
 ```
 
-An Open handle reads a regular file with a caller-provided byte limit. `SelectionUnavailable` includes expired results, invalid indexes and files that cannot be opened. A Save handle supports `mac.document.write(doc, data)` with atomic replacement at the chosen destination. Check `mac.document.writable(doc)` for the mode. A claimed handle can outlive its window. Dropping it closes the descriptor and balances security-scoped access. Folder selections, pasted paths, drops and Launch Services events grant no I/O. There is no durable bookmark or arbitrary-path API here.
+An Open handle reads a regular file with a caller-provided byte limit. `SelectionUnavailable` includes expired results, invalid indexes and files that cannot be opened. A Save handle supports `mac.document.write(doc, data)` with atomic replacement at the chosen destination. Check `mac.document.writable(doc)` for the mode. A claimed handle can outlive its window. Dropping it closes the descriptor and balances security-scoped access. Pasted paths, drops and Launch Services events grant no I/O.
+
+For `OpenFolder`, use `mac.document.selected_folder(folders, win, id, index)` with `DarwinFolders` in the same batch. `folder_entries(folder, "")` lists the chosen directory. `read_in_folder(folder, "notes/draft.txt", 65536)` reads at most 64 KiB in this example. An app bundle with `DarwinBookmarks` can [remember and reopen](macos-plugins.md#files-media-and-settings) an Open or folder selection using a read-only security-scoped bookmark. The `DarwinStorage` grant covers a separate namespace for app data.
 
 ## Links, files and packaging
 
@@ -175,6 +180,15 @@ url_schemes = ["hirsel-demo"]
 document_types = ["public.plain-text"]
 ```
 
+To launch a specific external app scheme, add the following separate list to the bundle.
+
+```toml
+[macos.info]
+HirselExternalURLSchemes = ["tel", "example-notes"]
+```
+
+`can_open_app_url(win, url)` checks for a handler. `open_app_url(win, url)` hands the URL to Launch Services. Both require a literal lower-case scheme in the list. This does not enable file, scripting or data URLs. Construct and validate the entire URL for the intended app and act only on a user gesture. A scheme can have multiple handlers, so keep secrets out of the URL.
+
 Pyra writes `CFBundleURLTypes` and `CFBundleDocumentTypes` with an alternate viewer role for the document types. Use bare schemes and existing uniform type identifiers. `OpenUrl` and `OpenFiles` go to the front window, with launch-time messages queued for the first window. Treat all incoming values as untrusted. Receiving a link never launches it.
 
 ## Verification and boundaries
@@ -183,8 +197,15 @@ Pyra writes `CFBundleURLTypes` and `CFBundleDocumentTypes` with an alternate vie
 hirsel test --workspace . -j 1
 ./ui_host_darwin/native/test-desktop.sh
 ./ui_host_darwin/native/test-text.sh
+./ui_host_darwin/native/test-services.sh
+./ui_login_darwin/native/test-login.sh
+./ui_apple_darwin/tests/test-services.sh
+./tools/pyra/test-bindings.sh
+./tools/pyra/test-macos.sh
 ```
 
-The desktop harness links the shipped archives. It uses hidden AppKit windows, a private pasteboard, real Metal layers and temporary documents. It intercepts panel presentation, drag startup, Notification Center, workspace actions and the system status bar. It checks the Share menu item without invoking a service. The test runs both as a plain executable and as a temporary menu bar app. The separate `test-pointer.sh` and `test-trace.sh` checks need an unlocked, unobscured desktop. Rebuild and repin archives with `./ui_host_darwin/native/build.sh` after changing native sources.
+The desktop harness links the shipped archives. It uses hidden AppKit windows, a private pasteboard, real Metal layers and temporary documents. It intercepts panel presentation, drag startup, Notification Center, workspace actions and the system status bar. It checks the Share menu item without invoking a service. The test runs both as a plain executable and as a temporary menu bar app. The separate `test-pointer.sh` and `test-trace.sh` checks need an unlocked, unobscured desktop. Pass `--build-only` to either one to check linking without showing windows.
 
-The new host calls are macOS-specific. Existing portable views and other hosts keep their event loops. Applications with exhaustive `RenderRootSignal` matches need a branch for `SigDesktop`. Native view embedding, persistent security-scoped bookmarks, document restoration, printing and a general third-party plugin API remain outside this integration.
+Run `./ui_host_darwin/native/test-desktop.sh --sanitize` to compile the native sources with AddressSanitizer and UndefinedBehaviorSanitizer. The host switches stacks for the AppKit event loop. AddressSanitizer may warn that it cannot handle a no-return call on the alternate stack. The function-type check is disabled for Objective-C message dispatch. Use `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./ui_host_darwin/native/test-desktop.sh` to check the shipped Metal renderer. Rebuild and repin archives with `./ui_host_darwin/native/build.sh` after changing native sources. Run `python3 ui_host_darwin/native/pin-archives.py` to verify all three Darwin packages against their manifests.
+
+The new host calls are macOS-specific. Existing portable views and other hosts keep their event loops. Applications with exhaustive `RenderRootSignal` matches need a branch for `SigDesktop`. Applications that match every desktop event, dialog outcome or cursor variant should cover the additions in [the host protocol](../hosts/PROTOCOL.md). Restoring an entire workspace after quitting remains an app decision.

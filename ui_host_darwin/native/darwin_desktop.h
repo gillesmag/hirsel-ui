@@ -157,6 +157,8 @@ uint32_t hdarw_configure(void *win, uint32_t action, float x, float y) {
             MSG1(void, w, sel_registerName("setAlphaValue:"), CGFloat, (CGFloat)x);
             changed = 1;
             break;
+        case 12: st->trackpad_gestures = x != 0; break;
+        case 13: st->watch_keyboard = x != 0; break;
         default: ok = 0;
     }
     // Position, geometry and miniaturization already arrive via NSWindow.
@@ -271,7 +273,9 @@ static void observe_desktop(id app, id target) {
     observe(center, target, "hdarwOnAppState:", "NSApplicationDidUnhideNotification", app);
     observe(center, target, "hdarwOnSettings:", "NSApplicationDidChangeScreenParametersNotification", app);
     observe(center, target, "hdarwOnSettings:", "NSSystemColorsDidChangeNotification", NULL);
+    observe(center, target, "hdarwOnSettings:", "NSTextInputContextKeyboardSelectionDidChangeNotification", NULL);
     observe(center, target, "hdarwOnSettings:", "kCFLocaleCurrentLocaleDidChangeNotification", NULL);
+    observe(center, target, "hdarwOnSettings:", "kCFTimeZoneSystemTimeZoneDidChangeNotification", NULL);
     observe(MSG0(id, workspace(), sel_registerName("notificationCenter")), target, "hdarwOnSettings:",
             "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification", NULL);
     // The delegate and the application both live until process exit.
@@ -285,27 +289,46 @@ static id external_link(id text) {
     id url = MSG2(id, (id)objc_getClass("NSURL"), sel_registerName("URLWithString:encodingInvalidCharacters:"),
                   id, text, BOOL, 0);
     id scheme = MSG0(id, MSG0(id, url, sel_registerName("scheme")), sel_registerName("lowercaseString"));
-    if (MSG1(BOOL, scheme, sel_registerName("isEqualToString:"), id, ns("https")) ||
-        MSG1(BOOL, scheme, sel_registerName("isEqualToString:"), id, ns("http"))) {
-        id host = MSG0(id, url, sel_registerName("host"));
-        if (!MSG0(uint64_t, host, sel_registerName("length")) ||
-            MSG0(id, url, sel_registerName("user")) || MSG0(id, url, sel_registerName("password"))) return NULL;
-        return url;
-    }
+    if (web_url(url, 1)) return url;
     if (MSG1(BOOL, scheme, sel_registerName("isEqualToString:"), id, ns("mailto")))
         return MSG0(uint64_t, MSG0(id, url, sel_registerName("resourceSpecifier")), sel_registerName("length")) ? url : NULL;
     return NULL;
 }
 
+// Custom schemes are an explicit app-bundle policy. The ordinary web
+// helper never consults it, including when a link comes from a document.
+static id external_app_link(id text) {
+    id bundle = SEND0(id, objc_getClass("NSBundle"), "mainBundle");
+    id path = SEND0(id, bundle, "bundlePath");
+    if (!SEND1(BOOL, SEND0(id, path, "pathExtension"), "isEqualToString:", id, ns("app"))) return NULL;
+    id allowed = SEND1(id, SEND0(id, bundle, "infoDictionary"), "objectForKey:", id, ns("HirselExternalURLSchemes"));
+    if (!instance_of(allowed, "NSArray")) return NULL;
+    id url = SEND2(id, objc_getClass("NSURL"), "URLWithString:encodingInvalidCharacters:", id, text, BOOL, 0);
+    id scheme = SEND0(id, SEND0(id, url, "scheme"), "lowercaseString");
+    if (!scheme || !SEND1(BOOL, allowed, "containsObject:", id, scheme) ||
+        SEND0(BOOL, url, "isFileURL") || SEND0(id, url, "user") || SEND0(id, url, "password") ||
+        !SEND0(uint64_t, SEND0(id, url, "resourceSpecifier"), "length")) return NULL;
+    const char *blocked[] = {"file", "http", "https", "mailto", "javascript", "data", "about", "blob"};
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(*blocked); ++i)
+        if (SEND1(BOOL, scheme, "isEqualToString:", id, ns(blocked[i]))) return NULL;
+    id lower = SEND0(id, text, "lowercaseString");
+    if (SEND1(BOOL, lower, "containsString:", id, ns("%00")) ||
+        SEND1(BOOL, lower, "containsString:", id, ns("%0d")) ||
+        SEND1(BOOL, lower, "containsString:", id, ns("%0a"))) return NULL;
+    return url;
+}
+
 uint32_t hdarw_workspace_action(void *win, uint32_t action, const uint8_t *utf8, uint64_t len) {
     DarwinWinState *st = win;
-    if (!st || st->closed || len > PAYLOAD_LIMIT || (len && memchr(utf8, 0, len))) return 0;
+    BOOL custom = action == 6 || action == 7;
+    if (!st || st->closed || len > (custom ? 8192u : PAYLOAD_LIMIT) ||
+        (len && (!utf8 || memchr(utf8, 0, len)))) return 0;
     void *pool = objc_autoreleasePoolPush();
     id text = make_nsstring(utf8, len);
     BOOL ok = 0;
-    if (text && (action == 1 || action == 2)) {
-        id url = external_link(text);
-        if (url && action == 1)
+    if (text && (action == 1 || action == 2 || custom)) {
+        id url = custom ? external_app_link(text) : external_link(text);
+        if (url && (action == 1 || action == 6))
             ok = MSG1(id, workspace(), sel_registerName("URLForApplicationToOpenURL:"), id, url) != NULL;
         else if (url)
             ok = MSG1(BOOL, workspace(), sel_registerName("openURL:"), id, url);
@@ -344,4 +367,68 @@ void hdarw_cancel_attention(void *win, int64_t request) {
     void *pool = objc_autoreleasePoolPush();
     MSG1(void, NSApp, sel_registerName("cancelUserAttentionRequest:"), int64_t, request);
     objc_autoreleasePoolPop(pool);
+}
+
+typedef struct { CGFloat top, left, bottom, right; } DesktopInsets;
+
+// Probe classes already provided by this application host. No loading.
+uint32_t hdarw_native_services(void) {
+    uint32_t flags = 0;
+    if (objc_getClass("WKWebView")) flags |= 1;
+    if (objc_getClass("AVPlayerView")) flags |= 2;
+    if (objc_getClass("AVPlayerItemVideoOutput")) flags |= 4;
+    if (objc_getClass("LAContext")) flags |= 8;
+    if (objc_getClass("CIImage")) flags |= 16;
+    if (objc_getClass("UTType")) flags |= 32;
+    if (objc_getClass("UNUserNotificationCenter")) flags |= 64;
+    if (objc_getClass("PDFDocument")) flags |= 128;
+    if (objc_getClass("ASWebAuthenticationSession")) flags |= 256;
+    return flags;
+}
+
+uint32_t hdarw_safe_area(void *win, uint32_t *edges, uint64_t cap) {
+    DarwinWinState *st = win;
+    if (!st || st->closed || !edges || cap < 4) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    DesktopInsets area = SEND0(DesktopInsets, st->view, "safeAreaInsets");
+    edges[0] = f32_bits(area.top);
+    edges[1] = f32_bits(area.right);
+    edges[2] = f32_bits(area.bottom);
+    edges[3] = f32_bits(area.left);
+    objc_autoreleasePoolPop(pool);
+    return 1;
+}
+
+extern void NSBeep(void);
+extern void NSAccessibilityPostNotificationWithUserInfo(id element, id notification, id info);
+extern id const NSAccessibilityAnnouncementRequestedNotification;
+extern id const NSAccessibilityAnnouncementKey;
+extern id const NSAccessibilityPriorityKey;
+
+uint32_t hdarw_feedback(void *win, uint32_t kind, const uint8_t *text, uint64_t len) {
+    DarwinWinState *st = win;
+    if (!st || st->closed || len > 65536 || (len && !text)) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    BOOL ok = 0;
+    if ((kind == 1 || kind == 2) && len) {
+        id message = make_nsstring(text, len);
+        if (message) {
+            id priority = SEND1(id, objc_getClass("NSNumber"), "numberWithInteger:", int64_t, kind == 1 ? 50 : 90);
+            id info = SEND0(id, objc_getClass("NSMutableDictionary"), "dictionary");
+            SEND2(void, info, "setObject:forKey:", id, message, id, NSAccessibilityAnnouncementKey);
+            SEND2(void, info, "setObject:forKey:", id, priority, id, NSAccessibilityPriorityKey);
+            NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification, info);
+            SEND0(void, message, "release");
+            ok = 1;
+        }
+    } else if (kind == 3 && !len) {
+        NSBeep();
+        ok = 1;
+    } else if (kind >= 4 && kind <= 6 && !len) {
+        id performer = SEND0(id, objc_getClass("NSHapticFeedbackManager"), "defaultPerformer");
+        SEND2(void, performer, "performFeedbackPattern:performanceTime:", int64_t, kind - 4, uint64_t, 0);
+        ok = performer != NULL;
+    }
+    objc_autoreleasePoolPop(pool);
+    return ok;
 }

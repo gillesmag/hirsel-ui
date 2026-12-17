@@ -1339,6 +1339,60 @@ pub fn rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect] {
     if id == arena.NONE_NODE { None } else { Some(rr.tree.window_rects[int.widen(id)]) }
 }
 
+// A native child view must keep its full size when scrolling clips it.
+// Find its composed hitbox rather than using a possibly stale layout box.
+// Native children are above the rendered surface, so hide one under a
+// modal or overlapping popup instead of letting it intercept that input.
+pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect, geom.Rect, f32)] {
+    let node = node_of_key(rr, key)
+    if node == arena.NONE_NODE { return None }
+    for i in modal_floor(rr) .. list.len(rr.hitboxes) {
+        let hit = rr.hitboxes[i]
+        if hit.node_id != node { continue }
+        let frame = rr.tree.window_rects[int.widen(node)]
+        let visible = geom.rect_intersect(frame, hit.clip)
+        if geom.rect_is_empty(visible) { return None }
+        for layer in rr.top_layers {
+            if layer.hit_start <= i { continue }
+            let bounds = rr.tree.window_rects[int.widen(layer.node_id)]
+            if !geom.rect_is_empty(geom.rect_intersect(visible, bounds)) { return None }
+        }
+        let mut opacity = 1.0f32
+        let mut current = node
+        while current != arena.NONE_NODE {
+            let idx: u64 = int.widen(current)
+            opacity *= rr.tree.visuals[idx].opacity
+            current = rr.tree.links[idx].parent
+        }
+        if float.le(opacity, 0.0) { return None }
+        return Some((frame, visible, std.float.min_f32(opacity, 1.0)))
+    }
+    None
+}
+
+// Dispatch an assistive range step through the same message as its button.
+// Never synthesize a click at the thumb or move the user's keyboard focus.
+pub fn adjust_accessible[Msg: plain](mut rr: RenderRoot[Msg], node: u32, increase: bool) -> bool {
+    if !node_is_live(rr, node) { return false }
+    let idx: u64 = int.widen(node)
+    let sem = rr.tree.sems[idx]
+    if !sem.has_range || sem.read_only || sem.disabled || sem.hidden || rr.tree.flags[idx].disabled {
+        return false
+    }
+    if increase && !float.lt(sem.val_now, sem.val_max) { return false }
+    if !increase && !float.gt(sem.val_now, sem.val_min) { return false }
+    let key = if increase { sem.increment_key } else { sem.decrement_key }
+    let source = rr.tree.links[idx].key
+    if source == 0 || key == 0 || node_of_key(rr, source) != node { return false }
+    let Some(_) = native_placement(rr, source) else { return false }
+    let Some(_) = native_placement(rr, key) else { return false }
+    let button = node_of_key(rr, key)
+    if !live_button(rr, button) { return false }
+    let Some(message) = rr.tree.clicks[int.widen(button)] else { return false }
+    list.push(mut rr.signals, SigAction(message))
+    true
+}
+
 // Where the node with `key` rests: `rect_of_key` without the node's own `Offset`, for code
 // that moves nodes and must not measure its own displacement.
 pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect] {
@@ -1697,6 +1751,66 @@ pub fn handle_ime_replacement[Msg](
 ) {
     if !rr.window_focused || !focused_is_text_input(rr) || start > end { return }
     input_ime_event(mut rr, Some((start, end)), take ev)
+}
+
+// Accessibility requests target the editor currently exposed to the OS.
+// The host first checks the tree version. Never direct a stale range to
+// another field, overwrite a pending IME composition or bypass read-only.
+pub type AccessibleEdit =
+    SelectBytes(start: u64, end: u64) | ReplaceSelection(String) | ReplaceValue(String)
+
+fn accessible_range[Msg](rr: RenderRoot[Msg], node: u32, edit: AccessibleEdit) -> Option[(u64, u64)] {
+    if !rr.window_focused || rr.focused_node != node || rr.a11y.focused_id != node ||
+        !focused_is_text_input(rr) { return None }
+    let idx: u64 = int.widen(node)
+    let sem = rr.tree.sems[idx]
+    if sem.hidden || sem.disabled || rr.tree.flags[idx].disabled { return None }
+    let key = rr.tree.links[idx].key
+    if node_of_key(rr, key) != node { return None }
+    let Some(_) = native_placement(rr, key) else { return None }
+    let Some(current) = rr.tree.edits[idx] else { return None }
+    if ui_edit.edit.is_composing(current) { return None }
+    // Text may have changed since the last presentation, even while the
+    // accessibility version still matches. Reject its old UTF-8 offsets.
+    let mut matches = false
+    for item in rr.a11y.nodes {
+        if item.node_id == node {
+            matches = item.role == RoleTextInput && item.value == current.text
+            break
+        }
+    }
+    if !matches { return None }
+    let n = string.byte_len(current.text)
+    match edit {
+        SelectBytes(start, end) => {
+            if start > end || end > n || !std.string.is_boundary(current.text, start) ||
+                !std.string.is_boundary(current.text, end) { return None }
+            Some((start, end))
+        },
+        ReplaceSelection(_) => if sem.read_only || current.read_only { None }
+            else { Some(ui_edit.edit.selection(current)) },
+        ReplaceValue(_) => if sem.read_only || current.read_only { None } else { Some((0, n)) },
+    }
+}
+
+pub fn edit_accessible[Msg](mut rr: RenderRoot[Msg], node: u32, take edit: AccessibleEdit) -> bool {
+    let Some((start, end)) = accessible_range(rr, node, edit) else { return false }
+    match take edit {
+        SelectBytes(..) => {
+            let idx: u64 = int.widen(node)
+            let Some(take previous) = replace(mut rr.tree.edits[idx], None) else { return false }
+            let mut field = take previous
+            ui_edit.edit.set_selection(mut field, start, end)
+            rr.tree.edits[idx] = Some(take field)
+            arena.mark_dirty_a11y(mut rr.tree, node)
+            relayout_text_input(mut rr, node)
+            run_rewrite_passes(mut rr)
+        },
+        ReplaceSelection(take text) | ReplaceValue(take text) => {
+            handle_ime_replacement(mut rr, start, end, ImeCommit(text: take text))
+        },
+    }
+    true
 }
 
 pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeEvent) {
@@ -2258,6 +2372,70 @@ fn collect_focusables[Msg](t: arena.RetainedTree[Msg], id: u32, mut out: List[u3
     }
 }
 
+// A focusable keyed host slot can take part in the same Tab loop as
+// rendered controls. An ordinary layout box keeps native traversal local.
+pub fn native_tab_stop[Msg](rr: RenderRoot[Msg], key: u64) -> bool {
+    if key == 0 { return false }
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE { return false }
+    let focus = rr.tree.focus_meta[int.widen(id)]
+    focus.focusable && focus.tab_index >= 0
+}
+
+// Resume from the native slot even when a mouse click went directly to
+// its field editor. Do not send a synthetic keystroke to a rendered editor.
+pub fn tab_from_native[Msg: plain](mut rr: RenderRoot[Msg], key: u64, reverse: bool) -> bool {
+    if !native_tab_stop(rr, key) { return false }
+    let Some(_) = native_placement(rr, key) else { return false }
+    let source = node_of_key(rr, key)
+    rr.last_input_was_keyboard = true
+    move_tab_focus(mut rr, source, reverse)
+    true
+}
+
+fn move_tab_focus[Msg: plain](mut rr: RenderRoot[Msg], source: u32, reverse: bool) {
+    // Tab stays inside an open modal overlay.
+    let mut scope = rr.tree.root
+    for tl in rr.top_layers {
+        match tl.dismiss {
+            DismissModal => { scope = tl.node_id },
+            _ => {},
+        }
+    }
+    let mut foc: List[u32] = list.new()
+    collect_focusables(rr.tree, scope, mut foc)
+    let n = list.len(foc)
+    let mut cur_pos: Option[u64] = None
+    for i in 0 .. n {
+        if foc[i] == source {
+            cur_pos = Some(i)
+        }
+    }
+    // The next node in that direction that is a tab stop (`tab_index` not negative),
+    // going round once.
+    let mut at = match cur_pos {
+        Some(p) => p,
+        None => if reverse { 0u64 } else { if n > 0 { n - 1 } else { 0u64 } },
+    }
+    let mut next: Option[u64] = None
+    for _ in 0 .. n {
+        at = if reverse { if at == 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
+        let stop = rr.tree.focus_meta[int.widen(foc[at])].tab_index >= 0
+        match next {
+            None => { if stop { next = Some(at) } },
+            Some(_) => {},
+        }
+    }
+    if let Some(i) = next {
+        rr.focused_via_keyboard = true
+        if scope_of(rr, rr.focused_node) != scope_of(rr, foc[i]) {
+            enter_scope(mut rr, foc[i])
+        }
+        set_focus(mut rr, foc[i])
+        reveal_tab_stop(mut rr, foc[i])
+    }
+}
+
 fn collect_focus_context_chain[Msg](t: arena.RetainedTree[Msg], focused: u32) -> List[u64] {
     let mut chain: List[u64] = list.new()
     let mut cur = focused
@@ -2432,47 +2610,8 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
             // Tab the app asked for is a key like any other.
             let tab_is_text = rr.text_entry && rr.tab_entry
             if !consumed && key_code == KEY_TAB && !tab_is_text && rr.tree.root != arena.NONE_NODE {
-                // Tab stays inside an open modal overlay.
-                let mut scope = rr.tree.root
-                for tl in rr.top_layers {
-                    match tl.dismiss {
-                        DismissModal => { scope = tl.node_id },
-                        _ => {},
-                    }
-                }
-                let mut foc: List[u32] = list.new()
-                collect_focusables(rr.tree, scope, mut foc)
-                let n = list.len(foc)
-                let mut cur_pos: Option[u64] = None
-                for i in 0 .. n {
-                    if foc[i] == rr.focused_node {
-                        cur_pos = Some(i)
-                    }
-                }
-                let reverse = (mods & MOD_SHIFT) != 0
-                // The next node in that direction that is a tab stop (`tab_index` not negative),
-                // going round once.
-                let mut at = match cur_pos {
-                    Some(p) => p,
-                    None => if reverse { 0u64 } else { if n > 0 { n - 1 } else { 0u64 } },
-                }
-                let mut next: Option[u64] = None
-                for _ in 0 .. n {
-                    at = if reverse { if at == 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
-                    let stop = rr.tree.focus_meta[int.widen(foc[at])].tab_index >= 0
-                    match next {
-                        None => { if stop { next = Some(at) } },
-                        Some(_) => {},
-                    }
-                }
-                if let Some(i) = next {
-                    rr.focused_via_keyboard = true
-                    if scope_of(rr, rr.focused_node) != scope_of(rr, foc[i]) {
-                        enter_scope(mut rr, foc[i])
-                    }
-                    set_focus(mut rr, foc[i])
-                    reveal_tab_stop(mut rr, foc[i])
-                }
+                let source = rr.focused_node
+                move_tab_focus(mut rr, source, (mods & MOD_SHIFT) != 0)
             }
             if !consumed && (key_code != KEY_TAB || tab_is_text) {
                 list.push(mut rr.signals, SigKey(codepoint: codepoint, key_code: key_code, mods: mods))

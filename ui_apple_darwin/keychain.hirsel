@@ -1,0 +1,38 @@
+// Non-synchronizing generic passwords in this signed app's own access
+// group. Requires a provisioned application identifier. The returned
+// bytes are ordinary application memory. Never log replies or requests.
+pub opaque type DarwinKeychain {}
+
+pub fn install(cap: Foreign[DarwinKeychain], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, keychain_native.register(cap), channel, b"")
+}
+
+fn request(win: mac.host.DarwinWindow, channel: u32, id: u32, method: u32, key: String, data: Bytes) -> bool waits {
+    if !service.valid_name(key) || list.len(data) > 65536 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, key)
+    list.append(mut args, data)
+    mac.host.call_plugin(win, channel, id, method, args)
+}
+
+// Use value on the matching PlatformReply.
+pub fn read(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
+    request(win, channel, id, 1, key, b"")
+}
+
+// Write and remove return an empty success. Use service.complete.
+pub fn write(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String, data: Bytes) -> bool waits {
+    request(win, channel, id, 2, key, data)
+}
+
+pub fn remove(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
+    request(win, channel, id, 3, key, b"")
+}
+
+pub fn value(take result: ui_core.desktop.PlatformResult) -> Result[Option[Bytes], service.Failure] {
+    match service.payload(take result) {
+        Ok(take data) => if list.len(data) <= 65536 { Ok(Some(take data)) } else { Error(InvalidReply) },
+        Error(NotFound) => Ok(None),
+        Error(error) => Error(error),
+    }
+}

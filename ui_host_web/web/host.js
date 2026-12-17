@@ -10,7 +10,12 @@ import { createNotifier } from './notify.js';
 
 const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
 const FONT_CHUNK_BYTES = 262_144;
-const CURSORS = ['default', 'pointer', 'text', 'col-resize', 'row-resize', 'grab'];
+const CURSORS = [
+    'default', 'pointer', 'text', 'col-resize', 'row-resize', 'grab',
+    'grabbing', 'crosshair', 'not-allowed', 'copy', 'alias', 'context-menu',
+    'default', 'vertical-text', 'w-resize', 'e-resize', 'n-resize', 's-resize',
+    'zoom-in', 'zoom-out', 'none',
+];
 
 function mapMods(e) {
   let m = 0;

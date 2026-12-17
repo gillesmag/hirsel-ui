@@ -59,7 +59,7 @@ static float rounded_box_sdf(float2 p, float2 half_sz, float4 radii) {
     return outside + inside - r;
 }
 
-static // Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
+// Signed distance to a round-capped arc of radius `ra` around the origin, `hw` half thick,
 // from `from` through `sweep` turns clockwise from 12 o'clock on a y-down screen.
 static float arc_sdf(float2 lp, float ra, float from, float sweep, float hw) {
     if (sweep >= 1.0f) return abs(length(lp) - ra) - hw;
@@ -171,6 +171,14 @@ static float eval_windfoil_coverage(
     return clamp(total * 0.25f, 0.0f, 1.0f);
 }
 
+// A solid fill can still have partially covered device pixels. Leave
+// fractional edges to the blended SDF pass, including text underlines.
+static bool opaque_quad(Instance inst, constant Globals& g) {
+    if ((inst.aux.z & FLAG_OPAQUE) == 0u) return false;
+    float4 edges = float4(inst.rect.xy, inst.rect.xy + inst.rect.zw) * g.scale_factor;
+    return all(edges == round(edges));
+}
+
 // Early-Z opaque pre-pass vertex shader (GPUI pattern; culls non-opaque instances).
 vertex VertexOut vs_opaque(
     uint vid [[vertex_id]],
@@ -180,7 +188,7 @@ vertex VertexOut vs_opaque(
 ) {
     VertexOut out;
     Instance inst = insts[iid];
-    if ((inst.aux.z & FLAG_OPAQUE) == 0u) {
+    if (!opaque_quad(inst, g)) {
         out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         out.local_pos = float2(0.0f);
         out.inst_id = iid;
@@ -219,7 +227,7 @@ vertex VertexOut vs_main(
     VertexOut out;
     Instance inst = insts[iid];
     // Opaque instances were drawn by the pre-pass; field data records are read, never drawn.
-    if ((inst.aux.z & FLAG_OPAQUE) != 0u || inst.params.y == KIND_FIELD_DATA) {
+    if (opaque_quad(inst, g) || inst.params.y == KIND_FIELD_DATA) {
         out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         out.local_pos = float2(0.0f);
         out.inst_id = iid;
@@ -227,6 +235,10 @@ vertex VertexOut vs_main(
     }
     float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
     float2 pos = inst.rect.xy + corner * inst.rect.zw;
+    if (inst.params.y == KIND_RECT) {
+        float2 pixels = pos * g.scale_factor;
+        pos = mix(floor(pixels), ceil(pixels), corner) / g.scale_factor;
+    }
     float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     // Strict painter's order: overlapping opaque rects of one draw order must not share a depth.
     float z = 1.0f - float(iid + 1u) * g.depth_scale;
@@ -528,6 +540,11 @@ static float4 eval_card_field(
     return acc * inst.fill.a;
 }
 
+static float2 image_uv(Instance inst, float2 p) {
+    float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
+    return mix(inst.uv.xy, inst.uv.zw, t);
+}
+
 // The premultiplied colour of the instance at p, before its clip.
 static float4 shade(
     Instance inst,
@@ -536,7 +553,9 @@ static float4 shade(
     device const Instance* insts,
     device const uint4* outlines,
     device const uint* image_pixels,
-    float2 p
+    float2 p,
+    bool has_frame,
+    float4 frame
 ) {
     uint kind = inst.params.y;
     float border_w = as_type<float>(inst.params.x);
@@ -594,11 +613,9 @@ static float4 shade(
     } else if (kind == KIND_IMAGE) {
         float d = rounded_box_sdf(p - center, half_sz, inst.radii);
         float cov = clamp(0.5f - d * g.scale_factor, 0.0f, 1.0f);
-        float2 t = (p - inst.rect.xy) / max(inst.rect.zw, float2(1e-5f));
-        float2 uv = mix(inst.uv.xy, inst.uv.zw, t);
         uint img_w = inst.aux.y & 0xFFFFu;
         uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
-        float4 tex = sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, uv);
+        float4 tex = has_frame ? frame : sample_image_bilinear(image_pixels, inst.aux.x, img_w, img_h, image_uv(inst, p));
         // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
         return tex * inst.fill * cov;
     } else if (kind == KIND_CARD_FIELD) {
@@ -630,12 +647,10 @@ static float clip_coverage(Instance inst, float2 p, float scale) {
     return clamp(0.5f - d * scale, 0.0f, 1.0f);
 }
 
-fragment float4 fs_main(
-    VertexOut in [[stage_in]],
-    constant Globals& g [[buffer(0)]],
-    device const Instance* insts [[buffer(1)]],
-    device const uint4* outlines [[buffer(2)]],
-    device const uint* image_pixels [[buffer(3)]]
+static float4 shade_main(
+    VertexOut in, constant Globals& g, device const Instance* insts,
+    device const uint4* outlines, device const uint* image_pixels,
+    bool has_frame, float4 frame
 ) {
     Instance inst = insts[in.inst_id];
     float2 p = in.local_pos;
@@ -648,7 +663,61 @@ fragment float4 fs_main(
     if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
         discard_fragment();
     }
-    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p) * clip_coverage(inst, p, g.scale_factor);
+    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p, has_frame, frame) * clip_coverage(inst, p, g.scale_factor);
+}
+
+fragment float4 fs_main(
+    VertexOut in [[stage_in]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]],
+    device const uint4* outlines [[buffer(2)]],
+    device const uint* image_pixels [[buffer(3)]]
+) {
+    return shade_main(in, g, insts, outlines, image_pixels, false, 0.0f);
+}
+
+// The two NV12 planes are normalized 8-bit textures. Video range uses
+// 16...235 for luma and 16...240 for chroma. The neutral Cb/Cr code is 128.
+static float4 nv12_color(float y, float2 cbcr, uint range, bool bt709) {
+    cbcr -= 128.0f / 255.0f;
+    if (range == 2) {
+        y = (y * 255.0f - 16.0f) / 219.0f;
+        cbcr *= 255.0f / 224.0f;
+    }
+    float3 cb = bt709 ? float3(0, -0.187324f, 1.8556f) : float3(0, -0.344136f, 1.772f);
+    float3 cr = bt709 ? float3(1.5748f, -0.468124f, 0) : float3(1.402f, -0.714136f, 0);
+    return float4(saturate(y + cbcr.x * cb + cbcr.y * cr), 1.0f);
+}
+
+// Only used when one or more posters have a live Core Video frame.
+// The normal pipeline has no texture bindings and no per-pixel lookup.
+fragment float4 fs_frames(
+    VertexOut in [[stage_in]],
+    constant Globals& g [[buffer(0)]],
+    device const Instance* insts [[buffer(1)]],
+    device const uint4* outlines [[buffer(2)]],
+    device const uint* image_pixels [[buffer(3)]],
+    constant uint4* posters [[buffer(4)]],
+    array<texture2d<float>, 16> frames [[texture(0)]]
+) {
+    Instance inst = insts[in.inst_id];
+    bool found = false;
+    float4 frame = 0.0f;
+    if (inst.params.y == KIND_IMAGE) {
+        constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);
+        for (uint i = 0; i < 8 && posters[i].y != 0; ++i) {
+            if (!all(inst.aux.xy == posters[i].xy)) continue;
+            float2 uv = image_uv(inst, in.local_pos);
+            frame = frames[i].sample(linear, uv, level(0.0f));
+            if (posters[i].z != 0) {
+                float2 cbcr = frames[i + 8].sample(linear, uv, level(0.0f)).rg;
+                frame = nv12_color(frame.r, cbcr, posters[i].z, posters[i].w != 0);
+            }
+            found = true;
+            break;
+        }
+    }
+    return shade_main(in, g, insts, outlines, image_pixels, found, frame);
 }
 
 // ============================================================================
