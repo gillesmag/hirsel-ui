@@ -739,12 +739,20 @@ static void shiftedCommands(Fixture *a, Fixture *b, NSWindow *wb) {
     [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
     for (int enabled = 1; enabled >= 0; --enabled) {
         NSMutableData *data = [NSMutableData data];
-        put32(data, 1); putString(data, @"File"); put32(data, 2);
+        put32(data, 2); putString(data, @"File"); put32(data, 2);
         put32(data, 1); put32(data, 110); put32(data, 1); put32(data, 8);
         putString(data, @"Save"); putString(data, @"s");
         put32(data, 1); put32(data, 111); put32(data, enabled); put32(data, 9);
         putString(data, @"Save a Copy…"); putString(data, @"s");
+        putString(data, @"View"); put32(data, 1);
+        put32(data, 1); put32(data, 112); put32(data, enabled); put32(data, 9);
+        putString(data, @"Split Down"); putString(data, @"d");
         assert(hdarw_set_menu(b->host, data.bytes, data.length));
+        // A shifted menu binding must leave the unmodified letter with
+        // Command available to the focused editor (Select Next).
+        [NSApp postEvent:commandKey(wb, @"d", 2) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(b, Menu) && record(b, Key) && record(b, Key)[2] == 'D');
         [NSApp postEvent:commandKey(wb, @"s", 1) atStart:NO];
         poll(a); drain(b);
         assert(!record(a, Menu) && record(b, Menu) && record(b, Menu)[1] == 110);

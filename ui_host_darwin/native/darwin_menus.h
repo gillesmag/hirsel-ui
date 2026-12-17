@@ -84,10 +84,9 @@ static BOOL read_items(WireIn *in, DarwinWinState *st, id menu, uint32_t depth, 
             uint64_t mask = (mods & MOD_META ? NS_COMMAND : 0) | (mods & MOD_CTRL ? NS_CONTROL : 0)
                           | (mods & MOD_ALT ? NS_OPTION : 0) | (mods & MOD_SHIFT ? NS_SHIFT : 0);
             id item = add_menu_item(menu, title, "hdarwAction:", key, mask, menu_target, action);
-            if (keys && key[0] >= 'a' && key[0] <= 'z') {
-                unsigned index = key[0] - 'a';
-                if (mask == NS_COMMAND) keys->unshifted |= 1u << index;
-                if (mask == (NS_COMMAND | NS_SHIFT) && !keys->shifted[index]) keys->shifted[index] = item;
+            if (keys && key[0] >= 'a' && key[0] <= 'z' && (mask & ~NS_SHIFT) == NS_COMMAND) {
+                id *slot = &keys->command[(mask & NS_SHIFT) != 0][key[0] - 'a'];
+                if (!*slot) *slot = item;
             }
             // A top-level File command may claim Command-W. Keep Close Window
             // available with Shift, including when its replacement is disabled.

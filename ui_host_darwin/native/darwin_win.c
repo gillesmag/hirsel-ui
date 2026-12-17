@@ -157,8 +157,7 @@ typedef struct { uint8_t *bytes; uint32_t len; uint32_t kind; Selection *selecti
 // Items are borrowed from the window's current menu bar.
 typedef struct {
     id close;
-    id shifted[26];
-    uint32_t unshifted;
+    id command[2][26]; // [requires Shift][lowercase letter - 'a']
 } MenuKeys;
 
 typedef struct DarwinWinState {
@@ -1454,14 +1453,17 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
         if (mods == MOD_META && (ch == 'x' || ch == 'c' || ch == 'v' || ch == 'z' || ch == 'a')) return 0;
         if (mods == (MOD_META | MOD_SHIFT) && ch == 'z') return 0;
         if (!st->custom_menu) return 0;
-        if (mods == (MOD_META | MOD_SHIFT) && ch >= 'a' && ch <= 'z') {
+        if ((mods == MOD_META || mods == (MOD_META | MOD_SHIFT)) && ch >= 'a' && ch <= 'z') {
             uint32_t index = ch - 'a';
-            id item = st->menu_keys.shifted[index];
+            unsigned shift = (mods & MOD_SHIFT) != 0;
+            id item = st->menu_keys.command[shift][index];
             if (item) {
                 menu_action(NULL, NULL, item);
                 return 1; // Also consume a disabled command, e.g. Save a Copy.
             }
-            if (st->menu_keys.unshifted & (1u << index)) return 0;
+            // If only the other variant is registered, the app owns this
+            // key. AppKit can otherwise turn Command-D into Shift-Command-D.
+            if (st->menu_keys.command[!shift][index]) return 0;
         }
         return MSG1(BOOL, st->custom_menu, sel_registerName("performKeyEquivalent:"), id, ev);
     }
