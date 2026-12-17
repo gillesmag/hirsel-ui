@@ -1,0 +1,63 @@
+// Optional document I/O on the Any lane. No arbitrary path operations.
+// Resolve a file before polling the same window again. The resulting
+// resource owns the selection independently of that window's lifetime.
+pub opaque type DarwinDocuments {}
+pub opaque type DocumentHandle {}
+
+pub opaque resource type Document {
+    cap: Foreign[DarwinDocuments],
+    file: foreign.Ptr[DocumentHandle],
+}
+    drop(d) {
+        document_native.release(d.cap, take d.file)
+    }
+
+// SelectionUnavailable includes an expired result, an invalid index and
+// an Open selection that is no longer an accessible regular file.
+pub type DocumentError = SelectionUnavailable | WrongMode | TooLarge | ChangedDuringRead | IoFailed
+
+// index is zero-based in the corresponding FilesChosen list. Folder
+// selections, arbitrary file drops and deep links do not grant file I/O.
+pub fn selected(
+    cap: Foreign[DarwinDocuments],
+    w: host.DarwinWindow,
+    request_id: u32,
+    index: u32,
+) -> Result[Document, DocumentError] waits {
+    let Some(take file) = document_native.selected(cap, host.window_id(w), request_id, index) else {
+        return Error(SelectionUnavailable)
+    }
+    match Document(cap: cap, file: take file) {
+        Ok(take doc) => Ok(take doc),
+        Error((_, (c, take f))) => {
+            document_native.release(c, take f)
+            Error(IoFailed)
+        },
+    }
+}
+
+pub fn writable(doc: Document) -> bool {
+    document_native.writable(doc.cap, doc.file) != 0
+}
+
+pub fn read(doc: Document, max_bytes: u64) -> Result[Bytes, DocumentError] waits {
+    if writable(doc) { return Error(WrongMode) }
+    let size = document_native.size(doc.cap, doc.file)
+    if size < 0 { return Error(IoFailed) }
+    let n = int.unsigned_abs(size)
+    if n > max_bytes { return Error(TooLarge) }
+    let mut data: Bytes = list.with_capacity(n)
+    list.fill(mut data, n, 0u8)
+    let got = document_native.read(doc.cap, doc.file, mut data)
+    if got == -2 { return Error(ChangedDuringRead) }
+    if got < 0 { return Error(IoFailed) }
+    if got != size { return Error(ChangedDuringRead) }
+    Ok(take data)
+}
+
+// Save panel selections only. Replaces the selected file atomically.
+pub fn write(doc: Document, data: Bytes) -> Result[(), DocumentError] waits {
+    if !writable(doc) { return Error(WrongMode) }
+    if document_native.write(doc.cap, doc.file, data) == 0 { return Error(IoFailed) }
+    Ok(())
+}

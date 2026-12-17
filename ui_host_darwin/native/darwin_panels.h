@@ -1,0 +1,158 @@
+// Nonblocking AppKit sheets. A completion block holds only integer ids,
+// never a borrowed Hirsel buffer, Objective-C pointer or DarwinWinState.
+enum { PANEL_OPEN = 1, PANEL_FOLDER, PANEL_SAVE, PANEL_ALERT };
+enum { DIALOG_CANCELLED, DIALOG_FILES, DIALOG_BUTTON, DIALOG_FAILED };
+
+static id new_alert(WireIn *in) {
+    uint32_t style = wire_u32(in);
+    uint32_t cancel = wire_u32(in);
+    id title = wire_text(in);
+    id message = wire_text(in);
+    uint32_t count = wire_u32(in);
+    if (!in->ok || style > 2 || !count || count > 16 || (cancel != UINT32_MAX && cancel >= count)) return NULL;
+    id alert = MSG0(id, (id)objc_getClass("NSAlert"), sel_registerName("new"));
+    MSG1(void, alert, sel_registerName("setAlertStyle:"), int64_t, style);
+    MSG1(void, alert, sel_registerName("setMessageText:"), id, title);
+    MSG1(void, alert, sel_registerName("setInformativeText:"), id, message);
+    for (uint32_t i = 0; i < count; ++i) {
+        id label = wire_text(in);
+        if (!in->ok || !MSG0(uint64_t, label, sel_registerName("length"))) {
+            MSG0(void, alert, sel_registerName("release"));
+            return NULL;
+        }
+        id button = MSG1(id, alert, sel_registerName("addButtonWithTitle:"), id, label);
+        if (i == cancel) MSG1(void, button, sel_registerName("setKeyEquivalent:"), id, ns("\033"));
+    }
+    return alert;
+}
+
+static BOOL plain_component(id text) {
+    const char *s = MSG0(const char *, text, sel_registerName("UTF8String"));
+    return s && s[0] && strlen(s) == MSG1(uint64_t, text, sel_registerName("lengthOfBytesUsingEncoding:"), uint64_t, 4)
+        && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, "..");
+}
+
+static id new_panel(WireIn *in, uint32_t kind) {
+    uint32_t multiple = wire_u32(in);
+    uint32_t hidden = wire_u32(in);
+    id title = wire_text(in);
+    id prompt = wire_text(in);
+    id directory = wire_text(in);
+    id name = wire_text(in);
+    uint32_t count = wire_u32(in);
+    if (!in->ok || kind < PANEL_OPEN || kind > PANEL_SAVE || count > 256 ||
+        (kind == PANEL_SAVE && multiple) || (kind == PANEL_FOLDER && count)) return NULL;
+    id dir = NULL;
+    if (MSG0(uint64_t, directory, sel_registerName("length"))) {
+        dir = file_url(directory);
+        if (!dir) return NULL;
+    }
+    if (MSG0(uint64_t, name, sel_registerName("length")) && (kind != PANEL_SAVE || !plain_component(name)))
+        return NULL;
+    id types = MSG0(id, (id)objc_getClass("NSMutableArray"), sel_registerName("array"));
+    for (uint32_t i = 0; i < count; ++i) {
+        id ext = wire_text(in);
+        if (!in->ok || !plain_component(ext) || MSG1(BOOL, ext, sel_registerName("hasPrefix:"), id, ns("."))) return NULL;
+        id type = MSG1(id, (id)objc_getClass("UTType"), sel_registerName("typeWithFilenameExtension:"), id, ext);
+        if (!type) return NULL;
+        MSG1(void, types, sel_registerName("addObject:"), id, type);
+    }
+    id panel;
+    if (kind == PANEL_SAVE) {
+        panel = MSG0(id, (id)objc_getClass("NSSavePanel"), sel_registerName("savePanel"));
+        if (MSG0(uint64_t, name, sel_registerName("length")))
+            MSG1(void, panel, sel_registerName("setNameFieldStringValue:"), id, name);
+    } else {
+        panel = MSG0(id, (id)objc_getClass("NSOpenPanel"), sel_registerName("openPanel"));
+        MSG1(void, panel, sel_registerName("setCanChooseFiles:"), BOOL, kind == PANEL_OPEN);
+        MSG1(void, panel, sel_registerName("setCanChooseDirectories:"), BOOL, kind == PANEL_FOLDER);
+        MSG1(void, panel, sel_registerName("setAllowsMultipleSelection:"), BOOL, multiple != 0);
+    }
+    if (count) MSG1(void, panel, sel_registerName("setAllowedContentTypes:"), id, types);
+    if (dir) MSG1(void, panel, sel_registerName("setDirectoryURL:"), id, dir);
+    if (MSG0(uint64_t, title, sel_registerName("length"))) MSG1(void, panel, sel_registerName("setTitle:"), id, title);
+    if (MSG0(uint64_t, prompt, sel_registerName("length"))) MSG1(void, panel, sel_registerName("setPrompt:"), id, prompt);
+    MSG1(void, panel, sel_registerName("setCanCreateDirectories:"), BOOL, 1);
+    MSG1(void, panel, sel_registerName("setShowsHiddenFiles:"), BOOL, hidden != 0);
+    return MSG0(id, panel, sel_registerName("retain"));
+}
+
+static void dialog_finished(uint32_t window_id, uint32_t request, uint64_t generation,
+                            uint32_t kind, int64_t response) {
+    DarwinWinState *st = for_id(window_id);
+    if (!st || !st->sheet || st->sheet_id != request || st->sheet_generation != generation) return;
+    id sheet = st->sheet;
+    st->sheet = NULL;
+    if (kind == PANEL_ALERT && response >= 1000 && response < 1016) {
+        push_event(st, EV_DIALOG, request, DIALOG_BUTTON, (uint32_t)(response - 1000), 0);
+    } else if (kind != PANEL_ALERT && response == 1) {
+        id urls;
+        if (kind == PANEL_SAVE) {
+            id url = MSG0(id, sheet, sel_registerName("URL"));
+            urls = url ? array_of(url) : NULL;
+        } else {
+            urls = MSG0(id, sheet, sel_registerName("URLs"));
+        }
+        id data = encode_paths(urls, 1);
+        if (!data || !push_bytes(st, EV_DIALOG, request, DIALOG_FILES, 0,
+                                  MSG0(const void *, data, sel_registerName("bytes")),
+                                  MSG0(uint64_t, data, sel_registerName("length")))) {
+            push_event(st, EV_DIALOG, request, DIALOG_FAILED, 0, 0);
+        } else if (kind != PANEL_FOLDER) {
+            Selection *selection = calloc(1, sizeof(*selection));
+            if (selection) {
+                selection->window_id = st->window_id;
+                selection->request = request;
+                selection->writable = kind == PANEL_SAVE;
+                selection->urls = MSG0(id, urls, sel_registerName("copy"));
+                st->queued[ring_slot(st, st->ring_count - 1)].selection = selection;
+            }
+        }
+    } else {
+        push_event(st, EV_DIALOG, request, response == 0 ? DIALOG_CANCELLED : DIALOG_FAILED, 0, 0);
+    }
+    MSG0(void, sheet, sel_registerName("release"));
+    if (g_waiting) notify_wake();
+}
+
+uint32_t hdarw_begin_dialog(void *win, uint32_t request, const uint8_t *options, uint64_t len) {
+    DarwinWinState *st = win;
+    if (!st || st->closed || st->sheet || !options || len > PAYLOAD_LIMIT) return 0;
+    // A later poll must never contain two responses (and, potentially,
+    // two different user-selected files) under the same request id.
+    for (uint32_t i = 0; i < st->ring_count; ++i) {
+        const uint32_t *record = st->ring + ring_slot(st, i) * EV_WORDS;
+        if (record[0] == EV_DIALOG && record[1] == request) return 0;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    WireIn in = {options, 0, len, 1};
+    uint32_t kind = wire_u32(&in);
+    id sheet = kind == PANEL_ALERT ? new_alert(&in) : new_panel(&in, kind);
+    if (!sheet || !in.ok || in.at != in.end || MSG0(id, st->window, sel_registerName("attachedSheet"))) {
+        MSG0(void, sheet, sel_registerName("release"));
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    st->sheet = sheet;
+    st->sheet_id = request;
+    uint64_t generation = ++st->sheet_generation;
+    uint32_t window_id = st->window_id;
+    void (^done)(int64_t) = ^(int64_t response) { dialog_finished(window_id, request, generation, kind, response); };
+    MSG2(void, sheet, sel_registerName("beginSheetModalForWindow:completionHandler:"), id, st->window, id, (id)done);
+    objc_autoreleasePoolPop(pool);
+    return 1;
+}
+
+uint32_t hdarw_cancel_dialog(void *win) {
+    DarwinWinState *st = win;
+    if (!st || !st->sheet) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    if (MSG1(BOOL, st->sheet, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAlert"))) {
+        id panel = MSG0(id, st->sheet, sel_registerName("window"));
+        MSG2(void, st->window, sel_registerName("endSheet:returnCode:"), id, panel, int64_t, 0);
+    } else {
+        MSG1(void, st->sheet, sel_registerName("cancel:"), id, NULL);
+    }
+    objc_autoreleasePoolPop(pool);
+    return 1;
+}

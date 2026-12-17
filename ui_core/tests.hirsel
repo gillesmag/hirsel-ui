@@ -2507,6 +2507,82 @@ fn text_input_takes_the_mac_keys_when_the_host_says_so() -> Result[(), ()] {
 }
 
 @test
+fn ime_replacements_commit_once_and_abandon_unfinished_compositions_on_blur() -> Result[(), ()] {
+    let mut rr = focused_input("a😀café!")
+    root.handle_ime_replacement(mut rr, 2, 10, ImeCommit(text: "bad"))
+    assert(root.text_input_value(rr, rr.focused_node) == "a😀café!")
+    root.handle_ime_replacement(mut rr, 5, 10, ImePreedit(text: "にほ", cursor_start: 3, cursor_end: 6))
+    for sig in root.drain_signals(mut rr) {
+        if let SigTextChanged(..) = sig { return Error(()) }
+    }
+    {
+        let Some((text, _, start, end)) = root.ime_context(rr) else { return Error(()) }
+        assert(text == "a😀café!" && start == 5 && end == 10)
+    }
+    root.handle_ime_replacement(mut rr, 5, 10, ImeCommit(text: "日本"))
+    let mut changes = 0u32
+    for sig in root.drain_signals(mut rr) {
+        if let SigTextChanged(key: _, value) = sig {
+            assert(value == "a😀日本!")
+            changes += 1
+        }
+    }
+    assert(changes == 1 && caret_of(rr) == 11)
+    root.handle_ime_event(mut rr, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1))
+    root.handle_window_focus(mut rr, false)
+    if let Some(_) = root.ime_context(rr) { return Error(()) }
+    root.handle_ime_replacement(mut rr, 5, 11, ImeCommit(text: "stale"))
+    root.handle_window_focus(mut rr, true)
+    {
+        let Some(ed) = rr.tree.edits[int.widen(rr.focused_node)] else { return Error(()) }
+        assert(!ui_edit.edit.is_composing(ed) && ed.text == "a😀日本!")
+    }
+    root.handle_ime_replacement(mut rr, 5, 11, ImeCommit(text: ""))
+    assert(root.text_input_value(rr, rr.focused_node) == "a😀!")
+    Ok(())
+}
+
+@test
+fn background_windows_keep_focus_without_activating_an_input_method() -> Result[(), ()] {
+    let mut rr = focused_input("one")
+    root.handle_window_focus(mut rr, false)
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 1u64))
+    root.set_focus(mut rr, arena.NONE_NODE)
+    assert(root.focus_key(mut rr, vnode.key_str("field")))
+    root.handle_ime_event(mut rr, ImeCommit(text: "late"))
+    assert(root.text_input_value(rr, rr.focused_node) == "one")
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 0u64))
+    root.handle_window_focus(mut rr, true)
+    assert(count_ime(root.drain_signals(mut rr)) == (1u64, 0u64))
+
+    root.handle_window_focus(mut rr, false)
+    root.set_focus(mut rr, arena.NONE_NODE)
+    root.set_text_entry(mut rr, true)
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 1u64))
+    root.handle_window_focus(mut rr, true)
+    root.handle_window_focus(mut rr, false)
+    assert(count_ime(root.drain_signals(mut rr)) == (1u64, 1u64))
+    root.handle_ime_event(mut rr, ImeCommit(text: "late"))
+    assert(list.len(root.drain_signals(mut rr)) == 0)
+    Ok(())
+}
+
+@test
+fn replacing_a_focused_editor_expires_the_native_selection() -> Result[(), ()] {
+    let mut rr = focused_input("one")
+    let _ = root.drain_signals(mut rr)
+    root.handle_ime_event(mut rr, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1))
+    root.set_view(mut rr, vnode.text_input(9495, "two", "", [W(240.0), H(36.0)], [], None))
+    root.redraw(mut rr)
+    if let Some(_) = root.ime_context(rr) { return Error(()) }
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 1u64))
+    assert(root.focus_key(mut rr, 9495))
+    let Some((text, _, _, _)) = root.ime_context(rr) else { return Error(()) }
+    assert(text == "two")
+    Ok(())
+}
+
+@test
 fn text_input_shows_a_composition_at_the_caret() -> Result[(), ()] {
     let mut rr = focused_input("ab")
     root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: root.KEY_LEFT, mods: 0u32))

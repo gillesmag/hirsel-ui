@@ -1,11 +1,11 @@
 # Host FFI protocol (`FFI-5` / `FFI-7`)
 
-The native hosts (`ui_host_darwin`, `ui_host_linux`) implement the same two-module split required by Hirsel `FFI-7`. `ui_host_fuchsia` has the same shape but is a skeleton: it writes no FIDL message yet, so what this file says about Fuchsia is the plan, not what runs. The web host has no FFI and no event ring; see the end of the next section.
+The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU operations under Hirsel `FFI-7`. macOS also has independent text and document modules. See the [macOS app guide](../docs/macos.md) for the public API. The Fuchsia entries below describe a planned host. The web host uses typed events without FFI.
 
 1. **`window` module (`thread: Some(Initial)`)**
    - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer`, `wl_subsurface`, Flatland `TransformId`).
    - All native OS callbacks stay strictly inside the static `.a` archive and push POD records into an internal ring buffer. Zero callbacks ever enter Hirsel (`FFI-1` / `R5`).
-   - Exposes a bounded-timeout `waits` `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that blocks until an OS event, display-link tick, wake signal, or `timeout_ms`, then copies ready event records into `ring_out` (fixed 8-word = 32-byte records) and returns how many it wrote. IME text does not travel in the records: after an `ImePreedit` or `ImeCommit` record the host reads it with `ime_take_text`.
+   - Exposes a bounded-timeout `waits` `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. macOS reads IME strings with `event_payload`. Linux uses `ime_take_text`.
    - Takes window operations through `window_command(cap, win, command)` and `set_min_size(cap, win, width, height)` (Linux and macOS).
 
 2. **`gpu` module (`thread: Some(Any)`)**
@@ -29,13 +29,23 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modif
 | `8` | Resize | width (`u32`) | height | | |
 | `9` | Scale | scale factor times 120 (`u32`) | | | |
 | `10` | FrameTick | | | | |
-| `11` | CloseRequest | | | | |
+| `11` | CloseRequest | macOS quit flag | macOS confirmation flag | | |
 | `12` | Focus | `1` when the window gains keyboard focus, `0` when it loses it | | | |
-| `13` | ImePreedit | | cursor start | cursor end | |
-| `14` | ImeCommit | | | | |
+| `13` | ImePreedit | macOS replacement flag | cursor start | cursor end | replacement start |
+| `14` | ImeCommit | macOS replacement flag | | | replacement start |
 | `15` | WindowState | state bits | leading inset (`f32` bits) | trailing inset | title bar height |
-| `16` | macOS: NotifyClick, read with `notify_take_click`. Linux: WakeSource, the session bus socket has something to read | | | | |
+| `16` | NotifyClick on macOS, WakeSource for the session bus on Linux | | | | |
 | `17` | NotifyPermission (macOS) | permission code | | | |
+| `18` | WindowChanged | requery window info | | | |
+| `19` | AppState | active | hidden | reopened | |
+| `20` | SettingsChanged | requery settings and screens | | | |
+| `21` | MenuAction | command id | | | |
+| `22` | DialogFinished | request id | 0 cancelled, 1 files, 2 button, 3 failed | zero-based button index | |
+| `23` | Drop | x | y | format | |
+| `24` | Open | format | | | |
+| `25` | DragOver or DragLeave | x | y | format, 0 on leave | |
+| `26` | ClipboardChanged | change count low bits | change count high bits | | |
+| `27` | DragFinished | 1 copied, 0 cancelled or rejected | | | |
 
 - **Buttons**: `0` primary, `1` secondary, `2` middle. Other buttons are not reported.
 - **Modifiers**: `1` Shift, `2` Control, `4` Alt/Option, `8` Super/Command.
@@ -44,6 +54,20 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modif
 - **Text**: KeyDown carries a codepoint only for a printable key pressed without Control or Super/Command.
 - **Key codes** (`ui_core.root.KEY_*`): a key that types a printable ASCII character has that character's code, letters in upper case (`KEY_A` = 65). Backspace 8, Tab 9, Enter 13, Escape 27, Space 32, Delete 127. Page Up `0x121`, Page Down `0x122`, End `0x123`, Home `0x124`, Left `0x125`, Up `0x126`, Right `0x127`, Down `0x128`. Any other key is `0x1000` plus the platform's own code for it.
 - **WindowState bits** (`ui_core.window.STATE_*`): `1` maximized (zoomed on macOS), `2` fullscreen, `4` the system draws the title bar. The insets and height describe the room the system's window buttons take inside an app-drawn title bar (the macOS traffic lights); they are zero elsewhere.
+
+## macOS event delivery
+
+Tags 18 through 27 and protected close requests reach the app as `SigDesktop` values. The shared pump routes AppKit events to the window that received them. `open_configured` returns the Metal layer, wake token, scale times 120 and stable window id in its four metadata words. Use `poll_events` on one live window and `drain_events` on every other window in each pass. The latter drains only its owner's queue. The GPU archive hands off a pending live-resize drawable by layer identity. Finish every window's frame before resuming the pump.
+
+Each window holds 256 queued records. Hirsel takes up to 128 per batch. If full, the queue favors final geometry, close and sheet completions over motion and ticks. Pending payloads share a 64 MiB allowance per window. `event_payload(win, index, out)` returns the byte length for a zero-length or short output and copies only a complete payload. It uses the delivered record's zero-based index. Payloads expire on the next poll or drain **of that window**. The older sequential IME and click readers remain available.
+
+* IME payloads are UTF-8. Cursor positions are byte offsets in the marked text. With replacement flag 1, words 4 and 5 give a half-open UTF-8 range in the committed text. AppKit queries and replacements use UTF-16 internally. `set_ime_context` mirrors the focused field and selection up to 1 MiB.
+* NotifyClick payloads use `ui_core.notify.decode_click`. Open, Drop and file-sheet results use either UTF-8 text or a file list. A list is a little-endian `u32` count, then a `u32` byte length and UTF-8 bytes for each entry. Filenames can contain newlines.
+* The pasteboard bits are 1 text, 2 HTML, 4 RTF, 8 PNG or convertible TIFF, 16 files, 32 URL. Drops accept 1, 16 and 32. Open accepts 16 and 32. `clipboard_prepare` returns 0 when unavailable or one plus the snapshot length. `clipboard_take` reads that same snapshot. The optional change observer never requests data.
+* Control-click maps to the secondary button. A drag source requires a held primary drag in the same window. `begin_drag` accepts text, URL or encoded file paths. On success PointerLeave cancels local capture and DragFinished reports the native session's copy result.
+* Permission checks target the requesting window. Notification clicks return to the posting window if it still exists. The native routing metadata is private to the current process and omitted from `decode_click`.
+* Menu and sheet requests use the same length-prefixed strings. [The encoder](../ui_host_darwin/wire.hirsel) is paired with [menu](../ui_host_darwin/native/darwin_menus.h) and [sheet](../ui_host_darwin/native/darwin_panels.h) decoders. Native menu actions and sheet callbacks retain integer ids. No callback enters Hirsel.
+* Only a delivered Open or Save file result publishes the selected URLs, keyed by window and request. The optional `document_native` archive retains a selected URL under a lock, then releases the lock before accessing the file. Open binds a read-only regular file descriptor. Save grants atomic replacement of the chosen destination. These resources have independent lifetimes.
 
 ## Accessibility tree (`ui_core.a11y.pack_wire`)
 
@@ -69,7 +93,7 @@ Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text in
 
 - **What is left out**: the core lists only what says something. Hidden subtrees (`SemHidden`), boxes with neither a role nor a name (their children take their place), images and icons without a name, empty text, and the text and pictures inside a control that is read as one thing (`role_is_leaf`: its name is that text). A host adds no pruning of its own; the root is always node 0 with role `0`.
 - **Focus**: `focused_id` is the node assistive technology should treat as focused, and it is the only node with the focused flag. It is the item marked `SemActive` when there is one (the highlighted option of an open list), else the node holding keyboard focus, or the first listed node inside it when that node is itself left out. `0xffffffff` means none.
-- **Press**: a host performs a press on a node as a primary click at the centre of its bounds.
+- A **press** sends a primary click at the centre of a node's bounds. On macOS, only clickable nodes and text inputs can receive this action. The host checks that the element is enabled, its centre is inside the content and its window has no blocking sheet. Each window owns its own element identities.
 - **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. Linux stores the wire and nothing reads it (no AT-SPI bridge). The Fuchsia host does not take it.
 
 ## Window commands (`ui_core.window.CMD_*`)
@@ -100,8 +124,10 @@ Permission codes: `0` allowed, `1` allowed quietly, `2` not decided, `3` denied,
 ## System library declarations per target (`FFI-3`)
 
 - **macOS (`aarch64-apple-darwin`, floor 26.0):**
-  - `window` (`Initial`): `["AppKit", "CoreFoundation", "CoreGraphics", "Foundation", "QuartzCore", "objc"]` (dynamic `objc_allocateClassPair`, `-fno-objc-msgsend-selector-stubs`, `-fno-autolink`, `CADisplayLink` via `[nsView displayLinkWithTarget:selector:]`).
-  - `gpu` (`Any`): `["Foundation", "Metal", "QuartzCore", "objc"]`.
+  - `win_native` (`Initial`) uses `["AppKit", "CoreFoundation", "CoreGraphics", "objc"]` with dynamic `objc_allocateClassPair` and `CADisplayLink` via `[nsView displayLinkWithTarget:selector:]`.
+  - `gpu_native` (`Any`) uses `["Metal", "objc"]`.
+  - `text_native` (`Any`) uses `["AppKit", "CoreFoundation", "CoreGraphics", "objc"]`. `font_tables` resolves a named static TrueType face and copies only the tables needed by `ui_text.ttf` into an in-memory SFNT directory. A short buffer returns the size without writing.
+  - `document_native` (`Any`) uses `["objc"]` and the private `hdarw_copy_selected_url` operation of `win_native`.
 - **Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):**
   - `window` (`Initial`): `["wayland-client", "xkbcommon"]` (static `wayland-scanner` tables localized to satisfy `FFI-3` prefix check).
   - `gpu` (`Any`): `["vulkan"]` (`libvulkan.so.1` >= 1.3.239).

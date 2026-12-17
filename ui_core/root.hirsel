@@ -58,6 +58,7 @@ pub type RenderRootSignal[Msg] =
     // From the host: a notification was clicked; the permission asked about.
     | SigNotifyClick(notify.Click)
     | SigNotifyPermissionIs(notify.Permission)
+    | SigDesktop(desktop.Event)
 
 // One step of a drag on the `Draggable` node with `key`. `x`, `y` are window coordinates;
 // `dx`, `dy` the travel since the last step (zero at the press); `rel_x`, `rel_y` 0..1 across
@@ -578,7 +579,7 @@ pub fn memo_hash_of[Msg](rr: RenderRoot[Msg], key: u64) -> u64 noalloc {
 pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
     for i in since .. list.len(rr.signals) {
         match rr.signals[i] {
-            SigAction(_) | SigKeyAction(_) | SigEscape | SigClipboardRequest
+            SigAction(_) | SigKeyAction(_) | SigEscape | SigClipboardRequest | SigDesktop(_)
             | SigRightClick(..) | SigMiddleClick(..) | SigDoubleClick(..) | SigPointerDragEnd(..) => return true,
             _ => {},
         }
@@ -854,8 +855,9 @@ fn is_inside[Msg](rr: RenderRoot[Msg], node: u32, ancestor: u32) -> bool noalloc
 // focus away from the view behind it.
 fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
     // A removed node's slot may already hold a new node; that one never took the focus.
-    if node_is_live(rr, rr.focused_node) && rr.tree.links[int.widen(rr.focused_node)].generation != rr.focused_gen {
-        rr.focused_node = arena.NONE_NODE
+    if rr.focused_node != arena.NONE_NODE && (!node_is_live(rr, rr.focused_node)
+        || rr.tree.links[int.widen(rr.focused_node)].generation != rr.focused_gen) {
+        set_focus(mut rr, arena.NONE_NODE)
     }
     let mut next: List[DismissLayer] = list.new()
     let mut opened_modal = arena.NONE_NODE
@@ -1186,6 +1188,7 @@ fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
 }
 
 fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
+    if !rr.window_focused { return }
     let idx: u64 = int.widen(id)
     if idx >= list.len(rr.tree.links) || rr.tree.links[idx].kind != KindTextInput {
         return
@@ -1229,13 +1232,19 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
     let old = rr.focused_node
     if old != arena.NONE_NODE {
         let oidx: u64 = int.widen(old)
-        if oidx < list.len(rr.tree.flags) {
+        if oidx < list.len(rr.tree.flags) && rr.tree.links[oidx].alive && rr.tree.links[oidx].generation == rr.focused_gen {
             rr.tree.flags[oidx].focused = false
             // The input method stays on when the app takes text itself.
-            if rr.tree.links[oidx].kind == KindTextInput && !rr.text_entry {
-                list.push(mut rr.signals, SigEndIme)
+            if rr.tree.links[oidx].kind == KindTextInput {
+                abandon_composition(mut rr, old)
+                if rr.window_focused && !rr.text_entry { list.push(mut rr.signals, SigEndIme) }
             }
             arena.mark_dirty_paint_only(mut rr.tree, old)
+        } else if let Some(_) = rr.last_ime_rect {
+            // The focused input was removed during reconciliation. Its
+            // former slot may now belong to a different editor.
+            rr.last_ime_rect = None
+            if rr.window_focused && !rr.text_entry { list.push(mut rr.signals, SigEndIme) }
         }
     }
     rr.focused_node = next_focus
@@ -1244,7 +1253,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
         if nidx < list.len(rr.tree.flags) {
             rr.focused_gen = rr.tree.links[nidx].generation
             rr.tree.flags[nidx].focused = rr.window_focused
-            if rr.tree.links[nidx].kind == KindTextInput {
+            if rr.window_focused && rr.tree.links[nidx].kind == KindTextInput {
                 list.push(mut rr.signals, SigStartIme)
                 sync_text_input_ime(mut rr, next_focus)
             }
@@ -1567,20 +1576,23 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
     }
     rr.window_focused = focused
     if !focused { leave_pointer(mut rr) }
+    // A custom editor can take text without a focused tree node.
+    if rr.text_entry || focused_is_text_input(rr) {
+        list.push(mut rr.signals, if focused { SigStartIme } else { SigEndIme })
+    }
     if rr.focused_node == arena.NONE_NODE {
         return
     }
     let idx: u64 = int.widen(rr.focused_node)
-    if idx >= list.len(rr.tree.flags) || !rr.tree.links[idx].alive {
+    if idx >= list.len(rr.tree.flags) || !rr.tree.links[idx].alive || rr.tree.links[idx].generation != rr.focused_gen {
         return
     }
     rr.tree.flags[idx].focused = focused
     if rr.tree.links[idx].kind == KindTextInput {
         if focused {
-            list.push(mut rr.signals, SigStartIme)
             sync_text_input_ime(mut rr, rr.focused_node)
         } else {
-            list.push(mut rr.signals, SigEndIme)
+            abandon_composition(mut rr, rr.focused_node)
         }
     }
     arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
@@ -1628,7 +1640,7 @@ pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
     if rr.text_entry == on { return }
     rr.text_entry = on
     // A focused text input has the input method on already, and keeps it.
-    if focused_is_text_input(rr) { return }
+    if !rr.window_focused || focused_is_text_input(rr) { return }
     list.push(mut rr.signals, if on { SigStartIme } else { SigEndIme })
 }
 
@@ -1647,14 +1659,48 @@ pub fn set_mac_keys[Msg](mut rr: RenderRoot[Msg], on: bool) noalloc {
     rr.mac_keys = on
 }
 
-fn focused_is_text_input[Msg](rr: RenderRoot[Msg]) -> bool {
+fn focused_is_text_input[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
     if rr.focused_node == arena.NONE_NODE { return false }
     let idx: u64 = int.widen(rr.focused_node)
-    idx < list.len(rr.tree.links) && rr.tree.links[idx].alive && rr.tree.links[idx].kind == KindTextInput
+    node_is_live(rr, rr.focused_node) && rr.tree.links[idx].generation == rr.focused_gen
+        && rr.tree.links[idx].kind == KindTextInput
+}
+
+// A host implementing surrounding-text queries borrows the committed value,
+// its revision and the UTF-8 selection. Custom editors own their own context.
+pub fn ime_context[Msg](rr: RenderRoot[Msg]) -> Option[(View[String], u64, u64, u64)] in rr noalloc {
+    if !rr.window_focused || !focused_is_text_input(rr) { return None }
+    let Some(ed) = rr.tree.edits[int.widen(rr.focused_node)] else { return None }
+    let (lo, hi) = ui_edit.edit.selection(ed)
+    Some((view ed.text, ed.revision, lo, hi))
+}
+
+fn abandon_composition[Msg](mut rr: RenderRoot[Msg], node: u32) {
+    rr.last_ime_rect = None
+    let idx: u64 = int.widen(node)
+    let composing = match rr.tree.edits[idx] { Some(ed) => ui_edit.edit.is_composing(ed), None => false }
+    if composing {
+        if let Some(take current) = replace(mut rr.tree.edits[idx], None) {
+            let mut ed = take current
+            let _ = ui_edit.edit.ime_step(mut ed, ImeDisable)
+            rr.tree.edits[idx] = Some(take ed)
+        }
+        relayout_text_input(mut rr, node)
+        rr.last_ime_rect = None
+    }
+}
+
+// Some input methods replace an earlier part of the word instead of the
+// current selection. Reject ranges split across Unicode scalar boundaries.
+pub fn handle_ime_replacement[Msg](
+    mut rr: RenderRoot[Msg], start: u64, end: u64, take ev: ui_text.text.ImeEvent,
+) {
+    if !rr.window_focused || !focused_is_text_input(rr) || start > end { return }
+    input_ime_event(mut rr, Some((start, end)), take ev)
 }
 
 pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeEvent) {
-    let fid = rr.focused_node
+    if !rr.window_focused { return }
     if !focused_is_text_input(rr) {
         if !rr.text_entry { return }
         match take ev {
@@ -1672,15 +1718,39 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
         }
         return
     }
+    input_ime_event(mut rr, None, take ev)
+}
+
+fn input_ime_event[Msg](mut rr: RenderRoot[Msg], range: Option[(u64, u64)], take ev: ui_text.text.ImeEvent) {
+    let fid = rr.focused_node
     let idx: u64 = int.widen(fid)
     if let Some(take ed0) = replace(mut rr.tree.edits[idx], None) {
         let mut ed = take ed0
+        if let Some((start, end)) = range {
+            if ed.read_only || end > string.byte_len(ed.text)
+                || !std.string.is_boundary(ed.text, start) || !std.string.is_boundary(ed.text, end) {
+                rr.tree.edits[idx] = Some(take ed)
+                return
+            }
+            ui_edit.edit.set_selection(mut ed, start, end)
+        }
+        let revision = ed.revision
+        // An explicit replacement with no inserted text deletes that
+        // range. An empty preedit only cancels the composition.
+        if let Some(_) = range {
+            if let ImeCommit(text: s) = ev {
+                if string.byte_len(s) == 0 { let _ = ui_edit.edit.delete_selection(mut ed) }
+            }
+        }
         let changed = ui_edit.edit.ime_step(mut ed, take ev)
-        let next_val = string.from(ed.text)
+        let committed = revision != ed.revision
+        let next_val = if committed { string.from(ed.text) } else { string.new() }
         rr.tree.edits[idx] = Some(take ed)
-        if changed {
+        if committed {
             arena.mark_dirty_a11y(mut rr.tree, fid)
             list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[idx].key, value: take next_val))
+        }
+        if changed || committed {
             relayout_text_input(mut rr, fid)
             run_rewrite_passes(mut rr)
         }
@@ -1723,6 +1793,10 @@ pub fn handle_notify_click[Msg](mut rr: RenderRoot[Msg], take click: notify.Clic
 // From the host: the answer to `notify_permission`.
 pub fn handle_notify_permission[Msg](mut rr: RenderRoot[Msg], p: notify.Permission) {
     list.push(mut rr.signals, SigNotifyPermissionIs(p))
+}
+
+pub fn handle_desktop_event[Msg](mut rr: RenderRoot[Msg], take event: desktop.Event) {
+    list.push(mut rr.signals, SigDesktop(take event))
 }
 
 pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {

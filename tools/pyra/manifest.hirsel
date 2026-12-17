@@ -13,6 +13,8 @@
 //     icon = "icon.icns"                      # relative to the package directory
 //     signing_identity = "-"                  # default: ad hoc
 //     resources = ["fonts", "about.txt"]      # copied into Contents/Resources
+//     url_schemes = ["hirsel-demo"]            # optional custom deep links
+//     document_types = ["public.plain-text"]   # existing UTIs to open as a viewer
 //
 //     [macos.info]                            # more Info.plist keys; these win
 //     NSHumanReadableCopyright = "..."
@@ -28,6 +30,8 @@ pub type App {
     icon: String,
     identity: String,
     resources: List[String],
+    url_schemes: List[String],
+    document_types: List[String],
     info: List[plist.Entry],
 }
 
@@ -117,6 +121,19 @@ fn text_list(doc: toml.Document, table: u64, key: String) -> Result[List[String]
     Ok(take out)
 }
 
+// Only bare scheme names belong in CFBundleURLSchemes (no colon or URL).
+fn valid_scheme(s: String) -> bool noalloc {
+    let mut first = true
+    for ch in string.as_bytes(s) {
+        let letter = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        if !letter && (first || !((ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 46)) {
+            return false
+        }
+        first = false
+    }
+    !first
+}
+
 // `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hcfg.
 pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String] {
     let doc = match toml.parse(string.as_bytes(text), toml.limits()) {
@@ -156,9 +173,21 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
     let icon = text_or(doc, macos, "icon", "")?
     let identity = text_or(doc, macos, "signing_identity", "-")?
     let mut resources: List[String] = list.new()
+    let mut schemes: List[String] = list.new()
+    let mut types: List[String] = list.new()
     let mut info: List[plist.Entry] = list.new()
     if let Some(m) = macos {
         resources = text_list(doc, m, "resources")?
+        schemes = text_list(doc, m, "url_schemes")?
+        for scheme in schemes {
+            if !valid_scheme(scheme) { return Error("pyra.toml: `url_schemes` must hold bare URL schemes") }
+        }
+        types = text_list(doc, m, "document_types")?
+        for uti in types {
+            if !plain_name(uti, false) || std.string.contains(uti, "_") {
+                return Error("pyra.toml: `document_types` must hold uniform type identifiers")
+            }
+        }
         if let Some(t) = toml.child(doc, m, "info") {
             info = extra_info(doc, t)?
         }
@@ -174,6 +203,8 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         icon: take icon,
         identity: take identity,
         resources: take resources,
+        url_schemes: take schemes,
+        document_types: take types,
         info: take info,
     ))
 }
@@ -198,12 +229,19 @@ pub fn info_plist(app: App, icon_file: String) -> String {
     if string.byte_len(icon_file) > 0 {
         plist.set_text(mut entries, "CFBundleIconFile", icon_file)
     }
-    for e in app.info {
-        match e.item {
-            Str(s) => plist.set(mut entries, e.key, Str(string.from(s))),
-            Bool(b) => plist.set(mut entries, e.key, Bool(b)),
-            Int(n) => plist.set(mut entries, e.key, Int(n)),
-        }
+    if list.len(app.url_schemes) > 0 {
+        let mut handler: List[plist.Entry] = list.new()
+        plist.set_text(mut handler, "CFBundleURLName", app.identifier)
+        plist.set(mut handler, "CFBundleURLSchemes", plist.strings(app.url_schemes))
+        plist.set(mut entries, "CFBundleURLTypes", Array([Dict(take handler)]))
     }
+    if list.len(app.document_types) > 0 {
+        let mut handler: List[plist.Entry] = list.new()
+        plist.set_text(mut handler, "CFBundleTypeRole", "Viewer")
+        plist.set_text(mut handler, "LSHandlerRank", "Alternate")
+        plist.set(mut handler, "LSItemContentTypes", plist.strings(app.document_types))
+        plist.set(mut entries, "CFBundleDocumentTypes", Array([Dict(take handler)]))
+    }
+    for e in app.info { plist.set(mut entries, e.key, plist.copy_item(e.item)) }
     plist.render(entries)
 }

@@ -24,6 +24,16 @@ pub const EV_IME_COMMIT: u32 = 14
 pub const EV_WINDOW_STATE: u32 = 15
 pub const EV_NOTIFY_CLICK: u32 = 16
 pub const EV_NOTIFY_PERMISSION: u32 = 17
+pub const EV_WINDOW_CHANGED: u32 = 18
+pub const EV_APP_STATE: u32 = 19
+pub const EV_SETTINGS: u32 = 20
+pub const EV_MENU: u32 = 21
+pub const EV_DIALOG: u32 = 22
+pub const EV_DROP: u32 = 23
+pub const EV_OPEN: u32 = 24
+pub const EV_DRAG: u32 = 25
+pub const EV_CLIPBOARD_CHANGED: u32 = 26
+pub const EV_DRAG_FINISHED: u32 = 27
 
 pub const EVENT_WORDS: u64 = 8
 pub const RING_CAP_EVENTS: u64 = 128
@@ -47,9 +57,10 @@ pub opaque resource type DarwinWindow {
     sublayer_buf: List[u32],
     uploaded_outline_gen: u64,
     uploaded_image_words: u64,
-    // Scratch for text crossing the FFI boundary: IME payloads and the clipboard.
-    io_buf: Bytes,
+    window_id: u32,
     uploaded_a11y_update: u64,
+    ime_context: Option[(u32, u32, u64, u64, u64)],
+    ime_dirty: bool,
     chrome: ui_core.window.WindowChrome,
     should_close: bool,
 }
@@ -75,6 +86,32 @@ pub fn runloop_ptr(w: DarwinWindow) -> u64 noalloc {
     w.runloop_ptr
 }
 
+pub type Titlebar = SystemTitlebar | IntegratedTitlebar | CompactTitlebar
+
+pub type WindowOptions {
+    width: u32,
+    height: u32,
+    visible: bool,
+    resizable: bool,
+    always_on_top: bool,
+    centered: bool,
+    titlebar: Titlebar,
+    prevent_close: bool,
+}
+
+pub fn window_options(width: u32, height: u32) -> WindowOptions noalloc {
+    WindowOptions(
+        width: width, height: height, visible: true, resizable: true,
+        always_on_top: false, centered: false, titlebar: SystemTitlebar, prevent_close: false,
+    )
+}
+
+// A stable process-local id. Unlike the native window number it stays the
+// same when a window is hidden and shown again.
+pub fn window_id(w: DarwinWindow) -> u32 noalloc {
+    w.window_id
+}
+
 pub fn open_window(
     win_cap: Foreign[DarwinWin],
     gpu_cap: Foreign[DarwinGpu],
@@ -83,9 +120,29 @@ pub fn open_window(
     height: u32,
     metallib_bytes: Bytes,
 ) -> Result[DarwinWindow, HostError] waits {
+    open_window_with_options(win_cap, gpu_cap, title, window_options(width, height), metallib_bytes)
+}
+
+pub fn open_window_with_options(
+    win_cap: Foreign[DarwinWin],
+    gpu_cap: Foreign[DarwinGpu],
+    title: String,
+    options: WindowOptions,
+    metallib_bytes: Bytes,
+) -> Result[DarwinWindow, HostError] waits {
+    let width = if options.width == 0 { 800u32 } else { options.width }
+    let height = if options.height == 0 { 600u32 } else { options.height }
+    let mut flags: u32 = match options.titlebar {
+        SystemTitlebar => 0, IntegratedTitlebar => 8, CompactTitlebar => 16,
+    }
+    if !options.visible { flags = flags | 1 }
+    if !options.resizable { flags = flags | 2 }
+    if options.always_on_top { flags = flags | 4 }
+    if options.prevent_close { flags = flags | 32 }
+    if options.centered { flags = flags | 64 }
     let mut meta: List[u64] = list.with_capacity(4)
     list.fill(mut meta, 4, 0u64)
-    let win = match win_native.open(win_cap, string.as_bytes(title), width, height, mut meta) {
+    let win = match win_native.open_configured(win_cap, string.as_bytes(title), width, height, flags, mut meta) {
         Some(w) => w,
         None => return Error(WindowOpenFailed),
     }
@@ -106,8 +163,6 @@ pub fn open_window(
     let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
     list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
     let sublayer_buf: List[u32] = list.new()
-    let mut io_buf: Bytes = list.with_capacity(65536)
-    list.fill(mut io_buf, 65536, 0u8)
 
     match DarwinWindow(
         win_cap: win_cap,
@@ -123,13 +178,15 @@ pub fn open_window(
         sublayer_buf: take sublayer_buf,
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
-        io_buf: take io_buf,
+        window_id: int.narrow(meta[3]),
         uploaded_a11y_update: 0,
+        ime_context: None,
+        ime_dirty: false,
         chrome: ui_core.window.chrome_default(),
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -206,6 +263,171 @@ pub fn set_min_size(w: DarwinWindow, width: u32, height: u32) waits {
     win_native.set_min_size(w.win_cap, w.win, width, height)
 }
 
+// Initial and live snapshots. Query again on SigDesktop(WindowChanged)
+// or SigDesktop(SettingsChanged) as appropriate.
+pub fn window_info(w: DarwinWindow) -> Option[ui_core.desktop.WindowInfo] waits {
+    let mut words: List[u32] = list.new()
+    list.fill(mut words, 9, 0u32)
+    if win_native.window_info(w.win_cap, w.win, mut words) == 0 { return None }
+    wire.decode_window(words)
+}
+
+pub fn screens(w: DarwinWindow) -> List[ui_core.desktop.Screen] waits {
+    let mut words: List[u32] = list.new()
+    list.fill(mut words, 4 * wire.SCREEN_WORDS, 0u32)
+    let mut n: u64 = int.widen(win_native.screens(w.win_cap, w.win, mut words))
+    if n > 4 {
+        list.clear(mut words)
+        list.fill(mut words, n * wire.SCREEN_WORDS, 0u32)
+        n = int.widen(win_native.screens(w.win_cap, w.win, mut words))
+    }
+    wire.decode_screens(words, n)
+}
+
+pub fn system_settings(w: DarwinWindow) -> ui_core.desktop.Settings waits {
+    let mut words: List[u32] = [0u32, 0u32]
+    let mut buf: Bytes = list.new()
+    list.fill(mut buf, 256, 0u8)
+    let mut n = win_native.settings(w.win_cap, w.win, mut words, mut buf)
+    if n > 256 {
+        list.clear(mut buf)
+        list.fill(mut buf, int.widen(n), 0u8)
+        n = win_native.settings(w.win_cap, w.win, mut words, mut buf)
+    }
+    wire.decode_settings(words[0], words[1], bytes_prefix_to_string(buf, n))
+}
+
+// Size is content size. Position is the top left of the outer frame.
+pub fn set_size(w: DarwinWindow, width: u32, height: u32) -> bool waits {
+    win_native.configure(w.win_cap, w.win, 1, float.from_int(width), float.from_int(height)) != 0
+}
+
+pub fn set_position(w: DarwinWindow, x: f32, y: f32) -> bool waits {
+    win_native.configure(w.win_cap, w.win, 2, x, y) != 0
+}
+
+pub fn set_max_size(w: DarwinWindow, width: u32, height: u32) -> bool waits {
+    win_native.configure(w.win_cap, w.win, 3, float.from_int(width), float.from_int(height)) != 0
+}
+
+pub fn center(w: DarwinWindow) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 4, 0.0, 0.0)
+}
+
+pub fn set_resizable(w: DarwinWindow, on: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 5, if on { 1.0 } else { 0.0 }, 0.0)
+}
+
+pub fn set_always_on_top(w: DarwinWindow, on: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 6, if on { 1.0 } else { 0.0 }, 0.0)
+}
+
+// Show without taking keyboard focus. Use activate to also bring the app forward.
+pub fn show(w: DarwinWindow) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 7, 1.0, 0.0)
+}
+
+pub fn hide(w: DarwinWindow) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 7, 0.0, 0.0)
+}
+
+pub fn activate(w: DarwinWindow) waits {
+    win_native.window_activate(w.win_cap, w.win)
+}
+
+pub fn restore(w: DarwinWindow) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 8, 0.0, 0.0)
+}
+
+pub fn set_document_edited(w: DarwinWindow, edited: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 9, if edited { 1.0 } else { 0.0 }, 0.0)
+}
+
+// A close button, Command-W or Quit becomes SigDesktop(CloseRequested).
+// Call request_close after saving, or leave the window open to cancel.
+pub fn set_prevent_close(w: DarwinWindow, on: bool) waits {
+    let _ = win_native.configure(w.win_cap, w.win, 10, if on { 1.0 } else { 0.0 }, 0.0)
+}
+
+pub fn set_opacity(w: DarwinWindow, alpha: f32) -> bool waits {
+    win_native.configure(w.win_cap, w.win, 11, alpha, 0.0) != 0
+}
+
+// At most one sheet per window. True means the request was accepted.
+// The answer is SigDesktop(DialogFinished(id, result)). A busy window or
+// invalid options return false immediately without scheduling an answer.
+pub fn show_file_dialog(w: DarwinWindow, id: u32, panel: ui_core.desktop.FileDialog) -> bool waits {
+    win_native.begin_dialog(w.win_cap, w.win, id, wire.encode_panel(panel)) != 0
+}
+
+pub fn show_alert(w: DarwinWindow, id: u32, alert: ui_core.desktop.Alert) -> bool waits {
+    win_native.begin_dialog(w.win_cap, w.win, id, wire.encode_alert(alert)) != 0
+}
+
+pub fn cancel_dialog(w: DarwinWindow) -> bool waits {
+    win_native.cancel_dialog(w.win_cap, w.win) != 0
+}
+
+// The key window supplies the menu bar. "App", "File", "Edit" and "Window"
+// extend the standard menus. An empty list restores the defaults.
+pub fn set_menu(w: DarwinWindow, menus: List[ui_core.desktop.Menu]) -> bool waits {
+    let Some(take data) = wire.encode_menus(menus) else { return false }
+    win_native.set_menu(w.win_cap, w.win, data) != 0
+}
+
+// Schedule an AppKit context menu at a point in the view. As for set_menu,
+// the selected command is delivered as SigDesktop(MenuAction(id)).
+pub fn popup_menu(w: DarwinWindow, items: List[ui_core.desktop.MenuItem], x: f32, y: f32) -> bool waits {
+    let Some(take data) = wire.encode_popup(items) else { return false }
+    win_native.popup_menu(w.win_cap, w.win, data, x, y) != 0
+}
+
+// The front window supplies extra commands for the app's Dock icon.
+// As with the status menu, passing no items removes the custom menu.
+pub fn set_dock_menu(w: DarwinWindow, items: List[ui_core.desktop.MenuItem]) -> bool waits {
+    let Some(take data) = wire.encode_popup(items) else { return false }
+    win_native.auxiliary_menu(w.win_cap, w.win, 1, b"", data) != 0
+}
+
+// One optional status item per window, removed when the window is dropped.
+// MenuAction goes to its owner even while the window is hidden.
+pub fn set_status_menu(w: DarwinWindow, title: String, items: List[ui_core.desktop.MenuItem]) -> bool waits {
+    let Some(take data) = wire.encode_popup(items) else { return false }
+    win_native.auxiliary_menu(w.win_cap, w.win, 2, string.as_bytes(title), data) != 0
+}
+
+// External links are restricted to http, https and mailto. Use reveal_file
+// for a Finder selection. Neither call interprets shell commands.
+pub fn can_open_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 1, string.as_bytes(url)) != 0
+}
+
+pub fn open_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 2, string.as_bytes(url)) != 0
+}
+
+pub fn reveal_file(w: DarwinWindow, path: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 3, string.as_bytes(path)) != 0
+}
+
+// Set the document proxy in the title bar. The empty string clears it.
+pub fn set_represented_file(w: DarwinWindow, path: String) -> bool waits {
+    win_native.workspace_action(w.win_cap, w.win, 4, string.as_bytes(path)) != 0
+}
+
+// The Dock tile is shared by the app. An empty label clears the badge.
+pub fn set_dock_badge(w: DarwinWindow, label: String) waits {
+    let _ = win_native.workspace_action(w.win_cap, w.win, 5, string.as_bytes(label))
+}
+
+pub fn request_attention(w: DarwinWindow) -> i64 waits {
+    win_native.request_attention(w.win_cap, w.win)
+}
+
+pub fn cancel_attention(w: DarwinWindow, request: i64) waits {
+    win_native.cancel_attention(w.win_cap, w.win, request)
+}
+
 pub fn set_ime_active(w: DarwinWindow, active: bool) waits {
     win_native.set_ime_active(w.win_cap, w.win, if active { 1 } else { 0 })
 }
@@ -221,26 +443,145 @@ pub fn notify_available(w: DarwinWindow) -> bool waits {
     win_native.notify_available(w.win_cap, w.win) != 0
 }
 
+// A type query does not read the user's clipboard. Binary image data is
+// always returned as PNG, including when a source app offered only TIFF.
+pub type ClipboardFormats {
+    text: bool,
+    html: bool,
+    rtf: bool,
+    png: bool,
+    files: bool,
+    url: bool,
+}
+
+pub fn clipboard_formats(w: DarwinWindow) -> ClipboardFormats waits {
+    let bits = win_native.clipboard_formats(w.win_cap, w.win)
+    ClipboardFormats(
+        text: (bits & wire.PB_TEXT) != 0, html: (bits & wire.PB_HTML) != 0,
+        rtf: (bits & wire.PB_RTF) != 0, png: (bits & wire.PB_PNG) != 0,
+        files: (bits & wire.PB_FILES) != 0, url: (bits & wire.PB_URL) != 0,
+    )
+}
+
+pub fn clipboard_has_text(w: DarwinWindow) -> bool waits {
+    (win_native.clipboard_formats(w.win_cap, w.win) & wire.PB_TEXT) != 0
+}
+
+pub fn clipboard_change_count(w: DarwinWindow) -> u64 waits {
+    win_native.clipboard_change_count(w.win_cap, w.win)
+}
+
+// Observe changes from this app and others. The shared pump samples only
+// changeCount, at most four times a second while any window subscribes.
+pub fn watch_clipboard(w: DarwinWindow, enabled: bool) waits {
+    win_native.watch_clipboard(w.win_cap, w.win, if enabled { 1 } else { 0 })
+}
+
+pub fn clipboard_clear(w: DarwinWindow) waits {
+    win_native.clipboard_clear(w.win_cap, w.win)
+}
+
+pub fn clipboard_set_text(w: DarwinWindow, text: String) -> bool waits {
+    win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text)) == 0
+}
+
 pub fn clipboard_set(w: DarwinWindow, text: String) waits {
-    let _ = win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text))
+    let _ = clipboard_set_text(w, text)
+}
+
+pub fn clipboard_set_html(w: DarwinWindow, html: String, plain: String) -> bool waits {
+    win_native.clipboard_write(w.win_cap, w.win, wire.PB_HTML, string.as_bytes(html), string.as_bytes(plain)) != 0
+}
+
+pub fn clipboard_set_rtf(w: DarwinWindow, rtf: Bytes, plain: String) -> bool waits {
+    win_native.clipboard_write(w.win_cap, w.win, wire.PB_RTF, rtf, string.as_bytes(plain)) != 0
+}
+
+pub fn clipboard_set_png(w: DarwinWindow, png: Bytes) -> bool waits {
+    win_native.clipboard_write(w.win_cap, w.win, wire.PB_PNG, png, b"") != 0
+}
+
+pub fn clipboard_set_files(w: DarwinWindow, paths: List[String]) -> bool waits {
+    win_native.clipboard_write(w.win_cap, w.win, wire.PB_FILES, wire.encode_strings(paths), b"") != 0
+}
+
+pub fn clipboard_set_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.clipboard_write(w.win_cap, w.win, wire.PB_URL, string.as_bytes(url), string.as_bytes(url)) != 0
+}
+
+fn read_clipboard(w: DarwinWindow, format: u32) -> Option[Bytes] waits {
+    let size = win_native.clipboard_prepare(w.win_cap, w.win, format)
+    if size == 0 { return None }
+    let n: u64 = int.widen(size - 1)
+    let mut data: Bytes = list.with_capacity(n)
+    list.fill(mut data, n, 0u8)
+    if win_native.clipboard_take(w.win_cap, w.win, mut data) != size - 1 { return None }
+    Some(take data)
+}
+
+pub fn clipboard_get_text(w: DarwinWindow) -> Option[String] waits {
+    wire.decode_text(read_clipboard(w, wire.PB_TEXT)?)
+}
+
+pub fn clipboard_get_html(w: DarwinWindow) -> Option[String] waits {
+    wire.decode_text(read_clipboard(w, wire.PB_HTML)?)
+}
+
+pub fn clipboard_get_rtf(w: DarwinWindow) -> Option[Bytes] waits {
+    read_clipboard(w, wire.PB_RTF)
+}
+
+pub fn clipboard_get_png(w: DarwinWindow) -> Option[Bytes] waits {
+    read_clipboard(w, wire.PB_PNG)
+}
+
+pub fn clipboard_get_files(w: DarwinWindow) -> Option[List[String]] waits {
+    let data = read_clipboard(w, wire.PB_FILES)?
+    wire.decode_strings(data)
+}
+
+pub fn clipboard_get_url(w: DarwinWindow) -> Option[String] waits {
+    wire.decode_text(read_clipboard(w, wire.PB_URL)?)
+}
+
+// Opt in per window. An empty list turns off the drop target.
+pub fn set_drop_types(w: DarwinWindow, kinds: List[ui_core.desktop.DropKind]) waits {
+    let mut bits = 0u32
+    for kind in kinds {
+        bits = bits | match kind { DropFiles => wire.PB_FILES, DropText => wire.PB_TEXT, DropUrl => wire.PB_URL }
+    }
+    win_native.set_drop_types(w.win_cap, w.win, bits)
+}
+
+// Call during SigPointerDrag, after the pointer has moved. When AppKit
+// accepts the drag, it takes over the local capture and sends DragFinished
+// to this window. These operations never change the general clipboard.
+pub fn begin_drag_text(w: DarwinWindow, text: String) -> bool waits {
+    win_native.begin_drag(w.win_cap, w.win, wire.PB_TEXT, string.as_bytes(text)) != 0
+}
+
+pub fn begin_drag_url(w: DarwinWindow, url: String) -> bool waits {
+    win_native.begin_drag(w.win_cap, w.win, wire.PB_URL, string.as_bytes(url)) != 0
+}
+
+pub fn begin_drag_files(w: DarwinWindow, paths: List[String]) -> bool waits {
+    if list.len(paths) == 0 || list.len(paths) > 256 { return false }
+    win_native.begin_drag(w.win_cap, w.win, wire.PB_FILES, wire.encode_strings(paths)) != 0
 }
 
 fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
     let n: u64 = int.widen(n_u32)
     let lim = if n < list.len(buf) { n } else { list.len(buf) }
     let mut sub: Bytes = list.with_capacity(lim)
-    for i in 0 .. lim {
-        list.push(mut sub, buf[i])
-    }
-    match string.from_utf8(take sub) {
-        Ok(take s) => take s,
-        Error(_) => string.new(),
-    }
+    list.append(mut sub, list.slice(buf, 0, lim))
+    match wire.decode_text(take sub) { Some(take s) => take s, None => string.new() }
 }
 
 pub fn clipboard_get(mut w: DarwinWindow) -> String waits {
-    let n = win_native.clipboard_get(w.win_cap, w.win, mut w.io_buf)
-    bytes_prefix_to_string(w.io_buf, n)
+    match clipboard_get_text(w) {
+        Some(take s) => take s,
+        None => string.new(),
+    }
 }
 
 // Applies the platform signals `RenderRoot` emits: window title, cursor, text input (IME),
@@ -253,8 +594,14 @@ pub fn handle_host_signal[Msg](
     match sig {
         SigSetTitle(t) => { set_title(w, t) },
         SigSetCursor(k) => { set_cursor(w, k) },
-        SigStartIme => { set_ime_active(w, true) },
-        SigEndIme => { set_ime_active(w, false) },
+        SigStartIme => {
+            set_ime_active(w, true)
+            sync_ime_context(mut w, rr)
+        },
+        SigEndIme => {
+            w.ime_context = None
+            set_ime_active(w, false)
+        },
         SigImeMoved(r) => { set_ime_rect(w, r) },
         SigWindowDrag(double_click) => {
             let cmd = if double_click { ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK } else { ui_core.window.CMD_BEGIN_MOVE }
@@ -283,6 +630,71 @@ pub fn handle_host_signal[Msg](
     }
 }
 
+// A small app need only handle the signals it owns. Drain replies generated
+// by the host (notably SigPaste or SigTextChanged) before the next OS wait.
+// The lower-level root.drain_signals + handle_host_signal pair is still useful
+// to apps that intercept platform operations.
+pub fn drain_app_signals[Msg](
+    mut w: DarwinWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+) -> List[ui_core.root.RenderRootSignal[Msg]] waits {
+    let mut out: List[ui_core.root.RenderRootSignal[Msg]] = list.new()
+    collect_app_signals(mut w, mut rr, mut out)
+    out
+}
+
+fn collect_app_signals[Msg](
+    mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg],
+    mut out: List[ui_core.root.RenderRootSignal[Msg]],
+) waits {
+    while list.len(rr.signals) > 0 {
+        let pending = ui_core.root.drain_signals(mut rr)
+        for take sig in take pending {
+            let platform = match sig {
+                SigSetTitle(_) | SigSetCursor(_) | SigStartIme | SigEndIme | SigImeMoved(_)
+                | SigWindowDrag(double_click: _) | SigClipboardStore(_) | SigClipboardRequest
+                | SigNotifyPost(_) | SigNotifyRemove(_) | SigNotifyPermission(..) | SigWindowActivate(..) => true,
+                _ => false,
+            }
+            if platform { handle_host_signal(mut w, mut rr, sig) }
+            else { list.push(mut out, take sig) }
+        }
+    }
+}
+
+// Apply each platform request before another event can change focus. For
+// example, Cmd+V and Tab can arrive in one poll. The field that requested
+// the paste must get the text, even when the app renders once per poll.
+fn app_events[Msg: plain](
+    mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg], wait: Option[u32],
+) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    let mut out = drain_app_signals(mut w, mut rr)
+    let n = match wait {
+        Some(ms) => poll(mut w, if list.len(out) > 0 { 0u32 } else { ms }),
+        None => drain_events(mut w),
+    }
+    let mut redraw = false
+    for i in 0 .. n {
+        if dispatch(mut w, mut rr, i) { redraw = true }
+        collect_app_signals(mut w, mut rr, mut out)
+    }
+    (redraw, take out)
+}
+
+// Standard app loop. Returns the redraw flag and app-facing signals.
+// Call once per turn, then drain_app on any additional windows.
+pub fn pump_app[Msg: plain](
+    mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg], timeout_ms: u32,
+) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    app_events(mut w, mut rr, Some(timeout_ms))
+}
+
+pub fn drain_app[Msg: plain](
+    mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg],
+) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    app_events(mut w, mut rr, None)
+}
+
 // hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
 pub fn wake(gpu_cap: Foreign[DarwinGpu], rl: u64) {
     let _ = gpu_native.wake_pump(gpu_cap, rl)
@@ -305,6 +717,22 @@ pub fn pump_into_root[Msg: plain](
 // lets an app settle focus changes inside a poll without a second GPU submit.
 pub fn poll(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
     int.widen(win_native.poll_events(w.win_cap, w.win, timeout_ms, mut w.ring_buf))
+}
+
+// One poll serves all native windows. After polling the first, drain each
+// other window once without entering AppKit again. This also lets a live
+// resize draw before its native transaction resumes.
+pub fn drain_events(mut w: DarwinWindow) -> u64 waits {
+    int.widen(win_native.drain_events(w.win_cap, w.win, mut w.ring_buf))
+}
+
+pub fn drain_into_root[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg]) -> bool waits {
+    let n = drain_events(mut w)
+    let mut redraw = false
+    for i in 0 .. n {
+        if dispatch(mut w, mut rr, i) { redraw = true }
+    }
+    redraw
 }
 
 // Tracing is opt-in. The native recorder owns a bounded five-second
@@ -385,6 +813,17 @@ fn read_snapshot(w: DarwinWindow, frozen: u32) -> String {
     bytes_prefix_to_string(buf, n)
 }
 
+fn event_payload(w: DarwinWindow, i: u64) -> Bytes waits {
+    let mut data: Bytes = list.new()
+    let index: u32 = int.narrow(i)
+    let n: u64 = int.widen(win_native.event_payload(w.win_cap, w.win, index, mut data))
+    if n > 0 {
+        list.fill(mut data, n, 0u8)
+        let _ = win_native.event_payload(w.win_cap, w.win, index, mut data)
+    }
+    data
+}
+
 pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg], i: u64) -> bool waits {
     ui_core.root.set_mac_keys(mut rr, true)
     let mut needs_redraw = false
@@ -442,18 +881,19 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
         }
     } else if kind == EV_FRAME_TICK {
         // A tick only paces the loop. The app redraws when its state or an animation moved.
-    } else if kind == EV_IME_PREEDIT {
-        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-        let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
-        ui_core.root.handle_ime_event(
-            mut rr,
-            ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
-        )
-        needs_redraw = true
-    } else if kind == EV_IME_COMMIT {
-        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-        let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
-        ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+    } else if kind == EV_IME_PREEDIT || kind == EV_IME_COMMIT {
+        // The native mirror anticipates the result of a composition. The
+        // editor can filter or reject it without changing its revision.
+        w.ime_dirty = true
+        let Some(take text) = wire.decode_text(event_payload(w, i)) else { return false }
+        let ev: ui_text.text.ImeEvent = if kind == EV_IME_PREEDIT {
+            ImePreedit(text: take text, cursor_start: int.widen(a1), cursor_end: int.widen(a2))
+        } else { ImeCommit(text: take text) }
+        if a0 == 1 {
+            ui_core.root.handle_ime_replacement(mut rr, int.widen(a3), int.widen(w.ring_buf[base + 5]), take ev)
+        } else {
+            ui_core.root.handle_ime_event(mut rr, take ev)
+        }
         needs_redraw = true
     } else if kind == EV_FOCUS {
         ui_core.root.handle_window_focus(mut rr, a0 != 0)
@@ -467,18 +907,44 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
         )
         needs_redraw = true
     } else if kind == EV_CLOSE_REQ {
-        w.should_close = true
+        if a1 != 0 {
+            ui_core.root.handle_desktop_event(mut rr, CloseRequested(quit: a0 != 0))
+            needs_redraw = true
+        } else {
+            w.should_close = true
+        }
     } else if kind == EV_NOTIFY_CLICK {
-        let n_bytes = win_native.notify_take_click(w.win_cap, w.win, mut w.io_buf)
-        if let Some(take click) = ui_core.notify.decode_click(w.io_buf, int.widen(n_bytes)) {
+        let data = event_payload(w, i)
+        if let Some(take click) = ui_core.notify.decode_click(data, list.len(data)) {
             ui_core.root.handle_notify_click(mut rr, take click)
             needs_redraw = true
         }
     } else if kind == EV_NOTIFY_PERMISSION {
         ui_core.root.handle_notify_permission(mut rr, ui_core.notify.permission_of(a0))
         needs_redraw = true
+    } else if kind >= EV_WINDOW_CHANGED && kind <= EV_DRAG_FINISHED {
+        let data = if kind == EV_DIALOG || kind == EV_DROP || kind == EV_OPEN { event_payload(w, i) } else { list.new() }
+        if let Some(take ev) = wire.desktop_event(kind, a0, a1, a2, take data) {
+            ui_core.root.handle_desktop_event(mut rr, take ev)
+            needs_redraw = true
+        }
     }
     needs_redraw
+}
+
+// The input method can synchronously ask for surrounding text while AppKit
+// is dispatching the next key. Keep a native copy only for a focused field.
+fn sync_ime_context[Msg](mut w: DarwinWindow, rr: ui_core.root.RenderRoot[Msg]) waits {
+    if let Some((text, revision, start, end)) = ui_core.root.ime_context(rr) {
+        let context = (rr.focused_node, rr.focused_gen, revision, start, end)
+        if !w.ime_dirty && w.ime_context == Some(context) { return }
+        win_native.set_ime_context(w.win_cap, w.win, string.as_bytes(text), start, end)
+        w.ime_context = Some(context)
+    } else if let Some(_) = w.ime_context {
+        win_native.set_ime_context(w.win_cap, w.win, b"", 1, 0)
+        w.ime_context = None
+    }
+    w.ime_dirty = false
 }
 
 // Syncs the retained accessibility tree to NSAccessibility (VoiceOver and other assistive
@@ -492,6 +958,57 @@ pub fn sync_a11y_tree[Msg](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot[
     let cnt = win_native.sync_a11y(w.win_cap, w.win, wire.root_id, wire.focused_id, wire.words, wire.utf8)
     w.uploaded_a11y_update = rr.a11y.update_count
     cnt
+}
+
+// Register an installed static TrueType face by name (prefer a PostScript
+// name). Missing and unsupported faces return None. No path or Dir needed.
+pub fn register_font(
+    cap: Foreign[DarwinText], mut fonts: ui_text.text.FontRegistry, name: String,
+) -> Option[u32] waits {
+    let mut raw: Bytes = list.new()
+    let size = text_native.font_tables(cap, string.as_bytes(name), mut raw)
+    if size == 0 { return None }
+    list.fill(mut raw, int.widen(size), 0u8)
+    if text_native.font_tables(cap, string.as_bytes(name), mut raw) != size { return None }
+    match ui_text.text.register_ttf(mut fonts, take raw) {
+        Ok(id) => Some(id),
+        Error(_) => None,
+    }
+}
+
+pub type UiFonts {
+    regular: u32,
+    bold: u32,
+    italic: u32,
+    mono: u32,
+}
+
+// Prefer the first installed, compatible face. If none are available
+// return ui_text's built-in font id, just like an empty registry.
+pub fn register_first_font(
+    cap: Foreign[DarwinText], mut fonts: ui_text.text.FontRegistry, names: List[String],
+) -> u32 waits {
+    for name in names {
+        if let Some(id) = register_font(cap, mut fonts, name) { return id }
+    }
+    0
+}
+
+// Keep the familiar example faces when available. Choose the companion
+// weights from the same family. Font 0 is ui_text's built-in fallback.
+pub fn register_ui_fonts(cap: Foreign[DarwinText], mut fonts: ui_text.text.FontRegistry) -> UiFonts waits {
+    let (regular, bold_name, italic_name) = match register_font(cap, mut fonts, "ArialMT") {
+        Some(id) => (id, "Arial-BoldMT", "Arial-ItalicMT"),
+        None => match register_font(cap, mut fonts, "HelveticaNeue") {
+            Some(id) => (id, "HelveticaNeue-Bold", "HelveticaNeue-Italic"),
+            None => (0u32, "", ""),
+        },
+    }
+    let bold = match register_font(cap, mut fonts, bold_name) { Some(id) => id, None => regular }
+    let italic = match register_font(cap, mut fonts, italic_name) { Some(id) => id, None => regular }
+    let mono = register_first_font(cap, mut fonts, ["CourierNewPSMT", "Menlo-Regular"])
+    if mono != 0 { ui_text.text.register_fallback(mut fonts, mono) }
+    UiFonts(regular: regular, bold: bold, italic: italic, mono: if mono == 0 { regular } else { mono })
 }
 
 // With ui_text.text.enable_emoji, painting reserves tiles for new clusters.
@@ -535,6 +1052,7 @@ fn submit_root[Msg](
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
     gpu_native.trace_mark(w.gpu_cap, w.gpu, 8, rr.stats.layout_nodes, rr.stats.painted_nodes, rr.stats.reused_fragments)
+    sync_ime_context(mut w, rr)
     let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {

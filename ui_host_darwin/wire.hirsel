@@ -1,0 +1,228 @@
+// The same little-endian lengths as ui_core.notify. Never accept partial
+// lists, invalid UTF-8, trailing data, or allocate from an unchecked count.
+
+pub const PB_TEXT: u32 = 1
+pub const PB_HTML: u32 = 2
+pub const PB_RTF: u32 = 4
+pub const PB_PNG: u32 = 8
+pub const PB_FILES: u32 = 16
+pub const PB_URL: u32 = 32
+
+fn put_u32(mut out: Bytes, value: u32) {
+    for shift in 0u32 .. 4u32 {
+        list.push(mut out, int.narrow((value >> (shift * 8)) & 255))
+    }
+}
+
+fn put_text(mut out: Bytes, s: String) {
+    put_u32(mut out, int.narrow(string.byte_len(s)))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn get_u32(buf: Bytes, mut at: u64) -> Option[u32] noalloc {
+    if at + 4 > list.len(buf) { return None }
+    let mut value: u32 = 0
+    for shift in 0u32 .. 4u32 {
+        let byte: u32 = int.widen(buf[at])
+        value = value | (byte << (shift * 8))
+        at += 1
+    }
+    Some(value)
+}
+
+pub fn encode_strings(values: List[String]) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_u32(mut out, int.narrow(list.len(values)))
+    for s in values { put_text(mut out, s) }
+    out
+}
+
+pub fn decode_strings(buf: Bytes) -> Option[List[String]] {
+    let mut at = 0u64
+    let count: u64 = int.widen(get_u32(buf, mut at)?)
+    if count > 65536 || count * 4 > list.len(buf) - at { return None }
+    let mut out: List[String] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let n: u64 = int.widen(get_u32(buf, mut at)?)
+        if n > list.len(buf) - at { return None }
+        let mut raw: Bytes = list.with_capacity(n)
+        list.append(mut raw, list.slice(buf, at, at + n))
+        match string.from_utf8(take raw) {
+            Ok(take s) => list.push(mut out, take s),
+            Error(_) => return None,
+        }
+        at += n
+    }
+    if at != list.len(buf) { return None }
+    Some(take out)
+}
+
+pub fn decode_text(take data: Bytes) -> Option[String] {
+    match string.from_utf8(take data) { Ok(take text) => Some(take text), Error(_) => None }
+}
+
+pub fn desktop_event(kind: u32, a0: u32, a1: u32, a2: u32, take data: Bytes) -> Option[ui_core.desktop.Event] {
+    if kind == host.EV_WINDOW_CHANGED { return Some(WindowChanged) }
+    if kind == host.EV_APP_STATE {
+        if a2 != 0 { return Some(AppReopened) }
+        return Some(AppStateChanged(active: a0 != 0, hidden: a1 != 0))
+    }
+    if kind == host.EV_SETTINGS { return Some(SettingsChanged) }
+    if kind == host.EV_DRAG_FINISHED { return Some(DragFinished(copied: a0 != 0)) }
+    if kind == host.EV_CLIPBOARD_CHANGED {
+        let hi: u64 = int.widen(a1)
+        return Some(ClipboardChanged((hi << 32) | int.widen(a0)))
+    }
+    if kind == host.EV_MENU { return Some(MenuAction(a0)) }
+    if kind == host.EV_DIALOG {
+        let result: ui_core.desktop.DialogResult = if a1 == 0 {
+            DialogCancelled
+        } else if a1 == 1 {
+            match decode_strings(data) {
+                Some(take files) => FilesChosen(take files),
+                None => DialogFailed,
+            }
+        } else if a1 == 2 { ButtonChosen(a2) } else { DialogFailed }
+        return Some(DialogFinished(id: a0, result: take result))
+    }
+    if kind == host.EV_OPEN {
+        if a0 == PB_FILES { return Some(OpenFiles(decode_strings(data)?)) }
+        if a0 == PB_URL { return Some(OpenUrl(decode_text(take data)?)) }
+    }
+    let x = float.from_bits32(a0)
+    let y = float.from_bits32(a1)
+    if kind == host.EV_DRAG {
+        if a2 == 0 { return Some(DragLeave) }
+        let format: ui_core.desktop.DropKind = if a2 == PB_FILES { DropFiles } else if a2 == PB_URL { DropUrl } else if a2 == PB_TEXT { DropText } else { return None }
+        return Some(DragOver(x: x, y: y, kind: format))
+    }
+    if kind == host.EV_DROP {
+        let content: ui_core.desktop.DropData = if a2 == PB_FILES {
+            DroppedFiles(decode_strings(data)?)
+        } else if a2 == PB_URL {
+            DroppedUrl(decode_text(take data)?)
+        } else if a2 == PB_TEXT {
+            DroppedText(decode_text(take data)?)
+        } else { return None }
+        return Some(Drop(x: x, y: y, data: take content))
+    }
+    None
+}
+
+fn rect_at(words: List[u32], i: u64) -> ui_core.geom.Rect noalloc {
+    ui_core.geom.rect(
+        float.from_bits32(words[i]), float.from_bits32(words[i + 1]),
+        float.from_bits32(words[i + 2]), float.from_bits32(words[i + 3]),
+    )
+}
+
+pub const SCREEN_WORDS: u64 = 11
+
+pub fn decode_screens(words: List[u32], count: u64) -> List[ui_core.desktop.Screen] {
+    if count > list.len(words) / SCREEN_WORDS { return list.new() }
+    let mut screens: List[ui_core.desktop.Screen] = list.with_capacity(count)
+    for i in 0 .. count {
+        let base = i * SCREEN_WORDS
+        list.push(mut screens, ui_core.desktop.Screen(
+            id: words[base], primary: i == 0,
+            bounds: rect_at(words, base + 1), work_area: rect_at(words, base + 5),
+            scale: float.from_bits32(words[base + 9]), max_refresh_hz: words[base + 10],
+        ))
+    }
+    screens
+}
+
+pub fn decode_window(words: List[u32]) -> Option[ui_core.desktop.WindowInfo] noalloc {
+    if list.len(words) < 9 { return None }
+    let bits = words[8]
+    Some(ui_core.desktop.WindowInfo(
+        frame: rect_at(words, 0), content: ui_core.geom.size(float.from_bits32(words[4]), float.from_bits32(words[5])),
+        scale: float.from_bits32(words[6]), screen_id: words[7],
+        focused: (bits & 1) != 0, visible: (bits & 2) != 0, minimized: (bits & 4) != 0,
+        occluded: (bits & 8) != 0, resizable: (bits & 16) != 0, always_on_top: (bits & 32) != 0,
+        document_edited: (bits & 64) != 0, fullscreen: (bits & 128) != 0, maximized: (bits & 256) != 0,
+    ))
+}
+
+pub fn decode_settings(bits: u32, accent: u32, take locale: String) -> ui_core.desktop.Settings noalloc {
+    ui_core.desktop.Settings(
+        dark: (bits & 1) != 0, accent: ui_core.geom.hex(accent),
+        increase_contrast: (bits & 2) != 0, reduce_motion: (bits & 4) != 0,
+        reduce_transparency: (bits & 8) != 0, differentiate_without_color: (bits & 16) != 0,
+        voice_over: (bits & 32) != 0, app_active: (bits & 64) != 0, app_hidden: (bits & 128) != 0,
+        locale: take locale,
+    )
+}
+
+pub fn encode_panel(panel: ui_core.desktop.FileDialog) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_u32(mut out, match panel.kind { OpenFile => 1, OpenFolder => 2, SaveFile => 3 })
+    put_u32(mut out, if panel.multiple { 1 } else { 0 })
+    put_u32(mut out, if panel.show_hidden { 1 } else { 0 })
+    put_text(mut out, panel.title)
+    put_text(mut out, panel.prompt)
+    put_text(mut out, panel.directory)
+    put_text(mut out, panel.suggested_name)
+    put_u32(mut out, int.narrow(list.len(panel.extensions)))
+    for ext in panel.extensions { put_text(mut out, ext) }
+    out
+}
+
+pub fn encode_alert(alert: ui_core.desktop.Alert) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_u32(mut out, 4)
+    put_u32(mut out, match alert.style { Warning => 0, Informational => 1, Critical => 2 })
+    put_u32(mut out, match alert.cancel_button { Some(idx) => idx, None => 0xffffffffu32 })
+    put_text(mut out, alert.title)
+    put_text(mut out, alert.message)
+    put_u32(mut out, int.narrow(list.len(alert.buttons)))
+    for label in alert.buttons { put_text(mut out, label) }
+    out
+}
+
+// Menu nesting and total item counts are checked again by the native host.
+fn put_items(mut out: Bytes, items: List[ui_core.desktop.MenuItem], depth: u32) -> bool {
+    if depth > 16 || list.len(items) > 1024 { return false }
+    put_u32(mut out, int.narrow(list.len(items)))
+    for item in items {
+        match item {
+            Separator => put_u32(mut out, 0),
+            Command(cmd) => {
+                put_u32(mut out, 1)
+                put_u32(mut out, cmd.id)
+                put_u32(mut out, (if cmd.enabled { 1u32 } else { 0u32 }) | (if cmd.checked { 2u32 } else { 0u32 }))
+                put_u32(mut out, cmd.mods)
+                put_text(mut out, cmd.title)
+                put_text(mut out, cmd.key)
+            },
+            Submenu(sub) => {
+                put_u32(mut out, 2)
+                put_text(mut out, sub.title)
+                if !put_items(mut out, sub.items, depth + 1) { return false }
+            },
+            ShareText(text) => {
+                if string.byte_len(text) == 0 { return false }
+                put_u32(mut out, 3)
+                put_text(mut out, text)
+            },
+        }
+    }
+    true
+}
+
+pub fn encode_menus(menus: List[ui_core.desktop.Menu]) -> Option[Bytes] {
+    if list.len(menus) > 64 { return None }
+    let mut out: Bytes = list.new()
+    put_u32(mut out, int.narrow(list.len(menus)))
+    for menu in menus {
+        put_text(mut out, menu.title)
+        if !put_items(mut out, menu.items, 1) { return None }
+    }
+    Some(take out)
+}
+
+pub fn encode_popup(items: List[ui_core.desktop.MenuItem]) -> Option[Bytes] {
+    let mut out: Bytes = list.new()
+    if !put_items(mut out, items, 1) { return None }
+    Some(take out)
+}

@@ -99,22 +99,11 @@ fn local_ms(clock: Clock) -> f64 noalloc {
     ns / 1000000.0
 }
 
-fn load_font_or_zero(mut rr: ui_core.root.RenderRoot[cards.canvas.CanvasMsg], font_dir: Dir, name: String) -> u32 waits {
-    let mut raw: Bytes = list.new()
-    match std.file.read(font_dir, mut raw, name) {
-        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
-            Ok(id) => id,
-            Error(_) => 0,
-        },
-        Error(_) => 0,
-    }
-}
-
 pub fn main(
     win_cap: Foreign[ui_host_darwin.host.DarwinWin],
     gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
     clock: Clock,
-    font_dir: Dir,
+    text_cap: Foreign[ui_host_darwin.host.DarwinText],
     tasks: Tasks,
     random: Random,
     n: Net,
@@ -128,10 +117,12 @@ pub fn main(
     let mut sess: ui_core.app.AppSession[cards.canvas.CanvasMsg] = ui_core.app.session_new(
         1280.0, 800.0, ui_host_darwin.host.scale_factor(win),
     )
-    let text_font = load_font_or_zero(mut sess.root, font_dir, "Arial.ttf")
-    // The numbers on the cards: an instrument face where there is one.
-    let din = load_font_or_zero(mut sess.root, font_dir, "DIN Alternate Bold.ttf")
-    let digit_font = if din != 0 { din } else { load_font_or_zero(mut sess.root, font_dir, "Arial Bold.ttf") }
+    let text_font = ui_host_darwin.host.register_first_font(text_cap, mut sess.root.fonts, ["ArialMT", "HelveticaNeue"])
+    // The numbers on the cards use an instrument face when available.
+    let digit_font = ui_host_darwin.host.register_first_font(
+        text_cap, mut sess.root.fonts, ["DINAlternate-Bold", "Arial-BoldMT", "HelveticaNeue-Bold"],
+    )
+    ui_text.text.enable_emoji(mut sess.root.fonts)
 
     let mut c = cards.canvas.canvas_new(sess.root.viewport.w, sess.root.viewport.h, sess.root.scale_factor, local_ms(clock))
     cards.canvas.use_digit_font(mut c, mut sess.root.fonts, digit_font)
@@ -155,16 +146,16 @@ pub fn main(
     let mut shown_shared = false
     ui_core.root.set_card_field(mut sess.root, cards.canvas.field(c))
     ui_core.app.set_view(mut sess, text_font, cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps))
-    ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
+    ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg)?
 
     // Every card moves all the time, so the loop takes a frame on every display refresh.
     ui_host_darwin.host.set_frame_ticks(win, true)
 
     while !ui_host_darwin.host.should_close(win) {
-        let _ = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, 16u32)
+        let (_, take sigs) = ui_host_darwin.host.pump_app(mut win, mut sess.root, 16u32)
         let mut rebuild = ui_core.app.take_meter_dirty(mut sess)
 
-        // pump_into_root has already applied a resize or a change of display to the root.
+        // pump_app has already applied a resize or a change of display to the root.
         let vp = sess.root.viewport
         let sf = sess.root.scale_factor
         if float.to_bits32(vp.w) != float.to_bits32(c.view_w) || float.to_bits32(vp.h) != float.to_bits32(c.view_h) || float.to_bits32(sf) != float.to_bits32(c.scale) {
@@ -183,7 +174,6 @@ pub fn main(
             }
         }
 
-        let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             match take s {
                 SigWheel(turn) => { cards.canvas.on_wheel(mut c, turn.x, turn.y, turn.dy, now_ms) },
@@ -192,8 +182,7 @@ pub fn main(
                 SigKeyAction(aid) => {
                     if ui_core.app.handle_builtin_key_action(mut sess, aid) { rebuild = true }
                 },
-                // Title, cursor, IME and clipboard.
-                other => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
+                _ => {},
             }
         }
 
@@ -220,7 +209,7 @@ pub fn main(
             ui_core.app.set_view(mut sess, text_font, cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps))
         }
 
-        ui_host_darwin.host.present_root(mut win, mut sess.root, bg)?
+        ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg)?
         let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
     }
 

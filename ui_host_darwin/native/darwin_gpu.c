@@ -90,7 +90,9 @@ typedef struct {
     float depth_scale;
 } Globals;
 
-typedef struct {
+typedef struct DarwinGpuState {
+    struct DarwinGpuState *next;
+    _Atomic(void *) pending;
     id device;
     id queue;
     id layer;
@@ -122,14 +124,31 @@ typedef struct {
     FrameTrace *trace;
 } DarwinGpuState;
 
-// A frame drawn during a live resize, rendered but not yet presented. The window archive takes
-// it on the initial thread and presents it inside AppKit's own resize transaction, which is the
-// only place where new content and new window geometry reach the screen in the same update.
-static void *g_pending_drawable = NULL;
+// Only transaction frames cross to the window pump. Keep the pending drawable
+// with its GPU, keyed by layer, so a resize in one window cannot present another.
+// The short registry lock protects lifetime, never a Metal or AppKit call.
+static atomic_flag layers_lock = ATOMIC_FLAG_INIT;
+static DarwinGpuState *layers;
 
-// Imported by the window archive (darwin_win.c). Returns a retained drawable or NULL.
-void *hdarg_take_pending_drawable(void) {
-    return __atomic_exchange_n(&g_pending_drawable, NULL, __ATOMIC_ACQ_REL);
+static void lock_layers(void) {
+    while (atomic_flag_test_and_set_explicit(&layers_lock, memory_order_acquire)) {}
+}
+
+static void unlock_layers(void) {
+    atomic_flag_clear_explicit(&layers_lock, memory_order_release);
+}
+
+void *hdarg_take_pending_drawable(void *layer) {
+    void *drawable = NULL;
+    lock_layers();
+    for (DarwinGpuState *st = layers; st; st = st->next) {
+        if (st->layer == layer) {
+            drawable = atomic_exchange(&st->pending, NULL);
+            break;
+        }
+    }
+    unlock_layers();
+    return drawable;
 }
 
 static id ns_string(const char *utf8) {
@@ -442,6 +461,12 @@ void *hdarg_create(
         st = NULL;
     }
 
+    if (st && st->layer) {
+        lock_layers();
+        st->next = layers;
+        layers = st;
+        unlock_layers();
+    }
     objc_autoreleasePoolPop(pool);
     return st;
 }
@@ -508,6 +533,15 @@ uint32_t hdarg_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen
 void hdarg_destroy(void *gpu) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
+    if (st && st->layer) {
+        lock_layers();
+        DarwinGpuState **link = &layers;
+        while (*link && *link != st) link = &(*link)->next;
+        if (*link) *link = st->next;
+        unlock_layers();
+        id pending = atomic_exchange(&st->pending, NULL);
+        release(&pending);
+    }
     if (st) destroy_state(st);
     objc_autoreleasePoolPop(pool);
 }
@@ -781,13 +815,13 @@ int32_t hdarg_submit_frame(
     }
     if (transaction) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
-        // frame. Render it now and leave the present to the pump (see g_pending_drawable).
+        // frame. Render it now and leave the present to the pump (see hdarg_take_pending_drawable).
         trace_commit(history, slot, start);
         MSG0(void, cmd, SEL_("commit"));
         MSG0(void, cmd, SEL_("waitUntilScheduled"));
         if (slot) slot->row[TRANSACTION_READY_US] = trace_us();
         MSG0(id, drawable, SEL_("retain"));
-        void *stale = __atomic_exchange_n(&g_pending_drawable, (void *)drawable, __ATOMIC_ACQ_REL);
+        void *stale = atomic_exchange(&st->pending, (void *)drawable);
         if (stale) MSG0(void, (id)stale, SEL_("release"));
     } else {
         MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);

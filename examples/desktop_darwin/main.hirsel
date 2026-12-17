@@ -1,0 +1,360 @@
+// Hirsel Notes. Each window has its own render root, native menus and document.
+// "mac" is the dependency alias for ui_host_darwin in hirsel.hcfg.
+const NEW: u32 = 1
+const OPEN: u32 = 2
+const SAVE: u32 = 3
+const PIN: u32 = 4
+const COPY_ALL: u32 = 5
+const PASTE: u32 = 6
+const DISCARD: u32 = 7
+
+type Note {
+    path: String,
+    text: String,
+}
+
+type Pad {
+    win: mac.host.DarwinWindow,
+    root: ui_core.root.RenderRoot[u32],
+    note: Note,
+    font: u32,
+    edited: bool,
+    pinned: bool,
+    status: String,
+}
+
+type RunError = Host(mac.host.HostError) | MenuFailed | SmokeFailed
+
+fn blank() -> Note {
+    Note(path: string.new(), text: string.new())
+}
+
+fn filename(path: String) -> String {
+    if path == "" { return "Untitled.txt" }
+    match std.string.rfind(path, "/") {
+        Some(i) => string.from(string.slice(path, i + 1, string.byte_len(path))),
+        None => string.from(path),
+    }
+}
+
+fn menus(pinned: bool) -> List[ui_core.desktop.Menu] {
+    let cmd = ui_core.root.MOD_META
+    let mut pin = ui_core.desktop.menu_command(PIN, "Keep on Top")
+    pin.checked = pinned
+    [
+        ui_core.desktop.Menu(title: "File", items: [
+            ui_core.desktop.shortcut(NEW, "New", "n", cmd),
+            ui_core.desktop.shortcut(OPEN, "Open…", "o", cmd),
+            ui_core.desktop.shortcut(SAVE, "Save As…", "s", cmd),
+        ]),
+        ui_core.desktop.Menu(title: "Window", items: [Command(take pin)]),
+    ]
+}
+
+fn tool(action: u32, title: String, font: u32, ink: ui_core.geom.Color, hover: ui_core.geom.Color) -> ui_core.vnode.View[u32] {
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(title), string.from(title),
+        [FontId(font), FontSize(13.0), PadXY(x: 10.0, y: 6.0), Radius(6.0), TextColor(ink)],
+        [Bg(hover)], action,
+    )
+}
+
+fn note_view(text: String, status: String, font: u32, w: f32, h: f32, settings: ui_core.desktop.Settings) -> ui_core.vnode.View[u32] {
+    let ink = ui_core.geom.hex(if settings.dark { 0xF5F5F7 } else { 0x1C1C1E })
+    let paper = ui_core.geom.hex(if settings.dark { 0x202022 } else { 0xFFFFFF })
+    let bar = ui_core.geom.hex(if settings.dark { 0x2D2D30 } else { 0xF2F2F5 })
+    let hover = ui_core.geom.hex(if settings.dark { 0x45454A } else { 0xDEDEE3 })
+    let border = if settings.increase_contrast { ink } else { hover }
+    let byte_count = string.byte_len(text)
+    ui_core.vnode.col([W(w), H(h), Bg(bar)], [
+        ui_core.vnode.row([H(44.0), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Gap(4.0)], [
+            tool(NEW, "New", font, ink, hover),
+            tool(OPEN, "Open…", font, ink, hover),
+            tool(SAVE, "Save As…", font, ink, hover),
+            tool(COPY_ALL, "Copy All", font, ink, hover),
+        ]),
+        ui_core.vnode.named(ui_core.vnode.text_area(
+            ui_core.vnode.key_str("note"), string.from(text), "Write a note or drop text here",
+            [W(w), H(h - 74.0), Pad(18.0), FontId(font), FontSize(16.0), Bg(paper),
+                TextColor(ink), Border(width: 1.0, color: border), Clip],
+            [Border(width: 1.5, color: settings.accent)], None,
+        ), "Note"),
+        ui_core.vnode.row([H(30.0), PadXY(x: 16.0, y: 0.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween)], [
+            ui_core.vnode.text_v(string.from(status), [FontId(font), FontSize(12.0), TextColor(ink)]),
+            if byte_count == 0 {
+                ui_core.vnode.text_v("0 bytes", [FontId(font), FontSize(12.0), TextColor(ink)])
+            } else {
+                ui_core.vnode.text_keyed(ui_core.vnode.key_str("drag-note"), "Drag text · \(byte_count) bytes",
+                    [FontId(font), FontSize(12.0), TextColor(ink), Draggable, Cursor(CursorGrab)])
+            },
+        ]),
+    ])
+}
+
+fn paint(mut pad: Pad, text_cap: Foreign[mac.host.DarwinText], first: bool) -> Result[(), RunError] waits {
+    let settings = mac.host.system_settings(pad.win)
+    let size = pad.root.viewport
+    let content = note_view(pad.note.text, pad.status, pad.font, size.w, size.h, settings)
+    ui_core.root.set_view(mut pad.root, take content)
+    if first { let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note")) }
+    match mac.host.present_root_with_emoji(mut pad.win, text_cap, mut pad.root, settings.accent) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(Host(e)),
+    }
+}
+
+fn new_pad(
+    win_cap: Foreign[mac.host.DarwinWin], gpu_cap: Foreign[mac.host.DarwinGpu],
+    text_cap: Foreign[mac.host.DarwinText], take note: Note, visible: bool,
+) -> Result[Pad, RunError] waits {
+    let mut opts = mac.host.window_options(640, 420)
+    opts.visible = visible
+    opts.prevent_close = true
+    let win = match mac.host.open_window_with_options(win_cap, gpu_cap, filename(note.path), opts, list.new()) {
+        Ok(take w) => take w,
+        Error(e) => return Error(Host(e)),
+    }
+    mac.host.set_min_size(win, 380, 240)
+    mac.host.set_frame_ticks(win, false)
+    mac.host.set_drop_types(win, [DropText, DropUrl])
+    if !mac.host.set_menu(win, menus(false)) { return Error(MenuFailed) }
+    let _ = mac.host.set_dock_menu(win, [ui_core.desktop.item(NEW, "New Note"), ui_core.desktop.item(OPEN, "Open…")])
+    if note.path != "" { let _ = mac.host.set_represented_file(win, note.path) }
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(640.0, 420.0, mac.host.scale_factor(win))
+    if let Some(info) = mac.host.window_info(win) { ui_core.root.handle_window_focus(mut rr, info.focused) }
+    let font = mac.host.register_first_font(text_cap, mut rr.fonts, ["ArialMT", "HelveticaNeue"])
+    ui_text.text.enable_emoji(mut rr.fonts)
+    let mut pad = Pad(win: take win, root: take rr, note: take note, font: font, edited: false, pinned: false, status: "UTF-8")
+    paint(mut pad, text_cap, true)?
+    let _ = mac.host.drain_app_signals(mut pad.win, mut pad.root)
+    Ok(take pad)
+}
+
+fn set_edited(mut pad: Pad, edited: bool) waits {
+    if edited != pad.edited { mac.host.set_document_edited(pad.win, edited) }
+    pad.edited = edited
+    pad.status = if edited { "Edited" } else { "Saved" }
+}
+
+fn command(mut pad: Pad, id: u32, mut pending: List[Note]) waits {
+    if id == NEW {
+        list.push(mut pending, blank())
+    } else if id == OPEN || id == SAVE {
+        let mut panel = ui_core.desktop.file_dialog(if id == OPEN { OpenFile } else { SaveFile })
+        panel.extensions = ["txt", "md"]
+        if id == SAVE { panel.suggested_name = filename(pad.note.path) }
+        if !mac.host.show_file_dialog(pad.win, id, panel) { pad.status = "Could not open the panel" }
+    } else if id == PIN {
+        pad.pinned = !pad.pinned
+        mac.host.set_always_on_top(pad.win, pad.pinned)
+        let _ = mac.host.set_menu(pad.win, menus(pad.pinned))
+    } else if id == COPY_ALL {
+        pad.status = if mac.host.clipboard_set_text(pad.win, pad.note.text) { "Copied" } else { "Copy failed" }
+    } else if id == PASTE {
+        let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note"))
+        ui_core.root.clipboard_request(mut pad.root)
+    }
+}
+
+fn selected_file(
+    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], id: u32, path: String, mut pending: List[Note],
+) waits {
+    let Ok(take doc) = mac.document.selected(docs, pad.win, id, 0) else {
+        pad.status = "Could not access this file"
+        return
+    }
+    if id == OPEN {
+        match mac.document.read(doc, 131072) {
+            Ok(take raw) => match string.from_utf8(take raw) {
+                Ok(take text) => list.push(mut pending, Note(path: string.from(path), text: take text)),
+                Error(_) => { pad.status = "Choose a UTF-8 file" },
+            },
+            Error(TooLarge) => { pad.status = "Choose a file up to 128 KiB" },
+            Error(_) => { pad.status = "Could not read this file" },
+        }
+    } else if id == SAVE {
+        match mac.document.write(doc, string.as_bytes(pad.note.text)) {
+            Ok(()) => {
+                pad.note.path = string.from(path)
+                mac.host.set_title(pad.win, filename(path))
+                let _ = mac.host.set_represented_file(pad.win, path)
+                set_edited(mut pad, false)
+            },
+            Error(_) => { pad.status = "Could not save this file" },
+        }
+    }
+}
+
+fn handle(
+    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], mut pending: List[Note],
+) waits {
+    while list.len(pad.root.signals) > 0 {
+        let signals = mac.host.drain_app_signals(mut pad.win, mut pad.root)
+        for take signal in take signals {
+            match take signal {
+                SigAction(id) | SigDesktop(MenuAction(id)) => command(mut pad, id, mut pending),
+                SigTextChanged(key: _, value: take value) => {
+                    pad.note.text = take value
+                    set_edited(mut pad, true)
+                },
+                SigPointerDrag(drag) => {
+                    if drag.key == ui_core.vnode.key_str("drag-note") && pad.note.text != ""
+                        && (!float.eq(drag.dx, 0.0) || !float.eq(drag.dy, 0.0)) {
+                        let _ = mac.host.begin_drag_text(pad.win, pad.note.text)
+                    }
+                },
+                SigDesktop(DragFinished(copied)) => {
+                    pad.status = if copied { "Text copied" } else { "Drag cancelled" }
+                },
+                SigRightClick(key: _, x, y) => {
+                    let mut paste = ui_core.desktop.menu_command(PASTE, "Paste")
+                    paste.enabled = mac.host.clipboard_has_text(pad.win)
+                    let mut items: List[ui_core.desktop.MenuItem] = [
+                        ui_core.desktop.item(COPY_ALL, "Copy All"), Command(take paste),
+                        Separator, ui_core.desktop.item(SAVE, "Save As…"),
+                    ]
+                    if pad.note.text != "" { list.push(mut items, ShareText(string.from(pad.note.text))) }
+                    let _ = mac.host.popup_menu(pad.win, items, x, y)
+                },
+                SigDesktop(Drop(x: _, y: _, data: DroppedText(take text)))
+                | SigDesktop(Drop(x: _, y: _, data: DroppedUrl(take text))) => {
+                    let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note"))
+                    ui_core.root.handle_paste(mut pad.root, text)
+                },
+                SigDesktop(CloseRequested(..)) => {
+                    if pad.edited {
+                        let mut alert = ui_core.desktop.alert("Discard this note’s changes?", "Unsaved text will be lost.")
+                        alert.buttons = ["Keep Editing", "Discard Changes"]
+                        alert.cancel_button = Some(0)
+                        let _ = mac.host.show_alert(pad.win, DISCARD, alert)
+                    } else { mac.host.request_close(mut pad.win) }
+                },
+                SigDesktop(DialogFinished(id, result: FilesChosen(take files))) => {
+                    if list.len(files) > 0 { selected_file(mut pad, docs, id, files[0], mut pending) }
+                },
+                SigDesktop(DialogFinished(id, result: ButtonChosen(button))) => {
+                    if id == DISCARD && button == 1 { mac.host.request_close(mut pad.win) }
+                },
+                SigDesktop(DialogFinished(id: _, result: DialogFailed)) => { pad.status = "Dialog failed" },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn step(
+    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], text_cap: Foreign[mac.host.DarwinText],
+    mut pending: List[Note], first: bool, wait_ms: u32,
+) -> Result[(), RunError] waits {
+    // One AppKit pump per turn. Settle focus and clipboard effects before
+    // dispatching the next event, then paint at most once per window.
+    let n = if first { mac.host.poll(mut pad.win, wait_ms) } else { mac.host.drain_events(mut pad.win) }
+    let mut dirty = false
+    for i in 0 .. n {
+        if mac.host.dispatch(mut pad.win, mut pad.root, i) { dirty = true }
+        handle(mut pad, docs, mut pending)
+    }
+    if dirty && !mac.host.should_close(pad.win) {
+        paint(mut pad, text_cap, false)?
+        handle(mut pad, docs, mut pending)
+    }
+    Ok(())
+}
+
+// Exercise the standard loop too, before the document-specific loop takes
+// over. Each new window has an initial chrome event, even when hidden.
+fn hidden_startup(mut pad: Pad, first: bool) -> bool waits {
+    let (redraw, _) = if first { mac.host.pump_app(mut pad.win, mut pad.root, 0) }
+        else { mac.host.drain_app(mut pad.win, mut pad.root) }
+    redraw && !ui_core.root.window_focused(pad.root)
+}
+
+pub fn main(
+    win_cap: Foreign[mac.host.DarwinWin], gpu_cap: Foreign[mac.host.DarwinGpu],
+    text_cap: Foreign[mac.host.DarwinText], docs: Foreign[mac.document.DarwinDocuments],
+    argv: Args,
+) -> Result[(), RunError] waits {
+    let mut smoke = false
+    for i in 0 .. args.len(argv) {
+        if let Some(word) = args.get(argv, i) { if word == "--smoke" { smoke = true } }
+    }
+    let mut pads: List[Pad] = [new_pad(win_cap, gpu_cap, text_cap, blank(), !smoke)?]
+    if smoke {
+        list.push(mut pads, new_pad(win_cap, gpu_cap, text_cap, blank(), false)?)
+        if !hidden_startup(mut pads[0], true) || !hidden_startup(mut pads[1], false) { return Error(SmokeFailed) }
+        if mac.host.window_id(pads[0].win) == mac.host.window_id(pads[1].win) { return Error(SmokeFailed) }
+        if !mac.host.set_size(pads[1].win, 560, 360) { return Error(SmokeFailed) }
+        ui_core.root.handle_desktop_event(mut pads[1].root, MenuAction(PIN))
+        ui_core.root.handle_desktop_event(mut pads[1].root, Drop(x: 24.0, y: 62.0, data: DroppedText("Hirsel 🎵")))
+    }
+    while list.len(pads) != 0 {
+        let mut pending: List[Note] = list.new()
+        for i in 0 .. list.len(pads) {
+            step(mut pads[i], docs, text_cap, mut pending, i == 0, if smoke { 0u32 } else { 500u32 })?
+        }
+        if smoke {
+            let Some(info) = mac.host.window_info(pads[1].win) else { return Error(SmokeFailed) }
+            if info.visible || !info.document_edited || !info.always_on_top || pads[1].note.text != "Hirsel 🎵"
+                || !float.eq(pads[1].root.viewport.w, 560.0) || !float.eq(pads[0].root.viewport.w, 640.0)
+                || pads[0].edited || pads[0].pinned || pads[0].note.text != "" {
+                return Error(SmokeFailed)
+            }
+            if let Ok(_) = mac.document.selected(docs, pads[0].win, OPEN, 0) { return Error(SmokeFailed) }
+            let _ = std.list.remove(mut pads, 0)
+            if !mac.host.set_size(pads[0].win, 520, 360) { return Error(SmokeFailed) }
+            step(mut pads[0], docs, text_cap, mut pending, true, 0)?
+            if !float.eq(pads[0].root.viewport.w, 520.0) { return Error(SmokeFailed) }
+            return Ok(())
+        }
+        let mut i = 0u64
+        while i < list.len(pads) {
+            if mac.host.should_close(pads[i].win) { let _ = std.list.remove(mut pads, i) }
+            else { i += 1 }
+        }
+        for take note in take pending {
+            list.push(mut pads, new_pad(win_cap, gpu_cap, text_cap, take note, true)?)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn note_editor_uses_the_system_clipboard_shortcuts() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(640.0, 420.0, 1.0)
+    let settings = mac.wire.decode_settings(0, 0x007aff, "en_US")
+    ui_core.root.set_view(mut rr, note_view("A note", "UTF-8", 0, 640.0, 420.0, settings))
+    ui_core.root.set_mac_keys(mut rr, true)
+    assert(ui_core.root.focus_key(mut rr, ui_core.vnode.key_str("note")))
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 4)
+    for k in [ui_core.root.KEY_A, ui_core.root.KEY_C, ui_core.root.KEY_V] {
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: k, mods: ui_core.root.MOD_META))
+    }
+    let mut copied = false
+    let mut requested = false
+    for sig in ui_core.root.drain_signals(mut rr) {
+        match sig {
+            SigClipboardStore(t) => { copied = t == "A note" },
+            SigClipboardRequest => { requested = true },
+            _ => {},
+        }
+    }
+    assert(copied && requested)
+    ui_core.root.handle_paste(mut rr, "Two\nlines")
+    assert(ui_core.root.text_input_value(rr, rr.focused_node) == "Two\nlines")
+    let key = ui_core.vnode.key_str("drag-note")
+    let Some(area) = ui_core.root.rect_of_key(rr, key) else { return Error(()) }
+    let x = area.x + area.w * 0.5
+    let y = area.y + area.h * 0.5
+    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0, clicks: 1))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x + 7.0, y: y))
+    let mut dragged = false
+    for sig in ui_core.root.drain_signals(mut rr) {
+        if let SigPointerDrag(drag) = sig {
+            if drag.key == key && float.eq(drag.dx, 7.0) { dragged = true }
+        }
+    }
+    assert(dragged)
+    assert(filename("/tmp/🧩/café.md") == "café.md" && filename("") == "Untitled.txt")
+    Ok(())
+}

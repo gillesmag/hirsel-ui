@@ -6,6 +6,11 @@ fn event_ring_layout_matches_protocol() -> Result[(), ()] {
     assert(host.EV_CLOSE_REQ == 11)
     assert(host.EV_FOCUS == 12)
     assert(host.EV_WINDOW_STATE == 15)
+    assert(host.EV_CLIPBOARD_CHANGED == 26)
+    let Some(ClipboardChanged(count)) = wire.desktop_event(host.EV_CLIPBOARD_CHANGED, 7, 1, 0, b"") else {
+        return Error(())
+    }
+    assert(count == 4294967303)
     Ok(())
 }
 
@@ -22,5 +27,135 @@ fn trace_capture_consumes_only_the_exact_shortcut() -> Result[(), ()] {
     assert(!host.is_trace_chord(host.EV_KEY_DOWN, 84, ui_core.root.MOD_META))
     assert(!host.is_trace_chord(host.EV_KEY_DOWN, 75, mods))
     assert(!host.is_trace_chord(host.EV_KEY_DOWN, 84, mods | ui_core.root.MOD_CTRL))
+    Ok(())
+}
+
+@test
+fn desktop_payloads_preserve_utf8_and_boundaries() -> Result[(), ()] {
+    let paths = wire.encode_strings(["/tmp/🎶.txt", "/tmp/one\ntwo", ""])
+    let Some(take decoded) = wire.decode_strings(paths) else { return Error(()) }
+    assert(list.len(decoded) == 3 && decoded[0] == "/tmp/🎶.txt")
+    assert(decoded[1] == "/tmp/one\ntwo" && decoded[2] == "")
+    for n in 0 .. list.len(paths) {
+        if let Some(_) = wire.decode_strings(list.slice(paths, 0, n)) { return Error(()) }
+    }
+    // A forged count, an invalid UTF-8 byte and trailing data.
+    if let Some(_) = wire.decode_strings([255, 255, 255, 255]) { return Error(()) }
+    if let Some(_) = wire.decode_strings([1, 0, 0, 0, 1, 0, 0, 0, 255]) { return Error(()) }
+    if let Some(_) = wire.decode_strings([0, 0, 0, 0, 1]) { return Error(()) }
+    Ok(())
+}
+
+@test
+fn dialog_results_keep_request_ids_and_fail_closed_on_malformed_paths() -> Result[(), ()] {
+    let paths = wire.encode_strings(["/tmp/Notes.md"])
+    let Some(DialogFinished(id, result: FilesChosen(take files))) =
+        wire.desktop_event(host.EV_DIALOG, 11, 1, 0, take paths) else { return Error(()) }
+    assert(id == 11 && list.len(files) == 1 && files[0] == "/tmp/Notes.md")
+    let Some(DialogFinished(id: button_req, result: ButtonChosen(button))) =
+        wire.desktop_event(host.EV_DIALOG, 12, 2, 0, b"") else { return Error(()) }
+    assert(button_req == 12 && button == 0)
+    let Some(DialogFinished(id: _, result: DialogCancelled)) =
+        wire.desktop_event(host.EV_DIALOG, 13, 0, 0, b"") else { return Error(()) }
+    let Some(DialogFinished(id: _, result: DialogFailed)) =
+        wire.desktop_event(host.EV_DIALOG, 14, 1, 0, b"bad") else { return Error(()) }
+    let Some(DialogFinished(id: _, result: DialogFailed)) =
+        wire.desktop_event(host.EV_DIALOG, 15, 3, 0, b"") else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn desktop_events_use_typed_content_and_logical_points() -> Result[(), ()] {
+    let px = float.to_bits32(-1.5)
+    let py = float.to_bits32(31.25)
+    let Some(DragOver(x, y, kind: DropUrl)) =
+        wire.desktop_event(host.EV_DRAG, px, py, wire.PB_URL, b"") else { return Error(()) }
+    assert(float.eq(x, -1.5) && float.eq(y, 31.25))
+    let Some(DragLeave) = wire.desktop_event(host.EV_DRAG, px, py, 0, b"") else { return Error(()) }
+    let Some(DragFinished(copied: copied)) = wire.desktop_event(27, 1, 0, 0, b"") else { return Error(()) }
+    let Some(DragFinished(copied: cancelled)) = wire.desktop_event(27, 0, 0, 0, b"") else { return Error(()) }
+    assert(copied && !cancelled)
+    let Some(Drop(x: _, y: _, data: DroppedText(take text))) =
+        wire.desktop_event(host.EV_DROP, px, py, wire.PB_TEXT, b"note") else { return Error(()) }
+    assert(text == "note")
+    let Some(Drop(x: _, y: _, data: DroppedFiles(take paths))) =
+        wire.desktop_event(host.EV_DROP, px, py, wire.PB_FILES, wire.encode_strings(["/a", "/b"])) else { return Error(()) }
+    assert(list.len(paths) == 2 && paths[1] == "/b")
+    let Some(OpenFiles(take files)) = wire.desktop_event(host.EV_OPEN, wire.PB_FILES, 0, 0, wire.encode_strings(["/c"])) else {
+        return Error(())
+    }
+    assert(files[0] == "/c")
+    let Some(OpenUrl(take link)) = wire.desktop_event(host.EV_OPEN, wire.PB_URL, 0, 0, b"notes://a") else {
+        return Error(())
+    }
+    assert(link == "notes://a")
+    if let Some(_) = wire.desktop_event(host.EV_OPEN, wire.PB_URL, 0, 0, [255]) { return Error(()) }
+    if let Some(_) = wire.desktop_event(host.EV_DROP, 0, 0, wire.PB_PNG, b"") { return Error(()) }
+    Ok(())
+}
+
+@test
+fn each_root_receives_only_its_own_desktop_signals_in_order() -> Result[(), ()] {
+    let mut a: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(400.0, 300.0, 1.0)
+    let mut b: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(600.0, 400.0, 2.0)
+    let Some(take menu) = wire.desktop_event(host.EV_MENU, 125, 0, 0, b"") else { return Error(()) }
+    let Some(take active) = wire.desktop_event(host.EV_APP_STATE, 1, 0, 0, b"") else { return Error(()) }
+    ui_core.root.handle_desktop_event(mut a, take menu)
+    ui_core.root.handle_desktop_event(mut a, take active)
+    ui_core.root.handle_desktop_event(mut b, CloseRequested(quit: true))
+    assert(ui_core.root.needs_input_sync(a, 0))
+    let sigs = ui_core.root.drain_signals(mut a)
+    assert(!ui_core.root.needs_input_sync(a, 0))
+    assert(list.len(sigs) == 2 && list.len(b.signals) == 1)
+    assert(match sigs[0] { SigDesktop(MenuAction(id)) => id == 125, _ => false })
+    assert(match sigs[1] { SigDesktop(AppStateChanged(active, hidden)) => active && !hidden, _ => false })
+    assert(match b.signals[0] { SigDesktop(CloseRequested(quit)) => quit, _ => false })
+    Ok(())
+}
+
+@test
+fn geometry_preserves_negative_displays_and_distinct_content_and_frame_sizes() -> Result[(), ()] {
+    let f = float.to_bits32(800.0)
+    let h = float.to_bits32(600.0)
+    let s = float.to_bits32(2.0)
+    let screens = wire.decode_screens([
+        5, 0, 0, f, h, 0, 0, f, h, s, 120,
+        9, float.to_bits32(-800.0), 0, f, h, float.to_bits32(-800.0), 0, f, h, s, 60,
+    ], 2)
+    assert(screens[0].primary && screens[0].max_refresh_hz == 120)
+    assert(!screens[1].primary && float.eq(screens[1].work_area.x, -800.0))
+    assert(list.len(wire.decode_screens([5], 2)) == 0)
+    let Some(info) = wire.decode_window([0, 0, f, h, f, float.to_bits32(572.0), s, 9, 115]) else { return Error(()) }
+    assert(info.focused && info.visible && info.resizable && info.document_edited && info.always_on_top)
+    assert(!info.minimized && !info.fullscreen && !info.occluded && !info.maximized)
+    assert(info.screen_id == 9 && float.eq(info.content.h, 572.0) && float.eq(info.frame.h, 600.0))
+    if let Some(_) = wire.decode_window([0, 0]) { return Error(()) }
+    let prefs = wire.decode_settings(85, 0xff0000, "nl_NL")
+    assert(prefs.dark && prefs.reduce_motion && prefs.differentiate_without_color && prefs.app_active)
+    assert(!prefs.increase_contrast && !prefs.reduce_transparency && !prefs.voice_over && !prefs.app_hidden)
+    assert(prefs.locale == "nl_NL" && float.eq(prefs.accent.r, 1.0) && float.eq(prefs.accent.g, 0.0))
+    Ok(())
+}
+
+@test
+fn panels_and_menus_encode_native_options_and_limit_depth() -> Result[(), ()] {
+    let mut open = ui_core.desktop.file_dialog(OpenFile)
+    open.multiple = true
+    let encoded = wire.encode_panel(open)
+    assert(encoded[0] == 1 && encoded[4] == 1 && encoded[8] == 0)
+    let mut alert = ui_core.desktop.alert("Changes", "Discard?")
+    alert.style = Critical
+    alert.buttons = ["Cancel", "Discard"]
+    alert.cancel_button = Some(0)
+    let msg = wire.encode_alert(alert)
+    assert(msg[0] == 4 && msg[4] == 2 && msg[8] == 0)
+    let mut items: List[ui_core.desktop.MenuItem] = [ui_core.desktop.shortcut(513, "New", "n", ui_core.root.MOD_META)]
+    let Some(take popup) = wire.encode_popup(items) else { return Error(()) }
+    assert(popup[0] == 1 && popup[4] == 1 && popup[8] == 1 && popup[9] == 2 && popup[12] == 1)
+    for _ in 0u64 .. 16 {
+        let child = ui_core.desktop.Menu(title: "More", items: take items)
+        items = [Submenu(take child)]
+    }
+    if let Some(_) = wire.encode_popup(items) { return Error(()) }
     Ok(())
 }

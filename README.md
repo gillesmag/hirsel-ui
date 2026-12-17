@@ -16,7 +16,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **System notifications** (`ui_core.notify`, ported from Rune's `rune-notify`): an app posts a notification with a title, body, buttons and info pairs through the render root, and gets the click back as a signal with an activation token that brings its window forward. Linux speaks D-Bus itself (`org.freedesktop.Notifications`, or the portal in a Flatpak sandbox), macOS uses `UNUserNotificationCenter`, the web the browser's `Notification`. See `hosts/PROTOCOL.md`.
 - **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` + `ImageStore` buffers (including separable `KIND_BACKDROP_BLUR` and `KIND_LAYER` compositing), per-pixel `owners` provenance, RGBA8 PNG encoder, visual `diff_heatmap`, semantic `TestHarness` queries (`find_by_role`, `find_by_label`, `click_label`, `click_role`), virtual clock support, and `motion_gate` snap checks.
 - **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`, `zxdg_decoration_manager_v1`) + XKB (key repeat, multi-click, edge resize and move for app-drawn title bars) + `eventfd` on `thread: Initial`, paired with multi-pass Vulkan 1.3 dynamic rendering (real GPU `BackdropBlur` + `KIND_LAYER` offscreen targets, live swapchain, and headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`.
-- **`ui_host_darwin`** (`FFI-3`/`FFI-5`/`FFI-7`): AppKit (`objc_allocateClassPair` under `hdarw_`, zero `__objc_classlist`, `CADisplayLink`, `CALayer` sublayers, live-resize transaction presentation, main menu, full-size content view with traffic-light insets) on `thread: Initial`, paired with Metal (`shaders/uber.metal`) + `NSEvent` wake on `thread: Any`.
+- **`ui_host_darwin`** pairs AppKit and `CADisplayLink` on the initial thread with Metal on the Any lane. The [macOS guide and capability audit](docs/macos.md) covers multiple windows, native menus and sheets, selected documents, clipboard formats, drops, appearance and display settings, deep links, Dock and status items.
 - **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): a skeleton, not a working host, and not a workspace member. It has the two-module shape (`zx_port_wait` pump on `thread: Initial`, Vulkan submission on `thread: Any`) and connects to Flatland and `GraphicalPresenter`, but it writes no FIDL message, so no view is created, no input arrives and nothing is presented.
 - **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, `web/a11y_dom.js`, the ARIA mirror of the accessibility tree, and `web/notify.js`, system notifications through the browser's `Notification`).
 - **`tools/pyra`** (Hirsel, with `hirsel.ai/toml` from the registry): the `pyra` command. `pyra build DIR` compiles an app and packages it for the system it runs on; `pyra run DIR` opens the result. On macOS that is `target/bundle/macos/<Name>.app`, staged as Tauri's bundler does it: a generated `Info.plist`, the executable, icon and resources, one signature (ad hoc unless the app names an identity) and a registration with Launch Services. An app describes itself in a `pyra.toml` beside its `hirsel.hcfg` (`tools/pyra/manifest.hirsel` lists the keys). `tools/pyra/install.sh` builds it and installs the launcher in `~/.local/bin`; because a Hirsel program may only start programs an `Exec` grant pins by SHA-256, run it again after the compiler or macOS changes.
@@ -25,6 +25,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
   The workbench inspects its own UI. Its window is the `shell_page` shell: a sidebar that lists the pages by category of widget (Studio, Inputs, Selection and menus, Overlays and feedback, Containers, Data, Views, Content, Charts, Shell), one page per widget family. Sections fold, a filter field finds a page by its title or by a widget on it (Enter opens the first match), and the list is one tab stop with arrow keys and type-ahead. The sidebar resizes by its edge, closes with the toolbar button or Ctrl+Shift+B (Shift+Cmd+B on macOS) and peeks back in from the window's left edge. The toolbar is the window's title bar and names the open page's category and title. The Studio pages are Overview (an editable code panel and a 10,000-row virtual list), Scene tree, Pass metrics (counters, a frame-time chart, a table) and the [Interaction lab](docs/interaction-lab.md). The others show one family each, from Number field and Date picker through Table, Tree, Diff, Markdown, Rich text editor and the charts to the App shell. Light and dark themes, spring animations, a draggable divider, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle.
   The pages come from one table in `examples/workbench_app/nav.hirsel`; the comment at the top of `app.hirsel` says how to add one.
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
+- **[Hirsel Notes](examples/desktop_darwin/main.hirsel)** demonstrates independent Mac windows, native Open and Save As panels, text editing, drops, sharing and close confirmation. Its [package](examples/desktop_darwin/hirsel.hcfg) grants access to user-selected documents without a writable directory.
 - **`examples/notify_linux`**: a notification from a program with no window: `notify <title> [body] [button]...` posts it and prints the click.
 - **`examples/gpu_diff`**: Differential Vulkan-vs-CPU golden test harness rendering every scene primitive (including `BackdropBlur` and `KIND_LAYER`) through both `ui_test.raster` and `ui_host_linux.host.render_offscreen_rgba`, emitting visual diff heatmaps.
 - **`examples/gpu_diff_darwin`**: The same golden scene (`examples/gpu_diff/scene.hirsel`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff_{cpu,gpu,heatmap}.png` and `out/gpu_diff_status.txt`, and fails below 99% pixel parity (currently 99.79%, 102 of 49,152 pixels differ).
@@ -112,8 +113,10 @@ hirsel build --release -o out/workbench examples/workbench
 ./out/workbench
 ```
 
-For colour emoji on macOS, grant `Foreign("local/ui_host_darwin@0/host/DarwinText")`
-and call `ui_text.text.enable_emoji(mut root.fonts)` before laying out text.
+For installed TrueType faces and colour emoji on macOS, grant `Foreign("local/ui_host_darwin@0/host/DarwinText")`.
+Use `ui_host_darwin.host.register_font(text_cap, mut root.fonts, "Menlo-Regular")` for a named face
+or `register_ui_fonts` for regular, bold, italic and monospaced faces. Neither requires a directory grant.
+Call `ui_text.text.enable_emoji(mut root.fonts)` before laying out text.
 Use `ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut root, bg)`
 to draw a window. A headless client can call `ui_host_darwin.host.redraw_with_emoji(text_cap, mut root)`
 before CPU rasterization. The text capability works independently of the window and GPU.
@@ -123,9 +126,13 @@ Build and admit the macOS native host archives and run the macOS demos:
 
 ```bash
 ./ui_host_darwin/native/build.sh
+./ui_host_darwin/native/test-desktop.sh # Hidden AppKit windows, private pasteboard and temporary files
 ./ui_host_darwin/native/test-text.sh     # Checks colour emoji without opening a window
 ./ui_host_darwin/native/test-pointer.sh  # Opens a temporary window and panel
 hirsel check ui_host_darwin
+hirsel build examples/desktop_darwin -o target/desktop_darwin
+./target/desktop_darwin --smoke          # Draw and resize two hidden windows
+./target/desktop_darwin                  # Interactive Hirsel Notes
 hirsel build examples/demo_darwin -o target/demo_darwin
 ./target/demo_darwin
 hirsel build examples/workbench_darwin -o target/workbench_darwin

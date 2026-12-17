@@ -7,32 +7,12 @@
 // The loop draws on demand: it sleeps in the event wait while nothing changes, and turns
 // display-link ticks on only while something is in motion.
 
-fn load_font_or_zero[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir, path: String) -> u32 waits {
-    let mut raw: Bytes = list.new()
-    match std.file.read(fonts_root, mut raw, path) {
-        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
-            Ok(id) => id,
-            Error(_) => 0,
-        },
-        Error(_) => 0,
-    }
-}
-
-// The faces the turn bodies are set in. A face that is not installed falls back to the regular one.
-fn load_fonts[Msg](mut rr: ui_core.root.RenderRoot[Msg], fonts_root: Dir) -> chat_app.content.Fonts waits {
-    let regular = load_font_or_zero(mut rr, fonts_root, "Arial.ttf")
-    let bold = load_font_or_zero(mut rr, fonts_root, "Arial Bold.ttf")
-    let italic = load_font_or_zero(mut rr, fonts_root, "Arial Italic.ttf")
-    let mono = load_font_or_zero(mut rr, fonts_root, "Courier New.ttf")
-    if mono != 0 {
-        ui_text.text.register_fallback(mut rr.fonts, mono)
-    }
-    chat_app.content.Fonts(
-        regular: regular,
-        bold: if bold != 0 { bold } else { regular },
-        italic: if italic != 0 { italic } else { regular },
-        mono: if mono != 0 { mono } else { regular },
-    )
+fn load_fonts[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg], cap: Foreign[ui_host_darwin.host.DarwinText],
+) -> chat_app.content.Fonts waits {
+    let faces = ui_host_darwin.host.register_ui_fonts(cap, mut rr.fonts)
+    ui_text.text.enable_emoji(mut rr.fonts)
+    chat_app.content.Fonts(regular: faces.regular, bold: faces.bold, italic: faces.italic, mono: faces.mono)
 }
 
 fn choice_of(argv: Args) -> chat_app.run.Choice {
@@ -71,9 +51,9 @@ fn set_animating(win: ui_host_darwin.host.DarwinWindow, mut animating: bool, wan
     }
 }
 
-fn run_chat(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_root: Dir, turns: u64) -> Result[(), ui_host_darwin.host.HostError] waits {
+fn run_chat(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, text_cap: Foreign[ui_host_darwin.host.DarwinText], turns: u64) -> Result[(), ui_host_darwin.host.HostError] waits {
     let mut sess: ui_core.app.AppSession[chat_app.chat.Msg] = ui_core.app.session_new(chat_app.run.CHAT_W, chat_app.run.CHAT_H, ui_host_darwin.host.scale_factor(win))
-    let fonts = load_fonts(mut sess.root, fonts_root)
+    let fonts = load_fonts(mut sess.root, text_cap)
     let mut st = chat_app.chat.init(turns, fonts)
     // The chat draws its own top strip, the traffic lights in the sidebar; `chrome` says how
     // much room they take.
@@ -85,23 +65,28 @@ fn run_chat(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_root:
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
-        let input = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
+        let (input, take first) = ui_host_darwin.host.pump_app(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
         let now = seconds(clock)
 
         let mut changed = dirty
         dirty = false
-        let sigs = ui_core.root.drain_signals(mut sess.root)
-        for take s in take sigs {
-            changed = true
-            match chat_app.chat.on_signal(mut st, mut sess.root, take s, now) {
-                None => {},
-                Some(SigKeyAction(aid)) => {
-                    let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
-                },
-                Some(SigRequestAnimFrame) => { dirty = true },
-                // Title, cursor, IME, clipboard and moving the window by its top strip.
-                Some(other) => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
+        // A custom composer can ask for paste while handling a key.
+        // Settle its reply in this turn, before waiting for more input.
+        let mut sigs = take first
+        while list.len(sigs) > 0 {
+            for take s in replace(mut sigs, list.new()) {
+                changed = true
+                match chat_app.chat.on_signal(mut st, mut sess.root, take s, now) {
+                    None => {},
+                    Some(SigKeyAction(aid)) => {
+                        let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
+                    },
+                    Some(SigRequestAnimFrame) => { dirty = true },
+                    // The chat may return an extra copy or paste request of its own.
+                    Some(other) => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
+                }
             }
+            sigs = ui_host_darwin.host.drain_app_signals(mut win, mut sess.root)
         }
         if chat_app.chat.set_chrome(mut st, ui_host_darwin.host.chrome(win)) { changed = true }
         if ui_core.app.take_meter_dirty(mut sess) { changed = true }
@@ -119,7 +104,7 @@ fn run_chat(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_root:
             again = chat_app.run.chat_frame(mut sess, mut st, fonts.mono, now)
         }
         if input || changed {
-            ui_host_darwin.host.present_root(mut win, mut sess.root, bg())?
+            ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg())?
             let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
         }
         // Input the root took by itself (a wheel turn) shows up here and asks for a frame.
@@ -130,9 +115,9 @@ fn run_chat(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_root:
     Ok(())
 }
 
-fn run_infinite(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_root: Dir, turns: u64) -> Result[(), ui_host_darwin.host.HostError] waits {
+fn run_infinite(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, text_cap: Foreign[ui_host_darwin.host.DarwinText], turns: u64) -> Result[(), ui_host_darwin.host.HostError] waits {
     let mut sess: ui_core.app.AppSession[chat_app.infinite.Msg] = ui_core.app.session_new(chat_app.run.INFINITE_W, chat_app.run.INFINITE_H, ui_host_darwin.host.scale_factor(win))
-    let fonts = load_fonts(mut sess.root, fonts_root)
+    let fonts = load_fonts(mut sess.root, text_cap)
     let mut st = chat_app.infinite.init(turns, fonts)
     let mut dirty = true
     let mut animating = false
@@ -141,12 +126,11 @@ fn run_infinite(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_r
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
-        let input = ui_host_darwin.host.pump_into_root(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
+        let (input, take sigs) = ui_host_darwin.host.pump_app(mut win, mut sess.root, if animating { 16u32 } else { 500u32 })
         let now = seconds(clock)
 
         let mut changed = dirty
         dirty = false
-        let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             changed = true
             match chat_app.run.infinite_signal(mut st, take s, now) {
@@ -155,7 +139,7 @@ fn run_infinite(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_r
                     let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
                 },
                 Some(SigRequestAnimFrame) => { dirty = true },
-                Some(other) => { ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, other) },
+                Some(_) => {},
             }
         }
         if ui_core.app.take_meter_dirty(mut sess) { changed = true }
@@ -173,7 +157,7 @@ fn run_infinite(mut win: ui_host_darwin.host.DarwinWindow, clock: Clock, fonts_r
             again = chat_app.run.infinite_frame(mut sess, mut st, fonts.mono, now)
         }
         if input || changed {
-            ui_host_darwin.host.present_root(mut win, mut sess.root, bg())?
+            ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg())?
             let _ = ui_core.app.record_presented_frame(mut sess, std.clock.boot_ns(clock))
         }
         if !changed { again = chat_app.infinite.sync(mut st, mut sess.root, now) }
@@ -188,7 +172,7 @@ pub fn main(
     win_cap: Foreign[ui_host_darwin.host.DarwinWin],
     gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
     clock: Clock,
-    fonts_root: Dir,
+    text_cap: Foreign[ui_host_darwin.host.DarwinText],
 ) -> Result[(), ui_host_darwin.host.HostError] waits {
     let c = choice_of(argv)
     let w = if c.infinite { chat_app.run.INFINITE_W } else { chat_app.run.CHAT_W }
@@ -198,9 +182,9 @@ pub fn main(
     let no_metallib: Bytes = list.new()
     let mut win = ui_host_darwin.host.open_window(win_cap, gpu_cap, title, px(w), px(h), no_metallib)?
     let res = if c.infinite {
-        run_infinite(mut win, clock, fonts_root, c.turns)
+        run_infinite(mut win, clock, text_cap, c.turns)
     } else {
-        run_chat(mut win, clock, fonts_root, chat_app.run.chat_turns(c))
+        run_chat(mut win, clock, text_cap, chat_app.run.chat_turns(c))
     }
     ui_host_darwin.host.close_window(take win)
     res

@@ -82,8 +82,18 @@ enum {
     EV_IME_PREEDIT   = 13,
     EV_IME_COMMIT    = 14,
     EV_WINDOW_STATE  = 15,
-    EV_NOTIFY_CLICK  = 16, // a notification was clicked: hdarw_notify_take_click has it
+    EV_NOTIFY_CLICK  = 16,
     EV_NOTIFY_PERMISSION = 17, // a0: ui_core.notify permission code
+    EV_WINDOW_CHANGED = 18, // position, display, occlusion, visibility or miniaturization
+    EV_APP_STATE     = 19, // active, hidden, reopened
+    EV_SETTINGS      = 20, // appearance, accessibility, locale or displays
+    EV_MENU          = 21, // application-defined action
+    EV_DIALOG        = 22, // request, outcome, button index; file paths in payload
+    EV_DROP          = 23, // x, y, kind; file paths or text in payload
+    EV_OPEN          = 24, // files or deep links from Launch Services
+    EV_DRAG          = 25, // position and pasteboard types, or drag exit
+    EV_CLIPBOARD_CHANGED = 26, // low and high halves of changeCount
+    EV_DRAG_FINISHED = 27, // whether the outgoing drag was copied
 };
 
 // EV_WINDOW_STATE a0 bits (ui_core.window).
@@ -121,12 +131,6 @@ enum {
 #define NS_STYLE_FULLSCREEN        (1ull << 14)
 #define NS_STYLE_FULL_SIZE_CONTENT (1ull << 15)
 
-// Text payloads of IME events, taken by hdarw_ime_take_text in event order.
-// A poll may contain up to 64 keystrokes, with a preedit and commit
-// for one key. Keep their payload queue at least as large as the event ring.
-#define IME_QUEUE RING_CAP
-#define IME_TEXT_MAX 512u
-
 typedef struct { uint64_t location; uint64_t length; } NSRange;
 
 // ui_core.a11y.pack_wire: A11Y_NODE_WORDS words per node.
@@ -139,8 +143,17 @@ typedef struct { uint64_t location; uint64_t length; } NSRange;
 #define RING_CAP 256u
 #define EV_WORDS 8u
 #define MAX_SUBLAYERS 32u
+#define MAX_SURFACE 16384u // maximum Metal 2D texture dimension, in pixels
 
-typedef struct {
+// A payload belongs to its record, including on overflow. A poll moves ownership
+// to the delivered batch so that processing another window cannot disturb it.
+#include "darwin_selection.h"
+typedef struct { uint8_t *bytes; uint32_t len; uint32_t kind; Selection *selection; } Payload;
+#define PAYLOAD_LIMIT (64u * 1024u * 1024u)
+
+typedef struct DarwinWinState {
+    struct DarwinWinState *next;
+    uint32_t window_id;
     id window;
     id view;
     id metal_layer;
@@ -153,6 +166,19 @@ typedef struct {
     uint32_t height;
     float scale;
     BOOL closed;
+    BOOL prevent_close;
+    uint32_t drop_types;
+    id clipboard_data;
+    BOOL watch_clipboard;
+    uint64_t clipboard_count;
+    id custom_menu;
+    id dock_menu;
+    id status_item;
+    id popup;
+    CGPoint popup_at;
+    id sheet;
+    uint32_t sheet_id;
+    uint64_t sheet_generation;
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL low_latency;  // requested for this window outside live resize
     BOOL resized_since_tick;
@@ -164,9 +190,13 @@ typedef struct {
     // Pointer: whether it is over the view, which buttons the app saw go down (bit per
     // ui_core button), and the press a window drag starts from.
     BOOL pointer_inside;
+    BOOL control_click;
+    uint32_t cursor_kind;
     uint32_t buttons_down;
     id last_down_event;
     BOOL pending_drag;
+    id drag_event;     // primary mouseDragged: following this window's press
+    id drag_session;   // an outgoing AppKit drag, independent of window moves
 
     // Title bar drawn by the app in a full-size content view, and the window state last sent
     // as EV_WINDOW_STATE.
@@ -183,15 +213,16 @@ typedef struct {
     BOOL ime_active;
     BOOL ime_marked;   // a composition (preedit) is in progress
     BOOL ime_consumed; // the key event being handled produced text or changed the composition
-    char ime_text[IME_QUEUE][IME_TEXT_MAX];
-    uint32_t ime_len[IME_QUEUE];
-    uint32_t ime_head;
-    uint32_t ime_count;
+    id ime_text;
+    NSRange ime_selection;
+    id marked_text;
+    NSRange marked_selection;
 
     // Accessibility (hdarw_sync_a11y): one NSAccessibilityElement per ui_core.a11y node, kept
     // across syncs by node id so assistive clients see stable elements.
     id a11y_elems[A11Y_MAX];
     uint32_t a11y_ids[A11Y_MAX];
+    BOOL a11y_pressable[A11Y_MAX];
     CGRect a11y_rects[A11Y_MAX]; // node bounds in view points, for frames and for presses
     uint32_t a11y_count;
     id a11y_focused;
@@ -199,12 +230,46 @@ typedef struct {
     CGRect ime_rect;
 
     uint32_t ring[RING_CAP * EV_WORDS];
+    Payload queued[RING_CAP];
+    Payload delivered[RING_CAP];
+    uint32_t delivered_count;
     uint32_t ring_head;
     uint32_t ring_count;
+    uint32_t queued_bytes;
 } DarwinWinState;
 
-static DarwinWinState *g_active_win = NULL;
+// AppKit has a single event queue but every native view, event ring, sheet
+// and drawing surface belongs to exactly one window. Initial thread only.
+static DarwinWinState *g_windows;
+static DarwinWinState *g_retired;
+static uint32_t g_next_id;
 static Class g_view_cls = NULL;
+
+static DarwinWinState *for_view(id view) {
+    for (DarwinWinState *st = g_windows; st; st = st->next)
+        if (st->view == view && !st->closed) return st;
+    return NULL;
+}
+
+static DarwinWinState *for_window(id window) {
+    for (DarwinWinState *st = g_windows; st; st = st->next)
+        if (st->window == window && !st->closed) return st;
+    return NULL;
+}
+
+static DarwinWinState *for_id(uint32_t window_id) {
+    for (DarwinWinState *st = g_windows; st; st = st->next)
+        if (st->window_id == window_id && !st->closed) return st;
+    return NULL;
+}
+
+static DarwinWinState *front_window(void) {
+    DarwinWinState *st = for_window(MSG0(id, NSApp, sel_registerName("keyWindow")));
+    if (!st) st = for_window(MSG0(id, NSApp, sel_registerName("mainWindow")));
+    if (st) return st;
+    for (st = g_windows; st && st->closed; st = st->next) {}
+    return st;
+}
 
 // ============================================================================
 // Event fiber
@@ -223,14 +288,16 @@ static Class g_view_cls = NULL;
 #define FIBER_FRAME_WORDS 22u // x19..x30, d8..d15, padded to 176 bytes
 
 static id make_nsstring(const uint8_t *ptr, uint64_t len);
+static void notify_wake(void);
 
 // Defined by the GPU archive (darwin_gpu.c): the frame it rendered while the layer presents
 // with the transaction, retained, or NULL.
-extern void *hdarg_take_pending_drawable(void);
+extern void *hdarg_take_pending_drawable(void *layer);
 
 // Presents that frame on this (the initial) thread, inside the transaction AppKit is building.
-static void present_pending(void) {
-    id drawable = (id)hdarg_take_pending_drawable();
+static void present_pending(DarwinWinState *st) {
+    if (st->closed) return;
+    id drawable = (id)hdarg_take_pending_drawable(st->metal_layer);
     if (!drawable) return;
     MSG0(void, drawable, sel_registerName("present"));
     MSG0(void, drawable, sel_registerName("release"));
@@ -287,6 +354,13 @@ static void fiber_yield(void) {
 static void fiber_main(void) {
     for (;;) {
         pump_once();
+        // A window can be dropped while AppKit's stack is suspended. Once
+        // the pass returns there are no frames referring to its C state.
+        while (g_retired) {
+            DarwinWinState *st = g_retired;
+            g_retired = st->next;
+            free(st);
+        }
         fiber_yield();
     }
 }
@@ -313,19 +387,63 @@ static inline uint32_t f32_bits(float v) {
     return b;
 }
 
-static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-    if (!st) return;
-    if (st->ring_count >= RING_CAP) {
-        // Drop text with its event, including when a pointer flood evicts it.
-        uint32_t dropped = st->ring[st->ring_head * EV_WORDS];
-        if ((dropped == EV_IME_COMMIT || dropped == EV_IME_PREEDIT) && st->ime_count) {
-            st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
-            --st->ime_count;
-        }
-        st->ring_head = (st->ring_head + 1u) % RING_CAP;
-        st->ring_count -= 1u;
+static void free_payload(Payload *p) {
+    free_selection(p->selection);
+    free(p->bytes);
+    *p = (Payload){0};
+}
+
+static uint32_t ring_slot(DarwinWinState *st, uint32_t i) {
+    return (st->ring_head + i) % RING_CAP;
+}
+
+static BOOL motion(uint32_t kind) {
+    return kind == EV_FRAME_TICK || kind == EV_POINTER_MOVE || kind == EV_DRAG;
+}
+
+// Each of these carries a complete snapshot or asks the app to query one.
+// The final resize/scale must survive even if this window was slow to drain.
+static BOOL snapshot(uint32_t kind) {
+    return kind == EV_WINDOW_CHANGED || kind == EV_SETTINGS || kind == EV_RESIZE ||
+           kind == EV_SCALE || kind == EV_WINDOW_STATE || kind == EV_CLIPBOARD_CHANGED;
+}
+
+static void push_record(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1,
+                        uint32_t a2, uint32_t a3, Payload payload) {
+    if (!st || st->closed) { free_payload(&payload); return; }
+    if (st->ring_count && (snapshot(kind) || kind == EV_FRAME_TICK || kind == EV_DRAG)) {
+        uint32_t tail = ring_slot(st, st->ring_count - 1);
+        if (st->ring[tail * EV_WORDS] == kind) --st->ring_count;
     }
-    uint32_t slot = (st->ring_head + st->ring_count) % RING_CAP;
+    if (st->ring_count >= RING_CAP) {
+        // A window can be idle while another one pumps. Evict redundant
+        // snapshots and motion first, preserving dialog and close results.
+        uint32_t i = RING_CAP, oldest = RING_CAP;
+        for (uint32_t j = 0; j < RING_CAP; ++j) {
+            uint32_t old = st->ring[ring_slot(st, j) * EV_WORDS];
+            if (old == kind && (snapshot(kind) || kind == EV_CLOSE_REQ)) { i = j; break; }
+            if (i == RING_CAP && motion(old)) i = j;
+            if (oldest == RING_CAP && !snapshot(old) && old != EV_CLOSE_REQ && old != EV_DIALOG)
+                oldest = j;
+        }
+        if (i == RING_CAP) {
+            if (motion(kind)) { free_payload(&payload); return; }
+            i = oldest == RING_CAP ? 0 : oldest;
+        }
+        st->queued_bytes -= st->queued[ring_slot(st, i)].len;
+        free_payload(&st->queued[ring_slot(st, i)]);
+        for (; i > 0; --i) {
+            uint32_t to = ring_slot(st, i), from = ring_slot(st, i - 1);
+            memcpy(st->ring + to * EV_WORDS, st->ring + from * EV_WORDS, EV_WORDS * sizeof(uint32_t));
+            st->queued[to] = st->queued[from];
+        }
+        st->queued[st->ring_head] = (Payload){0};
+        st->ring_head = ring_slot(st, 1);
+        --st->ring_count;
+    }
+    uint32_t slot = ring_slot(st, st->ring_count++);
+    st->queued[slot] = payload;
+    st->queued_bytes += payload.len;
     uint32_t *dst = &st->ring[slot * EV_WORDS];
     dst[0] = kind;
     dst[1] = a0;
@@ -335,7 +453,43 @@ static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t 
     dst[5] = 0;
     dst[6] = (uint32_t)st->event_us;
     dst[7] = (uint32_t)(st->event_us >> 32);
-    st->ring_count += 1u;
+}
+
+static void push_event(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    push_record(st, kind, a0, a1, a2, a3, (Payload){0});
+}
+
+static BOOL push_bytes(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t a1,
+                       uint32_t a2, const void *bytes, uint64_t len) {
+    if (!st || st->closed || len > PAYLOAD_LIMIT - st->queued_bytes || (len && !bytes)) return 0;
+    uint8_t *copy = len ? malloc((size_t)len) : NULL;
+    if (len && !copy) return 0;
+    if (len) memcpy(copy, bytes, (size_t)len);
+    push_record(st, kind, a0, a1, a2, 0, (Payload){copy, (uint32_t)len, kind, NULL});
+    return 1;
+}
+
+// A short buffer is a size query. Never return a damaged string or a
+// half-decoded list. The payload lives through the current batch only.
+uint32_t hdarw_event_payload(void *win, uint32_t index, uint8_t *out, uint64_t cap) {
+    DarwinWinState *st = win;
+    if (!st || index >= st->delivered_count) return 0;
+    Payload *p = &st->delivered[index];
+    if (p->len && p->len <= cap && out) memcpy(out, p->bytes, p->len);
+    return p->len;
+}
+
+// Compatibility for the original sequential IME and notification interfaces.
+static uint32_t take_payload(DarwinWinState *st, uint32_t kind, uint8_t *out, uint64_t cap) {
+    if (!st) return 0;
+    for (uint32_t i = 0; i < st->delivered_count; ++i) {
+        Payload *p = &st->delivered[i];
+        if (p->kind != kind && !(kind == EV_IME_COMMIT && p->kind == EV_IME_PREEDIT)) continue;
+        uint32_t n = hdarw_event_payload(st, i, out, cap);
+        if (n <= cap) free_payload(p);
+        return n;
+    }
+    return 0;
 }
 
 static BOOL view_accepts_first_responder(id self, SEL _cmd) {
@@ -379,25 +533,28 @@ static void note_geometry(DarwinWinState *st) {
     uint32_t bw = b.size.width >= 1.0 ? (uint32_t)b.size.width : 1u;
     uint32_t bh = b.size.height >= 1.0 ? (uint32_t)b.size.height : 1u;
     CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
-    if (backing > 0.0 && (float)backing != st->scale) {
+    BOOL scale_changed = backing > 0.0 && (float)backing != st->scale;
+    if (scale_changed) {
         st->scale = (float)backing;
         MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, backing);
         push_event(st, EV_SCALE, (uint32_t)(st->scale * 120.0f), 0, 0, 0);
         // A new backing scale usually means a new screen, which may refresh at another rate.
         request_full_frame_rate(st);
     }
-    if (bw != st->width || bh != st->height) {
+    BOOL resized = bw != st->width || bh != st->height;
+    if (resized) {
         st->width = bw;
         st->height = bh;
         push_event(st, EV_RESIZE, bw, bh, 0, 0);
         // Zooming and unzooming show up as a size change.
         emit_window_state(st);
     }
+    if (scale_changed || resized) push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
 }
 
 static void view_on_display_link(id self, SEL _cmd, id link) {
     (void)self; (void)_cmd;
-    DarwinWinState *st = g_active_win;
+    DarwinWinState *st = for_view(self);
     if (!st || st->display_link != link) return;
     double interval = MSG0(double, link, sel_registerName("targetTimestamp"))
                     - MSG0(double, link, sel_registerName("timestamp"));
@@ -414,7 +571,7 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
     if (g_on_fiber && g_dispatching == 0 && g_waiting) {
         // The pump is idle in its event wait, which only an NSEvent or its timeout would end:
         // hand the tick to the app now, so frames follow the display and not that timeout.
-        fiber_yield();
+        notify_wake();
         return;
     }
     if (g_on_fiber && g_dispatching > 0) {
@@ -424,7 +581,7 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
         if (drawn) return;
         note_geometry(st);
         fiber_yield();
-        present_pending();
+        present_pending(st);
     }
 }
 
@@ -471,7 +628,7 @@ static void begin_live_resize(DarwinWinState *st) {
 // the frame is then presented in AppKit's transaction, so content and window edge move together.
 static void view_on_window_resize(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    DarwinWinState *st = g_active_win;
+    DarwinWinState *st = for_view(self);
     if (!st || st->closed) return;
     if (!st->sync_present && MSG0(BOOL, st->view, sel_registerName("inLiveResize"))) {
         begin_live_resize(st);
@@ -486,7 +643,7 @@ static void view_on_window_resize(id self, SEL _cmd, id note) {
         st->resized_since_tick = 1;
         fiber_yield();
         // The app has laid out and rendered at the new size: put that frame in this transaction.
-        present_pending();
+        present_pending(st);
     }
 }
 
@@ -495,14 +652,19 @@ static void a11y_update_frames(DarwinWinState *st);
 // The window moved: accessibility frames are in screen coordinates.
 static void view_on_window_move(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win && !g_active_win->closed) a11y_update_frames(g_active_win);
+    DarwinWinState *st = for_view(self);
+    if (st) {
+        a11y_update_frames(st);
+        push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
+    }
 }
 
 static void view_on_window_close(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win && !g_active_win->closed) {
-        g_active_win->closed = 1;
-        push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
+    DarwinWinState *st = for_view(self);
+    if (st) {
+        push_event(st, EV_CLOSE_REQ, 0, 0, 0, 0);
+        st->closed = 1;
     }
 }
 
@@ -542,25 +704,54 @@ static void emit_window_state(DarwinWinState *st) {
 
 static void view_on_fullscreen_change(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win) emit_window_state(g_active_win);
+    DarwinWinState *st = for_view(self);
+    if (st) {
+        emit_window_state(st);
+        push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
+    }
 }
+
+static void select_menu(DarwinWinState *st);
 
 static void view_on_become_key(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_FOCUS, 1, 0, 0, 0);
+    DarwinWinState *st = for_view(self);
+    select_menu(st);
+    push_event(st, EV_FOCUS, 1, 0, 0, 0);
+    push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
+}
+
+static void clear_drag_event(DarwinWinState *st) {
+    MSG0(void, st->drag_event, sel_registerName("release"));
+    st->drag_event = NULL;
 }
 
 static void view_on_resign_key(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
-    if (!g_active_win || g_active_win->closed) return;
-    g_active_win->buttons_down = 0;
-    g_active_win->pointer_inside = 0;
-    push_event(g_active_win, EV_FOCUS, 0, 0, 0, 0);
+    DarwinWinState *st = for_view(self);
+    if (!st) return;
+    st->buttons_down = 0;
+    clear_drag_event(st);
+    st->control_click = 0;
+    st->pointer_inside = 0;
+    push_event(st, EV_FOCUS, 0, 0, 0, 0);
+    push_event(st, EV_WINDOW_CHANGED, 0, 0, 0, 0);
+}
+
+static void apply_cursor(uint32_t cursor_kind) {
+    static const char *const names[6] = {
+        "arrowCursor", "pointingHandCursor", "IBeamCursor",
+        "resizeLeftRightCursor", "resizeUpDownCursor", "openHandCursor",
+    };
+    const char *name = names[cursor_kind < 6u ? cursor_kind : 0u];
+    id cursor = MSG0(id, (id)objc_getClass("NSCursor"), sel_registerName(name));
+    if (cursor) MSG0(void, cursor, sel_registerName("set"));
 }
 
 static void pointer_left(DarwinWinState *st) {
     if (!st->pointer_inside) return;
     st->pointer_inside = 0;
+    if (st->cursor_kind && MSG0(BOOL, st->window, sel_registerName("isKeyWindow"))) apply_cursor(0);
     push_event(st, EV_POINTER_LEAVE, 0, 0, 0, 0);
 }
 
@@ -568,7 +759,8 @@ static void pointer_left(DarwinWinState *st) {
 // so a drag keeps its pointer capture.
 static void view_mouse_exited(id self, SEL _cmd, id event) {
     (void)self; (void)_cmd; (void)event;
-    if (g_active_win && !g_active_win->closed) pointer_left(g_active_win);
+    DarwinWinState *st = for_view(self);
+    if (st && !st->buttons_down) pointer_left(st);
 }
 
 static void view_mouse_entered(id self, SEL _cmd, id event) {
@@ -578,18 +770,43 @@ static void view_mouse_entered(id self, SEL _cmd, id event) {
 // Quit from the app menu: a close request, so the app shuts down through its own loop.
 static void view_on_quit(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
-    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_CLOSE_REQ, 0, 0, 0, 0);
+    for (DarwinWinState *st = g_windows; st; st = st->next)
+        push_event(st, EV_CLOSE_REQ, 1, st->prevent_close, 0, 0);
+}
+
+// A protected window stays alive until the app explicitly closes its
+// DarwinWindow. This covers the traffic light and performClose: (Command-W).
+static BOOL view_should_close(id self, SEL _cmd, id window) {
+    (void)_cmd; (void)window;
+    DarwinWinState *st = for_view(self);
+    if (!st || !st->prevent_close) return 1;
+    push_event(st, EV_CLOSE_REQ, 0, 1, 0, 0);
+    return 0;
+}
+
+static uint64_t app_should_terminate(id self, SEL _cmd, id app) {
+    // Let Hirsel drop resources in order, just as on Command-Q.
+    if (!g_windows) return 1; // NSTerminateNow
+    view_on_quit(self, _cmd, app);
+    notify_wake();
+    return 0; // NSTerminateCancel
 }
 
 // An Edit menu item: its tag holds the ui_core key code in the low 16 bits and MOD_SHIFT
 // above them. The app gets the same key press its shortcut would have produced.
 static void view_on_edit(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd;
-    DarwinWinState *st = g_active_win;
-    if (!st || st->closed || !sender) return;
+    DarwinWinState *st = front_window();
+    if (!st || !sender) return;
     int64_t tag = MSG0(int64_t, sender, sel_registerName("tag"));
     uint32_t key = (uint32_t)tag & 0xffffu;
     uint32_t mods = MOD_META | (((uint32_t)tag >> 16) & MOD_SHIFT);
+    if (st->sheet || !for_window(MSG0(id, NSApp, sel_registerName("keyWindow")))) {
+        const char *op = key == 'A' ? "selectAll:" : key == 'C' ? "copy:" : key == 'X' ? "cut:" :
+                         key == 'V' ? "paste:" : (mods & MOD_SHIFT) ? "redo:" : "undo:";
+        MSG3(BOOL, NSApp, sel_registerName("sendAction:to:from:"), SEL, sel_registerName(op), id, NULL, id, sender);
+        return;
+    }
     push_event(st, EV_KEY_DOWN, 0u, key, mods, 0);
     push_event(st, EV_KEY_UP, 0u, key, mods, 0);
 }
@@ -598,97 +815,7 @@ static void view_on_edit(id self, SEL _cmd, id sender) {
 // NSTextInputClient: composition (preedit) and committed text from the input method
 // ============================================================================
 
-static void ime_push(DarwinWinState *st, uint32_t kind, id text, uint32_t sel_start, uint32_t sel_end) {
-    // `text` is an NSString or an NSAttributedString.
-    if (text && MSG1(BOOL, text, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAttributedString"))) {
-        text = MSG0(id, text, sel_registerName("string"));
-    }
-    const char *utf8 = text ? MSG0(const char *, text, sel_registerName("UTF8String")) : NULL;
-    size_t len = utf8 ? strlen(utf8) : 0u;
-    if (len >= IME_TEXT_MAX) {
-        len = IME_TEXT_MAX - 1u;
-        while (len && ((unsigned char)utf8[len] & 0xc0) == 0x80) --len;
-        if (sel_start > len) sel_start = (uint32_t)len;
-        if (sel_end > len) sel_end = (uint32_t)len;
-    }
-    // Reserve the record first so overflow discards its matching payload once.
-    push_event(st, kind, 0u, sel_start, sel_end, 0u);
-    if (st->ime_count >= IME_QUEUE) {
-        st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
-        st->ime_count -= 1u;
-    }
-    uint32_t slot = (st->ime_head + st->ime_count) % IME_QUEUE;
-    if (len) memcpy(st->ime_text[slot], utf8, len);
-    st->ime_len[slot] = (uint32_t)len;
-    st->ime_count += 1u;
-}
-
-// Byte offset in UTF-8 of a UTF-16 index into `str`.
-static uint32_t utf8_offset(id str, uint64_t utf16_index) {
-    if (!str) return 0u;
-    if (MSG1(BOOL, str, sel_registerName("isKindOfClass:"), Class, objc_getClass("NSAttributedString"))) {
-        str = MSG0(id, str, sel_registerName("string"));
-    }
-    uint64_t len = MSG0(uint64_t, str, sel_registerName("length"));
-    if (utf16_index > len) utf16_index = len;
-    id prefix = MSG1(id, str, sel_registerName("substringToIndex:"), uint64_t, utf16_index);
-    return (uint32_t)MSG1(uint64_t, prefix, sel_registerName("lengthOfBytesUsingEncoding:"), uint64_t, 4ull);
-}
-
-static void view_insert_text(id self, SEL _cmd, id text, NSRange replacement) {
-    (void)self; (void)_cmd; (void)replacement;
-    DarwinWinState *st = g_active_win;
-    if (!st) return;
-    st->ime_consumed = 1;
-    st->ime_marked = 0;
-    ime_push(st, EV_IME_COMMIT, text, 0u, 0u);
-}
-
-static void view_set_marked_text(id self, SEL _cmd, id text, NSRange selected, NSRange replacement) {
-    (void)self; (void)_cmd; (void)replacement;
-    DarwinWinState *st = g_active_win;
-    if (!st) return;
-    st->ime_consumed = 1;
-    uint32_t start = utf8_offset(text, selected.location);
-    uint32_t end = utf8_offset(text, selected.location + selected.length);
-    ime_push(st, EV_IME_PREEDIT, text, start, end);
-    st->ime_marked = st->ime_len[(st->ime_head + st->ime_count - 1u) % IME_QUEUE] > 0u;
-}
-
-static void view_unmark_text(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    DarwinWinState *st = g_active_win;
-    if (!st || !st->ime_marked) return;
-    st->ime_marked = 0;
-    ime_push(st, EV_IME_PREEDIT, NULL, 0u, 0u);
-}
-
-static NSRange view_selected_range(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    NSRange r = { NS_NOT_FOUND, 0u };
-    return r;
-}
-
-static NSRange view_marked_range(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    DarwinWinState *st = g_active_win;
-    NSRange r = { NS_NOT_FOUND, 0u };
-    if (st && st->ime_marked) {
-        r.location = 0u;
-        r.length = 1u;
-    }
-    return r;
-}
-
-static BOOL view_has_marked_text(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return g_active_win && g_active_win->ime_marked;
-}
-
-static id view_attributed_substring(id self, SEL _cmd, NSRange range, NSRange *actual) {
-    (void)self; (void)_cmd; (void)range; (void)actual;
-    return NULL;
-}
+#include "darwin_ime.h"
 
 static id view_valid_attributes(id self, SEL _cmd) {
     (void)self; (void)_cmd;
@@ -697,8 +824,9 @@ static id view_valid_attributes(id self, SEL _cmd) {
 
 // Where the candidate window goes: the caret rectangle the app reported, in screen coordinates.
 static CGRect view_first_rect(id self, SEL _cmd, NSRange range, NSRange *actual) {
-    (void)_cmd; (void)range; (void)actual;
-    DarwinWinState *st = g_active_win;
+    (void)range;
+    if (actual) *actual = view_selected_range(self, _cmd);
+    DarwinWinState *st = for_view(self);
     CGRect r = { { 0.0, 0.0 }, { 0.0, 0.0 } };
     if (!st || !st->window) return r;
     r = MSG2(CGRect, self, sel_registerName("convertRect:toView:"), CGRect, st->ime_rect, id, NULL);
@@ -719,9 +847,18 @@ static void view_do_command(id self, SEL _cmd, SEL command) {
 // The element VoiceOver should treat as focused inside the view.
 static id view_a11y_focused(id self, SEL _cmd) {
     (void)_cmd;
-    DarwinWinState *st = g_active_win;
+    DarwinWinState *st = for_view(self);
     return (st && st->a11y_focused) ? st->a11y_focused : self;
 }
+
+#include "darwin_wire.h"
+
+static void add_transfer_methods(Class cls);
+static uint32_t sample_clipboard(uint32_t timeout_ms);
+static void app_open_urls(id self, SEL cmd, id app, id urls);
+static void app_payload(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len);
+static id file_url(id path);
+#include "darwin_desktop.h"
 
 static void ensure_view_class(void) {
     if (g_view_cls) return;
@@ -732,6 +869,7 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first_responder, "B@:");
     class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
     class_addMethod(cls, sel_registerName("mouseDownCanMoveWindow"), (IMP)view_mouse_down_can_move_window, "B@:");
+    class_addMethod(cls, sel_registerName("windowShouldClose:"), (IMP)view_should_close, "B@:@");
     class_addMethod(cls, sel_registerName("hdarwOnTick:"), (IMP)view_on_display_link, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnClose:"), (IMP)view_on_window_close, "v@:@");
     class_addMethod(cls, sel_registerName("hdarwOnResize:"), (IMP)view_on_window_resize, "v@:@");
@@ -755,6 +893,8 @@ static void ensure_view_class(void) {
     class_addMethod(cls, sel_registerName("accessibilityFocusedUIElement"), (IMP)view_a11y_focused, "@@:");
     void *text_input = objc_getProtocol("NSTextInputClient");
     if (text_input) class_addProtocol(cls, text_input);
+    class_addMethod(cls, sel_registerName("hdarwOnWindowChange:"), (IMP)window_changed, "v@:@");
+    add_transfer_methods(cls);
     objc_registerClassPair(cls);
     g_view_cls = cls;
 }
@@ -853,6 +993,7 @@ static id add_submenu(id bar, const char *title) {
     id menu = MSG1(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")),
                    sel_registerName("initWithTitle:"), id, title_str);
     id item = MSG0(id, MSG0(id, (id)objc_getClass("NSMenuItem"), sel_registerName("alloc")), sel_registerName("init"));
+    MSG1(void, item, sel_registerName("setTitle:"), id, title_str);
     MSG1(void, item, sel_registerName("setSubmenu:"), id, menu);
     MSG1(void, bar, sel_registerName("addItem:"), id, item);
     MSG0(void, item, sel_registerName("release"));
@@ -860,6 +1001,8 @@ static id add_submenu(id bar, const char *title) {
     MSG0(void, title_str, sel_registerName("release"));
     return menu;
 }
+
+#include "darwin_menus.h"
 
 // The menu bar every Mac app is expected to have: the app menu (Hide, Quit), Edit and Window.
 // Edit items and Quit go to a target object of their own, which turns them into events for
@@ -870,10 +1013,32 @@ static void install_main_menu(id app) {
     if (!target_cls) return;
     class_addMethod(target_cls, sel_registerName("hdarwOnQuit:"), (IMP)view_on_quit, "v@:@");
     class_addMethod(target_cls, sel_registerName("hdarwOnEdit:"), (IMP)view_on_edit, "v@:@");
+    class_addMethod(target_cls, sel_registerName("applicationShouldTerminate:"), (IMP)app_should_terminate, "Q@:@");
+    class_addMethod(target_cls, sel_registerName("applicationShouldHandleReopen:hasVisibleWindows:"), (IMP)app_reopen, "B@:@B");
+    class_addMethod(target_cls, sel_registerName("hdarwOnSettings:"), (IMP)settings_changed, "v@:@");
+    class_addMethod(target_cls, sel_registerName("hdarwOnAppState:"), (IMP)app_changed, "v@:@");
+    class_addMethod(target_cls, sel_registerName("observeValueForKeyPath:ofObject:change:context:"), (IMP)appearance_changed, "v@:@@@^v");
+    class_addMethod(target_cls, sel_registerName("hdarwAction:"), (IMP)menu_action, "v@:@");
+    class_addMethod(target_cls, sel_registerName("validateMenuItem:"), (IMP)menu_validate, "B@:@");
+    class_addMethod(target_cls, sel_registerName("application:openURLs:"), (IMP)app_open_urls, "v@:@@");
+    class_addMethod(target_cls, sel_registerName("applicationDockMenu:"), (IMP)app_dock_menu, "@@:@");
     objc_registerClassPair(target_cls);
     // Lives as long as the process, like the menu that points at it.
     id target = MSG0(id, MSG0(id, (id)target_cls, sel_registerName("alloc")), sel_registerName("init"));
 
+    MSG1(void, app, sel_registerName("setDelegate:"), id, target);
+    observe_desktop(app, target);
+    menu_target = target;
+    services_menu = MSG1(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")),
+                         sel_registerName("initWithTitle:"), id, ns("Services"));
+    default_bar = new_standard_bar(app, target);
+    select_menu(NULL);
+    MSG1(void, app, sel_registerName("setServicesMenu:"), id, services_menu);
+    id types = array_of(ns("public.utf8-plain-text"));
+    MSG2(void, app, sel_registerName("registerServicesMenuSendTypes:returnTypes:"), id, types, id, types);
+}
+
+static id new_standard_bar(id app, id target) {
     id bar = MSG0(id, MSG0(id, (id)objc_getClass("NSMenu"), sel_registerName("alloc")), sel_registerName("init"));
 
     // The executable can be a helper. Use the same localized app name as the Dock.
@@ -884,17 +1049,25 @@ static void install_main_menu(id app) {
         name = MSG0(id, info, sel_registerName("processName"));
     }
     const char *name_utf8 = name ? MSG0(const char *, name, sel_registerName("UTF8String")) : NULL;
-    char hide_title[160], quit_title[160];
+    char about_title[160], hide_title[160], quit_title[160];
+    join_title(about_title, sizeof(about_title), "About ", name_utf8);
     join_title(hide_title, sizeof(hide_title), "Hide ", name_utf8);
     join_title(quit_title, sizeof(quit_title), "Quit ", name_utf8);
 
     // AppKit sets the title of the first submenu in the menu bar.
     id app_menu = add_submenu(bar, "");
+    add_menu_item(app_menu, about_title, "orderFrontStandardAboutPanel:", "", 0u, app, 0);
+    add_menu_separator(app_menu);
+    add_menu_item(app_menu, "Services", NULL, "", 0, NULL, 0);
+    add_menu_separator(app_menu);
     add_menu_item(app_menu, hide_title, "hide:", "h", NS_COMMAND, app, 0);
     add_menu_item(app_menu, "Hide Others", "hideOtherApplications:", "h", NS_COMMAND | NS_OPTION, app, 0);
     add_menu_item(app_menu, "Show All", "unhideAllApplications:", "", 0u, app, 0);
     add_menu_separator(app_menu);
     add_menu_item(app_menu, quit_title, "hdarwOnQuit:", "q", NS_COMMAND, target, 0);
+
+    id file_menu = add_submenu(bar, "File");
+    add_menu_item(file_menu, "Close Window", "performClose:", "w", NS_COMMAND, NULL, 0);
 
     id edit_menu = add_submenu(bar, "Edit");
     add_menu_item(edit_menu, "Undo", "hdarwOnEdit:", "z", NS_COMMAND, target, 'Z');
@@ -904,6 +1077,8 @@ static void install_main_menu(id app) {
     add_menu_item(edit_menu, "Copy", "hdarwOnEdit:", "c", NS_COMMAND, target, 'C');
     add_menu_item(edit_menu, "Paste", "hdarwOnEdit:", "v", NS_COMMAND, target, 'V');
     add_menu_item(edit_menu, "Select All", "hdarwOnEdit:", "a", NS_COMMAND, target, 'A');
+    add_menu_separator(edit_menu);
+    add_menu_item(edit_menu, "Emoji & Symbols", "orderFrontCharacterPalette:", "", 0u, app, 0);
 
     // A nil target sends these up the responder chain, where the key window answers them.
     id window_menu = add_submenu(bar, "Window");
@@ -912,21 +1087,21 @@ static void install_main_menu(id app) {
     add_menu_separator(window_menu);
     add_menu_item(window_menu, "Enter Full Screen", "toggleFullScreen:", "f", NS_COMMAND | NS_CONTROL, NULL, 0);
 
-    MSG1(void, app, sel_registerName("setMainMenu:"), id, bar);
-    MSG1(void, app, sel_registerName("setWindowsMenu:"), id, window_menu);
-    MSG0(void, bar, sel_registerName("release"));
+    add_menu_separator(window_menu);
+    add_menu_item(window_menu, "Bring All to Front", "arrangeInFront:", "", 0u, app, 0);
+    return bar;
 }
 
 // System notifications (defined below).
-typedef struct { uint8_t *bytes; uint32_t len; } NotifyClick;
-static uint32_t g_click_count;
+static void deliver_launch_events(DarwinWinState *st);
 static void notify_install_delegate(void);
 
-void *hdarw_open(
+void *hdarw_open_configured(
     const uint8_t *title_ptr, uint64_t title_len,
-    uint32_t width, uint32_t height,
+    uint32_t width, uint32_t height, uint32_t flags,
     uint64_t *out_meta_ptr, uint64_t out_meta_len)
 {
+    if (width > MAX_SURFACE || height > MAX_SURFACE) return NULL;
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)calloc(1, sizeof(DarwinWinState));
     if (!st) {
@@ -941,31 +1116,45 @@ void *hdarw_open(
     Class ns_app_cls = objc_getClass("NSApplication");
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     if (!app) app = NSApp;
+    static BOOL launched;
+    if (!launched) {
+        launched = 1;
 #ifdef HIRSEL_REPLAY_WINDOW
-    MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 1);
+        MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 1);
 #else
-    MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, 0);
+        // A bundled menu-bar utility can opt out of a Dock icon with the
+        // standard [macos.info] LSUIElement flag. Raw executables stay regular.
+        id bundle = MSG0(id, (id)objc_getClass("NSBundle"), sel_registerName("mainBundle"));
+        id agent = MSG1(id, bundle, sel_registerName("objectForInfoDictionaryKey:"), id, ns("LSUIElement"));
+        BOOL accessory = MSG0(BOOL, agent, sel_registerName("boolValue"));
+        MSG1(BOOL, app, sel_registerName("setActivationPolicy:"), int64_t, accessory ? 1 : 0);
 #endif
-    // The menu bar has to exist before the app finishes launching, or macOS shows only the
-    // app's name there.
-    static BOOL menu_installed = 0;
-    if (!menu_installed) {
-        menu_installed = 1;
+        // Install the app delegate before finishLaunching delivers open URLs.
         install_main_menu(app);
+        notify_install_delegate();
+        MSG0(void, app, sel_registerName("finishLaunching"));
     }
-    // The pump drives events itself instead of [NSApp run], so finish launching by hand.
-    MSG0(void, app, sel_registerName("finishLaunching"));
 
     ensure_view_class();
     CGRect frame = { { 120.0, 120.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
     uint64_t style_mask = 1u | 2u | 4u | 8u; // titled | closable | miniaturizable | resizable
 
+    if (flags & 2u) style_mask &= ~8ull;
+    st->prevent_close = (flags & 32u) != 0;
     Class ns_win_cls = objc_getClass("NSWindow");
     id win_alloc = MSG0(id, ns_win_cls, sel_registerName("alloc"));
     st->window = MSG4(id, win_alloc, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
                       CGRect, frame, uint64_t, style_mask, uint64_t, 2ull /* NSBackingStoreBuffered */, BOOL, 0);
     // hdarw_close owns the window's lifetime; a user close must not free it underneath us.
     MSG1(void, st->window, sel_registerName("setReleasedWhenClosed:"), BOOL, 0);
+    CGFloat initial_scale = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
+    if (initial_scale > 0) st->scale = (float)initial_scale;
+    if (st->width * st->scale > MAX_SURFACE || st->height * st->scale > MAX_SURFACE) {
+        MSG0(void, st->window, sel_registerName("release"));
+        free(st);
+        objc_autoreleasePoolPop(pool);
+        return NULL;
+    }
 
     CGRect bounds = { { 0.0, 0.0 }, { (CGFloat)st->width, (CGFloat)st->height } };
     id view_alloc = MSG0(id, g_view_cls ? g_view_cls : objc_getClass("NSView"), sel_registerName("alloc"));
@@ -974,6 +1163,19 @@ void *hdarw_open(
 
     Class metal_layer_cls = objc_getClass("CAMetalLayer");
     st->metal_layer = MSG0(id, metal_layer_cls, sel_registerName("layer"));
+    if (!st->window || !st->view || !st->metal_layer) {
+        MSG0(void, st->window, sel_registerName("release"));
+        MSG0(void, st->view, sel_registerName("release"));
+        free(st);
+        objc_autoreleasePoolPop(pool);
+        return NULL;
+    }
+    do { st->window_id = ++g_next_id; } while (!st->window_id || for_id(st->window_id));
+    st->next = g_windows;
+    g_windows = st;
+    MSG1(void, st->window, sel_registerName("setDelegate:"), id, st->view);
+    MSG1(void, st->window, sel_registerName("setTabbingMode:"), int64_t, 2); // disallowed
+    if (flags & 4u) MSG1(void, st->window, sel_registerName("setLevel:"), int64_t, 3);
     void *cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (cs) {
         MSG1(void, st->metal_layer, sel_registerName("setColorspace:"), void *, cs);
@@ -1021,7 +1223,11 @@ void *hdarw_open(
     MSG4(void, nc, sel_registerName("addObserver:selector:name:object:"),
          id, st->view, SEL, sel_registerName("hdarwOnResignKey:"), id, resign_note, id, st->window);
     MSG0(void, resign_note, sel_registerName("release"));
-
+    observe(nc, st->view, "hdarwOnWindowChange:", "NSWindowDidChangeScreenNotification", st->window);
+    observe(nc, st->view, "hdarwOnWindowChange:", "NSWindowDidChangeBackingPropertiesNotification", st->window);
+    observe(nc, st->view, "hdarwOnWindowChange:", "NSWindowDidMiniaturizeNotification", st->window);
+    observe(nc, st->view, "hdarwOnWindowChange:", "NSWindowDidDeminiaturizeNotification", st->window);
+    observe(nc, st->view, "hdarwOnWindowChange:", "NSWindowDidChangeOcclusionStateNotification", st->window);
 
     pin_contents_top_left(st);
 
@@ -1038,40 +1244,77 @@ void *hdarw_open(
     request_full_frame_rate(st);
 
     hdarw_set_title(st, title_ptr, title_len);
+    if (flags & 16u) hdarw_window_command(st, CMD_COMPACT_TITLEBAR);
+    else if (flags & 8u) hdarw_window_command(st, CMD_INTEGRATED_TITLEBAR_ON);
+    if (flags & 64u) MSG0(void, st->window, sel_registerName("center"));
+    else if (!(flags & 1u)) {
+        // Keep the new window's title bar distinct from its visible sibling.
+        DarwinWinState *previous = for_window(MSG0(id, app, sel_registerName("keyWindow")));
+        if (previous && previous != st) {
+            CGRect other = MSG0(CGRect, previous->window, sel_registerName("frame"));
+            CGPoint next = { other.origin.x + 22, other.origin.y + other.size.height - 22 };
+            MSG1(CGPoint, st->window, sel_registerName("cascadeTopLeftFromPoint:"), CGPoint, next);
+        }
+    }
 #ifdef HIRSEL_REPLAY_WINDOW
     // A native replay needs a drawable without taking keyboard or pointer input.
     MSG1(void, st->window, sel_registerName("setIgnoresMouseEvents:"), BOOL, 1);
     MSG0(void, st->window, sel_registerName("orderFrontRegardless"));
 #else
-    MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
-    MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
+    if (!(flags & 1u)) {
+        MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
+        MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
+    }
 #endif
     CGFloat backing = MSG0(CGFloat, st->window, sel_registerName("backingScaleFactor"));
     if (backing > 0.0) st->scale = (float)backing;
     MSG1(void, st->metal_layer, sel_registerName("setContentsScale:"), CGFloat, (CGFloat)st->scale);
 
-    g_active_win = st;
+    // A render root starts focused. An initially hidden window (or one
+    // still waiting for activation) has never received a resign-key note.
+    if (!MSG0(BOOL, st->window, sel_registerName("isKeyWindow")))
+        push_event(st, EV_FOCUS, 0, 0, 0, 0);
     emit_window_state(st);
-    // The delegate is in place before the first event is read, so the click that started the
-    // app is not lost; clicks that came before there was a window are announced now.
-    notify_install_delegate();
-    for (uint32_t k = 0; k < g_click_count; k++) push_event(st, EV_NOTIFY_CLICK, 0, 0, 0, 0);
+    deliver_launch_events(st);
     if (out_meta_ptr && out_meta_len >= 4u) {
         out_meta_ptr[0] = (uint64_t)(uintptr_t)st->metal_layer;
         // Wake token for hdarg_wake_pump: the NSApplication that receives its wake event.
         out_meta_ptr[1] = (uint64_t)(uintptr_t)app;
         out_meta_ptr[2] = (uint64_t)(uint32_t)(st->scale * 120.0f);
-        out_meta_ptr[3] = 0u;
+        out_meta_ptr[3] = st->window_id;
     }
 
     objc_autoreleasePoolPop(pool);
     return st;
 }
 
+void *hdarw_open(
+    const uint8_t *title_ptr, uint64_t title_len,
+    uint32_t width, uint32_t height,
+    uint64_t *out_meta_ptr, uint64_t out_meta_len)
+{
+    return hdarw_open_configured(title_ptr, title_len, width, height, 0, out_meta_ptr, out_meta_len);
+}
+
 void hdarw_close(void *win) {
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
     if (st) {
+        DarwinWinState **link = &g_windows;
+        while (*link && *link != st) link = &(*link)->next;
+        if (*link) *link = st->next;
+        if (st->custom_menu && MSG0(id, NSApp, sel_registerName("mainMenu")) == st->custom_menu)
+            select_menu(front_window());
+        MSG0(void, st->custom_menu, sel_registerName("release"));
+        MSG0(void, st->dock_menu, sel_registerName("release"));
+        remove_status_item(st);
+        MSG0(void, st->popup, sel_registerName("release"));
+        if (st->sheet) {
+            hdarw_cancel_dialog(st);
+            MSG0(void, st->sheet, sel_registerName("release"));
+            st->sheet = NULL;
+        }
+        MSG1(void, st->window, sel_registerName("setDelegate:"), id, NULL);
         if (st->display_link) {
             MSG0(void, st->display_link, sel_registerName("invalidate"));
         }
@@ -1080,6 +1323,11 @@ void hdarw_close(void *win) {
             id nc = MSG0(id, nc_cls, sel_registerName("defaultCenter"));
             MSG1(void, nc, sel_registerName("removeObserver:"), id, st->view);
         }
+        clear_mark(st);
+        clear_ime_context(st);
+        MSG0(void, st->clipboard_data, sel_registerName("release"));
+        clear_drag_event(st);
+        MSG0(void, st->drag_session, sel_registerName("release"));
         if (st->last_down_event) {
             MSG0(void, st->last_down_event, sel_registerName("release"));
             st->last_down_event = NULL;
@@ -1097,18 +1345,24 @@ void hdarw_close(void *win) {
         }
         st->a11y_count = 0u;
         st->a11y_focused = NULL;
-        if (g_active_win == st) g_active_win = NULL;
-        // A fiber suspended inside a tracking loop or an event wait still has frames that point at `st`.
-        if (g_dispatching == 0 && !g_waiting) free(st);
+        st->closed = 1;
+        for (uint32_t i = 0; i < RING_CAP; ++i) {
+            free_payload(&st->queued[i]);
+            free_payload(&st->delivered[i]);
+        }
+        if (g_dispatching || g_waiting) {
+            st->next = g_retired;
+            g_retired = st;
+        } else free(st);
     }
     objc_autoreleasePoolPop(pool);
 }
 
 // The nested tracking loop is over. Restore the window’s selected presentation mode.
 static void end_tracking(DarwinWinState *st) {
-    if (g_active_win == st && g_dispatching == 0 && st->sync_present) {
+    if (st && !st->closed && g_dispatching == 0 && st->sync_present) {
         st->sync_present = 0;
-        present_pending();
+        present_pending(st);
         MSG1(void, st->metal_layer, sel_registerName("setPresentsWithTransaction:"), BOOL, 0);
         if (st->low_latency) apply_low_latency(st, 1);
         st->resized_since_tick = 0;
@@ -1145,7 +1399,7 @@ static void run_window_drag(DarwinWinState *st) {
     MSG1(void, st->window, sel_registerName("performWindowDragWithEvent:"), id, ev);
     g_dispatching -= 1;
     end_tracking(st);
-    if (g_active_win != st) return;
+    if (st->closed) return;
     if (st->integrated_titlebar) MSG1(void, st->window, sel_registerName("setMovable:"), BOOL, 0);
     if (st->buttons_down & 1u) {
         st->buttons_down &= ~1u;
@@ -1161,7 +1415,7 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
     uint32_t ch = first_scalar(MSG0(id, ev, sel_registerName("charactersIgnoringModifiers")));
     if (ch >= 'A' && ch <= 'Z') ch += 32u;
     if (ch == 'q' && mods == MOD_META) {
-        push_event(st, EV_CLOSE_REQ, 0, 0, 0, 0);
+        view_on_quit(NULL, NULL, NULL);
         return 1;
     }
     const char *action = NULL;
@@ -1172,12 +1426,20 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
     } else if (ch == 'h' && mods == (MOD_META | MOD_ALT)) {
         action = "hideOtherApplications:";
         receiver = app;
+    } else if (ch == 'w' && mods == MOD_META) {
+        action = "performClose:";
     } else if (ch == 'm' && mods == MOD_META) {
         action = "performMiniaturize:";
     } else if (ch == 'f' && mods == (MOD_META | MOD_CTRL)) {
         action = "toggleFullScreen:";
     }
-    if (!action) return 0;
+    if (!action) {
+        // Preserve the text editor's physical down/up and repeat semantics.
+        if (mods == MOD_META && (ch == 'x' || ch == 'c' || ch == 'v' || ch == 'z' || ch == 'a')) return 0;
+        if (mods == (MOD_META | MOD_SHIFT) && ch == 'z') return 0;
+        if (!st->custom_menu) return 0;
+        return MSG1(BOOL, st->custom_menu, sel_registerName("performKeyEquivalent:"), id, ev);
+    }
     g_dispatching += 1;
     MSG1(void, receiver, sel_registerName(action), id, NULL);
     g_dispatching -= 1;
@@ -1200,48 +1462,54 @@ static void hover_at(DarwinWinState *st, CGPoint loc, CGPoint p) {
         pointer_left(st);
         return;
     }
+    if (!st->pointer_inside) apply_cursor(st->cursor_kind);
     st->pointer_inside = 1;
     push_event(st, EV_POINTER_MOVE, f32_bits((float)p.x), f32_bits((float)p.y), 0, 0);
 }
 
-// One pass of the AppKit event pump for the active window. Runs on the fiber, so it may be
-// suspended inside sendEvent and resumed by a later poll.
+// A single pass serves every window. Do not retain the polling window as
+// the input target: a key, pointer event or callback may belong to a sibling.
 static void pump_once(void) {
-    DarwinWinState *st = g_active_win;
-    if (!st) return;
     uint32_t timeout_ms = g_poll_timeout_ms;
     void *pool = objc_autoreleasePoolPush();
 
-    if (st->pending_drag) {
-        run_window_drag(st);
-        if (g_active_win != st) {
-            objc_autoreleasePoolPop(pool);
-            return;
+    for (DarwinWinState *w = g_windows; w; w = w->next) {
+        if (w->popup && !w->closed) {
+            run_popup(w);
+            break;
+        }
+        if (w->pending_drag && !w->closed) {
+            run_window_drag(w);
+            break; // a nested loop may have changed the list
         }
     }
+    timeout_ms = sample_clipboard(timeout_ms);
+    for (DarwinWinState *w = g_windows; w; w = w->next)
+        if (w->ring_count) timeout_ms = 0;
 
     Class ns_date = objc_getClass("NSDate");
     double secs = (double)timeout_ms / 1000.0;
-    id until = (st->ring_count > 0u || timeout_ms == 0u)
+    id until = timeout_ms == 0u
         ? MSG0(id, ns_date, sel_registerName("distantPast"))
         : MSG1(id, ns_date, sel_registerName("dateWithTimeIntervalSinceNow:"), double, secs);
 
     Class ns_app_cls = objc_getClass("NSApplication");
     id app = MSG0(id, ns_app_cls, sel_registerName("sharedApplication"));
     for (int i = 0; i < 64; i++) {
-        st->event_us = 0;
         g_waiting = 1;
         id ev = MSG4(id, app, sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"),
                      uint64_t, ~0ull, id, until, id, (id)NSDefaultRunLoopMode, BOOL, 1);
         g_waiting = 0;
-        // The window may have been closed while this wait was suspended.
-        if (g_active_win != st) break;
         if (!ev) break;
         until = MSG0(id, ns_date, sel_registerName("distantPast"));
 
         double ts = MSG0(double, ev, sel_registerName("timestamp"));
-        st->event_us = ts > 0 ? (uint64_t)(ts * 1e6) : 0;
         uint64_t etype = MSG0(uint64_t, ev, sel_registerName("type"));
+        id target = MSG0(id, ev, sel_registerName("window"));
+        if (!target && (etype == 10u || etype == 11u))
+            target = MSG0(id, app, sel_registerName("keyWindow"));
+        DarwinWinState *st = for_window(target);
+        if (st) st->event_us = ts > 0 ? (uint64_t)(ts * 1e6) : 0;
         BOOL is_down = etype == 1u || etype == 3u || etype == 25u;  // Left / Right / Other MouseDown
         BOOL is_up = etype == 2u || etype == 4u || etype == 26u;    // Left / Right / Other MouseUp
         BOOL is_drag = etype == 6u || etype == 7u || etype == 27u;  // Left / Right / Other MouseDragged
@@ -1250,9 +1518,19 @@ static void pump_once(void) {
         BOOL pointer = etype == 5u || is_down || is_up || is_drag;
         // A windowless event has screen coordinates. Never interpret those,
         // or coordinates in a panel, as positions in our content view.
-        if ((pointer || etype == 22u || etype == 30u) && MSG0(id, ev, sel_registerName("window")) != st->window) {
-            if (!st->buttons_down) pointer_left(st);
-        } else if (pointer) {
+        if (pointer || etype == 22u || etype == 30u) {
+            for (DarwinWinState *other = g_windows; other; other = other->next)
+                if (other != st && !other->buttons_down) pointer_left(other);
+        }
+        if (!st || st->sheet) {
+            // Let AppKit own its panels, field editors and their shortcuts.
+            g_dispatching += 1;
+            MSG1(void, app, sel_registerName("sendEvent:"), id, ev);
+            g_dispatching -= 1;
+            if (st) st->event_us = 0;
+            continue;
+        }
+        if (pointer) {
             CGPoint loc = MSG0(CGPoint, ev, sel_registerName("locationInWindow"));
             CGPoint p = content_point(st, loc);
             float fx = (float)p.x;
@@ -1263,6 +1541,11 @@ static void pump_once(void) {
             uint32_t button = 0u;
             BOOL known = 1;
             if (etype == 3u || etype == 4u) button = 1u;
+            // A Control-click is a secondary click on macOS. Match the
+            // release to the press even if Control was released first.
+            if (etype == 1u) st->control_click = inside && (event_mods(ev) & MOD_CTRL);
+            if ((etype == 1u || etype == 2u) && st->control_click) button = 1u;
+            if (etype == 2u) st->control_click = 0;
             if (etype == 25u || etype == 26u) {
                 button = 2u;
                 known = MSG0(int64_t, ev, sel_registerName("buttonNumber")) == 2;
@@ -1271,6 +1554,10 @@ static void pump_once(void) {
                 hover_at(st, loc, p);
             } else if (is_drag) {
                 // A drag keeps reporting past the window's edge: the app holds the capture.
+                if (etype == 6u && (st->buttons_down & 1u)) {
+                    clear_drag_event(st);
+                    st->drag_event = MSG0(id, ev, sel_registerName("retain"));
+                }
                 if (st->buttons_down) push_event(st, EV_POINTER_MOVE, f32_bits(fx), f32_bits(fy), 0, 0);
             } else if (is_down) {
                 if (inside && known) {
@@ -1280,6 +1567,7 @@ static void pump_once(void) {
                     st->pointer_inside = 1;
                     st->buttons_down |= 1u << button;
                     if (button == 0u) {
+                        clear_drag_event(st);
                         if (st->last_down_event) MSG0(void, st->last_down_event, sel_registerName("release"));
                         st->last_down_event = MSG0(id, ev, sel_registerName("retain"));
                         st->titlebar_acted = 0;
@@ -1290,6 +1578,7 @@ static void pump_once(void) {
                 }
             } else if (known && (st->buttons_down & (1u << button))) {
                 st->buttons_down &= ~(1u << button);
+                if (button == 0u) clear_drag_event(st);
                 push_event(st, EV_POINTER_UP, f32_bits(fx), f32_bits(fy), button, event_mods(ev));
                 if (!st->buttons_down && (!inside || !pointer_over_window(st, loc))) pointer_left(st);
             }
@@ -1323,11 +1612,11 @@ static void pump_once(void) {
             st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = MOD_CTRL;
         } else if (etype == 10u || etype == 11u) { // KeyDown / KeyUp
             uint32_t mods = event_mods(ev);
-            if (etype == 10u && (mods & MOD_META)) {
+            if (etype == 10u && (mods & (MOD_META | MOD_CTRL | MOD_ALT))) {
                 // Keys never reach sendEvent, so the menu bar's shortcuts are acted on here.
                 BOOL taken = menu_shortcut(st, app, ev, mods);
-                if (g_active_win != st) break;
-                if (taken) continue;
+                if (st->closed) break;
+                if (taken) { st->event_us = 0; continue; }
             }
             if (etype == 10u && st->ime_active) {
                 // Let the input method see the key first. Text it commits and compositions it
@@ -1336,8 +1625,8 @@ static void pump_once(void) {
                 st->ime_consumed = 0;
                 id ctx = MSG0(id, st->view, sel_registerName("inputContext"));
                 BOOL handled = ctx ? MSG1(BOOL, ctx, sel_registerName("handleEvent:"), id, ev) : 0;
-                if (g_active_win != st) break;
-                if (st->ime_consumed || (handled && was_marked)) continue;
+                if (st->closed) break;
+                if (st->ime_consumed || (handled && was_marked)) { st->event_us = 0; continue; }
             }
             uint16_t kc = MSG0(uint16_t, ev, sel_registerName("keyCode"));
             uint32_t cp = first_scalar(MSG0(id, ev, sel_registerName("characters")));
@@ -1355,16 +1644,21 @@ static void pump_once(void) {
             g_dispatching -= 1;
             end_tracking(st);
             // The window may have been closed and its state freed while this was suspended.
-            if (g_active_win != st) break;
+            if (st->closed) break;
             if (watch_titlebar && window_zoomed_or_miniaturized(st) != titlebar_state) st->titlebar_acted = 1;
             // The app decides whether a press starts a window move after this
             // batch. A second press must not replace last_down_event while a
             // decision for the released press is still outstanding.
             if (etype == 2u && st->integrated_titlebar) break;
         }
+        st->event_us = 0;
     }
 
-    if (g_active_win == st) { st->event_us = 0; note_geometry(st); }
+    sample_clipboard(0);
+    for (DarwinWinState *w = g_windows; w; w = w->next) {
+        w->event_us = 0;
+        note_geometry(w);
+    }
     objc_autoreleasePoolPop(pool);
 }
 
@@ -1374,17 +1668,32 @@ uint32_t hdarw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     g_poll_timeout_ms = timeout_ms;
     // No pool is held on this stack across the switch: the fiber's pools must nest on their own.
     if (!fiber_resume()) pump_once();
+    return hdarw_drain_events(win, ring_out_ptr, ring_out_len);
+}
 
+// Drain the other windows without advancing the shared event fiber. In
+// particular, live resize must wait for the owner of the resize to render.
+uint32_t hdarw_drain_events(void *win, uint32_t *ring_out_ptr, uint64_t ring_out_len) {
+    DarwinWinState *st = win;
+    if (!st) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    for (uint32_t i = 0; i < st->delivered_count; ++i) free_payload(&st->delivered[i]);
     uint64_t max_ev = ring_out_len / EV_WORDS;
     uint32_t emitted = 0u;
     while (st->ring_count > 0u && (uint64_t)emitted < max_ev) {
         uint32_t slot = st->ring_head;
+        st->delivered[emitted] = st->queued[slot];
+        st->queued_bytes -= st->queued[slot].len;
+        publish_selection(st->delivered[emitted].selection);
+        st->queued[slot] = (Payload){0};
         memcpy(&ring_out_ptr[(uint64_t)emitted * EV_WORDS], &st->ring[slot * EV_WORDS], EV_WORDS * sizeof(uint32_t));
         st->ring_head = (st->ring_head + 1u) % RING_CAP;
         st->ring_count -= 1u;
         emitted += 1u;
     }
 
+    st->delivered_count = emitted;
+    objc_autoreleasePoolPop(pool);
     return emitted;
 }
 
@@ -1513,22 +1822,26 @@ void hdarw_window_command(void *win, uint32_t command) {
 void hdarw_set_min_size(void *win, uint32_t width, uint32_t height) {
     DarwinWinState *st = (DarwinWinState *)win;
     if (!st || !st->window || st->closed) return;
-    CGSize size = { (CGFloat)width, (CGFloat)height };
-    MSG1(void, st->window, sel_registerName("setContentMinSize:"), CGSize, size);
+    void *pool = objc_autoreleasePoolPush();
+    CGSize max = MSG0(CGSize, st->window, sel_registerName("contentMaxSize"));
+    if (width <= max.width && height <= max.height &&
+        width * st->scale <= MAX_SURFACE && height * st->scale <= MAX_SURFACE) {
+        CGSize size = { (CGFloat)width, (CGFloat)height };
+        MSG1(void, st->window, sel_registerName("setContentMinSize:"), CGSize, size);
+    }
+    objc_autoreleasePoolPop(pool);
 }
 
 // ui_core.style cursor kinds: 0 default, 1 pointer, 2 text, 3 col-resize, 4 row-resize, 5 grab.
 void hdarw_set_cursor(void *win, uint32_t cursor_kind) {
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
-    if (st) {
-        static const char *const names[6] = {
-            "arrowCursor", "pointingHandCursor", "IBeamCursor",
-            "resizeLeftRightCursor", "resizeUpDownCursor", "openHandCursor",
-        };
-        const char *name = names[cursor_kind < 6u ? cursor_kind : 0u];
-        id cursor = MSG0(id, (id)objc_getClass("NSCursor"), sel_registerName(name));
-        if (cursor) MSG0(void, cursor, sel_registerName("set"));
+    if (st && !st->closed) {
+        // NSCursor is shared. A background window draining a stale leave
+        // event must not change the cursor over the new key window.
+        st->cursor_kind = cursor_kind;
+        if ((st->pointer_inside || st->buttons_down) && !st->sheet &&
+            MSG0(BOOL, st->window, sel_registerName("isKeyWindow"))) apply_cursor(cursor_kind);
     }
     objc_autoreleasePoolPop(pool);
 }
@@ -1680,23 +1993,40 @@ static void a11y_update_frames(DarwinWinState *st) {
 
 // -accessibilityPerformPress of an element (VoiceOver's VO+Space, Switch Control, ...): a click
 // at the centre of the node, delivered through the ordinary pointer events.
-static BOOL a11y_perform_press(id self, SEL _cmd) {
-    (void)_cmd;
-    DarwinWinState *st = g_active_win;
-    if (!st) return 0;
-    for (uint32_t k = 0; k < st->a11y_count; k++) {
-        if (st->a11y_elems[k] != self) continue;
-        CGRect r = st->a11y_rects[k];
-        uint32_t x = f32_bits((float)(r.origin.x + r.size.width * 0.5));
-        uint32_t y = f32_bits((float)(r.origin.y + r.size.height * 0.5));
-        push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
-        push_event(st, EV_POINTER_DOWN, x, y, 0, 1u << 8);
-        push_event(st, EV_POINTER_UP, x, y, 0, 0);
-        // An idle pump is asleep in its event wait; hand it the click now.
-        if (g_on_fiber && g_dispatching == 0 && g_waiting) fiber_yield();
-        return 1;
+static BOOL a11y_press(id self, BOOL perform) {
+    for (DarwinWinState *st = g_windows; st; st = st->next) {
+        if (st->closed || st->sheet) continue;
+        for (uint32_t k = 0; k < st->a11y_count; k++) {
+            if (st->a11y_elems[k] != self) continue;
+            if (!st->a11y_pressable[k] || !MSG0(BOOL, self, sel_registerName("isAccessibilityEnabled"))) return 0;
+            CGRect r = st->a11y_rects[k];
+            double cx = r.origin.x + r.size.width * 0.5, cy = r.origin.y + r.size.height * 0.5;
+            if (!(r.size.width > 0 && r.size.height > 0 &&
+                  cx >= 0 && cx < st->width && cy >= 0 && cy < st->height)) return 0;
+            if (!perform) return 1;
+            uint32_t x = f32_bits((float)cx), y = f32_bits((float)cy);
+            push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
+            push_event(st, EV_POINTER_DOWN, x, y, 0, 1u << 8);
+            push_event(st, EV_POINTER_UP, x, y, 0, 0);
+            // An idle pump is asleep in its event wait; hand it the click now.
+            if (g_on_fiber && g_dispatching == 0 && g_waiting) notify_wake();
+            return 1;
+        }
     }
     return 0;
+}
+
+static BOOL a11y_perform_press(id self, SEL cmd) {
+    (void)cmd;
+    return a11y_press(self, 1);
+}
+
+// A label can share its bounds with a real control. Do not offer a press
+// on passive text, images or containers just because the class implements it.
+static IMP a11y_base_allows;
+static BOOL a11y_allows(id self, SEL cmd, SEL selector) {
+    if (selector == sel_registerName("accessibilityPerformPress")) return a11y_press(self, 0);
+    return ((BOOL (*)(id, SEL, SEL))a11y_base_allows)(self, cmd, selector);
 }
 
 // NSAccessibilityElement with a press action. Created on first use, like the view class.
@@ -1707,6 +2037,9 @@ static Class a11y_element_class(void) {
     Class made = objc_allocateClassPair(base, "hdarw_A11yElement", 0);
     if (!made) return base;
     class_addMethod(made, sel_registerName("accessibilityPerformPress"), (IMP)a11y_perform_press, "B@:");
+    SEL allowed = sel_registerName("isAccessibilitySelectorAllowed:");
+    a11y_base_allows = MSG1(IMP, base, sel_registerName("instanceMethodForSelector:"), SEL, allowed);
+    if (a11y_base_allows) class_addMethod(made, allowed, (IMP)a11y_allows, "B@::");
     objc_registerClassPair(made);
     cls = made;
     return cls;
@@ -1735,6 +2068,7 @@ uint32_t hdarw_sync_a11y(
 
     static id elems[A11Y_MAX];
     static uint32_t ids[A11Y_MAX];
+    static BOOL pressable[A11Y_MAX];
     static CGRect rects[A11Y_MAX];
     static id kids[A11Y_MAX];            // NSMutableArray of an element's children, or NULL
     static uint32_t el_role[A11Y_MAX];
@@ -1796,6 +2130,7 @@ uint32_t hdarw_sync_a11y(
         count += 1u;
         elems[idx] = el;
         ids[idx] = node_id;
+        pressable[idx] = (flags & A11Y_CLICKABLE) || role == AR_TEXT_INPUT;
         kids[idx] = NULL;
         el_role[idx] = role;
         el_parent[idx] = parent;
@@ -1937,6 +2272,7 @@ uint32_t hdarw_sync_a11y(
     for (uint32_t i = 0; i < count; i++) {
         st->a11y_elems[i] = elems[i];
         st->a11y_ids[i] = ids[i];
+        st->a11y_pressable[i] = pressable[i];
         st->a11y_rects[i] = rects[i];
     }
     st->a11y_count = count;
@@ -1959,13 +2295,18 @@ uint32_t hdarw_sync_a11y(
 void hdarw_set_ime_active(void *win, uint32_t active) {
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
-    if (st) {
+    if (st && !st->closed) {
         BOOL on = active ? 1 : 0;
+        if (on && !st->sheet && MSG0(id, st->window, sel_registerName("firstResponder")) != st->view)
+            MSG1(BOOL, st->window, sel_registerName("makeFirstResponder:"), id, st->view);
+        if (!on) {
+            clear_mark(st);
+            clear_ime_context(st);
+        }
         if (!on && st->ime_active && st->view) {
             // Leaving the field abandons an unfinished composition.
             id ctx = MSG0(id, st->view, sel_registerName("inputContext"));
             if (ctx) MSG0(void, ctx, sel_registerName("discardMarkedText"));
-            st->ime_marked = 0;
         }
         st->ime_active = on;
     }
@@ -1974,62 +2315,11 @@ void hdarw_set_ime_active(void *win, uint32_t active) {
 
 // Copies the text of the oldest pending IME event into `out` and returns its length in bytes.
 uint32_t hdarw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    DarwinWinState *st = (DarwinWinState *)win;
-    if (!st || st->ime_count == 0u) return 0u;
-    uint32_t slot = st->ime_head;
-    uint32_t len = st->ime_len[slot];
-    if ((uint64_t)len > out_len) len = (uint32_t)out_len;
-    if (len) memcpy(out_ptr, st->ime_text[slot], len);
-    st->ime_head = (st->ime_head + 1u) % IME_QUEUE;
-    st->ime_count -= 1u;
-    return len;
+    return take_payload(win, EV_IME_COMMIT, out_ptr, out_len);
 }
 
-// NSPasteboardTypeString
-static id pasteboard_string_type(void) {
-    return make_nsstring((const uint8_t *)"public.utf8-plain-text", 22u);
-}
-
-int32_t hdarw_clipboard_set(void *win, const uint8_t *utf8_ptr, uint64_t utf8_len) {
-    (void)win;
-    void *pool = objc_autoreleasePoolPush();
-    int32_t rc = -1;
-    id board = MSG0(id, (id)objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"));
-    id text = make_nsstring(utf8_ptr, utf8_len);
-    id type = pasteboard_string_type();
-    if (board && text && type) {
-        MSG0(int64_t, board, sel_registerName("clearContents"));
-        rc = MSG2(BOOL, board, sel_registerName("setString:forType:"), id, text, id, type) ? 0 : -2;
-    }
-    if (text) MSG0(void, text, sel_registerName("release"));
-    if (type) MSG0(void, type, sel_registerName("release"));
-    objc_autoreleasePoolPop(pool);
-    return rc;
-}
-
-// Copies the pasteboard's text into `out` as UTF-8 and returns its length in bytes; text that
-// does not fit is cut at a character boundary.
-uint32_t hdarw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    (void)win;
-    void *pool = objc_autoreleasePoolPush();
-    uint32_t len = 0u;
-    id board = MSG0(id, (id)objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"));
-    id type = pasteboard_string_type();
-    id text = (board && type) ? MSG1(id, board, sel_registerName("stringForType:"), id, type) : NULL;
-    const char *utf8 = text ? MSG0(const char *, text, sel_registerName("UTF8String")) : NULL;
-    if (utf8) {
-        size_t n = strlen(utf8);
-        if ((uint64_t)n > out_len) {
-            n = (size_t)out_len;
-            while (n > 0u && ((uint8_t)utf8[n] & 0xc0u) == 0x80u) n -= 1u;
-        }
-        memcpy(out_ptr, utf8, n);
-        len = (uint32_t)n;
-    }
-    if (type) MSG0(void, type, sel_registerName("release"));
-    objc_autoreleasePoolPop(pool);
-    return len;
-}
+#include "darwin_transfer.h"
+#include "darwin_panels.h"
 
 // ============================================================================
 // System notifications (UNUserNotificationCenter), ported from Rune's rune-notify
@@ -2042,11 +2332,8 @@ uint32_t hdarw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
 // The centre calls its delegate and its completion handlers on queues of its own. Nothing
 // here touches this module's state from those: each hands an object to the main thread
 // (performSelectorOnMainThread:) and posts an application-defined event so the pump returns.
-// The completion handlers are blocks. They capture nothing, so each is one static block
-// literal built by hand (flag BLOCK_IS_GLOBAL: copying it is a no-op).
-
-// libSystem's blocks runtime: the class of a block that captures nothing.
-extern void *_NSConcreteGlobalBlock[32];
+// Completion blocks capture only integer ids. No borrowed buffers or
+// window pointers escape the call that starts an asynchronous request.
 
 // ui_core.notify permission codes.
 enum {
@@ -2069,23 +2356,41 @@ enum {
 #define NOTIFY_ACTIONS_MAX 10u
 #define NOTIFY_CATEGORIES_MAX 64u
 
-typedef struct {
-    void *isa;
-    int32_t flags;
-    int32_t reserved;
-    void *invoke;
-    const void *descriptor;
-} HdarwBlock;
+// Delegate messages can arrive inside finishLaunching, before the first
+// window exists. Keep only those messages here, then hand them off once.
+typedef struct { uint32_t arg; Payload payload; } LaunchEvent;
+static LaunchEvent g_launch[NOTIFY_CLICKS_MAX];
+static uint32_t g_launch_count;
+static uint32_t g_launch_bytes;
 
-static const struct { unsigned long reserved; unsigned long size; } g_block_desc = { 0ul, sizeof(HdarwBlock) };
+static void app_payload(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len) {
+    DarwinWinState *st = front_window();
+    if (st) {
+        push_bytes(st, kind, arg, 0, 0, bytes, len);
+        return;
+    }
+    if (g_launch_count == NOTIFY_CLICKS_MAX || !len || len > PAYLOAD_LIMIT - g_launch_bytes) return;
+    uint8_t *copy = malloc((size_t)len);
+    if (!copy) return;
+    memcpy(copy, bytes, (size_t)len);
+    g_launch[g_launch_count++] = (LaunchEvent){arg, {copy, (uint32_t)len, kind, NULL}};
+    g_launch_bytes += (uint32_t)len;
+}
 
-// The clicks waiting for hdarw_notify_take_click, in ui_core.notify.decode_click's wire form.
-static NotifyClick g_clicks[NOTIFY_CLICKS_MAX];
-static uint32_t g_click_head = 0u;
-static uint32_t g_click_count = 0u;
+static void deliver_launch_events(DarwinWinState *st) {
+    for (uint32_t i = 0; i < g_launch_count; ++i) {
+        LaunchEvent e = g_launch[i];
+        push_record(st, e.payload.kind, e.arg, 0, 0, 0, e.payload);
+        g_launch[i] = (LaunchEvent){0};
+    }
+    g_launch_count = 0;
+    g_launch_bytes = 0;
+}
 
 // Notifications posted while the answer about permission is on its way (their wire form).
-typedef struct { uint8_t *bytes; uint64_t len; } NotifyPending;
+typedef struct { uint8_t *bytes; uint64_t len; uint32_t owner, token; } NotifyPending;
+static uint32_t next_post;
+static id notify_owner_key; // unique per launch, immutable once the delegate is installed
 static NotifyPending g_pending[NOTIFY_PENDING_MAX];
 static uint32_t g_pending_count = 0u;
 
@@ -2098,12 +2403,6 @@ static uint32_t g_category_count = 0u;
 static id g_notify_delegate = NULL;
 static int g_notify_checked = 0;
 static BOOL g_notify_bundled = 0;
-
-static id auto_nsstring(const uint8_t *ptr, uint64_t len) {
-    id str = make_nsstring(ptr, len);
-    if (!str) str = make_nsstring((const uint8_t *)"", 0u);
-    return str ? MSG0(id, str, sel_registerName("autorelease")) : NULL;
-}
 
 // A bundled app with a bundle identifier, and the UserNotifications classes loaded.
 static BOOL notify_bundled(void) {
@@ -2150,59 +2449,13 @@ static void notify_to_main(const char *selector, id object) {
     notify_wake();
 }
 
-static id notify_number(uint32_t v) {
-    return MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithUnsignedInt:"), uint32_t, v);
-}
-
-// ---- wire form (ui_core.notify.encode) --------------------------------------------------
-
-typedef struct { const uint8_t *p; uint64_t at; uint64_t end; int ok; } WireIn;
-
-static uint32_t wire_u32(WireIn *w) {
-    if (!w->ok || w->at + 4u > w->end) { w->ok = 0; return 0u; }
-    const uint8_t *b = w->p + w->at;
-    w->at += 4u;
-    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-}
-
-// The next text as an autoreleased NSString (empty when the bytes are short or not UTF-8).
-static id wire_text(WireIn *w) {
-    uint64_t n = wire_u32(w);
-    if (!w->ok || w->at + n > w->end) { w->ok = 0; return auto_nsstring((const uint8_t *)"", 0u); }
-    id str = auto_nsstring(w->p + w->at, n);
-    w->at += n;
-    return str;
-}
-
-typedef struct { uint8_t *p; uint64_t len; uint64_t cap; int ok; } WireOut;
-
-static void out_bytes(WireOut *o, const void *src, uint64_t n) {
-    if (!o->ok) return;
-    if (o->len + n > o->cap) {
-        uint64_t cap = o->cap ? o->cap * 2u : 256u;
-        while (cap < o->len + n) cap *= 2u;
-        uint8_t *grown = (uint8_t *)realloc(o->p, (size_t)cap);
-        if (!grown) { o->ok = 0; return; }
-        o->p = grown;
-        o->cap = cap;
-    }
-    if (n) memcpy(o->p + o->len, src, (size_t)n);
-    o->len += n;
-}
-
-static void out_u32(WireOut *o, uint32_t v) {
-    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
-    out_bytes(o, b, 4u);
-}
-
-static void out_cstr(WireOut *o, const char *text) {
-    uint64_t n = text ? strlen(text) : 0u;
-    out_u32(o, (uint32_t)n);
-    out_bytes(o, text, n);
-}
-
-static void out_nsstring(WireOut *o, id str) {
-    out_cstr(o, str ? MSG0(const char *, str, sel_registerName("UTF8String")) : NULL);
+static void notify_reply(const char *selector, uint32_t target, uint32_t result) {
+    void *pool = objc_autoreleasePoolPush();
+    uint64_t packed = ((uint64_t)target << 32) | result;
+    id number = MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithUnsignedLongLong:"),
+                     uint64_t, packed);
+    notify_to_main(selector, number);
+    objc_autoreleasePoolPop(pool);
 }
 
 // ---- posting ----------------------------------------------------------------------------
@@ -2275,7 +2528,7 @@ static id notify_category(WireIn *w) {
 }
 
 // Hands the notification in `bytes` to the centre. Main thread, inside a pool.
-static void notify_add(const uint8_t *bytes, uint64_t len) {
+static void notify_add(const uint8_t *bytes, uint64_t len, uint32_t owner) {
     WireIn w = { bytes, 0u, len, 1 };
     uint32_t sound = wire_u32(&w);
     id ident = wire_text(&w);
@@ -2297,7 +2550,11 @@ static void notify_add(const uint8_t *bytes, uint64_t len) {
     if (!content) return;
     MSG1(void, content, sel_registerName("setTitle:"), id, title);
     MSG1(void, content, sel_registerName("setBody:"), id, body);
-    if (info) MSG1(void, content, sel_registerName("setUserInfo:"), id, info);
+    // NSNumber metadata is omitted by the string-pairs click encoder.
+    // The per-launch key prevents old clicks targeting recycled window ids.
+    id target = MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithUnsignedInt:"), uint32_t, owner);
+    if (notify_owner_key) MSG2(void, info, sel_registerName("setObject:forKey:"), id, target, id, notify_owner_key);
+    MSG1(void, content, sel_registerName("setUserInfo:"), id, info);
     if (sound) {
         id snd = MSG0(id, (id)objc_getClass("UNNotificationSound"), sel_registerName("defaultSound"));
         if (snd) MSG1(void, content, sel_registerName("setSound:"), id, snd);
@@ -2313,28 +2570,8 @@ static void notify_add(const uint8_t *bytes, uint64_t len) {
     MSG0(void, content, sel_registerName("release"));
 }
 
-// ---- blocks the centre calls back (any thread) --------------------------------------------
-
-// requestAuthorization for a post: the answer decides what happens to the waiting posts.
-static void block_post_authorized(void *block, BOOL granted, id error) {
-    (void)block; (void)error;
-    void *pool = objc_autoreleasePoolPush();
-    notify_to_main("hdarwNotifyAuthorized:", notify_number(granted ? 1u : 0u));
-    objc_autoreleasePoolPop(pool);
-}
-
-// requestAuthorization for hdarw_notify_permission(ask).
-static void block_permission_asked(void *block, BOOL granted, id error) {
-    (void)block; (void)error;
-    void *pool = objc_autoreleasePoolPush();
-    notify_to_main("hdarwNotifyPermission:", notify_number(granted ? PERM_ALLOWED : PERM_DENIED));
-    objc_autoreleasePoolPop(pool);
-}
-
-// getNotificationSettings: UNAuthorizationStatus to the ui_core.notify code.
-static void block_settings(void *block, id settings) {
-    (void)block;
-    void *pool = objc_autoreleasePoolPush();
+// UNAuthorizationStatus to the ui_core.notify code, on the centre's queue.
+static uint32_t permission_code(id settings) {
     uint32_t code = PERM_UNAVAILABLE;
     if (settings) {
         int64_t status = MSG0(int64_t, settings, sel_registerName("authorizationStatus"));
@@ -2343,20 +2580,7 @@ static void block_settings(void *block, id settings) {
         else if (status == 2 || status == 4) code = PERM_ALLOWED; // authorized, ephemeral
         else if (status == 3) code = PERM_PROVISIONAL;
     }
-    notify_to_main("hdarwNotifyPermission:", notify_number(code));
-    objc_autoreleasePoolPop(pool);
-}
-
-static HdarwBlock g_block_post_authorized;
-static HdarwBlock g_block_permission_asked;
-static HdarwBlock g_block_settings;
-
-static void notify_make_block(HdarwBlock *b, void *invoke) {
-    b->isa = _NSConcreteGlobalBlock;
-    b->flags = 1 << 28; // BLOCK_IS_GLOBAL
-    b->reserved = 0;
-    b->invoke = invoke;
-    b->descriptor = &g_block_desc;
+    return code;
 }
 
 // ---- the delegate ---------------------------------------------------------------------------
@@ -2385,6 +2609,12 @@ static id notify_click_data(id response) {
     }
 
     WireOut o = { NULL, 0u, 0u, 1 };
+    // A private routing word precedes the public wire bytes until the
+    // main thread looks up the owner. Never inspect g_windows on this queue.
+    id target = notify_owner_key ? MSG1(id, info, sel_registerName("objectForKey:"), id, notify_owner_key) : NULL;
+    uint32_t owner = MSG1(BOOL, target, is_kind, Class, objc_getClass("NSNumber")) ?
+        MSG0(uint32_t, target, sel_registerName("unsignedIntValue")) : 0;
+    out_u32(&o, owner);
     out_nsstring(&o, ident);
     out_cstr(&o, action_utf8);
     out_nsstring(&o, typed);
@@ -2417,18 +2647,18 @@ static id notify_click_data(id response) {
 }
 
 // userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:
-static void delegate_did_receive(id self, SEL _cmd, id center, id response, HdarwBlock *done) {
+static void delegate_did_receive(id self, SEL _cmd, id center, id response, void (^done)(void)) {
     (void)self; (void)_cmd; (void)center;
     void *pool = objc_autoreleasePoolPush();
     id data = notify_click_data(response);
     if (data) notify_to_main("hdarwNotifyClick:", data);
     objc_autoreleasePoolPop(pool);
-    if (done && done->invoke) ((void (*)(void *))done->invoke)(done);
+    if (done) done();
 }
 
 // userNotificationCenter:willPresentNotification:withCompletionHandler: shown as a banner and
 // in the list while the app is in front, with its sound when it has one.
-static void delegate_will_present(id self, SEL _cmd, id center, id notification, HdarwBlock *done) {
+static void delegate_will_present(id self, SEL _cmd, id center, id notification, void (^done)(uint64_t)) {
     (void)self; (void)_cmd; (void)center;
     void *pool = objc_autoreleasePoolPush();
     id request = notification ? MSG0(id, notification, sel_registerName("request")) : NULL;
@@ -2436,7 +2666,7 @@ static void delegate_will_present(id self, SEL _cmd, id center, id notification,
     id sound = content ? MSG0(id, content, sel_registerName("sound")) : NULL;
     uint64_t options = sound ? (UN_PRESENT_LIST_BANNER | UN_PRESENT_SOUND) : UN_PRESENT_LIST_BANNER;
     objc_autoreleasePoolPop(pool);
-    if (done && done->invoke) ((void (*)(void *, uint64_t))done->invoke)(done, options);
+    if (done) done(options);
 }
 
 // Main thread: a click arrived. `data` holds its wire form.
@@ -2444,44 +2674,41 @@ static void delegate_on_click(id self, SEL _cmd, id data) {
     (void)self; (void)_cmd;
     if (!data) return;
     uint64_t len = MSG0(uint64_t, data, sel_registerName("length"));
-    const void *bytes = MSG0(const void *, data, sel_registerName("bytes"));
-    if (!bytes || len == 0u || len > 0xffffffffull) return;
-    if (g_click_count >= NOTIFY_CLICKS_MAX) {
-        free(g_clicks[g_click_head].bytes);
-        g_click_head = (g_click_head + 1u) % NOTIFY_CLICKS_MAX;
-        g_click_count -= 1u;
-    }
-    uint8_t *copy = (uint8_t *)malloc((size_t)len);
-    if (!copy) return;
-    memcpy(copy, bytes, (size_t)len);
-    uint32_t slot = (g_click_head + g_click_count) % NOTIFY_CLICKS_MAX;
-    g_clicks[slot].bytes = copy;
-    g_clicks[slot].len = (uint32_t)len;
-    g_click_count += 1u;
-    // With no window yet the click waits; hdarw_open announces it.
-    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_NOTIFY_CLICK, 0, 0, 0, 0);
+    const uint8_t *bytes = MSG0(const uint8_t *, data, sel_registerName("bytes"));
+    if (!bytes || len <= 4 || len - 4 > PAYLOAD_LIMIT) return;
+    uint32_t owner;
+    memcpy(&owner, bytes, 4);
+    DarwinWinState *st = for_id(owner);
+    if (st) push_bytes(st, EV_NOTIFY_CLICK, 0, 0, 0, bytes + 4, len - 4);
+    else app_payload(EV_NOTIFY_CLICK, 0, bytes + 4, len - 4);
 }
 
-// Main thread: the answer about permission, as a ui_core.notify code.
 static void delegate_on_permission(id self, SEL _cmd, id number) {
     (void)self; (void)_cmd;
-    uint32_t code = number ? MSG0(uint32_t, number, sel_registerName("unsignedIntValue")) : PERM_UNAVAILABLE;
-    if (g_active_win && !g_active_win->closed) push_event(g_active_win, EV_NOTIFY_PERMISSION, code, 0, 0, 0);
+    uint64_t reply = MSG0(uint64_t, number, sel_registerName("unsignedLongLongValue"));
+    DarwinWinState *st = for_id((uint32_t)(reply >> 32));
+    if (st) push_event(st, EV_NOTIFY_PERMISSION, (uint32_t)reply, 0, 0, 0);
 }
 
-// Main thread: the answer to the authorization a post asked for. The waiting posts go to the
-// centre when it was given and are dropped when it was not.
+static void remove_pending_post(uint32_t at) {
+    free(g_pending[at].bytes);
+    --g_pending_count;
+    memmove(g_pending + at, g_pending + at + 1, (g_pending_count - at) * sizeof(*g_pending));
+    g_pending[g_pending_count] = (NotifyPending){0};
+}
+
+// Each answer applies to the matching post, even when two simultaneous
+// requests complete out of order or a notification was removed meanwhile.
 static void delegate_on_authorized(id self, SEL _cmd, id number) {
     (void)self; (void)_cmd;
-    BOOL granted = number && MSG0(uint32_t, number, sel_registerName("unsignedIntValue")) != 0u;
-    void *pool = objc_autoreleasePoolPush();
-    for (uint32_t k = 0; k < g_pending_count; k++) {
-        if (granted) notify_add(g_pending[k].bytes, g_pending[k].len);
-        free(g_pending[k].bytes);
-        g_pending[k].bytes = NULL;
+    uint64_t reply = MSG0(uint64_t, number, sel_registerName("unsignedLongLongValue"));
+    for (uint32_t i = 0; i < g_pending_count; ++i) {
+        NotifyPending post = g_pending[i];
+        if (post.token != (uint32_t)(reply >> 32)) continue;
+        if ((uint32_t)reply) notify_add(post.bytes, post.len, post.owner);
+        remove_pending_post(i);
+        break;
     }
-    g_pending_count = 0u;
-    objc_autoreleasePoolPop(pool);
 }
 
 // The centre holds its delegate weakly: this one lives as long as the process.
@@ -2502,9 +2729,8 @@ static void notify_install_delegate(void) {
         if (proto) class_addProtocol(cls, proto);
         objc_registerClassPair(cls);
     }
-    notify_make_block(&g_block_post_authorized, (void *)block_post_authorized);
-    notify_make_block(&g_block_permission_asked, (void *)block_permission_asked);
-    notify_make_block(&g_block_settings, (void *)block_settings);
+    id uuid = MSG0(id, (id)objc_getClass("NSUUID"), sel_registerName("UUID"));
+    notify_owner_key = MSG0(id, MSG0(id, uuid, sel_registerName("UUIDString")), sel_registerName("copy"));
     g_notify_delegate = MSG0(id, (id)cls, sel_registerName("new"));
     if (g_notify_delegate) MSG1(void, notify_center(), sel_registerName("setDelegate:"), id, g_notify_delegate);
 }
@@ -2524,7 +2750,8 @@ uint32_t hdarw_notify_available(void *win) {
 // permission; the notification goes to the centre once it is given. Returns 1 when it was
 // taken, 0 when there is no notification service here or no room.
 uint32_t hdarw_notify_post(void *win, const uint8_t *wire_ptr, uint64_t wire_len) {
-    (void)win;
+    DarwinWinState *st = win;
+    if (!st || st->closed || !wire_ptr || wire_len > PAYLOAD_LIMIT) return 0;
     void *pool = objc_autoreleasePoolPush();
     uint32_t taken = 0u;
     notify_install_delegate();
@@ -2532,13 +2759,14 @@ uint32_t hdarw_notify_post(void *win, const uint8_t *wire_ptr, uint64_t wire_len
         uint8_t *copy = (uint8_t *)malloc((size_t)wire_len);
         if (copy) {
             memcpy(copy, wire_ptr, (size_t)wire_len);
-            g_pending[g_pending_count].bytes = copy;
-            g_pending[g_pending_count].len = wire_len;
-            g_pending_count += 1u;
-            uint32_t sound = (uint32_t)wire_ptr[0];
-            uint64_t options = sound ? (UN_AUTH_OPTIONS | UN_AUTH_SOUND) : UN_AUTH_OPTIONS;
+            uint32_t token = ++next_post;
+            g_pending[g_pending_count++] = (NotifyPending){copy, wire_len, st->window_id, token};
+            uint64_t options = wire_ptr[0] ? (UN_AUTH_OPTIONS | UN_AUTH_SOUND) : UN_AUTH_OPTIONS;
+            void (^done)(BOOL, id) = ^(BOOL granted, id error) {
+                notify_reply("hdarwNotifyAuthorized:", token, granted && !error);
+            };
             MSG2(void, notify_center(), sel_registerName("requestAuthorizationWithOptions:completionHandler:"),
-                 uint64_t, options, void *, &g_block_post_authorized);
+                 uint64_t, options, id, (id)done);
             taken = 1u;
         }
     }
@@ -2560,6 +2788,13 @@ void hdarw_notify_remove(void *win, const uint8_t *wire_ptr, uint64_t wire_len) 
             if (w.ok && ids && ident) MSG1(void, ids, sel_registerName("addObject:"), id, ident);
         }
         if (w.ok && ids) {
+            for (uint32_t i = g_pending_count; i > 0; --i) {
+                NotifyPending post = g_pending[i - 1];
+                WireIn pending = {post.bytes, 4, post.len, 1};
+                id ident = wire_text(&pending);
+                if (ident && MSG1(BOOL, ids, sel_registerName("containsObject:"), id, ident))
+                    remove_pending_post(i - 1);
+            }
             id center = notify_center();
             MSG1(void, center, sel_registerName("removeDeliveredNotificationsWithIdentifiers:"), id, ids);
             MSG1(void, center, sel_registerName("removePendingNotificationRequestsWithIdentifiers:"), id, ids);
@@ -2574,14 +2809,21 @@ void hdarw_notify_permission(void *win, uint32_t ask) {
     DarwinWinState *st = (DarwinWinState *)win;
     void *pool = objc_autoreleasePoolPush();
     notify_install_delegate();
+    uint32_t owner = st ? st->window_id : 0;
     if (!g_notify_delegate) {
         push_event(st, EV_NOTIFY_PERMISSION, PERM_UNAVAILABLE, 0, 0, 0);
     } else if (ask) {
+        void (^done)(BOOL, id) = ^(BOOL granted, id error) {
+            uint32_t code = error ? PERM_UNAVAILABLE : granted ? PERM_ALLOWED : PERM_DENIED;
+            notify_reply("hdarwNotifyPermission:", owner, code);
+        };
         MSG2(void, notify_center(), sel_registerName("requestAuthorizationWithOptions:completionHandler:"),
-             uint64_t, UN_AUTH_OPTIONS, void *, &g_block_permission_asked);
+             uint64_t, UN_AUTH_OPTIONS, id, (id)done);
     } else {
-        MSG1(void, notify_center(), sel_registerName("getNotificationSettingsWithCompletionHandler:"),
-             void *, &g_block_settings);
+        void (^done)(id) = ^(id settings) {
+            notify_reply("hdarwNotifyPermission:", owner, permission_code(settings));
+        };
+        MSG1(void, notify_center(), sel_registerName("getNotificationSettingsWithCompletionHandler:"), id, (id)done);
     }
     objc_autoreleasePoolPop(pool);
 }
@@ -2589,19 +2831,7 @@ void hdarw_notify_permission(void *win, uint32_t ask) {
 // Copies the oldest pending click (ui_core.notify.decode_click's wire form) into `out` and
 // returns its length in bytes; 0 when there is none or it does not fit.
 uint32_t hdarw_notify_take_click(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    (void)win;
-    if (g_click_count == 0u) return 0u;
-    NotifyClick click = g_clicks[g_click_head];
-    g_clicks[g_click_head].bytes = NULL;
-    g_click_head = (g_click_head + 1u) % NOTIFY_CLICKS_MAX;
-    g_click_count -= 1u;
-    uint32_t len = 0u;
-    if (click.bytes && (uint64_t)click.len <= out_len) {
-        memcpy(out_ptr, click.bytes, click.len);
-        len = click.len;
-    }
-    free(click.bytes);
-    return len;
+    return take_payload(win, EV_NOTIFY_CLICK, out_ptr, out_len);
 }
 
 // Brings the window forward and focuses it, restoring it when it is miniaturized: what a
