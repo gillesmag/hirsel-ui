@@ -596,6 +596,7 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
         assert(sheet && owner == wa);
         NSSavePanel *panel = sheet;
         assert(panel.showsHiddenFiles && [panel.prompt isEqual:@"Choose"]);
+        assert([panel.message isEqual:@"Select a document"] && [panel.title isEqual:panel.message]);
         if (kind == 3) assert([panel.nameFieldStringValue isEqual:@"save me.txt"]);
         else {
             NSOpenPanel *open = sheet;

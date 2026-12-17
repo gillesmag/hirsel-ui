@@ -148,7 +148,7 @@ panel.extensions = ["txt", "md"]
 let started = mac.host.show_file_dialog(win, 42, panel)
 ```
 
-Use `OpenFolder` without extension filters, or `SaveFile` with a single `suggested_name`. `directory` must be an absolute path when supplied. File extensions omit the leading dot. `show_alert(win, id, alert)` uses `ui_core.desktop.alert(title, message)` with optional style, buttons and zero-based cancel button index.
+A nonempty `panel.title` also appears in the sheet’s message area. Use `OpenFolder` without extension filters, or `SaveFile` with a single `suggested_name`. `directory` must be an absolute path when supplied. File extensions omit the leading dot. `show_alert(win, id, alert)` uses `ui_core.desktop.alert(title, message)` with optional style, buttons and zero-based cancel button index.
 
 One sheet can be open per window. Reuse an id only after receiving its result. If the function returns `false` the request failed to start and there will be no completion. Otherwise keep pumping. `DialogFinished(id, result)` carries `FilesChosen(paths)`, `ButtonChosen(index)`, `DialogCancelled` or `DialogFailed`. `cancel_dialog` requests cancellation. Closing the window discards pending callbacks.
 
