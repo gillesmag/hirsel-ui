@@ -102,7 +102,12 @@ static id new_panel(WireIn *in, uint32_t kind) {
     }
     if (count) MSG1(void, panel, sel_registerName("setAllowedContentTypes:"), id, types);
     if (dir) MSG1(void, panel, sel_registerName("setDirectoryURL:"), id, dir);
-    if (MSG0(uint64_t, title, sel_registerName("length"))) MSG1(void, panel, sel_registerName("setTitle:"), id, title);
+    if (MSG0(uint64_t, title, sel_registerName("length"))) {
+        MSG1(void, panel, sel_registerName("setTitle:"), id, title);
+        // Attached sheets can omit the title bar. Keep the caller's
+        // instructions visible in the panel itself as well.
+        MSG1(void, panel, sel_registerName("setMessage:"), id, title);
+    }
     if (MSG0(uint64_t, prompt, sel_registerName("length"))) MSG1(void, panel, sel_registerName("setPrompt:"), id, prompt);
     MSG1(void, panel, sel_registerName("setCanCreateDirectories:"), BOOL, 1);
     MSG1(void, panel, sel_registerName("setShowsHiddenFiles:"), BOOL, hidden != 0);

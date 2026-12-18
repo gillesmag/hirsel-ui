@@ -639,6 +639,7 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
         assert(sheet && owner == wa);
         NSSavePanel *panel = sheet;
         assert(panel.showsHiddenFiles && [panel.prompt isEqual:@"Choose"]);
+        assert([panel.message isEqual:@"Select a document"] && [panel.title isEqual:panel.message]);
         if (kind == 3) assert([panel.nameFieldStringValue isEqual:@"save me.txt"]);
         else {
             NSOpenPanel *open = sheet;
@@ -844,6 +845,80 @@ static void auxiliaryMenus(Fixture *a) {
     testBar = nil;
     [item.menu update];
     assert(!item.menu.itemArray.firstObject.enabled);
+}
+
+static void shiftedCommands(Fixture *a, Fixture *b, NSWindow *wb) {
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        NSMutableData *data = [NSMutableData data];
+        put32(data, 2); putString(data, @"File"); put32(data, 2);
+        put32(data, 1); put32(data, 110); put32(data, 1); put32(data, 8);
+        putString(data, @"Save"); putString(data, @"s");
+        put32(data, 1); put32(data, 111); put32(data, enabled); put32(data, 9);
+        putString(data, @"Save a Copy…"); putString(data, @"s");
+        putString(data, @"View"); put32(data, 1);
+        put32(data, 1); put32(data, 112); put32(data, enabled); put32(data, 9);
+        putString(data, @"Split Down"); putString(data, @"d");
+        assert(hdarw_set_menu(b->host, data.bytes, data.length));
+        // A shifted menu binding must leave the unmodified letter with
+        // Command available to the focused editor (Select Next).
+        [NSApp postEvent:commandKey(wb, @"d", 2) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(b, Menu) && record(b, Key) && record(b, Key)[2] == 'D');
+        [NSApp postEvent:commandKey(wb, @"s", 1) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(a, Menu) && record(b, Menu) && record(b, Menu)[1] == 110);
+        // Shift can be represented in the key text as well as the flags.
+        // Never allow Save a Copy to fall through to Save.
+        for (NSString *key in @[@"S", @"s"]) {
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wb.windowNumber
+                context:nil characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:1] atStart:NO];
+            poll(a); drain(b);
+            assert(!record(a, Menu) && !record(b, Key));
+            if (enabled) assert(record(b, Menu) && record(b, Menu)[1] == 111);
+            else assert(!record(b, Menu));
+        }
+    }
+}
+
+static void closeShortcut(Fixture *a, Fixture *b, NSWindow *wb) {
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:wb];
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        NSMutableData *data = [NSMutableData data];
+        put32(data, 1); putString(data, @"File"); put32(data, 1);
+        put32(data, 1); put32(data, 129); put32(data, enabled); put32(data, 8);
+        putString(data, @"Close Tab"); putString(data, @"w");
+        assert(hdarw_set_menu(b->host, data.bytes, data.length));
+        NSMenu *bar = NSApp.mainMenu;
+        // A rejected replacement must not leave the shortcut pointing at its discarded menu.
+        put32(data, 0);
+        assert(!hdarw_set_menu(b->host, data.bytes, data.length));
+        assert(NSApp.mainMenu == bar);
+        NSMenu *file = [bar itemWithTitle:@"File"].submenu;
+        assert([file itemWithTitle:@"Close Tab"].keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        assert([file itemWithTitle:@"Close Window"].keyEquivalentModifierMask ==
+               (NSEventModifierFlagCommand | NSEventModifierFlagShift));
+        [NSApp postEvent:commandKey(wb, @"w", 13) atStart:NO];
+        poll(a); drain(b);
+        assert(!record(a, Menu) && !record(a, Close));
+        assert(!record(b, Key) && !record(b, Close));
+        if (enabled) assert(record(b, Menu) && record(b, Menu)[1] == 129);
+        else assert(!record(b, Menu));
+    }
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagShift
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wb.windowNumber
+        context:nil characters:@"W" charactersIgnoringModifiers:@"W" isARepeat:NO keyCode:13] atStart:NO];
+    poll(b); drain(a);
+    assert(record(b, Close) && !record(b, Close)[1] && record(b, Close)[2] && !record(b, Menu));
+    assert(!record(a, Close));
+    uint32_t none = 0;
+    assert(hdarw_set_menu(b->host, (const uint8_t *)&none, 4));
+    [NSApp postEvent:commandKey(wb, @"w", 13) atStart:NO];
+    poll(b);
+    assert(record(b, Close) && !record(b, Close)[1] && record(b, Close)[2] && !record(b, Menu));
 }
 
 static void menus(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
@@ -1427,6 +1502,8 @@ int main(int argc, char **argv) {
         dialogs(&a, wa, &b, wb);
         customSheets(&a, wa, &b, wb);
         menus(&a, wa, &b, wb);
+        shiftedCommands(&a, &b, wb);
+        closeShortcut(&a, &b, wb);
         auxiliaryMenus(&a);
         drops(&a, wa, &b);
         outgoing(&a, wa, &b);

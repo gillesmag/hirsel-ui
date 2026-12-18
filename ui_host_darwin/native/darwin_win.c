@@ -133,6 +133,15 @@ typedef struct { uint64_t location; uint64_t length; } NSRange;
 typedef struct { uint8_t *bytes; uint32_t len; uint32_t kind; Selection *selection; } Payload;
 #define PAYLOAD_LIMIT (64u * 1024u * 1024u)
 
+// AppKit can match a shifted Command key to the unshifted item when
+// the event contains a lowercase letter, or miss the shifted item when
+// it contains an uppercase one. Keep the explicit modifiers from the wire.
+// Items are borrowed from the window's current menu bar.
+typedef struct {
+    id close;
+    id command[2][26]; // [requires Shift][lowercase letter - 'a']
+} MenuKeys;
+
 typedef struct DarwinWinState {
     struct DarwinWinState *next;
     uint32_t window_id;
@@ -162,6 +171,7 @@ typedef struct DarwinWinState {
     BOOL watch_clipboard;
     uint64_t clipboard_count;
     id custom_menu;
+    MenuKeys menu_keys;
     id dock_menu;
     id status_item;
     id popup;
@@ -1474,7 +1484,12 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
     } else if (ch == 'h' && mods == (MOD_META | MOD_ALT)) {
         action = "hideOtherApplications:";
         receiver = app;
-    } else if (ch == 'w' && mods == MOD_META) {
+    } else if (ch == 'w' && mods == MOD_META && st->menu_keys.close) {
+        // A disabled Close Tab must never fall through to Close Window.
+        menu_action(NULL, NULL, st->menu_keys.close);
+        return 1;
+    } else if (ch == 'w' && (mods == MOD_META ||
+               (st->menu_keys.close && mods == (MOD_META | MOD_SHIFT)))) {
         action = "performClose:";
     } else if (ch == 'm' && mods == MOD_META) {
         action = "performMiniaturize:";
@@ -1486,6 +1501,18 @@ static BOOL menu_shortcut(DarwinWinState *st, id app, id ev, uint32_t mods) {
         if (mods == MOD_META && (ch == 'x' || ch == 'c' || ch == 'v' || ch == 'z' || ch == 'a')) return 0;
         if (mods == (MOD_META | MOD_SHIFT) && ch == 'z') return 0;
         if (!st->custom_menu) return 0;
+        if ((mods == MOD_META || mods == (MOD_META | MOD_SHIFT)) && ch >= 'a' && ch <= 'z') {
+            uint32_t index = ch - 'a';
+            unsigned shift = (mods & MOD_SHIFT) != 0;
+            id item = st->menu_keys.command[shift][index];
+            if (item) {
+                menu_action(NULL, NULL, item);
+                return 1; // Also consume a disabled command, e.g. Save a Copy.
+            }
+            // If only the other variant is registered, the app owns this
+            // key. AppKit can otherwise turn Command-D into Shift-Command-D.
+            if (st->menu_keys.command[!shift][index]) return 0;
+        }
         return MSG1(BOOL, st->custom_menu, sel_registerName("performKeyEquivalent:"), id, ev);
     }
     g_dispatching += 1;
