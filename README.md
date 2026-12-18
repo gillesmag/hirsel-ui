@@ -16,20 +16,21 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **System notifications** (`ui_core.notify`, ported from Rune's `rune-notify`): an app posts a notification with a title, body, buttons and info pairs through the render root, and gets the click back as a signal with an activation token that brings its window forward. Linux speaks D-Bus itself (`org.freedesktop.Notifications`, or the portal in a Flatpak sandbox), macOS uses `UNUserNotificationCenter`, the web the browser's `Notification`. See `hosts/PROTOCOL.md`.
 - **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` + `ImageStore` buffers (including separable `KIND_BACKDROP_BLUR` and `KIND_LAYER` compositing), per-pixel `owners` provenance, RGBA8 PNG encoder, visual `diff_heatmap`, semantic `TestHarness` queries (`find_by_role`, `find_by_label`, `click_label`, `click_role`), virtual clock support, and `motion_gate` snap checks.
 - **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`, `zxdg_decoration_manager_v1`) + XKB (key repeat, multi-click, edge resize and move for app-drawn title bars) + `eventfd` on `thread: Initial`, paired with multi-pass Vulkan 1.3 dynamic rendering (real GPU `BackdropBlur` + `KIND_LAYER` offscreen targets, live swapchain, and headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`.
-- **`ui_host_darwin`** pairs AppKit and `CADisplayLink` on the initial thread with Metal on the Any lane. The [macOS guide](docs/macos.md) covers windows, menus, drops, clipboard and system settings. See the [Flutter comparison](docs/macos-parity.md) and [native service and plugin guide](docs/macos-plugins.md) for embedded AppKit controls, WKWebView, video, device authentication, file storage, preferences, bookmarks and printing.
+- **`ui_host_darwin`** pairs AppKit and `CADisplayLink` on the initial thread with Metal on the Any lane. [Write a macOS app](docs/macos-apps.md) with Hirsel controls, editors, tables, outlines and panes. The [desktop host](docs/macos.md) supplies windows, menus, pasteboard, drops and system settings. Use [specialized views](ui_widgets/media.hirsel) for MapKit, PDFKit, Quick Look, WebKit and AVKit. See the [Flutter comparison](docs/macos-parity.md) and [plugin guide](docs/macos-plugins.md) for coverage and limits.
 - **`ui_host_fuchsia`** (`FFI-3`/`FFI-5`/`FFI-7`): a skeleton, not a working host, and not a workspace member. It has the two-module shape (`zx_port_wait` pump on `thread: Initial`, Vulkan submission on `thread: Any`) and connects to Flatland and `GraphicalPresenter`, but it writes no FIDL message, so no view is created, no input arrives and nothing is presented.
 - **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, `web/a11y_dom.js`, the ARIA mirror of the accessibility tree, and `web/notify.js`, system notifications through the browser's `Notification`).
-- **`tools/pyra`** (Hirsel, with `hirsel.ai/toml` from the registry): the `pyra` command. `pyra build DIR` compiles an app and packages it for the system it runs on; `pyra run DIR` opens the result. On macOS that is `target/bundle/macos/<Name>.app`, staged as Tauri's bundler does it: a generated `Info.plist`, the executable, icon and resources, one signature (ad hoc unless the app names an identity) and a registration with Launch Services. An app describes itself in a `pyra.toml` beside its `hirsel.hcfg` (`tools/pyra/manifest.hirsel` lists the keys). `tools/pyra/install.sh` builds it and installs the launcher in `~/.local/bin`; because a Hirsel program may only start programs an `Exec` grant pins by SHA-256, run it again after the compiler or macOS changes.
+- **[Pyra](docs/macos-apps.md)** builds and signs macOS app bundles. The Hirsel executable reads `pyra.toml`, runs the compiler and assembles the app. A pinned Python companion provides `create`, `sync`, `doctor`, `preview` and `distribute`. Install with `./tools/pyra/install.sh` and reinstall after compiler or macOS updates. The default destination is `~/.local/bin`.
 - **`examples/workbench_app`**: Hirsel Studio, the host-independent app (`app.hirsel`): its view, messages and state, and the one `on_signal` function every host hands the root's signals to.
 - **`examples/workbench`**, **`examples/workbench_darwin`** & **`examples/workbench_web`**: the hosts' entry points for it on Linux (Wayland + Vulkan, or headless 2x HiDPI PNG output when there is no compositor), macOS (AppKit + Metal) and the browser (`./examples/workbench_web/build.sh` builds `dist/`, `serve.py` serves it on port 8787).
   The workbench inspects its own UI. Its window is the `shell_page` shell: a sidebar that lists the pages by category of widget (Studio, Inputs, Selection and menus, Overlays and feedback, Containers, Data, Views, Content, Charts, Shell), one page per widget family. Sections fold, a filter field finds a page by its title or by a widget on it (Enter opens the first match), and the list is one tab stop with arrow keys and type-ahead. The sidebar resizes by its edge, closes with the toolbar button or Ctrl+Shift+B (Shift+Cmd+B on macOS) and peeks back in from the window's left edge. The toolbar is the window's title bar and names the open page's category and title. The Studio pages are Overview (an editable code panel and a 10,000-row virtual list), Scene tree, Pass metrics (counters, a frame-time chart, a table) and the [Interaction lab](docs/interaction-lab.md). The others show one family each, from Number field and Date picker through Table, Tree, Diff, Markdown, Rich text editor and the charts to the App shell. Light and dark themes, spring animations, a draggable divider, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle.
   The pages come from one table in `examples/workbench_app/nav.hirsel`; the comment at the top of `app.hirsel` says how to add one.
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
-- **[Hirsel Notes](examples/desktop_darwin/main.hirsel)** demonstrates independent Mac windows, native Open and Save As panels, text editing, drops, sharing and close confirmation. Its [package](examples/desktop_darwin/hirsel.hcfg) grants access to user-selected documents without a writable directory.
+- **[Hirsel Notes](examples/desktop_darwin/main.hirsel)** pairs a [portable editor and desktop layout](examples/notes_app/notes.hirsel) with independent macOS windows, Settings, menu commands, Open and Save As panels, close confirmation and optional restoration of recent documents. It needs no writable directory grant.
 - **`examples/notify_linux`**: a notification from a program with no window: `notify <title> [body] [button]...` posts it and prints the click.
 - **`examples/gpu_diff`**: Differential Vulkan-vs-CPU golden test harness rendering every scene primitive (including `BackdropBlur` and `KIND_LAYER`) through both `ui_test.raster` and `ui_host_linux.host.render_offscreen_rgba`, emitting visual diff heatmaps.
-- **[Hirsel Preview](examples/native_darwin/preview.hirsel)** embeds AppKit controls, a WebKit guide and a movie player. Try opening, remembering, copying and printing a photo or requesting device verification.
-- **`ui_apple_darwin`** provides optional [Photos, StoreKit 2, Keychain and Google Sign-In](docs/macos-apple-services.md) integrations for signed apps. Pyra builds Apple services and the Google SDK only when selected.
+- **[Hirsel Atlas](examples/atlas_darwin/main.hirsel)** uses a Hirsel toolbar to control a MapKit map, PDFKit viewer and Quick Look preview. Displaying a map requires no access to the device’s location.
+- **[Hirsel Preview](examples/native_darwin/preview.hirsel)** combines a Hirsel photo viewer and controls with a WebKit guide, movie player and map. Try opening, remembering, copying and printing a photo or requesting device verification.
+- **`ui_apple_darwin`** supplies optional [Photos, StoreKit 2, Keychain and Google Sign-In](docs/macos-apple-services.md) integrations and [device services](docs/macos-device-services.md) including camera, microphone, audio, screen recording, location, Bluetooth, contacts, calendar, Spotlight, iCloud and global shortcuts. Each has a separate grant.
 - **`ui_login_darwin`** adds an optional [system browser authorization flow](docs/macos-plugins.md#authentication) with PKCE and a registered callback.
 - **`examples/gpu_diff_darwin`**: The same golden scene (`examples/gpu_diff/scene.hirsel`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff_{cpu,gpu,heatmap}.png` and `out/gpu_diff_status.txt`, and fails below 99% pixel parity (currently 99.79%, 102 of 49,152 pixels differ).
 - **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring tree diff + `MemoNode`, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, SIMD `BoundsTree` batching, and 120 Hz spring stepping.
@@ -125,7 +126,17 @@ to draw a window. A headless client can call `ui_host_darwin.host.redraw_with_em
 before CPU rasterization. The text capability works independently of the window and GPU.
 Each cluster keeps its original UTF-8 byte offsets and shares a cached image across text styles.
 
-Build and admit the macOS native host archives and run the macOS demos:
+On Apple Silicon, [create a macOS app](docs/macos-apps.md) with a Hirsel UI and a map. Drop `--features maps` for a starter with no specialized views.
+
+```bash
+./tools/pyra/install.sh
+pyra create my_app --platform macos --features maps
+cd my_app
+pyra doctor
+pyra run
+```
+
+The repository includes the [native archives and macOS checks](docs/macos-verification.md). From the repository root, use the commands below to rebuild or test individual components.
 
 ```bash
 ./ui_host_darwin/native/build.sh
@@ -142,7 +153,7 @@ hirsel build examples/desktop_darwin -o target/desktop_darwin
 ./target/desktop_darwin --smoke          # Draw and resize two hidden windows
 ./target/desktop_darwin                  # Interactive Hirsel Notes
 ./tools/pyra/macos-host build examples/native_darwin -o target/native_darwin
-./target/native_darwin --smoke          # Native controls and local HTML
+./target/native_darwin --smoke           # Hirsel controls and specialized OS views
 hirsel build examples/demo_darwin -o target/demo_darwin
 ./target/demo_darwin
 hirsel build examples/workbench_darwin -o target/workbench_darwin
@@ -150,6 +161,8 @@ hirsel build examples/workbench_darwin -o target/workbench_darwin
 ./tools/pyra/install.sh                 # once: installs the `pyra` command
 pyra run examples/workbench_darwin      # System notifications need a bundle
 pyra run examples/native_darwin         # Interactive Hirsel Preview
+pyra run examples/atlas_darwin          # MapKit, PDFKit and Quick Look
+pyra run examples/desktop_darwin        # Notes with a stable preferences domain
 hirsel build --release examples/card_field_darwin -o target/card_field_darwin
 ./target/card_field_darwin
 ```

@@ -1,0 +1,355 @@
+// UI shared by a native window and the headless tests. No platform authorities.
+pub type Msg: key =
+    NewNote | OpenNote | SaveAs | Reopen(u64) | Settings | TogglePin | CopyAll | Paste
+    | Find | FindNext | FindPrevious | Done | Edit(ui_core.root.EditorAction)
+    | Side(ui_widgets.shell_page.ShellMsg) | Inspector | More | Dismiss
+    | History | Restore | Large | Mono | ClearHistory
+
+pub type Prefs { history: bool, restore: bool, large: bool, mono: bool }
+pub type Recent { id: u64, title: String }
+pub type State {
+    title: String,
+    text: String,
+    saved: String,
+    recent: u64,
+    pinned: bool,
+    status: String,
+    query: String,
+    searching: bool,
+    focus_after: u64,
+    shell: ui_widgets.shell_page.Shell,
+    more: ui_widgets.popover.Popover,
+}
+
+pub fn defaults() -> Prefs noalloc { Prefs(history: false, restore: false, large: false, mono: false) }
+pub fn editor() -> u64 noalloc { ui_core.vnode.key_str("note") }
+pub fn search() -> u64 noalloc { ui_core.vnode.key_str("find") }
+fn more_key() -> u64 noalloc { ui_core.vnode.key_str("options") }
+fn wrap(take msg: ui_widgets.shell_page.ShellMsg) -> Msg { Side(msg) }
+
+pub fn init(take title: String, take text: String, recent: u64) -> State {
+    let mut shell = ui_widgets.shell_page.shell_new(ui_core.vnode.key_str("notes"), 212.0)
+    shell.flat = true
+    shell.title_strip = true
+    ui_widgets.shell_page.add_inspector(mut shell, 204.0, false)
+    let saved = string.from(text)
+    State(title: take title, text: take text, saved: take saved, recent, pinned: false, status: "",
+        query: "", searching: false, focus_after: editor(), shell, more: ui_widgets.popover.popover_new())
+}
+
+pub fn edited(st: State) -> bool noalloc { st.text != st.saved }
+
+pub fn menus(st: State, recents: List[Recent]) -> List[ui_core.actions.Menu[Msg]] {
+    let cmd = ui_core.root.MOD_META
+    let mut files: List[ui_core.actions.Item[Msg]] = [
+        ui_core.actions.shortcut("new", "New Note", "n", cmd, NewNote),
+        ui_core.actions.shortcut("open", "Open…", "o", cmd, OpenNote),
+    ]
+    if list.len(recents) > 0 {
+        let mut items: List[ui_core.actions.Item[Msg]] = list.new()
+        for recent in recents {
+            list.push(mut items, ui_core.actions.action("recent.\(recent.id)", recent.title, Reopen(recent.id)))
+        }
+        list.push(mut items, Separator)
+        list.push(mut items, ui_core.actions.action("clear", "Clear Menu", ClearHistory))
+        list.push(mut files, Submenu(ui_core.actions.menu("Open Recent", take items)))
+    }
+    list.push(mut files, ui_core.actions.shortcut("save", "Save As…", "s", cmd, SaveAs))
+    [
+        ui_core.actions.menu("App", [ui_core.actions.shortcut("prefs", "Settings…", ",", cmd, Settings)]),
+        ui_core.actions.menu("File", take files),
+        ui_core.actions.menu("Edit", [
+            ui_core.actions.shortcut("find", "Find…", "f", cmd, Find),
+            ui_core.actions.state(ui_core.actions.shortcut("next", "Find Next", "g", cmd, FindNext), st.query != "", false),
+            ui_core.actions.state(ui_core.actions.shortcut("previous", "Find Previous", "g",
+                cmd | ui_core.root.MOD_SHIFT, FindPrevious), st.query != "", false),
+            ui_core.actions.state(ui_core.actions.action("copy", "Copy All", CopyAll), st.text != "", false),
+            ui_core.actions.action("paste", "Paste into Note", Paste),
+        ]),
+        ui_core.actions.menu("View", [
+            ui_core.actions.state(ui_core.actions.shortcut("sidebar", "Sidebar", "s", cmd | ui_core.root.MOD_CTRL,
+                Side(ShellToggle)), true, ui_widgets.shell_pane.is_open(st.shell.sidebar)),
+            ui_core.actions.state(ui_core.actions.shortcut("inspector", "Inspector", "i", cmd, Inspector),
+                true, ui_widgets.shell_pane.is_open(st.shell.inspector)),
+        ]),
+        ui_core.actions.menu("Window", [ui_core.actions.state(ui_core.actions.action("pin", "Keep on Top", TogglePin), true, st.pinned)]),
+    ]
+}
+
+fn label(th: ui_widgets.theme.Theme, value: String, muted: bool) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.text_v(string.from(value), [
+        FontId(th.font_ui), FontSize(13.0), TextColor(if muted { th.text_muted } else { th.text }), Ellipsis,
+    ])
+}
+
+fn tool(
+    th: ui_widgets.theme.Theme, name: String, glyph: u32, on: bool, msg: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        W(28.0), H(28.0), Shrink(0.0), Radius(7.0), AlignItems(AlignCenter), JustifyContent(JustifyCenter),
+    ]
+    if on { list.push(mut ops, Bg(th.selected)) }
+    if msg == More {
+        list.push(mut ops, SemPopup)
+        list.push(mut ops, SemExpanded(on))
+    }
+    ui_core.vnode.named(ui_core.vnode.pressable(
+        ui_core.vnode.key_str(name), ops, [Bg(th.hover)], [Bg(th.pressed)], Some(msg),
+        [ui_core.vnode.icon(glyph, 16.0, if on { th.accent } else { th.text })],
+    ), string.from(name))
+}
+
+fn entry(
+    th: ui_widgets.theme.Theme, id: u64, title: String, glyph: u32, selected: bool, msg: Msg,
+) -> ui_core.vnode.View[Msg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        Row, H(32.0), WPct(1.0), Radius(7.0), Gap(9.0), AlignItems(AlignCenter), Clip,
+        PadXY(x: 9.0, y: 0.0), Shrink(0.0),
+    ]
+    if selected { list.push(mut ops, Bg(th.selected)) }
+    ui_core.vnode.named(ui_core.vnode.pressable(id, ops, [Bg(th.hover)], [Bg(th.pressed)], Some(msg), [
+        ui_core.vnode.icon(glyph, 15.0, if selected { th.accent } else { th.text_muted }),
+        label(th, title, false),
+    ]), string.from(title))
+}
+
+fn sidebar(th: ui_widgets.theme.Theme, st: State, recents: List[Recent], prefs: Prefs) -> ui_core.vnode.View[Msg] {
+    let mut rows: List[ui_core.vnode.View[Msg]] = list.new()
+    for recent in recents {
+        list.push(mut rows, entry(th, ui_core.vnode.key_indexed("note-file", recent.id), recent.title,
+            ui_text.outline.ICON_FILE_TEXT, recent.id == st.recent, Reopen(recent.id)))
+    }
+    if list.len(rows) == 0 {
+        list.push(mut rows, ui_core.vnode.text_v(
+            if prefs.history { "Files you open will appear here." } else { "Turn on recent files in Settings to keep them here." },
+            [WPct(1.0), FontId(th.font_ui), FontSize(12.0), TextColor(th.text_muted), Pad(9.0)],
+        ))
+    }
+    ui_core.vnode.col([HGrow(1.0), MinH(0.0), WPct(1.0), Pad(8.0), Gap(2.0)], [
+        entry(th, ui_core.vnode.key_str("new"), "New Note", ui_text.outline.ICON_COMPOSE, false, NewNote),
+        entry(th, ui_core.vnode.key_str("open"), "Open…", ui_text.outline.ICON_FOLDER, false, OpenNote),
+        ui_core.vnode.text_v("Recent", [FontSize(12.0), FontId(th.font_ui), TextColor(th.text_muted), Pad(9.0)]),
+        ui_core.vnode.scroll_free(ui_core.vnode.key_str("recent-files"), [WPct(1.0), HGrow(1.0), MinH(0.0)],
+            ui_core.vnode.col([Gap(2.0), WPct(1.0)], take rows)),
+        entry(th, ui_core.vnode.key_str("prefs"), "Settings", ui_text.outline.ICON_SETTINGS, false, Settings),
+    ])
+}
+
+fn detail(th: ui_widgets.theme.Theme, name: String, value: String) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.row([WPct(1.0), H(24.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], [
+        label(th, name, true), label(th, value, false),
+    ])
+}
+
+fn inspector(th: ui_widgets.theme.Theme, st: State, bold: u32) -> ui_core.vnode.View[Msg] {
+    if !ui_widgets.shell_pane.is_open(st.shell.inspector) && !ui_widgets.shell_pane.pane_moving(st.shell.inspector, st.shell.clock) {
+        return ui_core.vnode.box_v([], [])
+    }
+    let mut words = 0u64
+    let mut lines = if st.text == "" { 0u64 } else { 1u64 }
+    let mut space = true
+    for c in string.as_bytes(st.text) {
+        if c == 10 { lines += 1 }
+        if space && c > 32 { words += 1 }
+        space = c <= 32
+    }
+    let size = string.byte_len(st.text)
+    ui_core.vnode.col([WPct(1.0), Pad(16.0), Gap(6.0), Clip], [
+        ui_core.vnode.text_v("Note Details", [FontId(bold), FontSize(14.0), TextColor(th.text)]),
+        label(th, st.title, true),
+        ui_core.vnode.box_v([WPct(1.0), H(1.0), Bg(th.border)], []),
+        detail(th, "Words", "\(words)"),
+        detail(th, "Lines", "\(lines)"),
+        detail(th, "Bytes", "\(size)"),
+        detail(th, "Encoding", "UTF-8"),
+        ui_widgets.controls.checkbox(th, ui_core.vnode.key_str("pin"), "Keep on top", st.pinned, TogglePin),
+    ])
+}
+
+fn options(th: ui_widgets.theme.Theme, st: State) -> ui_core.vnode.View[Msg] {
+    ui_widgets.popover.popover_view(th, more_key(), st.more, PlaceBottomEnd, 210.0, "Note actions",
+        tool(th, "More", ui_text.outline.ICON_ELLIPSIS, st.more.open, More), Dismiss, [
+            entry(th, ui_core.vnode.key_str("copy"), "Copy All", ui_text.outline.ICON_COPY, false, CopyAll),
+            entry(th, ui_core.vnode.key_str("paste"), "Paste", ui_text.outline.ICON_PASTE, false, Paste),
+            entry(th, ui_core.vnode.key_str("more-pin"), "Keep on Top", ui_text.outline.ICON_LAPTOP, st.pinned, TogglePin),
+            entry(th, ui_core.vnode.key_str("more-settings"), "Settings…", ui_text.outline.ICON_SETTINGS, false, Settings),
+        ])
+}
+
+fn paper(
+    th: ui_widgets.theme.Theme, st: State, prefs: Prefs, size: ui_widgets.shell_page.ShellSize,
+) -> ui_core.vnode.View[Msg] {
+    let count = string.byte_len(st.text)
+    let mut kids: List[ui_core.vnode.View[Msg]] = list.new()
+    if st.searching {
+        list.push(mut kids, ui_core.vnode.row([
+            W(size.w), H(42.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 0.0), Gap(4.0), Bg(th.bg),
+        ], [
+            ui_core.vnode.named(ui_core.vnode.text_input(search(), string.from(st.query), "Find in note",
+                [WGrow(1.0), MinW(0.0), H(28.0), FontId(th.font_ui), FontSize(13.0), TextColor(th.text), Bg(th.surface),
+                    Radius(6.0), PadXY(x: 7.0, y: 4.0), Border(width: 1.0, color: th.border), Clip],
+                [Border(width: 1.5, color: th.border_focus)], Some(FindNext)), "Find in note"),
+            tool(th, "Previous match", ui_text.outline.ICON_CHEVRON_UP, false, FindPrevious),
+            tool(th, "Next match", ui_text.outline.ICON_CHEVRON_DOWN, false, FindNext),
+            tool(th, "Done", ui_text.outline.ICON_CLOSE, false, Done),
+        ]))
+    }
+    let h = size.h - (if st.searching { 74.0f32 } else { 32.0f32 })
+    list.push(mut kids, ui_core.vnode.named(ui_core.vnode.text_area(editor(), string.from(st.text), "Write a note or drop text here",
+        [W(size.w), H(h), Pad(if float.lt(size.w, 340.0) { 12.0 } else { 24.0 }),
+            FontId(if prefs.mono { th.font_mono } else { th.font_ui }), FontSize(if prefs.large { 20.0 } else { 16.0 }),
+            Bg(th.surface), TextColor(th.text), Clip], [], None), "Note"))
+    let status = if st.status != "" { string.from(st.status) } else if edited(st) { "Edited" } else { "UTF-8" }
+    list.push(mut kids, ui_core.vnode.row([
+        W(size.w), H(32.0), PadXY(x: 12.0, y: 0.0), Gap(10.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween),
+    ], [
+        ui_core.vnode.text_v(take status, [FontId(th.font_ui), FontSize(12.0), TextColor(th.text_muted), Ellipsis]),
+        if count == 0 { ui_core.vnode.empty() } else {
+            ui_core.vnode.text_keyed(ui_core.vnode.key_str("drag-note"),
+                if float.lt(size.w, 330.0) { "\(count) bytes" } else { "Drag text · \(count) bytes" },
+                [FontId(th.font_ui), FontSize(12.0), TextColor(th.text_muted), Draggable, Cursor(CursorGrab), NoWrap])
+        },
+    ]))
+    ui_core.vnode.col([W(size.w), H(size.h)], take kids)
+}
+
+fn tree(
+    th: ui_widgets.theme.Theme, bold: u32, st: State, recents: List[Recent], prefs: Prefs,
+    vp: ui_core.geom.Size, chrome: ui_core.window.WindowChrome, undo: bool, redo: bool,
+) -> ui_core.vnode.View[Msg] {
+    let size = ui_widgets.shell_page.content_size(st.shell, vp.w, vp.h)
+    let mut lead: List[ui_core.vnode.View[Msg]] = list.new()
+    if float.ge(vp.w, 738.0) {
+        if undo { list.push(mut lead, tool(th, "Undo", ui_text.outline.ICON_ARROW_LEFT, false, Edit(Undo))) }
+        if redo { list.push(mut lead, tool(th, "Redo", ui_text.outline.ICON_ARROW_RIGHT, false, Edit(Redo))) }
+    }
+    let title: ui_core.vnode.View[Msg] = ui_core.vnode.text_v(if edited(st) { "\(st.title) · Edited" } else { string.from(st.title) },
+        [FontId(bold), FontSize(13.0), TextColor(th.text), Ellipsis])
+    let trailing: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.button(ui_core.vnode.key_str("save"), "Save As…",
+            [PadXY(x: 8.0, y: 6.0), FontId(th.font_ui), FontSize(13.0), TextColor(th.text), Radius(7.0)],
+            [Bg(th.hover)], SaveAs),
+        tool(th, "Find", ui_text.outline.ICON_SEARCH, st.searching, Find),
+        tool(th, "Inspector", ui_text.outline.ICON_PANEL_RIGHT, ui_widgets.shell_pane.is_open(st.shell.inspector), Inspector),
+        options(th, st),
+    ]
+    ui_widgets.shell_page.shell_view_with_sidebar_title(th, st.shell, vp.w, vp.h, chrome,
+        Some(ui_core.vnode.text_v("Notes", [FontId(bold), FontSize(14.0), TextColor(th.text)])),
+        sidebar(th, st, recents, prefs), take lead, take title, take trailing, paper(th, st, prefs, size),
+        inspector(th, st, bold), wrap)
+}
+
+// Reserve space for the editor even when the window shrinks while dragging a pane.
+fn fit(mut st: State, width: f32, reduce_motion: bool) noalloc {
+    let mut inspector_width = 0.0f32
+    if ui_widgets.shell_pane.is_open(st.shell.inspector) {
+        if float.lt(width, 630.0) { ui_widgets.shell_pane.set_open(mut st.shell.sidebar, false) }
+        let max_width = if ui_widgets.shell_pane.is_open(st.shell.sidebar) { width - 444.0f32 } else { width - 264.0f32 }
+        ui_widgets.shell_pane.set_range(mut st.shell.inspector, 176.0, std.float.min_f32(max_width, 340.0))
+        inspector_width = st.shell.inspector.width + 1.0
+    }
+    let reserved = std.float.max_f32(294.0, 264.0 + inspector_width)
+    ui_widgets.shell_pane.set_range(mut st.shell.sidebar, 176.0, std.float.min_f32(340.0, width - reserved))
+    if reduce_motion {
+        st.shell.sidebar.placed = false
+        st.shell.inspector.placed = false
+    }
+}
+
+pub fn render(
+    mut st: State, mut rr: ui_core.root.RenderRoot[Msg], th: ui_widgets.theme.Theme, bold: u32,
+    recents: List[Recent], prefs: Prefs, chrome: ui_core.window.WindowChrome, now: f64, reduce_motion: bool,
+) -> bool {
+    fit(mut st, rr.viewport.w, reduce_motion)
+    let _ = ui_core.root.set_focus_look(mut rr, ui_widgets.theme.focus_look(th))
+    let _ = ui_widgets.shell_page.tick(mut st.shell, now)
+    let _ = ui_widgets.popover.popover_sync(mut st.more, mut rr, more_key(), ui_core.vnode.key_str("copy"), now)
+    let body = tree(th, bold, st, recents, prefs, rr.viewport, chrome,
+        ui_core.root.can_edit(rr, editor(), Undo), ui_core.root.can_edit(rr, editor(), Redo))
+    ui_core.root.set_view(mut rr, take body)
+    if st.focus_after != 0 {
+        let _ = ui_core.root.focus_key(mut rr, st.focus_after)
+        st.focus_after = 0
+    }
+    let _ = ui_widgets.popover.popover_sync(mut st.more, mut rr, more_key(), ui_core.vnode.key_str("copy"), now)
+    let changed = ui_widgets.shell_page.sync(mut st.shell, mut rr, now)
+    changed || ui_widgets.shell_page.wants_frames(st.shell, now) || ui_widgets.popover.popover_moving(st.more)
+}
+
+fn find(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], direction: ui_core.root.FindDirection) {
+    if st.query == "" { st.status = "" }
+    else if let Some(_) = ui_core.root.find_in_editor(mut rr, editor(), st.query, direction) { st.status = "Match selected" }
+    else { st.status = "No matches" }
+}
+
+pub fn changed(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], key: u64, take value: String) {
+    if key == search() {
+        st.query = take value
+        find(mut st, mut rr, FromStart)
+    } else if key == editor() {
+        st.text = take value
+        st.status = ""
+    }
+}
+
+// Return true for a command wholly handled by the scene.
+pub fn act(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], msg: Msg, now: f64) -> bool {
+    if st.more.open && msg != More { ui_widgets.popover.popover_close(mut st.more) }
+    match msg {
+        Side(m) => {
+            if float.lt(rr.viewport.w, 630.0) && !ui_widgets.shell_pane.is_open(st.shell.sidebar) {
+                ui_widgets.shell_pane.set_open(mut st.shell.inspector, false)
+            }
+            let _ = ui_widgets.shell_page.update(mut st.shell, m, now)
+        },
+        Inspector => ui_widgets.shell_pane.toggle(mut st.shell.inspector),
+        More => ui_widgets.popover.popover_toggle(mut st.more),
+        Dismiss => {},
+        Find => { st.searching = true; st.focus_after = search() },
+        FindNext | FindPrevious => {
+            if st.query == "" { st.searching = true; st.focus_after = search() }
+            else { find(mut st, mut rr, if msg == FindNext { Forward } else { Backward }) }
+        },
+        Done => { st.searching = false; st.status = ""; st.focus_after = editor() },
+        Edit(op) => {
+            let _ = ui_core.root.focus_key(mut rr, editor())
+            let _ = ui_core.root.editor_action(mut rr, editor(), op)
+        },
+        Paste => {
+            let _ = ui_core.root.focus_key(mut rr, editor())
+            ui_core.root.clipboard_request(mut rr)
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn pref(th: ui_widgets.theme.Theme, name: String, on: bool, msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.row([WPct(1.0), H(34.0), JustifyContent(JustifyBetween), AlignItems(AlignCenter)], [
+        label(th, name, false),
+        ui_widgets.controls.toggle_switch(th, ui_core.vnode.key_str(name), string.from(name), on, msg),
+    ])
+}
+
+pub fn settings(
+    th: ui_widgets.theme.Theme, bold: u32, prefs: Prefs, status: String, vp: ui_core.geom.Size,
+) -> ui_core.vnode.View[Msg] {
+    let mut panel: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.text_v("Editor", [FontId(bold), FontSize(15.0), TextColor(th.text)]),
+        pref(th, "Larger text", prefs.large, Large),
+        pref(th, "Monospaced font", prefs.mono, Mono),
+        ui_core.vnode.box_v([WPct(1.0), H(1.0), Bg(th.border)], []),
+        ui_core.vnode.text_v("Documents", [FontId(bold), FontSize(15.0), TextColor(th.text)]),
+        pref(th, "Remember recent files", prefs.history, History),
+    ]
+    if prefs.history {
+        list.push(mut panel, pref(th, "Reopen files at launch", prefs.restore, Restore))
+        list.push(mut panel, ui_core.vnode.button(ui_core.vnode.key_str("clear"), "Clear Recent Files",
+            [FontId(th.font_ui), FontSize(13.0), TextColor(th.text), Bg(th.surface_alt), Radius(7.0),
+                PadXY(x: 10.0, y: 6.0)], [Bg(th.hover)], ClearHistory))
+    }
+    list.push(mut panel, ui_core.vnode.text_v(
+        if status != "" { string.from(status) } else { "History is local to this Mac. Turning it off clears all recent files and their read-only bookmarks." },
+        [WPct(1.0), FontId(th.font_ui), FontSize(12.0), TextColor(th.text_muted)]))
+    ui_core.vnode.col([W(vp.w), H(vp.h), Bg(th.surface), Pad(24.0), Gap(7.0), AlignItems(AlignStart)], take panel)
+}

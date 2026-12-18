@@ -1,0 +1,69 @@
+pub opaque type DarwinBluetooth {}
+
+pub fn install(cap: Foreign[DarwinBluetooth], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, bluetooth_native.register(cap), channel, b"")
+}
+
+// Decode both replies with service.access. Request access only from
+// an explicit user action. Installation and checking never prompt.
+pub fn check_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 2, b"")
+}
+// Ephemeral, per-channel peer tokens. A new search or forget invalidates
+// the previous results. No hardware addresses are exposed to the UI.
+pub type Accessory: codec { token: u32, name: String, signal_dbm: i32 }
+
+pub fn valid_uuid(value: String) -> bool noalloc {
+    let n = string.byte_len(value)
+    if n != 4 && n != 8 && n != 36 { return false }
+    let raw = string.as_bytes(value)
+    for i in 0 .. n {
+        let c = raw[i]
+        if n == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if c != 45 { return false }
+        } else if (c < 48 || c > 57) && (c < 65 || c > 70) && (c < 97 || c > 102) { return false }
+    }
+    true
+}
+
+pub fn nearby(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, service_uuid: String, seconds: u32,
+) -> bool waits {
+    if !valid_uuid(service_uuid) || seconds == 0 || seconds > 15 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, service_uuid)
+    mac.wire.put_u32(mut args, seconds)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+pub fn accessories(take result: ui_core.desktop.PlatformResult) -> Result[List[Accessory], service.Failure] {
+    let devices: List[Accessory] = service.parse(service.payload(take result)?)?
+    if list.len(devices) > 50 { return Error(InvalidReply) }
+    let mut last = 0u32
+    for device in devices {
+        if device.token <= last { return Error(InvalidReply) }
+        last = device.token
+    }
+    Ok(take devices)
+}
+
+// Connect to the chosen result for a single read from its advertised
+// service. The service disconnects on completion, timeout or cancellation.
+// Use service.payload to read the characteristic bytes.
+pub fn read(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, token: u32, characteristic: String,
+) -> bool waits {
+    if token == 0 || !valid_uuid(characteristic) { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, token)
+    mac.wire.put_text(mut args, characteristic)
+    mac.host.call_plugin(win, channel, id, 4, args)
+}
+
+pub fn forget(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 5, b"")
+}

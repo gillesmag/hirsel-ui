@@ -1,0 +1,210 @@
+// A custom-rendered Hirsel toolbar and status line around one OS view.
+// No device location, AppKit control, channel number or delegate is needed.
+type Msg: key = Streets | Aerial | Recenter | FitPins | OpenPdf | PreviewFile | NextPage | PreviousPage
+type Mode: key = Map | Document | QuickLook
+type State { mode: Mode, aerial: bool, status: String }
+const CONTENT: u64 = 10
+const PDF: u32 = 1
+const FILE: u32 = 2
+
+fn point(latitude: f64, longitude: f64) -> ui_core.desktop.Coordinate noalloc {
+    ui_core.desktop.Coordinate(latitude, longitude)
+}
+
+fn region_view(w: f32, h: f32, aerial: bool) -> ui_core.vnode.View[Msg] {
+    let area = ui_core.desktop.MapRegion(
+        center: point(52.3727, 4.8935), latitude_delta: 0.024, longitude_delta: 0.035,
+    )
+    let start = point(52.375, 4.883)
+    let via = point(52.373, 4.893)
+    let finish = point(52.367, 4.902)
+    ui_widgets.media.map_with_lines(CONTENT, [W(w), H(h)], area, if aerial { Hybrid } else { Streets }, true, [
+        ui_widgets.media.Pin(id: 1, point: start, title: "Start", subtitle: "Sample path"),
+        ui_widgets.media.Pin(id: 2, point: via, title: "Midpoint", subtitle: "Sample path"),
+        ui_widgets.media.Pin(id: 3, point: finish, title: "Finish", subtitle: "Sample path"),
+    ], [
+        ui_widgets.media.Polyline(points: [start, point(52.3744, 4.887), via, point(52.3704, 4.898), finish],
+            stroke: ui_core.geom.hex(0x2F6BE8), width: 4.0),
+    ])
+}
+
+fn button(th: ui_widgets.theme.Theme, title: String, on: bool, msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.button(ui_core.vnode.key_str(title), string.from(title), [
+        PadXY(x: 10.0, y: 7.0), Radius(7.0), FontId(th.font_ui), FontSize(13.0), TextColor(th.text),
+        Bg(if on { th.selected } else { th.surface }), Cursor(CursorPointer),
+    ], [Bg(if on { th.selected_hover } else { th.hover })], msg)
+}
+
+fn content(
+    th: ui_widgets.theme.Theme, state: State, w: f32, h: f32, chrome: ui_core.window.WindowChrome,
+) -> ui_core.vnode.View[Msg] {
+    let height = std.float.max_f32(1.0, h - 82.0)
+    let main: ui_core.vnode.View[Msg] = match state.mode {
+        Map => region_view(w, height, state.aerial),
+        Document => ui_widgets.media.pdf(CONTENT, [W(w), H(height)], EmptyDocument),
+        QuickLook => ui_widgets.media.quick_look(CONTENT, [W(w), H(height)]),
+    }
+    let mut leading: List[ui_core.vnode.View[Msg]] = [
+        button(th, "Map", state.mode == Map && !state.aerial, Streets),
+        button(th, "Aerial", state.mode == Map && state.aerial, Aerial),
+    ]
+    if state.mode == Map { list.push(mut leading, button(th, "Fit pins", false, FitPins)) }
+    if state.mode == Document {
+        list.push(mut leading, button(th, "Prev", false, PreviousPage))
+        list.push(mut leading, button(th, "Next", false, NextPage))
+    }
+    ui_core.vnode.col([W(w), H(h), Bg(th.bg)], [
+        ui_widgets.shell_toolbar.toolbar_view(th, 41, "Atlas", w, take leading,
+            ui_widgets.shell_toolbar.toolbar_title(th, "Hirsel Atlas"), [
+                button(th, "Open PDF…", state.mode == Document, OpenPdf),
+                button(th, "Quick Look…", state.mode == QuickLook, PreviewFile),
+            ], chrome.leading_inset + 8.0, chrome.trailing_inset + 8.0),
+        take main,
+        ui_core.vnode.row([W(w), H(34.0), AlignItems(AlignCenter), PadXY(x: 14.0, y: 0.0)], [
+            ui_core.vnode.text_v(string.from(state.status), [FontId(th.font_ui), FontSize(12.0), TextColor(th.text_muted)]),
+        ]),
+    ])
+}
+
+fn draw(mut window: mac.app.Window[Msg], state: State) -> Result[(), mac.app.Error] waits {
+    let th = ui_widgets.theme.desktop(window.settings, window.fonts.regular, window.fonts.mono)
+    let _ = ui_core.root.set_focus_look(mut window.root, ui_widgets.theme.focus_look(th))
+    let size = window.root.viewport
+    let tree = content(th, state, size.w, size.h, mac.host.chrome(window.win))
+    mac.app.draw(mut window, take tree, th.bg)
+}
+
+fn update(
+    mut window: mac.app.Window[Msg], mut state: State, take event: ui_core.root.RenderRootSignal[Msg],
+) -> Result[(), mac.app.Error] waits {
+    let aerial = if let SigAction(Aerial) = event { true } else { false }
+    let pdf = if let SigAction(OpenPdf) = event { true } else { false }
+    match take event {
+        SigAction(Streets) | SigAction(Aerial) => {
+            state.mode = Map
+            state.aerial = aerial
+            state.status = "Amsterdam   ·   Select a waypoint"
+        },
+        SigAction(Recenter) => { let _ = mac.maps.recenter(window.win, CONTENT) },
+        SigAction(FitPins) => { let _ = mac.maps.fit_pins(window.win, CONTENT) },
+        SigAction(OpenPdf) | SigAction(PreviewFile) => {
+            let id = if pdf { PDF } else { FILE }
+            let mut dialog = ui_core.desktop.file_dialog(OpenFile)
+            if id == PDF { dialog.extensions = ["pdf"] }
+            if !mac.host.show_file_dialog(window.win, id, dialog) { state.status = "Could not open the panel" }
+        },
+        SigAction(NextPage) => { let _ = mac.viewer.command(window.win, CONTENT, Next) },
+        SigAction(PreviousPage) => { let _ = mac.viewer.command(window.win, CONTENT, Previous) },
+        SigDesktop(DialogFinished(id, result: FilesChosen(_))) => {
+            state.mode = if id == PDF { Document } else { QuickLook }
+            state.status = if id == PDF { "PDFKit   ·   Reading document" } else { "Quick Look" }
+            draw(mut window, state)?
+            if !mac.viewer.open_in(window.win, CONTENT, id, 0) { state.status = "Cannot open the selected file" }
+        },
+        SigDesktop(SurfaceEvent(key: CONTENT, topic, data: take data)) => {
+            if state.mode == Map {
+                match mac.maps.event(topic, data) {
+                    Some(PinSelected(id)) => { state.status = "Amsterdam   ·   Waypoint \(id) of 3" },
+                    Some(MapFailed) => { state.status = "Map tiles could not be loaded" },
+                    _ => {},
+                }
+            } else if let Some(PageChanged(p)) = mac.viewer.event(topic, take data) {
+                state.status = "PDFKit   ·   Page \(p.index + 1) of \(p.count)"
+            }
+        },
+        SigDesktop(SurfaceReply(key: CONTENT, method: 0, ..)) => { state.status = "This view needs the macOS services build" },
+        SigDesktop(SurfaceReply(key: CONTENT, method: 2, result: PlatformSuccess(_))) => {
+            if state.mode == Document { let _ = mac.viewer.command(window.win, CONTENT, Query) }
+        },
+        SigDesktop(SurfaceReply(key: CONTENT, method: 11, result: take result)) => {
+            if let Some(p) = mac.viewer.page(result) { state.status = "PDFKit   ·   Page \(p.index + 1) of \(p.count)" }
+        },
+        SigDesktop(SurfaceReply(key: CONTENT, result: PlatformError(..), ..)) => { state.status = "Could not show this content" },
+        _ => {},
+    }
+    Ok(())
+}
+
+pub fn main(
+    windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu], text: Foreign[mac.host.DarwinText],
+    maps: Foreign[mac.maps.DarwinMaps], viewer: Foreign[mac.viewer.DarwinViewer], argv: Args,
+) -> Result[(), mac.app.Error] waits {
+    let mut options = mac.host.window_options(960, 620)
+    let mut smoke = false
+    for i in 0 .. args.len(argv) { if let Some("--smoke") = args.get(argv, i) { smoke = true } }
+    options.visible = !smoke
+    options.titlebar = IntegratedTitlebar
+    let mut window: mac.app.Window[Msg] = mac.app.open(mac.app.runtime(windows, gpu, text), "Hirsel Atlas", options)?
+    mac.host.set_min_size(window.win, 810, 360)
+    if !mac.maps.enable(maps, mut window.win) || !mac.viewer.enable(viewer, mut window.win) { return Error(Unavailable) }
+    let cmd = ui_core.root.MOD_META
+    mac.app.menus(mut window, [
+        ui_core.actions.menu("File", [
+            ui_core.actions.shortcut("atlas.pdf", "Open PDF…", "o", cmd, OpenPdf),
+            ui_core.actions.shortcut("atlas.preview", "Quick Look…", "o", cmd | ui_core.root.MOD_SHIFT, PreviewFile),
+        ]),
+        ui_core.actions.menu("View", [
+            ui_core.actions.shortcut("atlas.map", "Map", "1", cmd, Streets),
+            ui_core.actions.shortcut("atlas.aerial", "Aerial", "2", cmd, Aerial),
+            ui_core.actions.shortcut("atlas.center", "Recenter", "0", cmd, Recenter),
+            ui_core.actions.action("atlas.fit", "Fit Pins", FitPins),
+        ]),
+    ])?
+    let mut state = State(mode: Map, aerial: false, status: "Amsterdam   ·   Select a waypoint")
+    draw(mut window, state)?
+    if smoke {
+        let services = mac.host.native_services(window.win)
+        if !services.map_view { return Error(Unavailable) }
+        for mode in [Map, Document, QuickLook, Map] {
+            state.mode = mode
+            draw(mut window, state)?
+            if !mac.host.surface_mounted(window.win, CONTENT) { return Error(Unavailable) }
+            let (_, take events) = mac.app.events(mut window, Some(0))
+            for ev in events {
+                if let SigDesktop(SurfaceReply(result: PlatformError(..), ..)) = ev { return Error(Unavailable) }
+            }
+        }
+        return Ok(())
+    }
+    while !mac.app.closed(window) {
+        let (dirty, take events) = mac.app.events(mut window, Some(1000))
+        let render = dirty || list.len(events) > 0
+        for take event in take events { update(mut window, mut state, take event)? }
+        if render && !mac.app.closed(window) { draw(mut window, state)? }
+    }
+    Ok(())
+}
+@test
+fn changing_modes_reuses_one_slot_between_toolbar_and_status() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(960.0, 620.0, 1.0)
+    let th = ui_widgets.theme.theme_light()
+    let chrome = ui_core.window.chrome_from_event(0, 76.0, 0.0, 40.0)
+    for mode in [Map, Document, QuickLook, Map] {
+        let state = State(mode, aerial: false, status: "Status")
+        ui_core.root.set_view(mut rr, content(th, state, 960.0, 620.0, chrome))
+        ui_core.root.redraw(mut rr)
+        let expected = match mode { Map => "hirsel.map", Document => "hirsel.pdf", QuickLook => "hirsel.quicklook" }
+        assert(list.len(rr.tree.surfaces) == 1 && rr.tree.surfaces[0].1.provider == expected)
+        assert(ui_core.root.native_tab_stop(rr, CONTENT))
+        let Some((frame, clip, _)) = ui_core.root.native_placement(rr, CONTENT) else { return Error(()) }
+        let Some(action) = ui_core.root.rect_of_key(rr, ui_core.vnode.key_str("Open PDF…")) else { return Error(()) }
+        assert(float.ge(frame.y, action.y + action.h))
+        assert(float.le(frame.y + frame.h, 587.0) && float.ge(frame.h, 530.0))
+        assert(float.eq(frame.w, 960.0) && float.eq(clip.w, frame.w))
+    }
+    Ok(())
+}
+
+@test
+fn switching_map_style_keeps_the_same_camera_and_waypoints() -> Result[(), ()] {
+    let SurfaceNode(key, content: take base, ..) = region_view(880.0, 440.0, false) else { return Error(()) }
+    let SurfaceNode(key: next, content: take aerial, ..) = region_view(960.0, 620.0, true) else { return Error(()) }
+    assert(key == CONTENT && next == key && base.provider == aerial.provider)
+    assert(base.options == aerial.options && base.method == 4 && base.method == aerial.method)
+    assert(base.data != aerial.data && list.len(base.data) == list.len(aerial.data))
+    assert(list.len(base.data) > 44 && base.data[40] == 3)
+    for i in 0 .. list.len(base.data) {
+        if i != 32 { assert(base.data[i] == aerial.data[i]) }
+    }
+    Ok(())
+}

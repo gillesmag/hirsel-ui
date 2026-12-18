@@ -4,7 +4,7 @@
 import AppKit
 
 enum Failure: UInt32, Error {
-    case invalid = 1, unavailable, busy, failed, unverified, notFound, notAllowed, denied, locked
+    case invalid = 1, unavailable, busy, failed, unverified, notFound, notAllowed, denied, locked, conflict
     case cancelled = 0xfffffffe, unsupported = 0xffffffff, overflow = 0xfffffffd
 }
 
@@ -19,6 +19,18 @@ struct Input {
         let value = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         data = data.dropFirst(4)
         return Int(UInt32(littleEndian: value))
+    }
+
+    mutating func number() throws -> UInt64 {
+        let low = try count()
+        let high = try count()
+        return UInt64(high) << 32 | UInt64(low)
+    }
+
+    mutating func flag() throws -> Bool {
+        let value = try count()
+        guard value <= 1 else { throw Failure.invalid }
+        return value != 0
     }
 
     mutating func string(limit: Int, empty: Bool = false) throws -> String {

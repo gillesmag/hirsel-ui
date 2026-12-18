@@ -3,12 +3,14 @@
 //     [app]
 //     name = "Hirsel Studio"                  # the bundle's name; required
 //     identifier = "dev.hirsel.workbench"     # reverse-DNS; required
+//     package = "app"                         # optional workspace member
 //     version = "0.1.0"                       # default: the version in hirsel.hcfg
 //     binary = "workbench_darwin"             # default: the package directory's name
 //     release = false                         # default: a development build
 //
 //     [macos]
 //     minimum_system_version = "11.0"
+//     plugins = ["maps", "viewer"]            # pyra create / sync
 //     native_services = true                   # link the full macOS host
 //     swift_services = true                    # include the signed Swift host, implies native_services
 //     google_sign_in = true                    # separate build with the Google SDK and Swift services
@@ -41,6 +43,7 @@ pub type App {
     icon: String,
     identity: String,
     provisioning_profile: String,
+    plugins: List[String],
     resources: List[String],
     url_schemes: List[String],
     document_types: List[String],
@@ -166,6 +169,18 @@ fn feature(doc: toml.Document, macos: Option[u64], key: String) -> Result[bool, 
     }
 }
 
+// Relative workspace member. Assets and provisioning profiles stay relative
+// to pyra.toml so they can be shared with other platform targets.
+pub fn package_dir(text: String) -> Result[String, String] {
+    let Ok(take doc) = toml.parse(string.as_bytes(text), toml.limits()) else { return Error("pyra.toml is not valid TOML") }
+    let Some(app) = toml.child(doc, 0, "app") else { return Error("pyra.toml: no [app] table") }
+    let package = text_or(doc, Some(app), "package", "")?
+    if package != "" && !plain_name(package, false) {
+        return Error("pyra.toml: [app] package must name a direct child directory")
+    }
+    Ok(take package)
+}
+
 // `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hcfg.
 pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String] {
     let doc = match toml.parse(string.as_bytes(text), toml.limits()) {
@@ -200,9 +215,30 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         },
     }
     let macos = toml.child(doc, 0, "macos")
-    let native_services = feature(doc, macos, "native_services")?
-    let swift_services = feature(doc, macos, "swift_services")?
-    let google_sign_in = feature(doc, macos, "google_sign_in")?
+    let plugins: List[String] = match macos {
+        Some(m) => text_list(doc, m, "plugins")?,
+        None => list.new(),
+    }
+    let mut needs_swift = false
+    let mut needs_google = false
+    let mut needs_host = false
+    for i in 0 .. list.len(plugins) {
+        let name = plugins[i]
+        for j in 0 .. i {
+            if plugins[j] == name { return Error("pyra.toml: duplicate plugin \(name)") }
+        }
+        match name {
+            "maps" | "webview" | "video" | "viewer" | "auth" | "login" => { needs_host = true },
+            "preferences" | "documents" | "folders" | "bookmarks" | "images" | "storage" | "system" | "resources" => {},
+            "google" => { needs_google = true },
+            "keychain" | "store" | "photos" | "camera" | "microphone" | "audio" | "screen" | "location" |
+            "bluetooth" | "contacts" | "calendar" | "spotlight" | "icloud" | "hotkeys" => { needs_swift = true },
+            _ => return Error("pyra.toml: unknown macOS plugin \(name)"),
+        }
+    }
+    let native_services = feature(doc, macos, "native_services")? || needs_host
+    let swift_services = feature(doc, macos, "swift_services")? || needs_swift
+    let google_sign_in = feature(doc, macos, "google_sign_in")? || needs_google
     let full_host = native_services || swift_services || google_sign_in
     let min_system = text_or(doc, macos, "minimum_system_version", if full_host { "26.0" } else { "11.0" })?
     let category = text_or(doc, macos, "category", "")?
@@ -264,6 +300,7 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         icon: take icon,
         identity: take identity,
         provisioning_profile: take profile,
+        plugins: take plugins,
         resources: take resources,
         url_schemes: take schemes,
         document_types: take types,
@@ -307,4 +344,36 @@ pub fn info_plist(app: App, icon_file: String) -> String {
     }
     for e in app.info { plist.set(mut entries, e.key, plist.copy_item(e.item)) }
     plist.render(entries)
+}
+
+// An ad hoc process has no Team ID to share with an embedded Swift
+// library. Keep these local fixtures launchable using normal debug signing.
+// All identified distributors use the runtime and library validation.
+pub fn hardened_archive(app: App) -> bool {
+    app.identity != "-" || !app.swift_services
+}
+
+// The project tools consume this stable, structured description so every
+// command uses the same TOML parser, defaults, escaping and type checks.
+pub fn describe(app: App, member: String) -> String {
+    let mut result: List[plist.Entry] = list.new()
+    plist.set_text(mut result, "package", member)
+    plist.set_text(mut result, "name", app.name)
+    plist.set_text(mut result, "binary", app.binary)
+    plist.set_text(mut result, "identifier", app.identifier)
+    plist.set_text(mut result, "version", app.version)
+    plist.set_text(mut result, "minimum_system_version", app.min_system)
+    plist.set_text(mut result, "signing_identity", app.identity)
+    plist.set_text(mut result, "provisioning_profile", app.provisioning_profile)
+    plist.set_text(mut result, "icon", app.icon)
+    plist.set(mut result, "plugins", plist.strings(app.plugins))
+    plist.set(mut result, "resources", plist.strings(app.resources))
+    plist.set(mut result, "native_services", Bool(app.native_services))
+    plist.set(mut result, "swift_services", Bool(app.swift_services))
+    plist.set(mut result, "google_sign_in", Bool(app.google_sign_in))
+    plist.set(mut result, "release", Bool(app.release))
+    plist.set(mut result, "hardened_archive", Bool(hardened_archive(app)))
+    plist.set_text(mut result, "info_xml", info_plist(app, std.path.name(app.icon)))
+    plist.set_text(mut result, "entitlements_xml", plist.render(app.entitlements))
+    plist.render(result)
 }

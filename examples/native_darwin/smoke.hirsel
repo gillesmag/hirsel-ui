@@ -1,4 +1,5 @@
-pub type Failure = SystemQuery | Preferences | Assets | Window | Browser | Navigation | Script | Auth | Player | Controls | Images
+pub type Failure = SystemQuery | Preferences | Assets | Window | Browser | Navigation | Script | Auth | Player | Controls | MapView | Images
+    | ViewLoad | ViewFinish | ViewTitle
 
 pub fn check_images(cap: Foreign[mac.images.DarwinImages]) -> Result[(), Failure] waits {
     let mut store = ui_core.image.store_new()
@@ -98,35 +99,6 @@ pub fn check_foundation(
     Ok(())
 }
 
-fn control_fixtures(cap: Foreign[mac.controls.DarwinControls], w: mac.host.DarwinWindow) -> bool waits {
-    let controls: List[mac.controls.Control] = [
-        Button(title: "Hello"), CheckBox(title: "Check", checked: true), ToggleSwitch(checked: false),
-        SearchField(placeholder: "Filter", text: "Find"), TextField(placeholder: "", text: ""),
-        Slider(minimum: 1.0, maximum: 3.0, value: 1.5), PopUp(items: ["A", "B"], selected: 1),
-        Segments(items: ["A", "B"], selected: 0), DatePicker(unix_seconds: 1700000000.0, include_time: true),
-        FormField(placeholder: "Passphrase", content: Password),
-    ]
-    for i in 0 .. list.len(controls) {
-        let channel: u32 = int.narrow(i + 10)
-        if !mac.controls.install(cap, w, channel, controls[i]) { return false }
-        if channel == 13 && !mac.controls.command(w, channel, 1, SetValue(Text("Hirsel ☁"))) { return false }
-        if !mac.controls.command(w, channel, 2, ReadValue) { return false }
-    }
-    !mac.controls.install(cap, w, 20, PopUp(items: [], selected: 0))
-}
-
-fn expected(channel: u32, result: ui_core.desktop.PlatformResult) -> bool {
-    match (channel, mac.controls.value(result)) {
-        (10, Some(Clicked)) | (11, Some(Checked(true))) | (12, Some(Checked(false))) => true,
-        (13, Some(Text(s))) => s == "Hirsel ☁",
-        (14, Some(Text(s))) | (19, Some(Text(s))) => s == "",
-        (15, Some(Number(value))) => float.eq(value, 1.5),
-        (16, Some(Selected(1))) | (17, Some(Selected(0))) => true,
-        (18, Some(Date(value))) => float.eq(value, 1700000000.0),
-        _ => false,
-    }
-}
-
 // Exercise all three message policies without loading a network resource.
 fn browser_fixtures(cap: Foreign[mac.webview.DarwinWebView], win: mac.host.DarwinWindow) -> bool waits {
     if mac.webview.install_with_options(cap, win, 4,
@@ -154,7 +126,7 @@ fn browser_fixtures(cap: Foreign[mac.webview.DarwinWebView], win: mac.host.Darwi
 pub fn check_views(
     windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],
     auth: Foreign[mac.auth.DarwinAuthentication], web: Foreign[mac.webview.DarwinWebView],
-    video: Foreign[mac.video.DarwinVideo], controls: Foreign[mac.controls.DarwinControls], require_all: bool,
+    video: Foreign[mac.video.DarwinVideo], require_all: bool,
 ) -> Result[(), Failure] waits {
     let mut opts = mac.host.window_options(440, 340)
     opts.visible = false
@@ -169,9 +141,7 @@ pub fn check_views(
     let available = mac.host.native_services(win)
     if require_all && (!available.web_view || !available.video_view || !available.video_frames ||
         !available.local_auth || !available.core_image || !available.file_types ||
-        !available.notifications || !available.pdf || !available.web_auth) { return Error(SystemQuery) }
-    if !control_fixtures(controls, win) { return Error(Controls) }
-    let mut read_controls = 0u32
+        !available.notifications || !available.pdf || !available.web_auth || !available.map_view || !available.quick_look) { return Error(SystemQuery) }
     let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(440.0, 340.0, mac.host.scale_factor(win))
     let Some(_) = mac.host.register_symbol(win, mut rr.images, "star.fill", 32, ui_core.geom.hex(0xff0000)) else {
         return Error(Images)
@@ -184,7 +154,7 @@ pub fn check_views(
     if !ink { return Error(Images) }
     let key = ui_core.vnode.key_str("browser")
     if available.web_view && (!browser_fixtures(web, win) ||
-        !mac.host.bind_native_view(mut win, 1, key) || mac.host.bind_native_view(mut win, 10, key)) {
+        !mac.host.bind_native_view(mut win, 1, key) || mac.host.bind_native_view(mut win, 4, key)) {
         return Error(Browser)
     }
     if mac.host.take_plugin_texture(win, rr.images, 10, 4, 4, 0) ||
@@ -241,12 +211,6 @@ pub fn check_views(
                 SigDesktop(PlatformReply(channel: 5, id, result: PlatformError(code: 1, details: _))) => {
                     if (id >= 51 && id <= 53) || id == 55 { denied += 1 }
                 },
-                SigDesktop(PlatformReply(channel, id: 2, result: take result)) => {
-                    if channel >= 10 && channel <= 19 {
-                        if !expected(channel, result) { return Error(Controls) }
-                        read_controls += 1
-                    }
-                },
                 SigDesktop(PlatformReply(channel: 2, id: 1, result: take result)) => {
                     auth_checked = mac.auth.outcome(result) == InvalidReason
                 },
@@ -279,26 +243,88 @@ pub fn check_views(
             }
         }
         if (!available.web_view || (loaded && blocked && script_done && message && disabled && cleared && denied == 4)) &&
-            (!available.local_auth || auth_checked) && (!available.video_view || (muted && rejected && invalid_clip)) &&
-            read_controls == 10 {
+            (!available.local_auth || auth_checked) && (!available.video_view || (muted && rejected && invalid_clip)) {
             if available.web_view && !mac.host.remove_plugin(mut win, 1) { return Error(Browser) }
-            let field = ui_core.vnode.key_str("native-search")
-            if !mac.host.bind_native_view(mut win, 13, field) { return Error(Controls) }
-            ui_core.root.set_view(mut rr, ui_core.vnode.focusable(field, 0, 0,
-                ui_core.vnode.box_v([W(250.0), H(30.0)], [])))
-            if let Error(_) = mac.host.present_root(mut win, mut rr, ui_core.geom.hex(0xffffff)) { return Error(Window) }
-            if !mac.host.focus_native_view(win, 13) { return Error(Controls) }
-            let Some(13) = mac.host.focused_native_view(win) else { return Error(Controls) }
-            ui_core.root.set_view(mut rr, ui_core.vnode.box_v([], []))
-            if let Error(_) = mac.host.present_root(mut win, mut rr, ui_core.geom.hex(0xffffff)) { return Error(Window) }
-            if let Some(_) = mac.host.focused_native_view(win) { return Error(Controls) }
-            return Ok(())
+            return keyed_views(mut win, mut rr, web, video)
         }
     }
-    if read_controls != 10 { return Error(Controls) }
     if available.video_view && (!muted || !rejected || !invalid_clip) { return Error(Player) }
     if available.local_auth && !auth_checked { return Error(Auth) }
     if !loaded { return Error(Navigation) }
     if !script_done || !message || !disabled { return Error(Script) }
     Error(Browser)
+}
+fn view_tree(take title: String, width: f32) -> ui_core.vnode.View[u32] {
+    ui_core.vnode.col([W(440.0), H(340.0)], [
+        ui_widgets.media.web(111, [W(width), H(150.0)], Html("<title>\(title)</title>")),
+        ui_widgets.media.movie(112, [W(440.0), H(160.0)], OpenSelection),
+    ])
+}
+
+fn keyed_views(
+    mut win: mac.host.DarwinWindow, mut rr: ui_core.root.RenderRoot[u32],
+    web: Foreign[mac.webview.DarwinWebView], video: Foreign[mac.video.DarwinVideo],
+) -> Result[(), Failure] waits {
+    let white = ui_core.geom.hex(0xffffff)
+    ui_core.root.set_view(mut rr, view_tree("First", 420.0))
+    if let Error(_) = mac.host.present_root(mut win, mut rr, white) { return Error(Window) }
+    if mac.host.surface_mounted(win, 111) { return Error(Browser) }
+    let missing = mac.host.drain_app_signals(mut win, mut rr)
+    let mut skipped = 0u32
+    for item in missing {
+        if let SigDesktop(SurfaceReply(key: _, method: 0, result: PlatformUnsupported)) = item { skipped += 1 }
+    }
+    if skipped != 2 { return Error(Browser) }
+    let services = mac.host.native_services(win)
+    if !services.web_view || !services.video_view { return Ok(()) }
+    if !mac.webview.enable(web, mut win) || !mac.webview.enable(web, mut win) ||
+        !mac.video.enable(video, mut win) { return Error(Browser) }
+    let mut loads = 0u32
+    for title in ["First", "Second"] {
+        ui_core.root.set_view(mut rr, view_tree(string.from(title), 420.0))
+        if let Error(_) = mac.host.present_root(mut win, mut rr, white) { return Error(Window) }
+        if !mac.host.surface_mounted(win, 111) || !mac.host.surface_mounted(win, 112) { return Error(Player) }
+        if mac.webview.command_in(win, 112, Reload) || mac.video.command_in(win, 111, Play) ||
+            mac.video.command_in(win, 112, RequestFrame) { return Error(Player) }
+        let mut finished = false
+        let mut matched = false
+        for _ in 0u64 .. 100u64 {
+            let (_, take events) = mac.host.pump_app(mut win, mut rr, 50)
+            for take item in take events {
+                match take item {
+                    SigDesktop(SurfaceEvent(key: 111, topic, data: take data)) => {
+                        match mac.webview.navigation(topic, take data) {
+                            Some(Finished(page)) => { finished = true; matched = page.title == title },
+                            Some(Failed(..)) | Some(ProcessTerminated) => return Error(ViewLoad),
+                            _ => {},
+                        }
+                    },
+                    SigDesktop(SurfaceReply(key: 111, method: 1, result: PlatformSuccess(_))) => { loads += 1 },
+                    SigDesktop(SurfaceReply(key: 112, method: 11, result: PlatformSuccess(_))) => {},
+                    SigDesktop(SurfaceReply(key: 111, method: 7, result: take result)) => {
+                        if let Some(page) = mac.webview.page(result) { matched = page.title == title }
+                    },
+                    SigDesktop(SurfaceReply(..)) => return Error(Browser),
+                    _ => {},
+                }
+            }
+            if finished && matched { break }
+            // WebKit can deliver title KVO after didFinishNavigation.
+            if finished { let _ = mac.webview.command_in(win, 111, QueryPage) }
+        }
+        if !finished { return Error(ViewFinish) }
+        if !matched { return Error(ViewTitle) }
+        ui_core.root.set_view(mut rr, view_tree(string.from(title), 430.0))
+        if let Error(_) = mac.host.present_root(mut win, mut rr, white) { return Error(Window) }
+    }
+    if loads != 2 || !mac.webview.command_in(win, 111, QueryPage) { return Error(Browser) }
+    ui_core.root.set_view(mut rr, ui_core.vnode.box_v([], []))
+    if let Error(_) = mac.host.present_root(mut win, mut rr, white) { return Error(Window) }
+    if mac.host.surface_mounted(win, 111) || mac.host.surface_mounted(win, 112) ||
+        mac.webview.command_in(win, 111, QueryPage) { return Error(Browser) }
+    let (_, take retired) = mac.host.pump_app(mut win, mut rr, 0)
+    for item in retired {
+        if let SigDesktop(SurfaceReply(..)) = item { return Error(Browser) }
+    }
+    Ok(())
 }

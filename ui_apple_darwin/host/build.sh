@@ -5,14 +5,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 if [ "$#" != 1 ]; then echo "usage: $0 output-directory" >&2; exit 2; fi
 out="$1/libHirselAppleServices.dylib"
 mkdir -p "$1"
+# shellcheck source=ui_apple_darwin/host/features.sh
+. "$here/features.sh"
+apple_features "${HIRSEL_APPLE_SERVICES:-}"
 options=(-swift-version 6)
-if [ "${HIRSEL_PHOTO_LIBRARY:-false}" = true ]; then options+=(-D HIRSEL_PHOTO_LIBRARY); fi
+if [ "${#APPLE_FLAGS[@]}" -gt 0 ]; then options+=("${APPLE_FLAGS[@]}"); fi
 xcrun swiftc -emit-library -parse-as-library "${options[@]}" -O \
     -target arm64-apple-macos26.0 -module-name HirselAppleServices \
     -Xlinker -install_name -Xlinker '@executable_path/../Frameworks/libHirselAppleServices.dylib' \
     -Xlinker -current_version -Xlinker 1.0 \
     -Xlinker -compatibility_version -Xlinker 1.0 \
-    "$here"/{Service,Store,Keychain,Photos,PhotoLibrary}.swift -o "$out"
+    "$here"/*.swift -o "$out"
 # No constructors or non-OS dynamic dependencies in this host.
 otool -l "$out" >"$1/host-commands.txt"
 if grep -Eq 'sectname (__mod_init_func|__objc_nlclslist|__objc_nlcatlist|__init_offsets)' "$1/host-commands.txt"; then

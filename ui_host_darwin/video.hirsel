@@ -3,6 +3,24 @@
 // and request frames on display ticks. Loading a new source starts paused.
 pub opaque type DarwinVideo {}
 
+pub fn enable(cap: Foreign[DarwinVideo], mut w: host.DarwinWindow) -> bool {
+    host.enable_surface(mut w, "hirsel.video", video_native.register(cap))
+}
+
+// Open an existing selection directly in a mounted player. A path from
+// an arbitrary string can never replace the panel's access grant.
+pub fn open_in(w: host.DarwinWindow, key: u64, dialog_id: u32, index: u32) -> bool waits {
+    let mut data: Bytes = list.new()
+    if !host.is_surface(w, key, "hirsel.video") { return false }
+    wire.put_u32(mut data, dialog_id)
+    wire.put_u32(mut data, index)
+    host.surface_command(w, key, 2, data)
+}
+
+pub fn set_playing(w: host.DarwinWindow, key: u64, play: bool) -> bool waits {
+    command_in(w, key, if play { Play } else { Pause })
+}
+
 pub type Controls: key = NoControls | InlineControls | FloatingControls | MinimalControls | FrameOutput
 pub type State: key = NoMedia | Preparing | Ready | PlaybackFailed
 pub type Transport: key = Paused | Buffering | Playing
@@ -59,7 +77,7 @@ pub fn load_selected(
 // Commands return an acknowledgement, except QueryPlayback which returns
 // a snapshot. Seek acknowledges submission. Rate accepts 0.25 to 4.0,
 // Volume accepts 0 to 1. Errors are PlatformError on the same channel.
-pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> bool waits {
+fn encode_command(cmd: Command) -> (u32, Bytes) {
     let mut data: Bytes = list.new()
     let method: u32 = match cmd {
         Play => 3, Pause => 4,
@@ -85,6 +103,18 @@ pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> boo
         },
         QueryPlayback => 10, Unload => 11, RequestFrame => 12,
     }
+    (method, take data)
+}
+
+pub fn command_in(w: host.DarwinWindow, key: u64, cmd: Command) -> bool waits {
+    if !host.is_surface(w, key, "hirsel.video") { return false }
+    if let RequestFrame = cmd { return false }
+    let (method, take data) = encode_command(cmd)
+    host.surface_command(w, key, method, data)
+}
+
+pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> bool waits {
+    let (method, take data) = encode_command(cmd)
     host.call_plugin(w, channel, id, method, data)
 }
 

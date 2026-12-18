@@ -11,9 +11,14 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir -p Sources/GoogleHost
 cp "$here/Package.swift" "$here/Package.resolved" .
-cp "$here/Google.swift" "$here/../"{Keychain,Service,Store,Photos,PhotoLibrary}.swift Sources/GoogleHost/
+cp "$here/Google.swift" "$here/../"*.swift Sources/GoogleHost/
 options=(-c release --product HirselAppleServices --force-resolved-versions)
-if [ "${HIRSEL_PHOTO_LIBRARY:-false}" = true ]; then options+=(-Xswiftc -DHIRSEL_PHOTO_LIBRARY); fi
+# shellcheck source=ui_apple_darwin/host/features.sh
+. "$here/../features.sh"
+apple_features "${HIRSEL_APPLE_SERVICES:-}"
+if [ "${#APPLE_FLAGS[@]}" -gt 0 ]; then
+    for option in "${APPLE_FLAGS[@]}"; do options+=(-Xswiftc "$option"); done
+fi
 xcrun swift build "${options[@]}"
 cmp Package.resolved "$here/Package.resolved"
 lib="$out/libHirselAppleServices.dylib"

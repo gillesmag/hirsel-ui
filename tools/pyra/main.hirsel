@@ -11,8 +11,15 @@ fn usage() -> String {
     #|pyra: build and package apps of the Hirsel UI framework
     #|
     #|Usage:
+    #|  pyra create NAME --platform macos           Create an app (--features maps,viewer)
+    #|  pyra sync [DIR]                            Regenerate a starter app's plugin bindings
+    #|  pyra doctor [DIR] [--signed-app PATH]       Check tools, grants and an optional app
+    #|  pyra preview [DIR] [--once | --smoke]       Rebuild and restart on changes
+    #|  pyra distribute [DIR] [--dry-run]          Package a signed release, optionally notarize
+    #|  pyra describe [DIR]                        Print the parsed app configuration as a plist
     #|  pyra build [DIR] [--release] [--no-sign]   Compile the package in DIR and bundle it
     #|  pyra run   [DIR] [--release] [--no-sign]   Build, then open the bundle
+    #|  pyra run   [DIR] --watch | --smoke          Watch or smoke-test a private preview
     #|  pyra help                                  Show this text
     #|  pyra version                               Show pyra's version
     #|
@@ -22,12 +29,14 @@ fn usage() -> String {
     #|
 }
 
-const VERSION: String = "pyra 0.1.0\n"
+const VERSION: String = "pyra 0.2.0\n"
 
-pub type Command: key = Build | Run | Help | Version
+pub type Command: key = Build | Run | Describe | Help | Version
+pub type Stage: key = Normal | Preview | Distribution
 
 pub type Request {
     command: Command,
+    stage: Stage,
     dir: String,
     release: bool,
     sign: bool,
@@ -36,11 +45,16 @@ pub type Request {
 
 // `words` are the arguments after `pyra`.
 pub fn parse_args(words: List[String]) -> Result[Request, String] {
-    let mut req = Request(command: Help, dir: string.new(), release: false, sign: true, register: true)
+    let mut req = Request(command: Help, stage: Normal, dir: string.new(), release: false, sign: true, register: true)
     let mut have_command = false
     let mut have_dir = false
     for w in words {
-        if w == "--release" {
+        if w == "--preview" || w == "--archive" {
+            if req.stage != Normal { return Error("only one staging directory can be selected") }
+            req.stage = if w == "--preview" { Preview } else { Distribution }
+            req.register = false
+            if req.stage == Distribution { req.release = true }
+        } else if w == "--release" {
             req.release = true
         } else if w == "--no-sign" {
             req.sign = false
@@ -58,6 +72,8 @@ pub fn parse_args(words: List[String]) -> Result[Request, String] {
             have_command = true
             if w == "build" {
                 req.command = Build
+            } else if w == "describe" {
+                req.command = Describe
             } else if w == "run" {
                 req.command = Run
             } else if w == "help" {
@@ -74,6 +90,8 @@ pub fn parse_args(words: List[String]) -> Result[Request, String] {
             return Error("unexpected argument `\(w)`")
         }
     }
+    if req.stage != Normal && req.command != Build { return Error("staging is only valid for build") }
+    if req.stage != Normal && !req.sign { return Error("staged builds require signing") }
     Ok(take req)
 }
 
@@ -107,20 +125,27 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
         Ok(take s) => take s,
         Error(take e) => return Error("\(e): a package needs a pyra.toml with an [app] table to be bundled"),
     }
-    let hcfg = read_text(work, macos.join(req.dir, "hirsel.hcfg"))?
+    let member = manifest.package_dir(toml_text)?
+    let package = macos.join(req.dir, member)
+    let hcfg = read_text(work, macos.join(package, "hirsel.hcfg"))?
     let dir_name = if string.byte_len(req.dir) > 0 { string.from(std.path.name(req.dir)) } else { string.from(std.path.name(cwd)) }
     let app = manifest.parse(toml_text, dir_name, hcfg)?
+    if req.command == Describe {
+        say(t, manifest.describe(app, member))
+        return Ok("")
+    }
     if target.os == Macos && app.swift_services && !req.sign {
         return Error("swift_services requires signing the embedded library and the app")
     }
     let release = req.release || app.release
 
-    let binary = "target/\(app.binary)"
-    macos.make_dirs(work, "target")?
-    say(t, "Compiling \(macos.join(cwd, req.dir))\(if release { " (release)" } else { "" })\n")
+    let output = match req.stage { Normal => "target", Preview => "target/preview", Distribution => "target/distribution" }
+    let binary = "\(output)/\(app.binary)"
+    macos.make_dirs(work, output)?
+    say(t, "Compiling \(macos.join(cwd, package))\(if release { " (release)" } else { "" })\n")
     let mut args: List[Bytes] = list.new()
     tool.arg(mut args, "build")
-    tool.arg(mut args, macos.join(cwd, req.dir))
+    tool.arg(mut args, macos.join(cwd, package))
     if release { tool.arg(mut args, "--release") }
     tool.arg(mut args, "-o")
     tool.arg(mut args, macos.join(cwd, binary))
@@ -134,7 +159,7 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
         return Ok(take binary)
     }
     say(t, "Bundling \(app.name).app (\(app.identifier) \(app.version))\n")
-    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign, req.register)?
+    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign, req.register, output, req.stage == Distribution)?
     say(t, "Built \(bundle)\n")
     Ok(take bundle)
 }

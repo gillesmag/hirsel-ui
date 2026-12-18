@@ -1,0 +1,147 @@
+// Template for create-acceptance.sh. Only a press can start a check.
+// Never log replies, credentials, user identifiers or photo details.
+const PRODUCT: String = "PRODUCT_ID"
+type Msg: key = Biometry | Image | Query | ReadKey | SignIn | SignOut
+type State { channel: u32, request: u32, status: String, user: String }
+
+fn button(th: ui_widgets.theme.Theme, busy: bool, label: String, msg: Msg) -> ui_core.vnode.View[Msg] {
+    let mut ops: List[ui_core.style.StyleOp] = [
+        W(320.0), PadXY(x: 18.0, y: 10.0), Radius(9.0), FontId(th.font_ui), FontSize(14.0),
+        TextColor(if busy { th.text_muted } else { th.text }), Bg(th.surface_alt),
+    ]
+    if busy { list.push(mut ops, SemDisabled) } else { list.push(mut ops, Cursor(CursorPointer)) }
+    ui_core.vnode.button(ui_core.vnode.key_str(label), string.from(label), ops, [Bg(th.hover)], msg)
+}
+
+fn draw(mut window: mac.app.Window[Msg], s: State) -> Result[(), mac.app.Error] waits {
+    let th = ui_widgets.theme.desktop(window.settings, window.fonts.regular, window.fonts.mono)
+    let _ = ui_core.root.set_focus_look(mut window.root, ui_widgets.theme.focus_look(th))
+    let size = window.root.viewport
+    let busy = s.channel != 0
+    let tree: ui_core.vnode.View[Msg] = ui_core.vnode.col([W(size.w), H(size.h), Pad(24.0), Gap(12.0), Bg(th.surface),
+        AlignItems(AlignCenter), JustifyContent(JustifyCenter)], [
+        ui_core.vnode.text_v("Signed service checks", [FontSize(22.0), FontId(th.font_ui), TextColor(th.text)]),
+        button(th, busy, "Check Touch ID", Biometry),
+        button(th, busy, "Pick and release one image", Image),
+        button(th, busy, "Look up a StoreKit product", Query),
+        button(th, busy, "Check the test Keychain entry", ReadKey),
+        if s.user == "" { button(th, busy, "Sign in with Google", SignIn) }
+            else { button(th, busy, "Sign out of Google", SignOut) },
+        ui_core.vnode.text_v(string.from(s.status), [FontSize(13.0), FontId(th.font_ui), TextColor(th.text_muted)]),
+    ])
+    mac.app.draw(mut window, take tree, th.surface)
+}
+
+fn start(w: mac.host.DarwinWindow, mut s: State, msg: Msg) waits {
+    if s.channel != 0 { return }
+    let id = 1u32
+    let (channel, sent) = match msg {
+        Biometry => (plugins.AUTH, mac.auth.authenticate(w, plugins.AUTH, id, BiometricsOnly,
+            "Check Touch ID in the test app.")),
+        Image => (plugins.PHOTOS, apple.photos.pick(w, plugins.PHOTOS, id, Images, apple.photos.MAX_ITEM_BYTES)),
+        Query => (plugins.STORE, apple.store.query_products(w, plugins.STORE, id, [PRODUCT])),
+        ReadKey => (plugins.KEYCHAIN, apple.keychain.read(w, plugins.KEYCHAIN, id, "acceptance-probe")),
+        SignIn => (plugins.GOOGLE, apple.google.sign_in(w, plugins.GOOGLE, id, [], "")),
+        SignOut => (plugins.GOOGLE, apple.google.sign_out(w, plugins.GOOGLE, id, s.user)),
+    }
+    if sent { s.channel = channel; s.request = id; s.status = "Waiting for macOS…" }
+    else { s.status = "The host rejected the request." }
+}
+
+fn failed(reason: apple.service.Failure) -> String {
+    match reason {
+        Cancelled => "Cancelled.",
+        Denied | NotAllowed | Locked => "Access denied. Check signing, access groups and authorization.",
+        NotFound => "No matching item.",
+        Unavailable | Unsupported => "Service unavailable.",
+        _ => "Check failed.",
+    }
+}
+
+fn finish(
+    w: mac.host.DarwinWindow, mut s: State, channel: u32, id: u32, take reply: ui_core.desktop.PlatformResult,
+) waits {
+    if s.channel == 0 || s.channel != channel || s.request != id { return }
+    s.channel = 0
+    if channel == plugins.AUTH {
+        s.status = match mac.auth.outcome(reply) {
+            Authenticated => "Authenticated.", AuthCancelled => "Cancelled.",
+            NotEnrolled | AuthUnavailable => "Biometry unavailable.", _ => "Authentication failed.",
+        }
+    } else if channel == plugins.PHOTOS {
+        if id == 1 {
+            match apple.photos.item(take reply) {
+                Ok(take item) => {
+                    if apple.photos.release(w, channel, 2, item) { s.channel = channel; s.request = 2 }
+                    else { s.status = "Unable to release selection." }
+                },
+                Error(reason) => { s.status = failed(reason) },
+            }
+        } else {
+            s.status = match apple.service.complete(take reply) {
+                Ok(()) => "Selected and released one image.", Error(reason) => failed(reason),
+            }
+        }
+    } else if channel == plugins.STORE {
+        s.status = match apple.store.products(take reply) {
+            Ok(take items) => if list.len(items) == 1 && items[0].product_id == PRODUCT {
+                "Product found. No purchase was made."
+            } else { "No matching product in the test catalog." },
+            Error(reason) => failed(reason),
+        }
+    } else if channel == plugins.KEYCHAIN {
+        s.status = match apple.keychain.value(take reply) {
+            Ok(None) => "Keychain available. Test entry absent.", Ok(Some(_)) => "Test entry exists. Left unchanged.",
+            Error(reason) => failed(reason),
+        }
+    } else if channel == plugins.GOOGLE {
+        if s.user == "" {
+            match apple.google.account(take reply) {
+                Ok(take account) => { s.user = string.from(account.user_id); s.status = "Signed in." },
+                Error(reason) => { s.status = failed(reason) },
+            }
+        } else {
+            match apple.service.complete(take reply) {
+                Ok(()) => { s.user = ""; s.status = "Signed out." },
+                Error(reason) => { s.status = failed(reason) },
+            }
+        }
+    }
+}
+
+pub fn run(services: plugins.Services, argv: Args) -> Result[(), mac.app.Error] waits {
+    let mut smoke = false
+    for i in 0 .. args.len(argv) { if let Some("--smoke") = args.get(argv, i) { smoke = true } }
+    let mut opts = mac.host.window_options(570, 420)
+    opts.centered = true
+    opts.visible = !smoke
+    let mut window: mac.app.Window[Msg] = plugins.open(services, opts)?
+    mac.host.set_min_size(window.win, 510, 398)
+    let mut s = State(channel: 0, request: 0, status: "Choose a check to begin.", user: "")
+    draw(mut window, s)?
+    if smoke {
+        // Exercise result routing with synthetic messages only.
+        s.channel = plugins.AUTH
+        s.request = 1
+        finish(window.win, mut s, plugins.AUTH, 2, PlatformSuccess([1]))
+        if s.channel != plugins.AUTH { return Error(Unavailable) }
+        finish(window.win, mut s, plugins.AUTH, 1, PlatformCancelled)
+        if s.channel != 0 || s.status != "Cancelled." { return Error(Unavailable) }
+        return Ok(())
+    }
+    while !mac.app.closed(window) {
+        let (dirty, take batch) = mac.app.events(mut window, Some(1000))
+        let repaint = dirty || list.len(batch) > 0
+        for take signal in take batch {
+            match take signal {
+                SigAction(msg) => { start(window.win, mut s, msg) },
+                SigDesktop(PlatformReply(channel, id, result: take reply)) => {
+                    finish(window.win, mut s, channel, id, take reply)
+                },
+                _ => {},
+            }
+        }
+        if repaint && !mac.app.closed(window) { draw(mut window, s)? }
+    }
+    Ok(())
+}

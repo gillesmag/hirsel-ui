@@ -1,0 +1,182 @@
+// Per-window reconciliation for OS content inside a Hirsel scene.
+// The application author decides which factories to supply. A view tree
+// alone can never register one or acquire access to another plugin.
+type Mounted {
+    key: u64,
+    provider: String,
+    factory: u32,
+    options: Bytes,
+    channel: u32,
+    method: u32,
+    data: Bytes,
+    pending: bool,
+}
+
+pub opaque type Registry {
+    providers: List[(String, u32)],
+    mounted: List[Mounted],
+    next_channel: u32,
+}
+
+pub fn registry() -> Registry {
+    Registry(providers: list.new(), mounted: list.new(), next_channel: 0xffffffff)
+}
+
+pub fn empty(s: Registry) -> bool noalloc { list.len(s.mounted) == 0 }
+
+pub fn enable(mut s: Registry, name: String, factory: u32) -> bool {
+    if factory == 0 || name == "" { return false }
+    for (provider, id) in s.providers {
+        if provider == name { return id == factory }
+    }
+    list.push(mut s.providers, (string.from(name), factory))
+    true
+}
+
+fn factory_for(s: Registry, name: String) -> u32 noalloc {
+    for (provider, factory) in s.providers {
+        if provider == name { return factory }
+    }
+    0
+}
+
+fn mount_index(s: Registry, key: u64) -> Option[u64] noalloc {
+    for i in 0 .. list.len(s.mounted) {
+        if s.mounted[i].key == key { return Some(i) }
+    }
+    None
+}
+
+pub fn channel(s: Registry, key: u64) -> u32 noalloc {
+    let Some(i) = mount_index(s, key) else { return 0 }
+    s.mounted[i].channel
+}
+
+// A stable layout key can change providers. Never dispatch a typed
+// command to an unrelated replacement that happens to use the same key.
+pub fn provides(s: Registry, key: u64, name: String) -> bool noalloc {
+    let Some(i) = mount_index(s, key) else { return false }
+    s.mounted[i].channel != 0 && s.mounted[i].provider == name
+}
+
+// Only the providers in this window receive their own config. A duplicate
+// key cannot transfer a view to an unrelated hit target.
+fn unique[Msg](tree: ui_core.arena.RetainedTree[Msg], key: u64) -> bool noalloc {
+    if key == 0 { return false }
+    let mut found = false
+    for link in tree.links {
+        if link.alive && link.key == key {
+            if found { return false }
+            found = true
+        }
+    }
+    found
+}
+
+fn same_model(old: Mounted, model: ui_core.vnode.Surface) -> bool noalloc {
+    old.method == model.method && list.compare_bytes(old.data, model.data) == Equal
+}
+
+fn keep[Msg](s: Registry, old: Mounted, tree: ui_core.arena.RetainedTree[Msg]) -> bool noalloc {
+    for (node, spec) in tree.surfaces {
+        if tree.links[int.widen(node)].key != old.key { continue }
+        let factory = if unique(tree, old.key) { factory_for(s, spec.provider) } else { 0u32 }
+        return factory == old.factory && spec.provider == old.provider &&
+            list.compare_bytes(spec.options, old.options) == Equal &&
+            (old.channel != 0 || same_model(old, spec))
+    }
+    false
+}
+
+fn copy_bytes(raw: Bytes) -> Bytes {
+    let mut owned: Bytes = list.with_capacity(list.len(raw))
+    list.append(mut owned, raw)
+    take owned
+}
+
+fn mount(
+    mut s: Registry, mut w: host.DarwinWindow, key: u64, factory: u32, spec: ui_core.vnode.Surface,
+) -> u64 waits {
+    let mut attached = 0u32
+    if factory != 0 && list.len(spec.options) <= 1048576 {
+        let candidate = host.free_channel(w, s.next_channel)
+        if candidate != 0 && host.install_plugin(w, factory, candidate, spec.options) {
+            if host.bind_native_view(mut w, candidate, key) {
+                attached = candidate
+                s.next_channel = candidate - 1
+            } else {
+                host.retire_surface(mut w, candidate)
+            }
+        }
+    }
+    let index = list.len(s.mounted)
+    list.push(mut s.mounted, Mounted(
+        key, provider: string.from(spec.provider), factory, options: copy_bytes(spec.options), channel: attached,
+        method: if attached == 0 { spec.method } else { 0u32 },
+        data: if attached == 0 { copy_bytes(spec.data) } else { list.new() }, pending: false,
+    ))
+    index
+}
+
+pub fn sync[Msg](
+    mut s: Registry, mut w: host.DarwinWindow, mut rr: ui_core.root.RenderRoot[Msg],
+) waits {
+    // Drop first so a window can replace even a full set of views.
+    let mut i = list.len(s.mounted)
+    while i > 0 {
+        i -= 1
+        if !keep(s, s.mounted[i], rr.tree) {
+            let removed = std.list.remove(mut s.mounted, i)
+            if removed.channel != 0 { host.retire_surface(mut w, removed.channel) }
+        }
+    }
+    for (node, spec) in rr.tree.surfaces {
+        let key = rr.tree.links[int.widen(node)].key
+        let index = match mount_index(s, key) {
+            Some(at) => at,
+            None => {
+                let factory = if unique(rr.tree, key) { factory_for(s, spec.provider) } else { 0u32 }
+                let at = mount(mut s, mut w, key, factory, spec)
+                if s.mounted[at].channel == 0 {
+                    list.push(mut rr.signals, SigDesktop(SurfaceReply(key, method: 0, result: PlatformUnsupported)))
+                }
+                at
+            },
+        }
+        let ch = s.mounted[index].channel
+        // At most one model update is in flight. A newer declaration
+        // replaces all intermediate updates on the next reply and redraw.
+        if ch == 0 || s.mounted[index].pending || same_model(s.mounted[index], spec) { continue }
+        if spec.method != 0 {
+            if list.len(spec.data) > 1048576 {
+                list.push(mut rr.signals, SigDesktop(SurfaceReply(key, method: spec.method, result: PlatformOverflow)))
+            } else {
+                // All outstanding calls have a completion. Try again on
+                // the next delivery when the window's call queue is full.
+                if !host.call_plugin(w, ch, 0, spec.method, spec.data) { continue }
+                s.mounted[index].pending = true
+            }
+        }
+        s.mounted[index].method = spec.method
+        s.mounted[index].data = copy_bytes(spec.data)
+    }
+}
+
+pub fn route(mut s: Registry, channel: u32, take event: ui_core.desktop.Event) -> ui_core.desktop.Event {
+    if channel != 0 {
+        for i in 0 .. list.len(s.mounted) {
+            if s.mounted[i].channel != channel { continue }
+            let key = s.mounted[i].key
+            return match take event {
+                PlatformReply(channel: _, id, result: take result) => {
+                    let method = if id == 0 { s.mounted[i].method } else { id }
+                    if id == 0 { s.mounted[i].pending = false }
+                    SurfaceReply(key, method, result: take result)
+                },
+                PlatformEvent(channel: _, topic, data: take data) => SurfaceEvent(key, topic, data: take data),
+                take other => take other,
+            }
+        }
+    }
+    take event
+}

@@ -235,6 +235,9 @@ private struct HostTests {
         try await checkVault()
         _ = NSApplication.shared
         let w = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        #if HIRSEL_ALL_TESTS
+        try await checkDevices(w)
+        #endif
         try await checkPhotos(w)
         let store = FakeStore()
         let service = StoreService(backend: store)

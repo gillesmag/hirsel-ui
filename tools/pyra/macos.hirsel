@@ -41,8 +41,8 @@ pub fn join(base: String, rel: String) -> String {
 }
 
 // Where the bundle of `app` goes, relative to the directory pyra runs in.
-pub fn bundle_path(app: manifest.App) -> String {
-    "target/bundle/macos/\(app.name).app"
+pub fn bundle_path(app: manifest.App, output: String) -> String {
+    "\(output)/bundle/macos/\(app.name).app"
 }
 
 fn copy_into(t: tool.Tools, from: String, to: String) -> Result[(), String] waits {
@@ -55,7 +55,14 @@ fn copy_into(t: tool.Tools, from: String, to: String) -> Result[(), String] wait
 
 // The Exec profile allows copying one fixed library from the install
 // directory. Its signing identifier pins the SHA-256 of those exact bytes.
-fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: manifest.App) -> Result[(), String] waits {
+fn signing_options(mut args: List[Bytes], archive: bool, identity: String) {
+    if !archive { return }
+    tool.arg(mut args, "--options")
+    tool.arg(mut args, "runtime")
+    tool.arg(mut args, if identity == "-" { "--timestamp=none" } else { "--timestamp" })
+}
+
+fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: manifest.App, archive: bool) -> Result[(), String] waits {
     let name = if app.google_sign_in { "google" } else { "swift" }
     let lib = "libHirselAppleServices.dylib"
     let path = "\(contents)/Frameworks/\(lib)"
@@ -87,6 +94,7 @@ fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: m
     tool.arg(mut args, "--force")
     tool.arg(mut args, "--sign")
     tool.arg(mut args, app.identity)
+    signing_options(mut args, archive, app.identity)
     tool.arg(mut args, "--identifier")
     tool.arg(mut args, "dev.hirsel.\(name).\(digest)")
     tool.arg(mut args, join(cwd, path))
@@ -97,7 +105,7 @@ fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: m
 // identity or changed Swift host must leave the last successful app intact.
 fn assemble(
     t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
-    sign: bool, bundle_rel: String,
+    sign: bool, bundle_rel: String, parent: String, archive: bool,
 ) -> Result[(), String] waits {
     let mut profile: Bytes = list.new()
     if string.byte_len(app.provisioning_profile) != 0 {
@@ -134,14 +142,16 @@ fn assemble(
 
     let bundle_abs = join(cwd, bundle_rel)
     if sign {
-        if app.swift_services { install_swift(t, work, cwd, contents, app)? }
+        let harden = archive && manifest.hardened_archive(app)
+        if app.swift_services { install_swift(t, work, cwd, contents, app, harden)? }
         // The signature binds Info.plist, and with it the identifier, to the executable.
         let mut sign_args: List[Bytes] = list.new()
         tool.arg(mut sign_args, "--force")
         tool.arg(mut sign_args, "--sign")
         tool.arg(mut sign_args, app.identity)
+        signing_options(mut sign_args, harden, app.identity)
         if list.len(app.entitlements) > 0 {
-            let path = "target/bundle/macos/\(app.name).entitlements"
+            let path = "\(parent)/\(app.name).entitlements"
             let xml = plist.render(app.entitlements)
             match std.file.write(work, path, string.as_bytes(xml)) {
                 Ok(()) => (),
@@ -160,18 +170,18 @@ fn assemble(
 // rename_dir never overwrites an existing entry or follows symlinks.
 pub fn bundle(
     t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
-    sign: bool, register: bool,
+    sign: bool, register: bool, output: String, archive: bool,
 ) -> Result[String, String] waits {
-    let parent = "target/bundle/macos"
+    let parent = "\(output)/bundle/macos"
     make_dirs(work, parent)?
     let stage = "\(parent)/.\(app.name).pyra"
     if let Error(e) = host.mkdir(work, stage) {
         return Error("cannot reserve \(stage): \(io_text(e)). Check for a concurrent or interrupted build.")
     }
-    let bundle_rel = bundle_path(app)
+    let bundle_rel = bundle_path(app, output)
     let fresh = "\(stage)/\(app.name).app"
     let previous = "\(stage)/previous"
-    if let Error(take message) = assemble(t, work, cwd, pkg, binary, app, sign, fresh) {
+    if let Error(take message) = assemble(t, work, cwd, pkg, binary, app, sign, fresh, parent, archive) {
         let _ = host.remove_tree(work, stage)
         return Error(take message)
     }

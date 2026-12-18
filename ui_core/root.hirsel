@@ -3347,3 +3347,86 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     scene.scene_finalize_layers(mut rr.scene, vp)
     rr.needs_redraw = false
 }
+// Toolbar commands address the editor by key, even when the press
+// temporarily moved focus to a button or the Find field.
+pub type EditorAction: key = Undo | Redo
+pub type FindDirection: key = Forward | Backward | FromStart
+
+fn editor_target[Msg](rr: RenderRoot[Msg], key: u64) -> Option[u32] {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE || !node_is_live(rr, id) { return None }
+    let i: u64 = int.widen(id)
+    if rr.tree.links[i].kind != KindTextInput || rr.tree.flags[i].disabled { return None }
+    let Some(editor) = rr.tree.edits[i] else { return None }
+    if ui_edit.edit.is_composing(editor) { return None }
+    Some(id)
+}
+
+pub fn can_edit[Msg](rr: RenderRoot[Msg], key: u64, action: EditorAction) -> bool {
+    let Some(id) = editor_target(rr, key) else { return false }
+    let i: u64 = int.widen(id)
+    if rr.tree.sems[i].read_only { return false }
+    let Some(ed) = rr.tree.edits[i] else { return false }
+    match action {
+        Undo => ui_edit.edit.can_undo(ed),
+        Redo => ui_edit.edit.can_redo(ed),
+    }
+}
+
+pub fn editor_action[Msg](mut rr: RenderRoot[Msg], key: u64, action: EditorAction) -> bool {
+    if !can_edit(rr, key, action) { return false }
+    let id = node_of_key(rr, key)
+    let i: u64 = int.widen(id)
+    let Some(take old) = replace(mut rr.tree.edits[i], None) else { return false }
+    let mut ed = take old
+    let changed = match action {
+        Undo => ui_edit.edit.undo(mut ed),
+        Redo => ui_edit.edit.redo(mut ed),
+    }
+    if changed { list.push(mut rr.signals, SigTextChanged(key, value: string.from(ed.text))) }
+    rr.tree.edits[i] = Some(take ed)
+    if changed {
+        arena.mark_dirty_a11y(mut rr.tree, id)
+        relayout_text_input(mut rr, id)
+        run_rewrite_passes(mut rr)
+    }
+    changed
+}
+
+fn find_hit(field: ui_edit.edit.TextEdit, text: String, direction: FindDirection) -> Option[u64] {
+    let (a, b) = ui_edit.edit.selection(field)
+    match direction {
+        Forward => match std.string.find(field.text, b, text) {
+            Some(at) => Some(at), None => std.string.find(field.text, 0, text),
+        },
+        FromStart => std.string.find(field.text, 0, text),
+        Backward => match std.string.rfind(string.slice(field.text, 0, a), text) {
+            Some(at) => Some(at), None => std.string.rfind(field.text, text),
+        },
+    }
+}
+
+// Find a literal UTF-8 string and select it without adding an undo step.
+// The caller chooses whether to keep focus in a search field. Both
+// directions wrap at the end of the document.
+pub fn find_in_editor[Msg](
+    mut rr: RenderRoot[Msg], key: u64, text: String, direction: FindDirection,
+) -> Option[u64] {
+    let n = string.byte_len(text)
+    if n == 0 { return None }
+    let id = editor_target(rr, key)?
+    let i: u64 = int.widen(id)
+    let hit = match rr.tree.edits[i] {
+        Some(field) => find_hit(field, text, direction),
+        None => None,
+    }
+    let at = hit?
+    let Some(take old) = replace(mut rr.tree.edits[i], None) else { return None }
+    let mut current = take old
+    ui_edit.edit.set_selection(mut current, at, at + n)
+    rr.tree.edits[i] = Some(take current)
+    arena.mark_dirty_a11y(mut rr.tree, id)
+    relayout_text_input(mut rr, id)
+    run_rewrite_passes(mut rr)
+    Some(at)
+}

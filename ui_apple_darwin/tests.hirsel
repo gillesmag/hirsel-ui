@@ -95,3 +95,76 @@ fn photo_revisions_and_chunks_stay_bounded_and_in_order() -> Result[(), ()] {
     let Error(InvalidReply) = photos.access(PlatformSuccess([6, 0])) else { return Error(()) }
     Ok(())
 }
+@test
+fn device_status_and_recording_chunks_preserve_boundaries() -> Result[(), ()] {
+    let Ok(MissingDescription) = service.access(PlatformSuccess([1u8])) else { return Error(()) }
+    let Ok(MissingEntitlement) = service.access(PlatformSuccess([7u8])) else { return Error(()) }
+    let Error(InvalidReply) = service.access(PlatformSuccess([6u8, 0])) else { return Error(()) }
+    let clip =
+        #|{"revision":7,"type_identifier":"public.mpeg-4","byte_count":4,"duration_ms":999}
+    let Ok(media) = capture.item(PlatformSuccess(data(clip))) else { return Error(()) }
+    let mut dst: Bytes = list.new()
+    let Ok(false) = capture.append_chunk(mut dst, media, 0, 3, PlatformSuccess(b"abc")) else { return Error(()) }
+    let Error(InvalidReply) = capture.append_chunk(mut dst, media, 2, 1, PlatformSuccess(b"x")) else { return Error(()) }
+    let Error(InvalidReply) = capture.append_chunk(mut dst, media, 3, 2, PlatformSuccess(b"yz")) else { return Error(()) }
+    assert(dst == b"abc" && media.revision == 7 && media.duration_ms == 999)
+    let Ok(true) = capture.append_chunk(mut dst, media, 3, 1, PlatformSuccess(b"d")) else { return Error(()) }
+    assert(dst == b"abcd")
+    let state =
+        #|{"playing":true,"position_ms":2500,"duration_ms":3200}
+    let Ok(playback) = audio.state(PlatformSuccess(data(state))) else { return Error(()) }
+    assert(playback.playing && playback.position_ms == 2500)
+    let Some(Finished) = audio.event(1, b"") else { return Error(()) }
+    let None = audio.event(2, b"x") else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn device_replies_parse_coordinates_and_short_lived_ble_tokens() -> Result[(), ()] {
+    let position =
+        #|{"latitude":51.752,"longitude":-1.2577,"accuracy_m":12,"timestamp_ms":1790000000000}
+    let Ok(point) = location.fix(PlatformSuccess(data(position))) else { return Error(()) }
+    assert(ui_core.desktop.valid_coordinate(location.coordinate(point)) && point.timestamp_ms == 1790000000000)
+    let invalid =
+        #|{"latitude":92,"longitude":0,"accuracy_m":5,"timestamp_ms":1}
+    let Error(InvalidReply) = location.fix(PlatformSuccess(data(invalid))) else { return Error(()) }
+    assert(bluetooth.valid_uuid("180F") && bluetooth.valid_uuid("0000180f-0000-1000-8000-00805f9b34fb"))
+    assert(!bluetooth.valid_uuid("FFFF-") && !bluetooth.valid_uuid("hi!!"))
+    let devices =
+        #|[{"token":4,"name":"Sensor","signal_dbm":-56}]
+    let Ok(accessories) = bluetooth.accessories(PlatformSuccess(data(devices))) else { return Error(()) }
+    assert(list.len(accessories) == 1 && accessories[0].signal_dbm == -56)
+    Ok(())
+}
+
+@test
+fn personal_data_uses_typed_bounded_fields() -> Result[(), ()] {
+    let contacts_json =
+        #|[{"identifier":"sample","given_name":"Zoë","family_name":"A","organization":"","email":["a@example.com"],"phone":[]}]
+    let Ok(people) = contacts.matches(PlatformSuccess(data(contacts_json))) else { return Error(()) }
+    assert(list.len(people) == 1 && people[0].given_name == "Zoë" && people[0].email == ["a@example.com"])
+    let items =
+        #|[{"identifier":"demo","title":"Lunch","start_ms":1765562400000,"end_ms":1765566000000,"all_day":false}]
+    let Ok(events) = calendar.events(PlatformSuccess(data(items))) else { return Error(()) }
+    assert(list.len(events) == 1 && events[0].title == "Lunch" && !events[0].all_day)
+    let reversed =
+        #|[{"identifier":"bad","title":"","start_ms":40,"end_ms":20,"all_day":false}]
+    let Error(InvalidReply) = calendar.events(PlatformSuccess(data(reversed))) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn cloud_change_tags_and_hotkey_conflicts_are_explicit() -> Result[(), ()] {
+    let mut raw: Bytes = list.new()
+    mac.wire.put_text(mut raw, "version")
+    list.append(mut raw, b"binary")
+    let Ok(entry) = icloud.record(PlatformSuccess(take raw)) else { return Error(()) }
+    assert(entry.change_tag == "version" && entry.data == b"binary")
+    let Error(InvalidReply) = icloud.record(PlatformSuccess(b"bad")) else { return Error(()) }
+    let Error(Conflict) = icloud.record(PlatformError(code: 10, details: [])) else { return Error(()) }
+    let Ok(NoAccount) = icloud.account(PlatformSuccess([2u8])) else { return Error(()) }
+    assert(hotkeys.valid(8, ui_core.root.MOD_META | ui_core.root.MOD_ALT))
+    assert(!hotkeys.valid(8, 0) && !hotkeys.valid(8, ui_core.root.MOD_SHIFT) && !hotkeys.valid(55, 8))
+    let Ok(true) = spotlight.available(PlatformSuccess([1u8])) else { return Error(()) }
+    Ok(())
+}

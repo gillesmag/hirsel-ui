@@ -18,6 +18,13 @@
 #import "hdarp_abi.h"
 extern void *hdarg_take_pending_drawable(void *layer);
 
+// On a macOS VM without a Metal device retain the AppKit and service
+// coverage. The CI probe explicitly opts out of only the GPU assertions.
+static BOOL testMetal(void) {
+    const char *skip = getenv("HIRSEL_TEST_NO_METAL");
+    return !skip || strcmp(skip, "1") != 0;
+}
+
 enum { Words = 8, Capacity = 128, Key = 6, Resize = 8, Close = 11, Focus = 12, Preedit = 13, Commit = 14,
        Click = 16, Permission = 17, WindowChanged = 18, AppState = 19, Settings = 20, Menu = 21, Dialog = 22,
        Drop = 23, Open = 24, Drag = 25, ClipboardChanged = 26, DragFinished = 27 };
@@ -261,10 +268,12 @@ static float scalar(uint32_t bits) {
 static IMP originalSend;
 static NSWindow *nestedTarget;
 static BOOL enteredNested, resumedNested;
+static NSUInteger syntheticReleases;
 static void handleSynthetic(NSApplication *app, SEL cmd, NSEvent *event) {
     if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
         event.type == NSEventTypeLeftMouseDragged ||
         event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeRightMouseUp) {
+        if (event.type == NSEventTypeLeftMouseUp && event.eventNumber == 123) ++syntheticReleases;
         if (nestedTarget && event.type == NSEventTypeRightMouseDown && event.window == nestedTarget) {
             enteredNested = YES;
             [nestedTarget setContentSize:NSMakeSize(429, 281)];
@@ -669,6 +678,69 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
     owner = nil;
 }
 
+static NSInteger childResult;
+static void captureChild(NSWindow *parent, SEL cmd, NSWindow *child, SheetDone done) {
+    owner = parent;
+    sheet = child;
+    completion = [done copy];
+    childResult = -1;
+}
+
+static void endChild(NSWindow *parent, SEL cmd, NSWindow *child, NSInteger response) {
+    assert(owner == parent && child == sheet && childResult == -1);
+    childResult = response;
+}
+
+static void customSheets(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
+    Method show = class_getInstanceMethod(wa.class, @selector(beginSheet:completionHandler:));
+    Method end = class_getInstanceMethod(wa.class, @selector(endSheet:returnCode:));
+    IMP oldShow = method_setImplementation(show, (IMP)captureChild);
+    IMP oldEnd = method_setImplementation(end, (IMP)endChild);
+    assert(!hdarw_begin_sheet(a->host, a->host, 80));
+    assert(hdarw_begin_sheet(a->host, b->host, 80));
+    assert(owner == wa && sheet == wb);
+    assert(!begin(a, 81, alertWire()) && !begin(b, 81, alertWire()));
+    assert(!hdarw_begin_sheet(b->host, a->host, 82));
+    assert(!hdarw_end_sheet(b->host, a->host, 3));
+    assert(hdarw_end_sheet(a->host, b->host, 3));
+    assert(!hdarw_cancel_dialog(a->host) && !hdarw_end_sheet(a->host, b->host, 3));
+    SheetDone stale = completion;
+    completion(childResult);
+    assert(!hdarw_begin_sheet(a->host, b->host, 80));
+    drain(a); drain(b);
+    uint32_t *r = record(a, Dialog);
+    assert(r && r[1] == 80 && r[2] == 2 && r[3] == 3 && !record(b, Dialog));
+    assert(hdarw_begin_sheet(a->host, b->host, 80));
+    stale(1004);
+    assert(hdarw_cancel_dialog(a->host) && childResult == 0);
+    completion(childResult);
+    drain(a);
+    r = record(a, Dialog);
+    assert(r && r[1] == 80 && !r[2]);
+    Fixture other = {0};
+    create(&other, @"Custom Sheet", 0);
+    assert(hdarw_begin_sheet(a->host, other.host, 81));
+    hdarw_close(other.host);
+    assert(childResult == 0);
+    completion(childResult);
+    drain(a);
+    r = record(a, Dialog);
+    assert(r && r[1] == 81 && !r[2]);
+    create(&other, @"Custom Parent", 0);
+    assert(hdarw_begin_sheet(other.host, b->host, 82));
+    hdarw_close(other.host);
+    assert(childResult == 0);
+    completion(childResult);
+    assert(hdarw_begin_sheet(a->host, b->host, 83));
+    completion(0);
+    drain(a); drain(b);
+    assert(!record(b, Dialog));
+    method_setImplementation(show, oldShow);
+    method_setImplementation(end, oldEnd);
+    sheet = owner = nil;
+    completion = nil;
+}
+
 static NSData *menuItems(uint32_t command) {
     NSMutableData *data = [NSMutableData data];
     put32(data, 3);
@@ -1002,6 +1074,15 @@ static void services(Fixture *a, NSWindow *wa, Fixture *b) {
     drain(b);
     r = record(b, Open);
     assert(r && r[1] == Url && [payload(b, r) isEqual:utf8(link)]);
+    NSUserActivity *activity = [[NSUserActivity alloc] initWithActivityType:@"com.apple.corespotlightitem"];
+    void (^restore)(NSArray *) = ^(NSArray *objects) { assert(0); };
+    activity.userInfo = @{@"kCSSearchableItemActivityIdentifier": @"other-service"};
+    assert(![NSApp.delegate application:NSApp continueUserActivity:activity restorationHandler:restore]);
+    activity.userInfo = @{@"kCSSearchableItemActivityIdentifier": @"hirsel.ui.v1.café"};
+    assert([NSApp.delegate application:NSApp continueUserActivity:activity restorationHandler:restore]);
+    drain(a); drain(b);
+    r = record(b, Open);
+    assert(!record(a, Open) && r && r[1] == 64 && [payload(b, r) isEqual:utf8(@"café")]);
     [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidHideNotification object:NSApp];
     drain(a); drain(b);
     assert(record(a, AppState) && record(b, AppState));
@@ -1228,7 +1309,18 @@ static void postNote(Fixture *f, NSString *ident) {
 }
 
 static void flushCallbacks(void) {
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    // Notification replies use main-thread selectors. Authentication replies
+    // use the main operation queue. Wait for both, even on a busy ASan build.
+    assert(NSThread.isMainThread);
+    NSMutableArray *marker = [NSMutableArray array];
+    [marker performSelectorOnMainThread:@selector(addObject:) withObject:@YES waitUntilDone:NO];
+    __block BOOL operationsDone = NO;
+    [NSOperationQueue.mainQueue addBarrierBlock:^{ operationsDone = YES; }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3];
+    while ((!marker.count || !operationsDone) && deadline.timeIntervalSinceNow > 0) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    assert(marker.count && operationsDone);
 }
 
 static void notifications(Fixture *a, Fixture *b) {
@@ -1303,6 +1395,7 @@ static void notifications(Fixture *a, Fixture *b) {
 #include "print_test.h"
 #include "image_test.h"
 #include "web_test.h"
+#include "surface_test.h"
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -1328,10 +1421,11 @@ int main(int argc, char **argv) {
         isolatedWindows(&a, wa, &b, wb);
         routingAndTeardown(&a, wa, &b, wb);
         surroundingText(&a, wa, wb);
-        resizeTransactions(&a, &b);
+        if (testMetal()) resizeTransactions(&a, &b);
         clipboard(&a, &b);
         windowAndSettings(&a, wa, &b, wb);
         dialogs(&a, wa, &b, wb);
+        customSheets(&a, wa, &b, wb);
         menus(&a, wa, &b, wb);
         auxiliaryMenus(&a);
         drops(&a, wa, &b);
@@ -1363,10 +1457,12 @@ int main(int argc, char **argv) {
         imageTests();
         websiteDataTests();
         assert(argc == 2);
+        viewerTests([NSString stringWithUTF8String:argv[1]]);
+        mapTests();
         documents([NSString stringWithUTF8String:argv[1]]);
         folderTests([NSString stringWithUTF8String:argv[1]]);
         playback([NSString stringWithUTF8String:argv[1]]);
-        videoFrames([NSString stringWithUTF8String:argv[1]]);
+        if (testMetal()) videoFrames([NSString stringWithUTF8String:argv[1]]);
         method_setImplementation(general, old);
         method_setImplementation(center, oldCenter);
         [board releaseGlobally];

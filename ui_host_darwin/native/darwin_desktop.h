@@ -383,6 +383,8 @@ uint32_t hdarw_native_services(void) {
     if (objc_getClass("UNUserNotificationCenter")) flags |= 64;
     if (objc_getClass("PDFDocument")) flags |= 128;
     if (objc_getClass("ASWebAuthenticationSession")) flags |= 256;
+    if (objc_getClass("MKMapView")) flags |= 512;
+    if (objc_getClass("QLPreviewView")) flags |= 1024;
     return flags;
 }
 

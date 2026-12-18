@@ -243,3 +243,43 @@ fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
     assert(list.len(ok.resources) == 2)
     Ok(())
 }
+@test
+fn preview_and_archive_use_private_signed_stages() -> Result[(), String] {
+    let preview = main.parse_args(words("build", "--preview", "demo"))?
+    assert(preview.stage == Preview && !preview.register && preview.sign && !preview.release)
+    let archive = main.parse_args(words("build", "demo", "--archive"))?
+    assert(archive.stage == Distribution && !archive.register && archive.release && archive.sign)
+    assert(args_error(words("run", "--archive", "")) == "staging is only valid for build")
+    assert(args_error(words("build", "--preview", "--no-sign")) == "staged builds require signing")
+    assert(args_error(words("build", "--archive", "--preview")) == "only one staging directory can be selected")
+    let describe = main.parse_args(words("describe", ".", ""))?
+    assert(describe.command == Describe && describe.dir == "")
+    Ok(())
+}
+
+@test
+fn plugin_requirements_choose_a_host_without_granting_location() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"dev.example.demo\"\npackage = \"app\"\n[macos]\n"
+    assert(manifest.package_dir(base)? == "app")
+    assert(manifest.package_dir(full_manifest())? == "")
+    if let Ok(_) = manifest.package_dir("[app]\npackage = \"..\"\n") { assert(false) }
+    if let Ok(_) = manifest.package_dir("[app]\npackage = \"app/a\"\n") { assert(false) }
+    let app = manifest.parse("\(base)plugins = [\"maps\", \"viewer\"]\n", "demo", HCFG)?
+    assert(app.native_services && !app.swift_services && !app.google_sign_in)
+    let xml = manifest.describe(app, "app")
+    assert(std.string.contains(xml, "<string>maps</string>"))
+    assert(!std.string.contains(xml, "location") && !std.string.contains(xml, "NSLocation"))
+    let local = manifest.parse("\(base)plugins = [\"documents\", \"preferences\"]\n", "demo", HCFG)?
+    assert(!local.native_services && !local.swift_services)
+    let camera = manifest.parse("\(base)plugins = [\"camera\"]\n", "demo", HCFG)?
+    assert(camera.native_services && camera.swift_services && !camera.google_sign_in)
+    assert(!manifest.hardened_archive(camera))
+    assert(manifest.hardened_archive(app))
+    let signed = manifest.parse("\(base)plugins = [\"camera\"]\nsigning_identity = \"Developer ID Application: Example\"\n", "demo", HCFG)?
+    assert(manifest.hardened_archive(signed))
+    let google = manifest.parse("\(base)plugins = [\"google\"]\n", "demo", HCFG)?
+    assert(google.native_services && google.swift_services && google.google_sign_in)
+    assert(std.string.contains(manifest_error("\(base)plugins = [\"maps\", \"maps\"]\n", HCFG), "duplicate plugin"))
+    assert(std.string.contains(manifest_error("\(base)plugins = [\"unknown\"]\n", HCFG), "unknown macOS plugin"))
+    Ok(())
+}

@@ -1,0 +1,104 @@
+// Map application messages to portable desktop menus. A stable name keeps
+// the same command id through reordering. A stale event can't acquire a
+// new meaning just because a transient menu item moved into its index.
+pub type Item[Msg] =
+    Action(name: String, command: desktop.MenuCommand, message: Msg)
+    | Separator | Submenu(Menu[Msg]) | ShareText(String)
+
+pub type Menu[Msg] {
+    title: String,
+    items: List[Item[Msg]],
+}
+
+pub type Binding[Msg] {
+    id: u32,
+    enabled: bool,
+    message: Msg,
+}
+
+pub type Bar[Msg] {
+    menus: List[desktop.Menu],
+    bindings: List[Binding[Msg]],
+}
+
+pub fn id_for(name: String) -> u32 noalloc {
+    let code: u32 = int.narrow(vnode.key_str(name) & 0x7fffffffu64)
+    if code == 0 { 1 } else { code }
+}
+
+pub fn action[Msg](name: String, title: String, take message: Msg) -> Item[Msg] {
+    Action(name: string.from(name), command: desktop.menu_command(id_for(name), title), message: take message)
+}
+
+pub fn shortcut[Msg](name: String, title: String, key: String, mods: u32, take message: Msg) -> Item[Msg] {
+    let mut command = desktop.menu_command(id_for(name), title)
+    command.key = string.from(key)
+    command.mods = mods
+    Action(name: string.from(name), command: take command, message: take message)
+}
+
+pub fn state[Msg](take item: Item[Msg], enabled: bool, checked: bool) -> Item[Msg] {
+    match take item {
+        Action(name: take n, command: take c, message: take msg) => {
+            let mut command = take c
+            command.enabled = enabled
+            command.checked = checked
+            Action(name: take n, command: take command, message: take msg)
+        },
+        take other => take other,
+    }
+}
+
+pub fn menu[Msg](title: String, take items: List[Item[Msg]]) -> Menu[Msg] {
+    Menu(title: string.from(title), items: take items)
+}
+
+fn lower[Msg](
+    take model: Menu[Msg], mut bindings: List[Binding[Msg]], mut count: u32, depth: u32,
+) -> Option[desktop.Menu] {
+    if depth > 16 || model.title == "" { return None }
+    let mut items: List[desktop.MenuItem] = list.new()
+    let Menu(title: take title, items: take entries) = take model
+    for take item in take entries {
+        if count == 1024 { return None }
+        count += 1
+        match take item {
+            Action(name: take name, command: take cmd, message: take msg) => {
+                if name == "" || cmd.title == "" || cmd.id != id_for(name) { return None }
+                for b in bindings { if b.id == cmd.id { return None } }
+                list.push(mut bindings, Binding(id: cmd.id, enabled: cmd.enabled, message: take msg))
+                list.push(mut items, Command(take cmd))
+            },
+            Separator => list.push(mut items, Separator),
+            Submenu(take sub) => {
+                let child = lower(take sub, mut bindings, mut count, depth + 1)?
+                list.push(mut items, Submenu(take child))
+            },
+            ShareText(take text) => {
+                if text == "" { return None }
+                list.push(mut items, ShareText(take text))
+            },
+        }
+    }
+    Some(desktop.Menu(title: take title, items: take items))
+}
+
+// Reject a duplicate name or hash collision before applying any menu.
+pub fn compile[Msg](take models: List[Menu[Msg]]) -> Option[Bar[Msg]] {
+    if list.len(models) > 64 { return None }
+    let mut bindings: List[Binding[Msg]] = list.new()
+    let mut menus: List[desktop.Menu] = list.new()
+    let mut count = 0u32
+    for take model in take models {
+        let group = lower(take model, mut bindings, mut count, 1)?
+        list.push(mut menus, take group)
+    }
+    Some(Bar(menus: take menus, bindings: take bindings))
+}
+
+pub fn resolve[Msg: plain](bindings: List[Binding[Msg]], id: u32) -> Option[Msg] noalloc {
+    for b in bindings {
+        if b.id == id { return if b.enabled { Some(b.message) } else { None } }
+    }
+    None
+}

@@ -440,3 +440,22 @@ static void app_open_urls(id self, SEL cmd, id app, id urls) {
     }
     if (g_waiting) notify_wake();
 }
+// CSSearchableItemActionType and CSSearchableItemActivityIdentifier are
+// string constants. The window host need not link CoreSpotlight. Only
+// activities with the optional service's prefix become SpotlightItem.
+static BOOL app_continue_activity(id self, SEL cmd, id app, id activity, id restore) {
+    (void)self; (void)cmd; (void)app; (void)restore;
+    id type = SEND0(id, activity, "activityType");
+    if (!SEND1(BOOL, type, "isEqualToString:", id, ns("com.apple.corespotlightitem"))) return 0;
+    id info = SEND0(id, activity, "userInfo");
+    id item = SEND1(id, info, "objectForKey:", id, ns("kCSSearchableItemActivityIdentifier"));
+    if (!instance_of(item, "NSString")) return 0;
+    static const char prefix[] = "hirsel.ui.v1.";
+    id data = SEND1(id, item, "dataUsingEncoding:", uint64_t, 4);
+    const uint8_t *bytes = SEND0(const uint8_t *, data, "bytes");
+    uint64_t len = SEND0(uint64_t, data, "length"), n = sizeof(prefix) - 1;
+    if (!bytes || len <= n || len > n + 255 || memcmp(bytes, prefix, n) || memchr(bytes, 0, len)) return 0;
+    app_payload(EV_OPEN, 64, bytes + n, len - n);
+    if (g_waiting) notify_wake();
+    return 1;
+}

@@ -1,0 +1,54 @@
+// Declarative PDFKit and Quick Look views. Both accept read-only files
+// explicitly selected in the current window's Open panel batch.
+pub opaque type DarwinViewer {}
+
+pub fn enable(cap: Foreign[DarwinViewer], mut w: host.DarwinWindow) -> bool {
+    let pdf = host.enable_surface(mut w, "hirsel.pdf", viewer_native.pdf(cap))
+    let quick = host.enable_surface(mut w, "hirsel.quicklook", viewer_native.quick_look(cap))
+    pdf && quick
+}
+
+pub fn open_in(w: host.DarwinWindow, key: u64, dialog_id: u32, index: u32) -> bool waits {
+    let mut data: Bytes = list.new()
+    if !host.is_surface(w, key, "hirsel.pdf") && !host.is_surface(w, key, "hirsel.quicklook") { return false }
+    wire.put_u32(mut data, dialog_id)
+    wire.put_u32(mut data, index)
+    host.surface_command(w, key, 2, data)
+}
+
+pub type Command = Clear | Next | Previous | Page(u32) | ZoomIn | ZoomOut | Fit | Query
+pub fn command(w: host.DarwinWindow, key: u64, cmd: Command) -> bool waits {
+    let mut data: Bytes = list.new()
+    let method: u32 = match cmd {
+        Clear => 4, Next => 5, Previous => 6,
+        Page(index) => { wire.put_u32(mut data, index); 7 },
+        ZoomIn => 8, ZoomOut => 9, Fit => 10, Query => 11,
+    }
+    if !host.is_surface(w, key, "hirsel.pdf") &&
+        !(method == 4 && host.is_surface(w, key, "hirsel.quicklook")) { return false }
+    host.surface_command(w, key, method, data)
+}
+
+pub type Position { index: u32, count: u32 }
+pub type Event = PageChanged(Position) | LinkRequested(String) | PrintRequested
+
+fn position(data: Bytes) -> Option[Position] noalloc {
+    if list.len(data) != 8 { return None }
+    let mut at = 0u64
+    let index = wire.get_u32(data, mut at)?
+    let count = wire.get_u32(data, mut at)?
+    if index >= count { return None }
+    Some(Position(index, count))
+}
+
+pub fn page(result: ui_core.desktop.PlatformResult) -> Option[Position] noalloc {
+    let PlatformSuccess(data) = result else { return None }
+    position(data)
+}
+
+pub fn event(topic: u32, take data: Bytes) -> Option[Event] {
+    if topic == 1 { return Some(PageChanged(position(data)?)) }
+    if topic == 2 { return Some(LinkRequested(wire.decode_text(take data)?)) }
+    if topic == 3 && list.len(data) == 0 { return Some(PrintRequested) }
+    None
+}

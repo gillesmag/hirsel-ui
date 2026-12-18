@@ -1,10 +1,10 @@
 # Swift application services on macOS
 
-[`ui_apple_darwin`](../ui_apple_darwin) connects the existing [window plugin API](macos-plugins.md) to Photos, StoreKit 2, the data protection Keychain and Google's native Sign-In SDK. Choose the app host first, then grant each service the app actually uses.
+[`ui_apple_darwin`](../ui_apple_darwin) connects the existing [window plugin API](macos-plugins.md) to Photos, StoreKit 2, the data protection Keychain and Google's native Sign-In SDK. Choose the app host first, then grant each service the app actually uses. For capture, playback, device access, iCloud, indexing and shortcuts see [device services](macos-device-services.md). For generated projects [Pyra](macos-apps.md#select-capabilities) infers the app settings from `[macos].plugins`.
 
 | App needs | Install Pyra | App's `[macos]` setting |
 | --- | --- | --- |
-| AppKit, WebKit, AVKit and the basic native services | `./tools/pyra/install.sh` | `native_services = true` |
+| MapKit, PDFKit, Quick Look, WebKit, AVKit and basic native services | `./tools/pyra/install.sh` | `native_services = true` |
 | Apple frameworks plus the Photos picker, StoreKit 2 and Keychain | `./tools/pyra/install.sh --with-swift-services` | `swift_services = true` |
 | Apple services plus authorized PhotoKit reads by local identifier | `./tools/pyra/install.sh --with-photo-library` | `swift_services = true` and a photo usage description |
 | Apple services plus the Google SDK | `./tools/pyra/install.sh --with-google-sign-in` | `google_sign_in = true` |
@@ -101,6 +101,8 @@ Set `GIDServerClientID` under `[macos.info]` if using a backend client. Keep cli
 * Follow [Google’s backend verification guide](https://developers.google.com/identity/sign-in/ios/backend-auth) before relying on identity. An email or user id alone cannot authenticate a client. Keep tokens, authorization codes and callback URLs private.
 
 ## What ships and what was tested
+
+Use the [signed test app](macos-verification.md#manual-service-checks) to test individual operations with a development identity and test accounts. Its automated path uses synthetic events and does not prompt.
 
 The C [adapter archives](../ui_apple_darwin/native) remain pinned, one per grant. The [Swift host](../ui_apple_darwin/host) is a separate **trusted part of the signed application**, outside Hirsel's foreign archive checks. It is an explicit load dependency at `@executable_path/../Frameworks/libHirselAppleServices.dylib`. Pyra pins the installed host's pre-signing digest in its Exec policy, signs the inner library, then signs the app. No foreign archive loads a library by name. The ordinary profiles omit this dependency.
 

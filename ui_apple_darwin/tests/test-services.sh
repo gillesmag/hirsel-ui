@@ -10,6 +10,20 @@ trap 'rm -rf "$stage"' EXIT
 export HIRSEL="${HIRSEL:-$(command -v hirsel)}"
 export PREFIX="$stage/prefix"
 export HIRSEL_NO_RESIDENT=1
+# Test the shipped interpreter even when CI or the developer uses newer Bash.
+/bin/bash -euo pipefail <<'FEATURE_TEST'
+. ui_apple_darwin/host/features.sh
+HIRSEL_PHOTO_LIBRARY=false
+apple_features ""
+test "${#APPLE_FLAGS[@]}" = 0
+HIRSEL_PHOTO_LIBRARY=true apple_features ""
+test "${APPLE_FLAGS[*]}" = "-DHIRSEL_PHOTO_LIBRARY"
+apple_features audio,hotkeys
+test "${APPLE_FLAGS[*]}" = "-DHIRSEL_AUDIO -DHIRSEL_HOTKEYS -DHIRSEL_EXTRA_SERVICES"
+for invalid in audio, audio,,camera camera,camera ,audio unknown; do
+    if apple_features "$invalid" 2>/dev/null; then exit 1; fi
+done
+FEATURE_TEST
 mode="--with-swift-services"
 if [ "$#" -eq 0 ]; then set -- "$mode"; fi
 swift_args=(-swift-version 6 -warnings-as-errors -parse-as-library)
@@ -19,11 +33,18 @@ for flag in "$@"; do
         --with-swift-services) ;;
         --with-google-sign-in) mode="$flag"; app_args+=(--google) ;;
         --with-photo-library) swift_args+=(-D HIRSEL_PHOTO_LIBRARY); app_args+=(--photos) ;;
-        *) echo "usage: $0 [--with-google-sign-in] [--with-photo-library]" >&2; exit 2 ;;
+        --with-device-services)
+            # shellcheck source=ui_apple_darwin/host/features.sh
+            . ui_apple_darwin/host/features.sh
+            apple_features all
+            swift_args+=(-D HIRSEL_ALL_TESTS "${APPLE_FLAGS[@]}")
+            app_args+=(--devices)
+            ;;
+        *) echo "usage: $0 [--with-google-sign-in] [--with-photo-library] [--with-device-services]" >&2; exit 2 ;;
     esac
 done
 xcrun swiftc "${swift_args[@]}" \
-    ui_apple_darwin/host/*.swift ui_apple_darwin/tests/HostTests.swift -o "$stage/HostTests"
+    ui_apple_darwin/host/*.swift ui_apple_darwin/tests/*.swift -o "$stage/HostTests"
 "$stage/HostTests"
 "$root/tools/pyra/install.sh" "$@"
 mkdir -p "$stage/work/consumer"
@@ -52,6 +73,17 @@ pkg_v1.Package(
         Foreign("local/ui_apple_darwin@0/keychain/DarwinKeychain"),
         Foreign("local/ui_apple_darwin@0/google/DarwinGoogleSignIn"),
         Foreign("local/ui_apple_darwin@0/photos/DarwinPhotos"),
+        Foreign("local/ui_apple_darwin@0/camera/DarwinCamera"),
+        Foreign("local/ui_apple_darwin@0/microphone/DarwinMicrophone"),
+        Foreign("local/ui_apple_darwin@0/audio/DarwinAudio"),
+        Foreign("local/ui_apple_darwin@0/screen/DarwinScreenCapture"),
+        Foreign("local/ui_apple_darwin@0/location/DarwinLocation"),
+        Foreign("local/ui_apple_darwin@0/bluetooth/DarwinBluetooth"),
+        Foreign("local/ui_apple_darwin@0/contacts/DarwinContacts"),
+        Foreign("local/ui_apple_darwin@0/calendar/DarwinCalendar"),
+        Foreign("local/ui_apple_darwin@0/spotlight/DarwinSpotlight"),
+        Foreign("local/ui_apple_darwin@0/icloud/DarwinICloud"),
+        Foreign("local/ui_apple_darwin@0/hotkeys/DarwinHotKeys"),
     ]))),
 )
 HCFG
@@ -75,7 +107,7 @@ fi
 
 # Gracefully missing without the app host.
 "$HIRSEL" build consumer -o plain
-./plain
+if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then ./plain; fi
 app="target/bundle/macos/Swift Fixture.app"
 exe="$app/Contents/MacOS/consumer"
 lib="$app/Contents/Frameworks/libHirselAppleServices.dylib"
@@ -96,7 +128,21 @@ if [ "$mode" = --with-google-sign-in ]; then
 else
     test ! -e "$app/Contents/Resources/GoogleSignIn_GoogleSignIn.bundle"
 fi
-"$exe" "${app_args[@]}"
+if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$exe" "${app_args[@]}"; fi
+if [ "$mode" = --with-google-sign-in ]; then
+    # Compile the actual manual test app against the installed SDK. Its
+    # --smoke branch only renders a hidden window and routes synthetic replies.
+    mkdir "$stage/acceptance"
+    (
+        cd "$stage/acceptance"
+        PYRA="$pyra" "$root/ui_apple_darwin/tests/create-acceptance.sh" test_services \
+            "local.hirsel.test-$(uuidgen)" 123-fixture.apps.googleusercontent.com hirsel.fixture
+        "$pyra" build test_services --no-register
+        signed="target/bundle/macos/Test Services.app"
+        "$pyra" doctor test_services --signed-app "$signed"
+        if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$signed/Contents/MacOS/test_services" --smoke; fi
+    )
+fi
 
 # An unexpected change to the installed library must fail the signing
 # policy, even when the path and name are still correct.

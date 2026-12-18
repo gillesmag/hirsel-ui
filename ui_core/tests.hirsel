@@ -3156,3 +3156,94 @@ fn native_tab_stops_share_the_rendered_focus_order() -> Result[(), ()] {
     assert(!root.tab_from_native(mut rr, vnode.key_str("a"), false))
     Ok(())
 }
+fn embedded(key: u64, take data: Bytes) -> vnode.View[TestMsg] {
+    vnode.surface(key, [W(90.0), H(50.0)], vnode.Surface(
+        provider: "test", tab_stop: true, options: [], method: 7, data: take data,
+    ))
+}
+
+@test
+fn surface_nodes_follow_memo_identity_layout_and_removal() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 180.0, 1.0)
+    root.set_view(mut rr, vnode.row([], [vnode.memo(12, 1, embedded(60, b"a")), embedded(61, b"b")]))
+    root.redraw(mut rr)
+    let id = root.node_of_key(rr, 60)
+    assert(list.len(rr.tree.surfaces) == 2 && rr.tree.surfaces[0].0 == id)
+    assert(root.native_tab_stop(rr, 60) && root.native_tab_stop(rr, 61))
+    assert(root.tab_from_native(mut rr, 60, false) && root.focused_key(rr) == 61)
+    let Some((frame, _, _)) = root.native_placement(rr, 60) else { return Error(()) }
+    assert(float.eq(frame.w, 90.0) && float.eq(frame.h, 50.0))
+    root.set_view(mut rr, vnode.row([], [embedded(61, b"c"), vnode.memo(12, 1, embedded(60, b"d"))]))
+    root.redraw(mut rr)
+    assert(list.len(rr.tree.surfaces) == 2 && root.node_of_key(rr, 60) == id)
+    assert(rr.tree.surfaces[0].1.data == b"a" && rr.tree.surfaces[1].1.data == b"c")
+    root.set_view(mut rr, vnode.row([], [vnode.memo(12, 2, embedded(60, b"e"))]))
+    assert(list.len(rr.tree.surfaces) == 1 && rr.tree.surfaces[0].1.data == b"e")
+    root.set_view(mut rr, vnode.keyed_box(60, [W(88.0)], []))
+    assert(list.len(rr.tree.surfaces) == 0)
+    Ok(())
+}
+@test
+fn desktop_actions_keep_their_identity_and_respect_disabled_items() -> Result[(), ()] {
+    let bar: List[actions.Menu[TestMsg]] = [actions.menu("File", [
+        actions.shortcut("new", "New", "n", root.MOD_META, Clicked(4)),
+        Separator, Submenu(actions.menu("Recent", [
+            actions.state(actions.action("item-1", "Unavailable", Clicked(5)), false, true),
+            actions.action("item-2", "Last document", Clicked(6)),
+        ])),
+    ])]
+    let Some(take result) = actions.compile(take bar) else { return Error(()) }
+    let Some(Clicked(6)) = actions.resolve(result.bindings, actions.id_for("item-2")) else { return Error(()) }
+    let None = actions.resolve(result.bindings, actions.id_for("item-1")) else { return Error(()) }
+    let Command(cmd) = result.menus[0].items[0] else { return Error(()) }
+    assert(cmd.key == "n" && cmd.mods == root.MOD_META && cmd.id == actions.id_for("new"))
+    let dup: List[actions.Menu[u32]] = [
+        actions.menu("File", [actions.action("duplicate", "Open", 1u32)]),
+        actions.menu("Edit", [actions.action("duplicate", "Find", 2u32)]),
+    ]
+    let None = actions.compile(take dup) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn model_history_groups_drags_and_discards_abandoned_redo_branches() -> Result[(), ()] {
+    let mut h: history.History[String] = history.new(2)
+    let mut value = string.from("first")
+    history.change(mut h, mut value, "drag", 7)
+    history.change(mut h, mut value, "last", 7)
+    history.end_group(mut h)
+    history.change(mut h, mut value, "more", 7)
+    assert(history.undo(mut h, mut value) && value == "last")
+    assert(history.undo(mut h, mut value) && value == "first")
+    assert(history.redo(mut h, mut value) && value == "last")
+    history.change(mut h, mut value, "branch", 0)
+    assert(!history.can_redo(h))
+    history.change(mut h, mut value, "newest", 0)
+    assert(history.undo(mut h, mut value) && history.undo(mut h, mut value) && value == "last")
+    assert(!history.can_undo(h))
+    history.clear(mut h)
+    assert(!history.can_redo(h))
+    Ok(())
+}
+
+@test
+fn keyed_find_wraps_and_undo_uses_the_editors_existing_steps() -> Result[(), ()] {
+    let mut rr = focused_input("café café")
+    let key = vnode.key_str("field")
+    assert(root.find_in_editor(mut rr, key, "é", FromStart) == Some(3u64))
+    assert(root.find_in_editor(mut rr, key, "é", Forward) == Some(9u64))
+    assert(root.find_in_editor(mut rr, key, "é", Forward) == Some(3u64))
+    assert(root.find_in_editor(mut rr, key, "é", Backward) == Some(9u64))
+    root.handle_paste(mut rr, "e")
+    assert(root.text_input_value(rr, rr.focused_node) == "café cafe")
+    assert(root.can_edit(rr, key, Undo) && !root.can_edit(rr, key, Redo))
+    assert(root.editor_action(mut rr, key, Undo))
+    assert(root.text_input_value(rr, rr.focused_node) == "café café")
+    assert(root.editor_action(mut rr, key, Redo))
+    assert(root.text_input_value(rr, rr.focused_node) == "café cafe")
+    assert(!root.editor_action(mut rr, 77, Undo))
+    root.handle_ime_event(mut rr, ImePreedit(text: "字", cursor_start: 3, cursor_end: 3))
+    assert(!root.can_edit(rr, key, Undo))
+    let None = root.find_in_editor(mut rr, key, "café", FromStart) else { return Error(()) }
+    Ok(())
+}

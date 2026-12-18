@@ -51,6 +51,29 @@ static NativePlugin *find_plugin(DarwinWinState *st, uint32_t channel) {
     return NULL;
 }
 
+static BOOL channel_record(const uint32_t *r, uint32_t channel) {
+    return (r[0] == EV_PLATFORM_REPLY || r[0] == EV_PLATFORM_EVENT ||
+            r[0] == EV_PLATFORM_FRAME || r[0] == EV_NATIVE_TAB) && r[1] == channel;
+}
+
+static BOOL channel_in_use(DarwinWinState *st, uint32_t channel) {
+    if (find_plugin(st, channel)) return 1;
+    for (uint32_t i = 0; i < st->ring_count; ++i)
+        if (channel_record(st->ring + ring_slot(st, i) * EV_WORDS, channel)) return 1;
+    return 0;
+}
+
+// Keep arbitrary application channels valid, including high numbered ones.
+uint32_t hdarw_free_channel(void *win, uint32_t first) {
+    DarwinWinState *st = win;
+    if (!st || st->closed) return 0;
+    uint32_t candidate = first ? first : UINT32_MAX;
+    while (channel_in_use(st, candidate)) {
+        candidate = candidate == 1 ? UINT32_MAX : candidate - 1;
+    }
+    return candidate;
+}
+
 static Class container_class(void) {
     static Class cls;
     if (cls) return cls;
@@ -88,17 +111,10 @@ uint32_t hdarw_install_plugin(void *win, uint32_t handle, uint32_t channel,
 uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const HirselPluginV1 *api) {
     if (!on_main_thread() || !channel || !api || (!api->invoke && !api->view)) return 0;
     DarwinWinState *st = for_id(window_id);
-    if (!st || find_plugin(st, channel) || plugin_serial == UINT64_MAX) return 0;
+    if (!st || channel_in_use(st, channel) || plugin_serial == UINT64_MAX) return 0;
     uint32_t count = 0;
     for (NativePlugin *p = st->plugins; p; p = p->next) ++count;
     if (count >= MAX_PLUGINS) return 0;
-    // Do not attribute a previous instance's queued messages to a new one.
-    for (uint32_t i = 0; i < st->ring_count; ++i) {
-        uint32_t *r = st->ring + ring_slot(st, i) * EV_WORDS;
-        if ((r[0] == EV_PLATFORM_REPLY || r[0] == EV_PLATFORM_EVENT || r[0] == EV_PLATFORM_FRAME ||
-             r[0] == EV_NATIVE_TAB)
-            && r[1] == channel) return 0;
-    }
     if (api->view && (!instance_of(api->view, "NSView") || SEND0(id, api->view, "superview") ||
                       SEND0(id, api->view, "window"))) return 0;
     NativePlugin *p = calloc(1, sizeof(*p));
@@ -396,6 +412,29 @@ uint32_t hdarw_plugin_remove(void *win, uint32_t channel) {
     return 1;
 }
 
+// A declarative view has no reply recipient once it leaves the tree.
+// Retire queued work without touching a panel grant or any other channel.
+void hdarw_surface_retire(void *win, uint32_t channel) {
+    DarwinWinState *st = win;
+    if (!st || !channel || st->closed) return;
+    hdarw_plugin_remove(win, channel);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < st->ring_count; ++i) {
+        uint32_t from = ring_slot(st, i);
+        const uint32_t *record = st->ring + from * EV_WORDS;
+        if (channel_record(record, channel)) {
+            st->queued_bytes -= st->queued[from].len;
+            free_payload(&st->queued[from]);
+            continue;
+        }
+        uint32_t to = ring_slot(st, keep++);
+        if (to == from) continue;
+        memcpy(st->ring + to * EV_WORDS, record, EV_WORDS * sizeof(uint32_t));
+        st->queued[to] = st->queued[from];
+        st->queued[from] = (Payload){0};
+    }
+    st->ring_count = keep;
+}
 uint32_t hdarw_plugin_view(void *win, uint32_t channel, const uint32_t *words, uint64_t count) {
     DarwinWinState *st = win;
     NativePlugin *p = find_plugin(st, channel);

@@ -10,7 +10,7 @@ HOST="$ROOT/../ui_host_darwin/native"
 : "${stage:?}" "${darwin_kit:?}"
 out="$ROOT/native/aarch64-apple-darwin"
 mkdir -p "$out"
-parts=(store keychain google photos)
+parts=(store keychain google photos camera microphone audio screen location bluetooth contacts calendar spotlight icloud hotkeys)
 for part in "${parts[@]}"; do
     lib="$out/libhirsel_darwin_$part.a"
     [ -f "$lib" ] || printf '!<arch>\n' >"$lib"

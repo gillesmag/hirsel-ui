@@ -1,0 +1,130 @@
+// A window owns exactly one Hirsel scene. Window chrome, app menus,
+// presentation, text input and hardware events are supplied by the host.
+// All ordinary content is a portable ui_core.vnode.View[Msg].
+pub type Runtime {
+    windows: Foreign[host.DarwinWin],
+    gpu: Foreign[host.DarwinGpu],
+    text: Foreign[host.DarwinText],
+}
+
+pub type Window[Msg] {
+    win: host.DarwinWindow,
+    root: ui_core.root.RenderRoot[Msg],
+    fonts: host.UiFonts,
+    settings: ui_core.desktop.Settings,
+    text: Foreign[host.DarwinText],
+    bindings: List[ui_core.actions.Binding[Msg]],
+    menu_data: Bytes,
+    ticking: bool,
+}
+
+pub type Error = Host(host.HostError) | InvalidMenus | Unavailable
+
+pub fn runtime(
+    windows: Foreign[host.DarwinWin], gpu: Foreign[host.DarwinGpu], text: Foreign[host.DarwinText],
+) -> Runtime noalloc {
+    Runtime(windows, gpu, text)
+}
+
+pub fn open[Msg](
+    rt: Runtime, title: String, options: host.WindowOptions,
+) -> Result[Window[Msg], Error] waits {
+    let win = match host.open_window_with_options(rt.windows, rt.gpu, title, options, []) {
+        Ok(take w) => take w,
+        Error(e) => return Error(Host(e)),
+    }
+    host.set_frame_ticks(win, false)
+    let w: f32 = float.from_int(if options.width == 0 { 800u32 } else { options.width })
+    let h: f32 = float.from_int(if options.height == 0 { 600u32 } else { options.height })
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(w, h, host.scale_factor(win))
+    ui_core.root.set_mac_keys(mut rr, true)
+    if let Some(info) = host.window_info(win) { ui_core.root.handle_window_focus(mut rr, info.focused) }
+    let fonts = host.register_ui_fonts(rt.text, mut rr.fonts)
+    ui_text.text.enable_emoji(mut rr.fonts)
+    let settings = host.system_settings(win)
+    Ok(Window(win: take win, root: take rr, fonts, settings: take settings, text: rt.text,
+        bindings: list.new(), menu_data: [], ticking: false))
+}
+
+pub fn closed[Msg](w: Window[Msg]) -> bool noalloc { host.should_close(w.win) }
+
+pub fn close[Msg](mut w: Window[Msg]) noalloc { host.request_close(mut w.win) }
+
+pub fn frames[Msg](mut w: Window[Msg], on: bool) waits {
+    if w.ticking != on {
+        w.ticking = on
+        host.set_frame_ticks(w.win, on)
+    }
+}
+
+// Renderers may derive menus from state on each render. Only changes
+// cross the native boundary. Replace bindings even when the titles match.
+pub fn menus[Msg](
+    mut w: Window[Msg], take models: List[ui_core.actions.Menu[Msg]],
+) -> Result[(), Error] waits {
+    let Some(take bar) = ui_core.actions.compile(take models) else { return Error(InvalidMenus) }
+    let ui_core.actions.Bar(menus: take items, bindings: take bindings) = take bar
+    let Some(take data) = wire.encode_menus(items) else { return Error(InvalidMenus) }
+    if data != w.menu_data {
+        if !host.set_menu(w.win, items) { return Error(InvalidMenus) }
+        w.menu_data = take data
+    }
+    w.bindings = take bindings
+    Ok(())
+}
+
+pub fn present[Msg](mut w: Window[Msg], background: ui_core.geom.Color) -> Result[(), Error] waits {
+    match host.present_root_with_emoji(mut w.win, w.text, mut w.root, background) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(Host(e)),
+    }
+}
+
+pub fn draw[Msg](
+    mut w: Window[Msg], take tree: ui_core.vnode.View[Msg], background: ui_core.geom.Color,
+) -> Result[(), Error] waits {
+    ui_core.root.set_view(mut w.root, take tree)
+    present(mut w, background)
+}
+
+fn route[Msg: plain](
+    mut w: Window[Msg], take events: List[ui_core.root.RenderRootSignal[Msg]],
+) -> List[ui_core.root.RenderRootSignal[Msg]] waits {
+    let mut result: List[ui_core.root.RenderRootSignal[Msg]] = list.new()
+    for take event in take events {
+        if let SigDesktop(SettingsChanged) | SigDesktop(AppStateChanged(..)) = event {
+            w.settings = host.system_settings(w.win)
+        }
+        let id = match event {
+            SigDesktop(MenuAction(code)) | SigKeyAction(code) => code,
+            _ => 0u32,
+        }
+        if id != 0 {
+            if let Some(message) = ui_core.actions.resolve(w.bindings, id) {
+                list.push(mut result, SigAction(message))
+                continue
+            }
+        }
+        list.push(mut result, take event)
+    }
+    take result
+}
+
+// Pump AppKit once per turn, then pass None on the other windows.
+// A window-specific action arrives as the same SigAction as its toolbar
+// button. Open/Save selections must be claimed before the next poll.
+pub fn events[Msg: plain](
+    mut w: Window[Msg], wait_ms: Option[u32],
+) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    let (dirty, take batch) = match wait_ms {
+        Some(ms) => host.pump_app(mut w.win, mut w.root, ms),
+        None => host.drain_app(mut w.win, mut w.root),
+    }
+    (dirty, route(mut w, take batch))
+}
+
+// Settle UI actions (including paste) without advancing the native batch.
+pub fn pending[Msg: plain](mut w: Window[Msg]) -> List[ui_core.root.RenderRootSignal[Msg]] waits {
+    let batch = host.drain_app_signals(mut w.win, mut w.root)
+    route(mut w, take batch)
+}

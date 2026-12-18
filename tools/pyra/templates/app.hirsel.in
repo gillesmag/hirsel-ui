@@ -1,0 +1,75 @@
+// Edit this file. Pyra regenerates the entry point and plugin bindings
+// when you change [macos].plugins and run pyra sync.
+pub type Msg: key = Increment | Reset
+
+// The hidden startup check and the map node share this key.
+fn map_key() -> u64 noalloc { ui_core.vnode.key_str("map") }
+
+fn button(th: ui_widgets.theme.Theme, label: String, primary: bool, msg: Msg) -> ui_core.vnode.View[Msg] {
+    ui_core.vnode.button(ui_core.vnode.key_str(label), string.from(label), [
+        PadXY(x: 18.0, y: 9.0), Radius(9.0), FontId(th.font_ui), FontSize(14.0),
+        TextColor(if primary { th.on_accent } else { th.text }),
+        Bg(if primary { th.accent } else { th.surface_alt }), Cursor(CursorPointer),
+    ], [Bg(if primary { th.accent_hover } else { th.hover })], msg)
+}
+
+// Only a specialized viewport is hosted by macOS. Buttons, typography
+// and layout remain ordinary Hirsel views.
+fn content(th: ui_widgets.theme.Theme, size: ui_core.geom.Size, count: u32) -> ui_core.vnode.View[Msg] {
+    let mut children: List[ui_core.vnode.View[Msg]] = [
+        ui_core.vnode.text_v(plugins.TITLE, [FontId(th.font_ui), FontSize(16.0), TextColor(th.text_muted)]),
+        ui_core.vnode.text_v("\(count)", [FontId(th.font_mono), FontSize(56.0), TextColor(th.text)]),
+        ui_core.vnode.row([Gap(10.0)], [button(th, "Add one", true, Increment), button(th, "Reset", false, Reset)]),
+    ]
+    if plugins.HAS_MAPS {
+        let center = ui_core.desktop.Coordinate(latitude: 52.373, longitude: 4.893)
+        let area = ui_core.desktop.MapRegion(center, latitude_delta: 0.06, longitude_delta: 0.08)
+        list.push(mut children, ui_widgets.media.map(map_key(),
+            [W(size.w - 48.0), H(size.h - 254.0)], area, Streets, true, []))
+    }
+    ui_core.vnode.col([W(size.w), H(size.h), Pad(24.0), Gap(16.0), Bg(th.surface),
+        AlignItems(AlignCenter), JustifyContent(JustifyCenter)], take children)
+}
+
+fn draw(mut window: mac.app.Window[Msg], count: u32) -> Result[(), mac.app.Error] waits {
+    let th = ui_widgets.theme.desktop(window.settings, window.fonts.regular, window.fonts.mono)
+    let _ = ui_core.root.set_focus_look(mut window.root, ui_widgets.theme.focus_look(th))
+    let tree = content(th, window.root.viewport, count)
+    mac.app.draw(mut window, take tree, th.surface)
+}
+
+pub fn run(services: plugins.Services, argv: Args) -> Result[(), mac.app.Error] waits {
+    let mut smoke = false
+    for i in 0 .. args.len(argv) { if let Some("--smoke") = args.get(argv, i) { smoke = true } }
+    let mut opts = mac.host.window_options(740, 540)
+    opts.centered = true
+    opts.visible = !smoke
+    let mut window: mac.app.Window[Msg] = plugins.open(services, opts)?
+    mac.host.set_min_size(window.win, 380, 360)
+    mac.app.menus(mut window, [ui_core.actions.menu("Actions", [
+        ui_core.actions.shortcut("add", "Add one", "n", ui_core.root.MOD_META, Increment),
+        ui_core.actions.shortcut("reset", "Reset", "0", ui_core.root.MOD_META, Reset),
+    ])])?
+    let mut count = 0u32
+    draw(mut window, count)?
+    if smoke {
+        if plugins.HAS_MAPS && !mac.host.surface_mounted(window.win, map_key()) {
+            return Error(Unavailable)
+        }
+        let _ = mac.app.events(mut window, Some(0))
+        return Ok(())
+    }
+    while !mac.app.closed(window) {
+        let (dirty, take batch) = mac.app.events(mut window, Some(1000))
+        let repaint = dirty || list.len(batch) > 0
+        for take signal in take batch {
+            match take signal {
+                SigAction(Increment) => { count = int.wrapping_add(count, 1) },
+                SigAction(Reset) => { count = 0 },
+                _ => {},
+            }
+        }
+        if repaint && !mac.app.closed(window) { draw(mut window, count)? }
+    }
+    Ok(())
+}

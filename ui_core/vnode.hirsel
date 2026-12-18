@@ -103,6 +103,20 @@ pub type RichSpan {
     chip: bool,
 }
 
+// Declarative content for a specialized OS view. This is data only. Each
+// window host explicitly supplies the providers it supports. Options are
+// fixed for the view's lifetime. A change to method or data updates a live
+// view in place. Method zero means that construction is sufficient.
+// Set tab_stop for a single keyboard stop in the Hirsel focus chain.
+// Rich content with its own internal Tab navigation can keep it local.
+pub type Surface {
+    provider: String,
+    tab_stop: bool,
+    options: Bytes,
+    method: u32,
+    data: Bytes,
+}
+
 // Closed declarative View[Msg] tree. Plain functions compose components naturally:
 //   fn counter_card(count: u64) -> vnode.View[AppMsg] { ... }
 pub type View[Msg] =
@@ -117,6 +131,13 @@ pub type View[Msg] =
     | OverlayNode(key: u64, spec: OverlaySpec, style: style.ResolvedStyle, on_dismiss: Option[Msg], label: String, child: Box[View[Msg]])
     | FocusableNode(key: u64, tab_index: i32, focus_context: u64, child: Box[View[Msg]])
     | MemoNode(key: u64, memo_hash: u64, child: Box[View[Msg]])
+    | SurfaceNode(key: u64, style: style.ResolvedStyle, content: Surface)
+
+// Use a stable, window-unique key. Layout, clipping and occlusion belong
+// to Hirsel. An unsupported renderer leaves the styled box in the scene.
+pub fn surface[Msg](key: u64, ops: List[style.StyleOp], take content: Surface) -> View[Msg] {
+    SurfaceNode(key, style: style.resolve_ops(ops), content: take content)
+}
 
 // Fast deterministic element key hash (xxh3 from std.check).
 pub fn key_str(name: String) -> u64 noalloc {
@@ -423,6 +444,7 @@ pub fn described[Msg](take v: View[Msg], take name: String, take val: String) ->
 pub fn map_msg[A, B](take v: View[A], f: fn(take A) -> B) -> View[B] {
     match take v {
         Empty => Empty,
+        SurfaceNode(key, style, content: take c) => SurfaceNode(key, style, content: take c),
         BoxNode(key, style, hover_style, pressed_style, on_click: take oc, label: take lb, value: take vl, children: take kids) => {
             let mapped_click = match take oc {
                 Some(take m) => Some(f(take m)),

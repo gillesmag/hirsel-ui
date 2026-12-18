@@ -5,16 +5,30 @@ pub type Failure = Window | Install | Call | BadReply | Timeout
 pub fn main(
     windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],
     shop: Foreign[apple.store.DarwinStore], vault: Foreign[apple.keychain.DarwinKeychain],
-    google: Foreign[apple.google.DarwinGoogleSignIn], photos: Foreign[apple.photos.DarwinPhotos], argv: Args,
+    google: Foreign[apple.google.DarwinGoogleSignIn], photos: Foreign[apple.photos.DarwinPhotos],
+    camera_cap: Foreign[apple.camera.DarwinCamera],
+    microphone_cap: Foreign[apple.microphone.DarwinMicrophone],
+    audio_cap: Foreign[apple.audio.DarwinAudio],
+    screen_cap: Foreign[apple.screen.DarwinScreenCapture],
+    location_cap: Foreign[apple.location.DarwinLocation],
+    bluetooth_cap: Foreign[apple.bluetooth.DarwinBluetooth],
+    contacts_cap: Foreign[apple.contacts.DarwinContacts],
+    calendar_cap: Foreign[apple.calendar.DarwinCalendar],
+    spotlight_cap: Foreign[apple.spotlight.DarwinSpotlight],
+    icloud_cap: Foreign[apple.icloud.DarwinICloud],
+    hotkeys_cap: Foreign[apple.hotkeys.DarwinHotKeys],
+    argv: Args,
 ) -> Result[(), Failure] waits {
     let mut bundled = false
     let mut sdk = false
     let mut library = false
+    let mut devices = false
     for i in 0 .. args.len(argv) {
         if let Some(word) = args.get(argv, i) {
             if word == "--bundle" { bundled = true }
             if word == "--google" { sdk = true }
             if word == "--photos" { library = true }
+            if word == "--devices" { devices = true }
         }
     }
     let mut opts = mac.host.window_options(400, 200)
@@ -28,7 +42,29 @@ pub fn main(
     if installed != bundled || apple.keychain.install(vault, w, 2) != bundled { return Error(Install) }
     if apple.google.install(google, w, 3) != sdk { return Error(Install) }
     if apple.photos.install(photos, w, 5) != bundled { return Error(Install) }
+    if apple.camera.install(camera_cap, w, 10) != devices { return Error(Install) }
+    if apple.microphone.install(microphone_cap, w, 11) != devices { return Error(Install) }
+    if apple.audio.install(audio_cap, w, 12) != devices { return Error(Install) }
+    if apple.screen.install(screen_cap, w, 13) != devices { return Error(Install) }
+    if apple.location.install(location_cap, w, 14) != devices { return Error(Install) }
+    if apple.bluetooth.install(bluetooth_cap, w, 15) != devices { return Error(Install) }
+    if apple.contacts.install(contacts_cap, w, 16) != devices { return Error(Install) }
+    if apple.calendar.install(calendar_cap, w, 17) != devices { return Error(Install) }
+    if apple.spotlight.install(spotlight_cap, w, 18) != devices { return Error(Install) }
+    if apple.icloud.install(icloud_cap, w, 19) != devices { return Error(Install) }
+    if apple.hotkeys.install(hotkeys_cap, w, 20) != devices { return Error(Install) }
     if !bundled { return Ok(()) }
+    if devices && (
+        !apple.camera.check_access(w, 10, 1) || !apple.microphone.check_access(w, 11, 1)
+        || !apple.audio.query(w, 12, 1) || !apple.screen.start(w, 13, 1, 2)
+        || !apple.location.check_access(w, 14, 1) || !apple.bluetooth.check_access(w, 15, 1)
+        || !apple.contacts.check_access(w, 16, 1) || !apple.calendar.check_access(w, 17, 1)
+        || !apple.spotlight.check(w, 18, 1) || !apple.icloud.check_store(w, 19, 1)
+        || !apple.hotkeys.clear(w, 20, 1) || apple.hotkeys.register(w, 20, 2, 1, 1, 0)
+        || apple.microphone.start(w, 11, 2, 601) || apple.screen.start(w, 13, 2, 0)
+        || apple.bluetooth.nearby(w, 15, 2, "!", 1) || apple.contacts.search(w, 16, 2, "", 2)
+        || apple.calendar.query(w, 17, 2, 12, 2, 1) || apple.icloud.fetch(w, 19, 2, "", "test")
+    ) { return Error(Call) }
     if !apple.photos.check_access(w, 5, 1) || !apple.photos.pick(w, 5, 2, Images, 1024) ||
         apple.photos.pick(w, 5, 3, Movies, 0) || apple.photos.open_asset(w, 5, 4, "", 12, false) {
         return Error(Call)
@@ -57,7 +93,19 @@ pub fn main(
         let (_, take events) = mac.host.pump_app(mut w, mut rr, 40)
         for take ev in take events {
             if let SigDesktop(PlatformReply(channel, id, result: take result)) = take ev {
-                if channel == 5 && id == 1 {
+                if channel == 12 {
+                    let Error(NotFound) = apple.audio.state(take result) else { return Error(BadReply) }
+                } else if channel == 13 {
+                    let Error(NotAllowed) = apple.capture.item(take result) else { return Error(BadReply) }
+                } else if channel == 18 {
+                    if let Error(_) = apple.spotlight.available(take result) { return Error(BadReply) }
+                } else if channel == 19 {
+                    let Ok(false) = apple.icloud.store_configured(take result) else { return Error(BadReply) }
+                } else if channel == 20 {
+                    if let Error(_) = apple.service.complete(take result) { return Error(BadReply) }
+                } else if channel >= 10 {
+                    let Ok(MissingDescription) = apple.service.access(take result) else { return Error(BadReply) }
+                } else if channel == 5 && id == 1 {
                     let Ok(access) = apple.photos.access(take result) else { return Error(BadReply) }
                     if library {
                         let MissingDescription = access else { return Error(BadReply) }
@@ -85,7 +133,10 @@ pub fn main(
                 received += 1
             }
         }
-        if received == (if sdk { 9 } else { 8 }) {
+        if received == (if sdk { 9u32 } else { 8u32 }) + (if devices { 11u32 } else { 0u32 }) {
+            if devices {
+                for ch in 10u32 .. 21 { if !mac.host.remove_plugin(mut w, ch) { return Error(Install) } }
+            }
             if !mac.host.remove_plugin(mut w, 1) || !mac.host.remove_plugin(mut w, 2) { return Error(Install) }
             if !mac.host.remove_plugin(mut w, 5) { return Error(Install) }
             if sdk && (!mac.host.remove_plugin(mut w, 3) || !apple.google.install(google, w, 4)) {

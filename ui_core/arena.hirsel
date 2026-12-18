@@ -16,6 +16,7 @@ pub type NodeKind: key =
     | KindOverlay
     | KindFocusable
     | KindMemo
+    | KindSurface
 
 pub type TreeLinks {
     parent: u32,
@@ -87,6 +88,9 @@ pub type NodeFlags {
 // `links` + `styles` while writing `mut rects` + `mut measure_caches` with zero UnsafeCell.
 pub type RetainedTree[Msg] {
     root: u32,
+    // Sparse so pure UI trees pay no per-node storage cost. Retained
+    // alongside the nodes so a memo skip cannot unmount an OS view.
+    surfaces: List[(u32, vnode.Surface)],
     links: List[TreeLinks],
     styles: List[style.CompactStyle],
     visuals: List[style.VisualStyle],
@@ -206,6 +210,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let free_list: List[u32] = list.new()
     RetainedTree(
         root: NONE_NODE,
+        surfaces: list.new(),
         links: take links,
         styles: take styles,
         visuals: take visuals,
@@ -382,6 +387,14 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
         let next = t.links[int.widen(ch)].next_sibling
         free_subtree(mut t, ch)
         ch = next
+    }
+    if t.links[idx].kind == KindSurface {
+        for i in 0 .. list.len(t.surfaces) {
+            if t.surfaces[i].0 == id {
+                let _ = std.list.remove(mut t.surfaces, i)
+                break
+            }
+        }
     }
     t.links[idx].alive = false
     t.links[idx].first_child = NONE_NODE
@@ -700,6 +713,7 @@ fn view_kind[Msg](v: vnode.View[Msg]) -> NodeKind noalloc {
         OverlayNode(..) => KindOverlay,
         FocusableNode(..) => KindFocusable,
         MemoNode(..) => KindMemo,
+        SurfaceNode(..) => KindSurface,
     }
 }
 
@@ -716,6 +730,7 @@ fn view_key[Msg](v: vnode.View[Msg]) -> u64 noalloc {
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
         MemoNode(key, ..) => key,
+        SurfaceNode(key, ..) => key,
     }
 }
 
@@ -874,6 +889,26 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             if value_changed || ph_changed {
                 std.bitset.set(mut t.dirty_a11y, idx)
             }
+        },
+        SurfaceNode(key: _, style: rs, content: take content) => {
+            set_sem(mut t, id, rs.sem, string.new(), string.new())
+            t.focus_meta[idx].focusable = content.tab_stop && !rs.layout.input_scope
+            t.focus_meta[idx].tab_index = if rs.layout.tab_skip { -1 } else { 0 }
+            if !compact_style_eq(t.styles[idx], rs.layout) {
+                t.styles[idx] = rs.layout
+                mark_dirty_layout(mut t, id)
+            }
+            if !visual_style_eq(t.visuals[idx], rs.visual) {
+                t.visuals[idx] = rs.visual
+                mark_dirty_paint_only(mut t, id)
+            }
+            for i in 0 .. list.len(t.surfaces) {
+                if t.surfaces[i].0 == id {
+                    t.surfaces[i] = (id, take content)
+                    return id
+                }
+            }
+            list.push(mut t.surfaces, (id, take content))
         },
         ImageNode(key: _, image_id, style: rs, label: take lb) => {
             set_sem(mut t, id, rs.sem, take lb, string.new())

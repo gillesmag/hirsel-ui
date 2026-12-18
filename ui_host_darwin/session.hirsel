@@ -1,0 +1,303 @@
+// Optional restoration for document apps. A name from defaults cannot grant
+// file access. Only the matching OS bookmark can reopen an Open-panel handle.
+// No document contents, writable path or unsaved edits go into preferences.
+const HISTORY: String = "session.v1.recent"
+const OPEN: String = "session.v1.open"
+const PREFIX: String = "session.v1.file."
+pub const MAX_RECENT: u64 = 12
+
+pub opaque type Store {
+    prefs: Foreign[preferences.DarwinPreferences],
+    bookmarks: Foreign[document.DarwinBookmarks],
+}
+
+pub type Recent { id: u64, title: String, token: String }
+
+pub type Error = InvalidEntry | NotRecent | Storage | Bookmark(document.BookmarkError)
+
+pub fn store(
+    prefs: Foreign[preferences.DarwinPreferences], bookmarks: Foreign[document.DarwinBookmarks],
+) -> Store noalloc {
+    Store(prefs, bookmarks)
+}
+
+pub fn flag(prefs: Foreign[preferences.DarwinPreferences], key: String, fallback: bool) -> bool waits {
+    match preferences.get(prefs, key) { Ok(Some(PrefBool(value))) => value, _ => fallback }
+}
+
+fn digest(path: String) -> String {
+    let hash = std.sha256.hash(string.as_bytes(path))
+    let mut encoded = string.new()
+    std.base64.encode_url(mut encoded, inline.as_list(hash), false)
+    take encoded
+}
+
+fn valid_token(token: String) -> bool noalloc {
+    if string.byte_len(token) != 43 { return false }
+    for c in string.as_bytes(token) {
+        if (c < 65 || c > 90) && (c < 97 || c > 122) && (c < 48 || c > 57) && c != 45 && c != 95 {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_title(title: String) -> bool noalloc {
+    if title == "" || title == "." || title == ".." || string.byte_len(title) > 1024 { return false }
+    for c in string.as_bytes(title) { if c < 32 || c == 47 || c == 127 { return false } }
+    true
+}
+
+fn index_of(entries: List[Recent], id: u64) -> Option[u64] noalloc {
+    for i in 0 .. list.len(entries) { if entries[i].id == id { return Some(i) } }
+    None
+}
+
+fn decode(values: List[String]) -> Result[List[Recent], Error] {
+    if list.len(values) % 2 != 0 || list.len(values) > MAX_RECENT * 2 { return Error(InvalidEntry) }
+    let mut entries: List[Recent] = list.new()
+    for i in 0 .. list.len(values) / 2 {
+        let token = values[i * 2]
+        let title = values[i * 2 + 1]
+        if !valid_token(token) || !valid_title(title) { return Error(InvalidEntry) }
+        let id = ui_core.vnode.key_str(token)
+        if let Some(_) = index_of(entries, id) { return Error(InvalidEntry) }
+        list.push(mut entries, Recent(id, title: string.from(title), token: string.from(token)))
+    }
+    Ok(take entries)
+}
+
+fn strings(s: Store, key: String) -> Result[List[String], Error] waits {
+    match preferences.get(s.prefs, key) {
+        Ok(Some(PrefStrings(take values))) => Ok(take values),
+        Ok(None) => Ok(list.new()),
+        Ok(_) => Error(InvalidEntry),
+        Error(_) => Error(Storage),
+    }
+}
+
+pub fn recents(s: Store) -> Result[List[Recent], Error] waits {
+    decode(strings(s, HISTORY)?)
+}
+
+fn save(s: Store, entries: List[Recent]) -> Result[(), Error] waits {
+    let mut values: List[String] = list.new()
+    for entry in entries {
+        list.push(mut values, string.from(entry.token))
+        list.push(mut values, string.from(entry.title))
+    }
+    if let Error(_) = preferences.set(s.prefs, HISTORY, PrefStrings(take values)) { return Error(Storage) }
+    Ok(())
+}
+
+fn prepend(entries: List[Recent], token: String, title: String) -> List[Recent] {
+    let id = ui_core.vnode.key_str(token)
+    let mut next: List[Recent] = [Recent(id, title: string.from(title), token: string.from(token))]
+    for old in entries {
+        if old.id != id && list.len(next) < MAX_RECENT {
+            list.push(mut next, Recent(id: old.id, title: string.from(old.title), token: string.from(old.token)))
+        }
+    }
+    take next
+}
+
+fn remove(s: Store, token: String) -> Result[(), Error] waits {
+    match document.forget(s.bookmarks, "\(PREFIX)\(token)") {
+        Ok(()) => Ok(()),
+        Error(e) => Error(Bookmark(e)),
+    }
+}
+
+// Call only after opting in to history. The path supplies a stable identity
+// and display name. It is never passed to a filesystem operation.
+pub fn remember(s: Store, path: String, doc: document.Document) -> Result[u64, Error] waits {
+    let Some(slash) = std.string.rfind(path, "/") else { return Error(InvalidEntry) }
+    let title = string.slice(path, slash + 1, string.byte_len(path))
+    if !valid_title(title) { return Error(InvalidEntry) }
+    let token = digest(path)
+    let entries = recents(s)?
+    let next = prepend(entries, token, title)
+    let id = next[0].id
+    if let Some(i) = index_of(entries, id) {
+        if entries[i].token != token { return Error(InvalidEntry) }
+    }
+    if let Error(e) = document.remember(s.bookmarks, "\(PREFIX)\(token)", doc) { return Error(Bookmark(e)) }
+    if let Error(e) = save(s, next) {
+        if let None = index_of(entries, id) { let _ = remove(s, token) }
+        return Error(e)
+    }
+    for old in entries {
+        if let None = index_of(next, old.id) { remove(s, old.token)? }
+    }
+    Ok(id)
+}
+
+pub fn reopen(
+    s: Store, docs: Foreign[document.DarwinDocuments], id: u64,
+) -> Result[document.Document, Error] waits {
+    let entries = recents(s)?
+    let Some(i) = index_of(entries, id) else { return Error(NotRecent) }
+    let token = entries[i].token
+    let doc = match document.reopen(s.bookmarks, docs, "\(PREFIX)\(token)") {
+        Ok(take handle) => take handle,
+        Error(e) => return Error(Bookmark(e)),
+    }
+    if i != 0 { save(s, prepend(entries, token, entries[i].title))? }
+    Ok(take doc)
+}
+
+// Only entries owned by this module are cleared, including orphaned
+// bookmarks from a crash between writes. Other app bookmarks are untouched.
+pub fn clear(s: Store) -> Result[(), Error] waits {
+    if let Error(_) = preferences.remove(s.prefs, OPEN) { return Error(Storage) }
+    if let Error(_) = preferences.remove(s.prefs, HISTORY) { return Error(Storage) }
+    let names = match document.remembered(s.bookmarks) {
+        Ok(take keys) => take keys,
+        Error(e) => return Error(Bookmark(e)),
+    }
+    for key in names {
+        if std.string.starts_with(key, PREFIX) {
+            if let Error(e) = document.forget(s.bookmarks, key) { return Error(Bookmark(e)) }
+        }
+    }
+    Ok(())
+}
+
+pub fn save_open(s: Store, ids: List[u64]) -> Result[(), Error] waits {
+    let entries = recents(s)?
+    let mut tokens: List[String] = list.new()
+    for id in ids {
+        let Some(i) = index_of(entries, id) else { continue }
+        let mut duplicate = false
+        for saved in tokens { if saved == entries[i].token { duplicate = true } }
+        if !duplicate { list.push(mut tokens, string.from(entries[i].token)) }
+    }
+    if let Error(_) = preferences.set(s.prefs, OPEN, PrefStrings(take tokens)) { return Error(Storage) }
+    Ok(())
+}
+
+pub fn restore_open(s: Store) -> Result[List[u64], Error] waits {
+    let entries = recents(s)?
+    let tokens = strings(s, OPEN)?
+    if list.len(tokens) > MAX_RECENT { return Error(InvalidEntry) }
+    let mut ids: List[u64] = list.new()
+    for token in tokens {
+        if !valid_token(token) { return Error(InvalidEntry) }
+        let id = ui_core.vnode.key_str(token)
+        let Some(i) = index_of(entries, id) else { continue }
+        if entries[i].token != token { return Error(InvalidEntry) }
+        for other in ids { if other == id { return Error(InvalidEntry) } }
+        list.push(mut ids, id)
+    }
+    Ok(take ids)
+}
+
+// Save in logical points. Content size survives changes in title bar style.
+// Work areas and frame/content insets are evaluated again on the next launch.
+pub fn remember_window(prefs: Foreign[preferences.DarwinPreferences], name: String, win: host.DarwinWindow) -> bool waits {
+    let Some(info) = host.window_info(win) else { return false }
+    if info.fullscreen || info.minimized || info.maximized { return false }
+    let mut data: Bytes = list.new()
+    for v in [info.frame.x, info.frame.y, info.content.w, info.content.h] {
+        wire.put_u32(mut data, float.to_bits32(v))
+    }
+    match preferences.set(prefs, "session.v1.window.\(name)", PrefData(take data)) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+fn placement(data: Bytes) -> Option[ui_core.geom.Rect] noalloc {
+    if list.len(data) != 16 { return None }
+    let mut at = 0u64
+    let x = float.from_bits32(wire.get_u32(data, mut at)?)
+    let y = float.from_bits32(wire.get_u32(data, mut at)?)
+    let w = float.from_bits32(wire.get_u32(data, mut at)?)
+    let h = float.from_bits32(wire.get_u32(data, mut at)?)
+    if !float.le(float.abs(x), 1000000.0) || !float.le(float.abs(y), 1000000.0)
+        || !float.ge(w, 1.0) || !float.le(w, 65536.0) || !float.ge(h, 1.0) || !float.le(h, 65536.0) { return None }
+    Some(ui_core.geom.rect(x, y, w, h))
+}
+
+fn fit(
+    desired: ui_core.geom.Rect, chrome: ui_core.geom.Size, screens: List[ui_core.desktop.Screen],
+) -> Option[ui_core.geom.Rect] noalloc {
+    if list.len(screens) == 0 { return None }
+    let mut area = screens[0].work_area
+    let mut best = 0.0f32
+    for screen in screens {
+        let overlap = ui_core.geom.rect_intersect(desired, screen.work_area)
+        let score = overlap.w * overlap.h
+        if float.gt(score, best) || (float.eq(best, 0.0) && screen.primary) {
+            area = screen.work_area
+            best = score
+        }
+    }
+    let max_w = area.w - chrome.w
+    let max_h = area.h - chrome.h
+    if !float.ge(max_w, 1.0) || !float.ge(max_h, 1.0) { return None }
+    let w = std.float.min_f32(desired.w, max_w)
+    let h = std.float.min_f32(desired.h, max_h)
+    if float.eq(best, 0.0) {
+        return Some(ui_core.geom.rect(area.x + (max_w - w) * 0.5, area.y + (max_h - h) * 0.5, w, h))
+    }
+    Some(ui_core.geom.rect(
+        std.float.clamp(desired.x, area.x, area.x + (max_w - w)),
+        std.float.clamp(desired.y, area.y, area.y + (max_h - h)), w, h,
+    ))
+}
+
+pub fn restore_window(prefs: Foreign[preferences.DarwinPreferences], name: String, win: host.DarwinWindow) -> bool waits {
+    let Ok(Some(PrefData(data))) = preferences.get(prefs, "session.v1.window.\(name)") else { return false }
+    let Some(desired) = placement(data) else { return false }
+    let Some(now) = host.window_info(win) else { return false }
+    let chrome = ui_core.geom.size(now.frame.w - now.content.w, now.frame.h - now.content.h)
+    let Some(rect) = fit(desired, chrome, host.screens(win)) else { return false }
+    let width: Result[u32, FloatError] = float.to_int(float.floor(rect.w))
+    let height: Result[u32, FloatError] = float.to_int(float.floor(rect.h))
+    let (Ok(w), Ok(h)) = (width, height) else { return false }
+    host.set_size(win, w, h) && host.set_position(win, rect.x, rect.y)
+}
+
+@test
+fn recent_metadata_is_bounded_and_validated() -> Result[(), ()] {
+    let first = digest("/private/Café.md")
+    assert(valid_token(first))
+    let Ok(listing) = decode([string.from(first), "Café.md"]) else { return Error(()) }
+    let Error(InvalidEntry) = decode([string.from(first)]) else { return Error(()) }
+    let Error(InvalidEntry) = decode([string.from(first), "/private/file"]) else { return Error(()) }
+    let Error(InvalidEntry) = decode([string.from(first), "a", string.from(first), "b"]) else { return Error(()) }
+    let Error(InvalidEntry) = decode(["other-bookmark", "Title"]) else { return Error(()) }
+    let mut next = prepend(listing, first, "Changed")
+    assert(list.len(next) == 1 && next[0].title == "Changed")
+    for i in 0 .. MAX_RECENT { next = prepend(next, digest("/\(i)"), "File \(i)") }
+    assert(list.len(next) == MAX_RECENT && next[0].title == "File 11")
+    let None = index_of(next, listing[0].id) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn restoration_fits_visible_displays_and_rejects_corruption() -> Result[(), ()] {
+    let a = ui_core.geom.rect(0.0, 20.0, 1024.0, 720.0)
+    let b = ui_core.geom.rect(-800.0, 0.0, 800.0, 600.0)
+    let screens: List[ui_core.desktop.Screen] = [
+        ui_core.desktop.Screen(id: 1, primary: true, bounds: a, work_area: a, scale: 2.0, max_refresh_hz: 60),
+        ui_core.desktop.Screen(id: 2, primary: false, bounds: b, work_area: b, scale: 1.0, max_refresh_hz: 60),
+    ]
+    let chrome = ui_core.geom.size(0.0, 30.0)
+    let desired = ui_core.geom.rect(-860.0, 130.0, 440.0, 810.0)
+    let Some(fitted) = fit(desired, chrome, screens) else { return Error(()) }
+    assert(float.eq(fitted.x, -800.0) && float.eq(fitted.y, 0.0) && float.eq(fitted.h, 570.0))
+    let Some(centered) = fit(desired, chrome, [screens[0]]) else { return Error(()) }
+    assert(float.eq(centered.x, 292.0) && float.eq(centered.y, 20.0) && float.eq(centered.h, 690.0))
+    let None = fit(desired, chrome, []) else { return Error(()) }
+    let None = placement(b"short") else { return Error(()) }
+    let mut data: Bytes = list.new()
+    for value in [desired.x, desired.y, desired.w, desired.h] { wire.put_u32(mut data, float.to_bits32(value)) }
+    let Some(decoded) = placement(data) else { return Error(()) }
+    assert(float.eq(decoded.x, desired.x))
+    data[2] = 192
+    data[3] = 127
+    let None = placement(data) else { return Error(()) }
+    Ok(())
+}

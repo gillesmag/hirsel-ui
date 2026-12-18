@@ -128,6 +128,27 @@ static void pluginCalls(void) {
     plugin.user = &pb;
     uint64_t tb = hdarw_register_plugin_v1(b.meta[3], 10, &plugin);
     assert(tb && tb != ta);
+    // Managed views allocate around explicit plugin channels. Retiring a
+    // surface drops its replies and events, keeping surrounding payloads.
+    PluginProbe temp = {0};
+    plugin.user = &temp;
+    uint32_t high = hdarw_free_channel(a.host, 0);
+    assert(high == UINT32_MAX && hdarw_free_channel(a.host, 10) == 9);
+    uint64_t tt = hdarw_register_plugin_v1(a.meta[3], high, &plugin);
+    assert(tt && hdarw_free_channel(a.host, 0) == UINT32_MAX - 1);
+    const uint8_t sample[] = {7, 42};
+    assert(hdarw_plugin_event(ta, 1, sample, 2));
+    assert(hdarw_plugin_call(a.host, high, 1, 1, sample, 2));
+    assert(hdarw_plugin_event(tt, 2, sample, 1));
+    assert(hdarw_plugin_event(ta, 3, sample, 1));
+    assert(hdarw_plugin_call(a.host, high, 2, 0, sample, 2));
+    hdarw_surface_retire(a.host, high);
+    assert(temp.disposed == 1 && temp.cancelled == 1 && hdarw_free_channel(a.host, 0) == high);
+    hdarw_plugin_reply(temp.ticket, 0, sample, 2);
+    drain(&a);
+    assert(a.count == 2 && a.events[2] == 1 && a.events[Words + 2] == 3);
+    assert(payload(&a, a.events).length == 2 && payload(&a, a.events + Words).length == 1);
+    plugin.user = &pb;
     uint32_t handle = hdarw_register_factory_v1(failedInstall);
     assert(handle && !hdarw_install_plugin(a.host, handle, 9, NULL, 0) && rollback.disposed == 1);
     assert(!hdarw_plugin_remove(a.host, 9));
@@ -142,7 +163,7 @@ static void pluginCalls(void) {
     drain(&a); drain(&b);
     assert(pa.calls == 2 && !pb.calls && record(&b, Open));
     pluginFrames(&a, &b, ta);
-    metalFrames(&a, &b, ta, tb);
+    if (testMetal()) metalFrames(&a, &b, ta, tb);
     assert(!hdarw_plugin_view(a.host, 10, NULL, 0));
     uint8_t bytes[] = {0, 99, 255};
     assert(!hdarw_plugin_call(a.host, 11, 0, 0, NULL, 0));
@@ -224,6 +245,22 @@ static void pluginCalls(void) {
     assert(pa.disposed == 1 && !pa.cancelled && !hdarw_plugin_event(ta, 0, NULL, 0));
 }
 
+static void checkChildClick(Fixture *f, NSWindow *window, BOOL reachesHirsel) {
+    // A pump handles up to 64 events. Earlier wakeups can fill a whole
+    // batch, so an empty result alone does not prove that the child got it.
+    NSUInteger before = syntheticReleases;
+    mouse(window, NSEventTypeLeftMouseDown, 0);
+    mouse(window, NSEventTypeLeftMouseUp, 0);
+    BOOL down = NO, up = NO;
+    for (unsigned batch = 0; batch < 64 && before == syntheticReleases; ++batch) {
+        poll(f);
+        down |= record(f, 2) != NULL;
+        up |= record(f, 3) != NULL;
+    }
+    assert(syntheticReleases == before + 1);
+    assert(down == reachesHirsel && up == reachesHirsel);
+}
+
 static void nativeViews(void) {
     Fixture f = {0};
     NSWindow *window = create(&f, @"Embedded search", 0);
@@ -257,17 +294,11 @@ static void nativeViews(void) {
     assert(window.firstResponder == window.contentView);
     Method send = class_getInstanceMethod(NSApp.class, @selector(sendEvent:));
     originalSend = method_setImplementation(send, (IMP)handleSynthetic);
-    mouse(window, NSEventTypeLeftMouseDown, 0);
-    mouse(window, NSEventTypeLeftMouseUp, 0);
-    poll(&f);
-    assert(!record(&f, 2) && !record(&f, 3));
+    checkChildClick(&f, window, NO);
     uint32_t hidden = 0;
     assert(hdarw_plugin_view(f.host, 2, &hidden, 1) && box.hidden);
     assert(![window.contentView.accessibilityChildren containsObject:accessible]);
-    mouse(window, NSEventTypeLeftMouseDown, 0);
-    mouse(window, NSEventTypeLeftMouseUp, 0);
-    poll(&f);
-    assert(record(&f, 2) && record(&f, 3));
+    checkChildClick(&f, window, YES);
     method_setImplementation(send, originalSend);
     words[0] = 0x7fc00000;
     assert(!hdarw_plugin_view(f.host, 2, words, 9) && box.hidden);

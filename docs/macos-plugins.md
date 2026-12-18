@@ -1,6 +1,6 @@
 # macOS services and native views
 
-[Hirsel Preview](../examples/native_darwin) is a working app with AppKit controls, an offline WebKit page, a photo viewer, printing, AVKit playback, device verification and an optional remembered document. [The comparison with Flutter](macos-parity.md) maps each capability to the macOS library behind it. For the window loop, menus, pasteboard, drops and close handling, start with the [desktop guide](macos.md).
+[Hirsel Preview](../examples/native_darwin) draws its controls in Hirsel and uses system views for WebKit, AVKit and MapKit. [Hirsel Atlas](../examples/atlas_darwin) adds PDFKit and Quick Look. Start with the [app guide](macos-apps.md) for automatic setup, the [comparison with Flutter](macos-parity.md) for the corresponding libraries and the [desktop guide](macos.md) for the low-level event loop.
 
 ## Build and run
 
@@ -22,9 +22,9 @@ pyra build examples/native_darwin --no-register
 open "target/bundle/macos/Hirsel Preview.app"
 ```
 
-In Hirsel Preview, use ⌘O to open a photo, ⇧⌘O to open a movie, ⌘P to print a photo and ⌘1 through ⌘3 to switch tabs. The File and View menus reflect the available services and current selection.
+In Hirsel Preview, use ⌘O to open a photo, ⇧⌘O to open a movie, ⌘P to print a photo and ⌘1 through ⌘4 to switch tabs. The File and View menus reflect the available services and current selection.
 
-In your app, set `native_services = true` under `[macos]` in [pyra.toml](../examples/native_darwin/pyra.toml). The [link profile](../tools/pyra/macos-host) links AVFoundation, AVKit, AuthenticationServices, CoreImage, LocalAuthentication, PDFKit, UniformTypeIdentifiers, UserNotifications and WebKit into the application. This is opt-in. The plain `hirsel build` workflow still works for the basic desktop host. In a plain build, features that depend on those frameworks are available only if the process already links them. Check `mac.host.native_services(win)` and each operation's result. The probe checks available classes, independently of hardware, permissions and user settings.
+Generated projects select the profile through `[macos].plugins`. Hand-written apps can set `native_services = true` in [pyra.toml](../examples/native_darwin/pyra.toml). The [link profile](../tools/pyra/macos-host) links AVFoundation, AVKit, AuthenticationServices, CoreImage, LocalAuthentication, MapKit, PDFKit, QuickLookUI, UniformTypeIdentifiers, UserNotifications and WebKit into the application. Plain `hirsel build` still works for the basic desktop host. Features depending on optional frameworks need the corresponding classes in the process. Check `mac.host.native_services(win)` and each operation’s result. The probe checks classes independently of hardware, permissions and user settings.
 
 The profile copies the packaged compiler and relative link inputs into an isolated location, using copy-on-write where supported. It adds fixed Apple install names as required link operands with empty export lists. It keeps the installed compiler, runtime, native symbol allowlists, archive checks and grants intact. The direct driver removes its temporary profile after building. Pyra installs a private version alongside its pinned launcher. The driver checks the 0.5.2-pre macOS link recipe (schema 5) and refuses an unknown layout. A future toolchain with first-class framework dependencies could replace this step.
 
@@ -46,16 +46,24 @@ Use `mac` as a dependency alias for `local/ui_host_darwin` with `authority: [For
 | `document/DarwinFolders` | Claim an OpenFolder selection, list subfolders and read files beneath it |
 | `document/DarwinBookmarks` | Remember, list and forget bookmarks. Reopen files with `DarwinDocuments` and folders with `DarwinFolders`. |
 | [`images/DarwinImages`](../ui_host_darwin/images.hirsel) | Decode images into `ImageStore` and export PNG |
-| [`controls/DarwinControls`](../ui_host_darwin/controls.hirsel) | AppKit controls, including secure form fields |
+| [`maps/DarwinMaps`](../ui_host_darwin/maps.hirsel) | Interactive MapKit map with app-specified coordinates and pins |
+| [`viewer/DarwinViewer`](../ui_host_darwin/viewer.hirsel) | Embedded PDFKit and Quick Look views |
+| [`controls/DarwinControls`](../ui_host_darwin/controls.hirsel) | Optional low-level AppKit adapter, including secure form fields |
 | [`webview/DarwinWebView`](../ui_host_darwin/webview.hirsel) | WKWebView with a choice of script, storage and messaging policies |
 | [`video/DarwinVideo`](../ui_host_darwin/video.hirsel) | AVPlayer with a native view or composited frames |
 | [`auth/DarwinAuthentication`](../ui_host_darwin/auth.hirsel) | LocalAuthentication policy queries and prompts |
 
 The optional [web login package](../ui_login_darwin) has its own grant and `Random` requirement. For the system Photos picker, direct PhotoKit access, Google Sign-In, StoreKit 2 or Keychain, see [Swift application services](macos-apple-services.md). Each service has a separate grant. The Foundation data APIs work without opening a window. The host can run several windows, each with a separate set of channels. These grants describe operations available to a program. All statically linked native code is part of the app's trusted code.
 
-## Put a native control in a Hirsel layout
+## Declare specialized views
 
-1. Give an ordinary layout box a stable, nonzero key and enough space for its control. Use an empty, pointer-enabled box without duplicate accessibility semantics. The [preview layout](../examples/native_darwin/preview.hirsel) uses each channel number as its slot key.
+Use [`ui_widgets.media`](../ui_widgets/media.hirsel) for maps, PDF, Quick Look, web and movie content. In a hand-written package register the providers you need once per window with `mac.maps.enable`, `mac.viewer.enable`, `mac.webview.enable` and `mac.video.enable`. Each takes its own grant and `mut win`. A starter’s `plugins.open` handles this step. [The app guide](macos-apps.md#view-lifetime-and-events) covers model updates, focus and disposal. See [Atlas](../examples/atlas_darwin/main.hirsel) for a complete example.
+
+## Bind a native view manually
+
+Use the following lower-level API for an existing plugin that provides an NSView directly. The optional [control adapter](../ui_host_darwin/native/control_test.hirsel) demonstrates manual binding. Applications normally compose their controls in [`ui_widgets`](../ui_widgets).
+
+1. Give an ordinary layout box a stable, nonzero key and enough space for its control. Use an empty, pointer-enabled box without duplicate accessibility semantics.
 2. Install the control once on an unused nonzero channel. Bind that channel to the box. Rebuild the surrounding Hirsel view as usual. The host synchronizes frames during root submission.
 3. Handle `SigDesktop(PlatformEvent(channel, topic, data))` on the owning root. For a control, call `mac.controls.event(topic, data)`. For a request, match `SigDesktop(PlatformReply(channel, id, result))` with the same channel and request id.
 
@@ -126,6 +134,8 @@ Use `document.remember_folder(bookmarks, "library", folder)` with permission to 
 
 ### Web content
 
+For a private, scripts-disabled browser, start with `ui_widgets.media.web` and `mac.webview.command_in`. For more control, use the direct channel API below.
+
 Call `webview.install(cap, win, channel, ScriptsDisabled)`, bind a layout key, then `load_html` or `load_url`. [WKWebView](https://developer.apple.com/documentation/webkit/wkwebview) uses a [nonpersistent data store](https://developer.apple.com/documentation/webkit/wkwebsitedatastore/nonpersistent()). Navigation allows HTTP and HTTPS with a host and without credentials, plus `about:blank` for inline content. App Transport Security and the sandbox still apply. Disabling JavaScript leaves network requests possible. Treat untrusted HTML accordingly.
 
 Use `webview.navigation(topic, take data)` for started, finished, failed, blocked and terminated events. `QueryPage` returns URL, title, loading state and back/forward availability through `webview.page(result)`. `ScriptsEnabled` opts into page scripts and `evaluate`. A successful evaluation returns JSON bytes. There is no implicit script access to Hirsel grants.
@@ -145,6 +155,8 @@ Use `webview.set_session_cookie(win, channel, id, hostname, name, value)` to set
 Use `webview.clear_data(win, channel, id, kind)` with `CachedFiles`, `Cookies`, `WebStorage` or `AllWebsiteData`. Clearing affects **every site in the selected store**. Persistent views share that store. Wait for the reply before navigating. Cancelling a pending call cannot undo a deletion.
 
 ### Movie playback and plugin frames
+
+Use `ui_widgets.media.movie`, `mac.video.open_in` and `mac.video.set_playing` for a keyed native player. Keep playback and visibility policies explicit. The APIs below also support embedded frames.
 
 Install `video` with `InlineControls`, `FloatingControls`, `MinimalControls` or `NoControls` and bind its [AVPlayerView](https://developer.apple.com/documentation/avkit/avplayerview). A new source starts paused. Use `video.load_https` for a credential-free HTTPS URL, `video.load_resource(win, channel, id, "clips/intro.mov")` for packaged media or `video.load_selected(win, channel, id, dialog_id, index)` during delivery of the Open result. The player retains scoped access until unload, replacement or disposal. Local media must be self-contained. [AVFoundation reference restrictions](https://developer.apple.com/documentation/avfoundation/avurlassetreferencerestrictionskey) also prevent a remote playlist from referring to local files. Handle `video.event` and query `QueryPlayback` for transport, position and duration. Seeks use milliseconds, volume spans 0–1 and rate spans 0.25–4. A seek reply acknowledges submission.
 

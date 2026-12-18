@@ -287,3 +287,84 @@ fn the_pinned_copy_of_a_section_header_is_not_listed_twice() -> Result[(), ()] {
     assert(todays == 1 && count_of(rr, RoleDialog) == 0)
     Ok(())
 }
+
+fn tiles(c: collection.Collection) -> ui_core.vnode.View[AMsg] {
+    let vr = collection.visible(c)
+    let mut views: List[ui_core.vnode.View[AMsg]] = list.new()
+    for i in vr.start .. vr.end {
+        list.push(mut views, collection.tile(theme.theme_light(), c, i, ui_core.vnode.key_indexed("file", i),
+            "File \(i)", ui_core.vnode.text_v("\(i)", [FontSize(14.0)]), RowClick(i)))
+    }
+    collection.collection_view(c, "Files", take views)
+}
+
+@test
+fn collection_virtualizes_and_announces_the_visible_selection() -> Result[(), ()] {
+    let mut c = collection.collection_new(37, 1000000, 432.0, 310.0, 100.0, 70.0, 10.0)
+    assert(c.columns == 4 && float.eq(c.tile_width, 100.5))
+    let mut rr: ui_core.root.RenderRoot[AMsg] = ui_core.root.root_new(432.0, 310.0, 1.0)
+    ui_core.root.set_view(mut rr, framed(tiles(c)))
+    assert(ui_core.root.focus_key(mut rr, collection.focus_key(37)))
+    ui_core.root.redraw(mut rr)
+    let _ = collection.sync(mut c, rr)
+    assert(c.focused && collection.visible(c).end < 30)
+    assert(collection.on_key(mut c, collection.focus_key(37), ui_core.root.KEY_END, 0))
+    ui_core.root.set_view(mut rr, framed(tiles(c)))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(count_of(rr, RoleOption) < 30 && has(rr, RoleListBox, "Files"))
+    let Some(last) = find(rr, RoleOption, "File 999999") else { return Error(()) }
+    let sem = rr.a11y.nodes[last].sem
+    assert(sem.pos == 1000000 && sem.count == 1000000 && sem.selected == SemOn)
+    let _ = collection.sync(mut c, rr)
+    let Some(rect) = ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("file", 999999)) else { return Error(()) }
+    assert(float.ge(rect.y, 0.0) && float.le(rect.y + rect.h, 311.0))
+    let scroll = ui_core.root.node_of_key(rr, 37)
+    ui_core.root.set_scroll(mut rr, scroll, 0.0, 800.0)
+    assert(collection.sync(mut c, rr))
+    assert(collection.visible(c).start == 36 && float.eq(c.scroll_y, 800.0))
+    collection.resize(mut c, 220.0, 310.0)
+    assert(c.columns == 2 && float.eq(c.scroll_y, 1600.0))
+    collection.set_count(mut c, 0)
+    assert(c.selected == None && float.eq(c.scroll_y, 0.0) && collection.visible(c).end == 0)
+    Ok(())
+}
+
+@test
+fn collection_click_and_key_share_focus_when_the_clicked_tile_unmounts() -> Result[(), ()] {
+    let mut c = collection.collection_new(39, 100, 432.0, 310.0, 100.0, 70.0, 10.0)
+    let mut rr: ui_core.root.RenderRoot[AMsg] = ui_core.root.root_new(432.0, 310.0, 1.0)
+    show(mut rr, framed(tiles(c)))
+    click_at(mut rr, 130.0, 15.0)
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(RowClick(index)) = take sig {
+            assert(collection.on_click(mut c, mut rr, index))
+        }
+    }
+    assert(c.selected == Some(1) && c.focused)
+    assert(!collection.on_click(mut c, mut rr, 100))
+    assert(collection.on_key(mut c, ui_core.root.focused_key(rr), ui_core.root.KEY_END, 0))
+    show(mut rr, framed(tiles(c)))
+    let _ = collection.sync(mut c, rr)
+    assert(c.selected == Some(99) && collection.visible(c).start > 1)
+    assert(collection.on_key(mut c, ui_core.root.focused_key(rr), ui_core.root.KEY_LEFT, 0))
+    assert(c.selected == Some(98))
+    Ok(())
+}
+
+@test
+fn collection_keys_respect_rows_and_last_partial_page() -> Result[(), ()] {
+    let mut c = collection.collection_new(38, 18, 432.0, 320.0, 100.0, 70.0, 10.0)
+    let focus = collection.focus_key(38)
+    assert(!collection.on_key(mut c, 1, ui_core.root.KEY_RIGHT, 0))
+    assert(!collection.on_key(mut c, focus, ui_core.root.KEY_RIGHT, ui_core.root.MOD_META))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_RIGHT, 0) && c.selected == Some(0))
+    assert(collection.select(mut c, 3))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_RIGHT, 0) && c.selected == Some(3))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_PAGE_DOWN, 0) && c.selected == Some(15))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_DOWN, 0) && c.selected == Some(17))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_UP, 0) && c.selected == Some(13))
+    assert(collection.on_key(mut c, focus, ui_core.root.KEY_HOME, 0) && c.selected == Some(0))
+    assert(!collection.select(mut c, 18))
+    Ok(())
+}

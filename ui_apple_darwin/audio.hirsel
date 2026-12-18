@@ -1,0 +1,67 @@
+pub opaque type DarwinAudio {}
+
+pub fn install(cap: Foreign[DarwinAudio], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, audio_native.register(cap), channel, b"")
+}
+pub type State: codec { playing: bool, position_ms: u64, duration_ms: u64 }
+pub type Event: key = Finished | DecodeFailed
+
+pub fn event(topic: u32, data: Bytes) -> Option[Event] noalloc {
+    if list.len(data) != 0 { return None }
+    match topic { 1 => Some(Finished), 2 => Some(DecodeFailed), _ => None }
+}
+
+// For clips up to one MiB, use play directly. For larger clips, begin
+// an upload, append the bytes in order, then play_upload. stop drops any
+// unfinished upload. Neither API can read an application-supplied path.
+pub fn play(win: mac.host.DarwinWindow, channel: u32, id: u32, clip: Bytes) -> bool waits {
+    list.len(clip) > 0 && list.len(clip) <= 1048576 && mac.host.call_plugin(win, channel, id, 1, clip)
+}
+
+pub fn pause(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 2, b"")
+}
+
+pub fn resume(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 3, b"")
+}
+
+pub fn stop(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 4, b"")
+}
+
+pub fn query(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 5, b"")
+}
+
+pub fn state(take result: ui_core.desktop.PlatformResult) -> Result[State, service.Failure] {
+    let v: State = service.parse(service.payload(take result)?)?
+    if v.position_ms > v.duration_ms { return Error(InvalidReply) }
+    Ok(v)
+}
+
+pub fn seek(win: mac.host.DarwinWindow, channel: u32, id: u32, ms: u64) -> bool waits {
+    let mut args: Bytes = list.new()
+    mac.wire.put_u64(mut args, ms)
+    mac.host.call_plugin(win, channel, id, 6, args)
+}
+
+pub fn begin_upload(win: mac.host.DarwinWindow, channel: u32, id: u32, length: u32) -> bool waits {
+    if length == 0 || length > capture.MAX_BYTES { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, length)
+    mac.host.call_plugin(win, channel, id, 7, args)
+}
+
+pub fn append(win: mac.host.DarwinWindow, channel: u32, id: u32, offset: u32, chunk: Bytes) -> bool waits {
+    if offset >= capture.MAX_BYTES || list.len(chunk) == 0 || list.len(chunk) > 1048572 ||
+        list.len(chunk) > int.widen(capture.MAX_BYTES - offset) { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, offset)
+    list.append(mut args, chunk)
+    mac.host.call_plugin(win, channel, id, 8, args)
+}
+
+pub fn play_upload(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 9, b"")
+}

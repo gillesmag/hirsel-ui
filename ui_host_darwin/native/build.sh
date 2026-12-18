@@ -13,7 +13,7 @@ mkdir -p "$OUT_DIR"
 . "$ROOT/native/setup-kit.sh"
 : "${stage:?}" "${darwin_kit:?}"
 
-parts=(win storage images restore controls video html auth bundle preferences text gpu document folder foundation)
+parts=(win storage images restore controls video html maps viewer auth bundle preferences text gpu document folder foundation)
 
 # Ensure archive paths exist for initial bootstrap before hirsel inspect --foreign-header.
 for part in "${parts[@]}"; do
@@ -25,6 +25,7 @@ echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
 for part in "${parts[@]}"; do
     prefix="${part:0:1}"
     if [ "$part" = folder ]; then prefix=fo; fi
+    if [ "$part" = viewer ]; then prefix="vi"; fi
     "$HIRSEL" inspect "$ROOT" --foreign-header "local/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
 done
 
@@ -39,7 +40,9 @@ for part in "${parts[@]}"; do
     "$darwin_kit/foreign-archive.sh" --native "$stage/libhirsel_darwin_$part.a" "$stage/darwin_$part.o"
 done
 
-if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+# Some Xcode installs include the driver but omit the optional Metal
+# toolchain. The embedded source is always built and works without it.
+if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     echo "== Compiling shaders/uber.metal -> uber.metallib =="
     xcrun -sdk macosx metal -c "$ROOT/../shaders/uber.metal" -o "$stage/uber.air"
     xcrun -sdk macosx metallib "$stage/uber.air" -o "$OUT_DIR/uber.metallib"

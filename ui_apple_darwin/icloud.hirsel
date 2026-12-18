@@ -1,0 +1,109 @@
+pub opaque type DarwinICloud {}
+
+pub fn install(cap: Foreign[DarwinICloud], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, icloud_native.register(cap), channel, b"")
+}
+// Small key-value settings are separate from CloudKit's private record
+// database. Neither exposes an iCloud Drive path or a public database.
+pub type Account: key = Unknown | Available | NoAccount | Restricted | TemporarilyUnavailable
+pub type Record { change_tag: String, data: Bytes }
+pub const CHANGED: u32 = 1
+
+pub fn check_store(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn store_configured(take result: ui_core.desktop.PlatformResult) -> Result[bool, service.Failure] {
+    let code = service.payload(take result)?
+    if list.len(code) != 1 || code[0] > 1 { return Error(InvalidReply) }
+    Ok(code[0] == 1)
+}
+
+fn kv(win: mac.host.DarwinWindow, ch: u32, id: u32, method: u32, key: String, data: Bytes) -> bool waits {
+    if !service.text_valid(key, 48, false) || list.len(data) > 65536 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, key)
+    list.append(mut args, data)
+    mac.host.call_plugin(win, ch, id, method, args)
+}
+
+// Decode get with service.payload. Missing and empty values are distinct.
+pub fn get(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
+    kv(win, channel, id, 2, key, b"")
+}
+
+pub fn set(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String, data: Bytes) -> bool waits {
+    kv(win, channel, id, 3, key, data)
+}
+
+pub fn remove(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
+    kv(win, channel, id, 4, key, b"")
+}
+
+// Incoming changes send CHANGED with no payload. Re-read the keys of interest.
+pub fn watch(win: mac.host.DarwinWindow, channel: u32, id: u32, on: bool) -> bool waits {
+    let mut args: Bytes = list.new()
+    mac.wire.put_bool(mut args, on)
+    mac.host.call_plugin(win, channel, id, 5, args)
+}
+
+pub fn check_account(win: mac.host.DarwinWindow, channel: u32, id: u32, container: String) -> bool waits {
+    if !service.valid_name(container) || !std.string.starts_with(container, "iCloud.") { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, container)
+    mac.host.call_plugin(win, channel, id, 10, args)
+}
+
+pub fn account(take result: ui_core.desktop.PlatformResult) -> Result[Account, service.Failure] {
+    let code = service.payload(take result)?
+    if list.len(code) != 1 { return Error(InvalidReply) }
+    match code[0] {
+        0 => Ok(Unknown), 1 => Ok(Available), 2 => Ok(NoAccount), 3 => Ok(Restricted),
+        4 => Ok(TemporarilyUnavailable), _ => Error(InvalidReply),
+    }
+}
+
+fn address(container: String, name: String) -> Option[Bytes] {
+    if !service.valid_name(container) || !std.string.starts_with(container, "iCloud.")
+        || !service.text_valid(name, 220, false) { return None }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, container)
+    mac.wire.put_text(mut args, name)
+    Some(take args)
+}
+
+pub fn fetch(win: mac.host.DarwinWindow, channel: u32, id: u32, container: String, name: String) -> bool waits {
+    let Some(take args) = address(container, name) else { return false }
+    mac.host.call_plugin(win, channel, id, 11, args)
+}
+
+// An empty tag creates a new record. Pass the last observed change tag to
+// update it. On Conflict fetch the current record before merging edits.
+pub fn save(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, container: String, name: String,
+    change_tag: String, data: Bytes,
+) -> bool waits {
+    let Some(take header) = address(container, name) else { return false }
+    if !service.text_valid(change_tag, 1024, true) || list.len(data) > 524288 { return false }
+    let mut args = take header
+    mac.wire.put_text(mut args, change_tag)
+    list.append(mut args, data)
+    mac.host.call_plugin(win, channel, id, 12, args)
+}
+
+// Delete by name after the user confirms. CloudKit deletes are unconditional.
+pub fn delete(win: mac.host.DarwinWindow, channel: u32, id: u32, container: String, name: String) -> bool waits {
+    let Some(take args) = address(container, name) else { return false }
+    mac.host.call_plugin(win, channel, id, 13, args)
+}
+
+// Both fetch and save return the server's value and change tag.
+pub fn record(take result: ui_core.desktop.PlatformResult) -> Result[Record, service.Failure] {
+    let value = service.payload(take result)?
+    let mut at = 0u64
+    let Some(take tag) = mac.wire.get_text(value, mut at) else { return Error(InvalidReply) }
+    if !service.text_valid(tag, 1024, false) || list.len(value) - at > 524288 { return Error(InvalidReply) }
+    let mut data: Bytes = list.new()
+    list.append(mut data, list.slice(value, at, list.len(value)))
+    Ok(Record(change_tag: take tag, data: take data))
+}

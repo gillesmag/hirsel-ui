@@ -1,0 +1,46 @@
+// A provider for ui_widgets.media.map. A separate service controls access
+// to the device's location. MapKit may fetch map tiles over the network.
+pub opaque type DarwinMaps {}
+
+pub fn enable(cap: Foreign[DarwinMaps], mut w: host.DarwinWindow) -> bool {
+    host.enable_surface(mut w, "hirsel.map", maps_native.register(cap))
+}
+
+pub type Event =
+    RegionChanged(ui_core.desktop.MapRegion) | PinSelected(u32) | MapFailed
+
+pub fn event(topic: u32, data: Bytes) -> Option[Event] noalloc {
+    let mut at = 0u64
+    if topic == 1 && list.len(data) == 32 {
+        let center = ui_core.desktop.Coordinate(
+            latitude: float.from_bits64(wire.get_u64(data, mut at)?),
+            longitude: float.from_bits64(wire.get_u64(data, mut at)?),
+        )
+        let area = ui_core.desktop.MapRegion(
+            center, latitude_delta: float.from_bits64(wire.get_u64(data, mut at)?),
+            longitude_delta: float.from_bits64(wire.get_u64(data, mut at)?),
+        )
+        if ui_core.desktop.valid_region(area) { return Some(RegionChanged(area)) }
+    } else if topic == 2 && list.len(data) == 4 {
+        let id = wire.get_u32(data, mut at)?
+        if id != 0 { return Some(PinSelected(id)) }
+    } else if topic == 3 && list.len(data) == 0 { return Some(MapFailed) }
+    None
+}
+
+pub fn select_pin(w: host.DarwinWindow, key: u64, id: u32) -> bool waits {
+    if id == 0 || !host.is_surface(w, key, "hirsel.map") { return false }
+    let mut data: Bytes = list.new()
+    wire.put_u32(mut data, id)
+    host.surface_command(w, key, 2, data)
+}
+
+// Return to the model's declared region after panning.
+pub fn recenter(w: host.DarwinWindow, key: u64) -> bool waits {
+    host.is_surface(w, key, "hirsel.map") && host.surface_command(w, key, 3, b"")
+}
+
+// Adjust the visible region to contain every current application pin.
+pub fn fit_pins(w: host.DarwinWindow, key: u64) -> bool waits {
+    host.is_surface(w, key, "hirsel.map") && host.surface_command(w, key, 5, [])
+}

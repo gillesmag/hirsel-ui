@@ -149,7 +149,7 @@ static void dialog_finished(uint32_t window_id, uint32_t request, uint64_t gener
 }
 
 static BOOL sheet_available(DarwinWinState *st, uint32_t request) {
-    if (!st || st->closed || st->sheet || SEND0(id, st->window, "attachedSheet")) return 0;
+    if (!st || st->closed || st->sheet || st->sheet_parent || SEND0(id, st->window, "attachedSheet")) return 0;
     // A later poll must never contain two responses (and, potentially,
     // two different user-selected files) under the same request id.
     uint32_t completed = 0;
@@ -158,6 +158,62 @@ static BOOL sheet_available(DarwinWinState *st, uint32_t request) {
         if (record[0] == EV_DIALOG && (record[1] == request || ++completed >= 32)) return 0;
     }
     return 1;
+}
+
+// A custom sheet is another host-owned NSWindow. Never capture either
+// DarwinWinState in the escaping block. Destruction may precede completion.
+static void finish_hirsel_sheet(uint32_t parent_id, uint32_t child_id, uint64_t generation, int64_t result) {
+    DarwinWinState *parent = for_id(parent_id);
+    if (!parent || parent->sheet_child != child_id || parent->sheet_generation != generation) return;
+    DarwinWinState *child = for_id(child_id);
+    if (child && child->sheet_parent == parent_id) child->sheet_parent = 0;
+    id panel = parent->sheet;
+    parent->sheet_child = 0;
+    parent->sheet = NULL;
+    parent->ending_sheet = 0;
+    if (result >= 1000 && result - 1000 <= UINT32_MAX)
+        push_event(parent, EV_DIALOG, parent->sheet_id, DIALOG_BUTTON, (uint32_t)(result - 1000), 0);
+    else
+        push_event(parent, EV_DIALOG, parent->sheet_id, DIALOG_CANCELLED, 0, 0);
+    SEND0(void, panel, "release");
+    if (g_waiting) notify_wake();
+}
+
+uint32_t hdarw_begin_sheet(void *win, void *target, uint32_t request) {
+    DarwinWinState *parent = win, *child = target;
+    if (!parent || !child || parent == child || child->closed || child->sheet || child->sheet_parent) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    if (!sheet_available(parent, request) || SEND0(BOOL, child->window, "isVisible") ||
+        SEND0(id, child->window, "attachedSheet") || SEND0(id, child->window, "sheetParent") ||
+        SEND0(id, child->window, "parentWindow")) {
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    uint32_t parent_id = parent->window_id, child_id = child->window_id;
+    uint64_t generation = ++parent->sheet_generation;
+    parent->sheet_id = request;
+    parent->sheet = SEND0(id, child->window, "retain");
+    parent->sheet_child = child_id;
+    child->sheet_parent = parent_id;
+    void (^done)(int64_t) = ^(int64_t result) { finish_hirsel_sheet(parent_id, child_id, generation, result); };
+    SEND2(void, parent->window, "beginSheet:completionHandler:", id, child->window, id, (id)done);
+    objc_autoreleasePoolPop(pool);
+    return 1;
+}
+
+static uint32_t end_hirsel_sheet(DarwinWinState *parent, int64_t response) {
+    if (!parent->sheet_child || parent->ending_sheet) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    parent->ending_sheet = 1;
+    SEND2(void, parent->window, "endSheet:returnCode:", id, parent->sheet, int64_t, response);
+    objc_autoreleasePoolPop(pool);
+    return 1;
+}
+
+uint32_t hdarw_end_sheet(void *win, void *target, uint32_t button) {
+    DarwinWinState *parent = win, *child = target;
+    if (!parent || !child || parent->sheet_child != child->window_id || parent->sheet != child->window) return 0;
+    return end_hirsel_sheet(parent, 1000LL + button);
 }
 
 uint32_t hdarw_begin_dialog(void *win, uint32_t request, const uint8_t *options, uint64_t len) {
@@ -186,6 +242,7 @@ uint32_t hdarw_begin_dialog(void *win, uint32_t request, const uint8_t *options,
 uint32_t hdarw_cancel_dialog(void *win) {
     DarwinWinState *st = win;
     if (!st || !st->sheet) return 0;
+    if (st->sheet_child) return end_hirsel_sheet(st, 0);
     void *pool = objc_autoreleasePoolPush();
     if (instance_of(st->sheet, "NSPrintOperation")) {
         id panel = SEND0(id, st->window, "attachedSheet");

@@ -14,16 +14,26 @@ PREFIX="${PREFIX:-$HOME/.local}"
 WITH_SWIFT=false
 WITH_GOOGLE=false
 WITH_PHOTOS=false
+APPLE_SERVICES=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --with-swift-services) WITH_SWIFT=true ;;
         --with-google-sign-in) WITH_GOOGLE=true ;;
         --with-photo-library) WITH_PHOTOS=true ;;
-        *) echo "usage: $0 [--with-swift-services] [--with-google-sign-in] [--with-photo-library]" >&2; exit 2 ;;
+        --with-apple-services=) echo "Expected at least one Apple service" >&2; exit 2 ;;
+        --with-apple-services=*) APPLE_SERVICES="${1#*=}" ;;
+        --with-device-services) APPLE_SERVICES=all ;;
+        *) echo "usage: $0 [--with-swift-services] [--with-google-sign-in] [--with-photo-library] [--with-apple-services=feature,...|--with-device-services]" >&2; exit 2 ;;
     esac
     shift
 done
-if "$WITH_PHOTOS" && ! "$WITH_GOOGLE"; then WITH_SWIFT=true; fi
+if [ -n "$APPLE_SERVICES" ]; then
+    # Fail before touching the installation on malformed input.
+    # shellcheck source=ui_apple_darwin/host/features.sh
+    . "$ROOT/ui_apple_darwin/host/features.sh"
+    apple_features "$APPLE_SERVICES"
+fi
+if { "$WITH_PHOTOS" || [ -n "$APPLE_SERVICES" ]; } && ! "$WITH_GOOGLE"; then WITH_SWIFT=true; fi
 HIRSEL="${HIRSEL:-$(command -v hirsel || echo "$HOME/.local/share/hirsel-cargo/hirsel")}"
 real() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 sha() { shasum -a 256 "$1" | awk '{print $1}'; }
@@ -34,6 +44,7 @@ CODESIGN="$(real /usr/bin/codesign)"
 OPEN="$(real /usr/bin/open)"
 LSREGISTER="$(real /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister)"
 
+PREFIX="$(real "$PREFIX")"
 SHARE="$PREFIX/share/pyra"
 POLICY="$SHARE/exec.hcfg"
 NAMES="hirsel,cp,codesign,lsregister,open"
@@ -68,6 +79,14 @@ fi
 # Keep both the install and each consuming app opt-in. The Exec grant
 # binds the compiler, source directory and exact pre-signing digest.
 SWIFT_SIGN=""
+# Distribution builds enable the hardened runtime. Keep ordinary builds
+# unchanged and restrict both timestamp forms in the signing profile.
+ARCHIVE_SIGN=""
+for timestamp in --timestamp --timestamp=none; do
+    options="Lit(\"--options\"), Lit(\"runtime\"), Lit(\"$timestamp\")"
+    ARCHIVE_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, $options, Any]"
+    ARCHIVE_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, $options, Lit(\"--entitlements\"), Any, Any]"
+done
 install_swift_host() {
     local name="$1" script="$2" lib="libHirselAppleServices.dylib" digest
     if [ -z "$HOST_BIN" ]; then
@@ -75,7 +94,7 @@ install_swift_host() {
         exit 1
     fi
     echo "== Building the optional $name services host =="
-    HIRSEL_PHOTO_LIBRARY="$WITH_PHOTOS" "$script" "$STAGE/$name"
+    HIRSEL_APPLE_SERVICES="$APPLE_SERVICES" HIRSEL_PHOTO_LIBRARY="$WITH_PHOTOS" "$script" "$STAGE/$name"
     digest="$(sha "$STAGE/$name/$lib")"
     installed_host="$SHARE/$name-$HOST_ID-$digest"
     if [ ! -d "$installed_host" ]; then
@@ -85,7 +104,12 @@ install_swift_host() {
     cmp -s "$HIRSEL_BIN" "$installed_host/profile/hirsel"
     test "$(sha "$installed_host/$lib")" = "$digest"
     NAMES="$NAMES,hirsel-$name,copy-$name"
-    SWIFT_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, Lit(\"--identifier\"), Lit(\"dev.hirsel.$name.$digest\"), Any]"
+    local signing="Lit(\"--identifier\"), Lit(\"dev.hirsel.$name.$digest\"), Any"
+    SWIFT_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, $signing]"
+    for timestamp in --timestamp --timestamp=none; do
+        options="Lit(\"--options\"), Lit(\"runtime\"), Lit(\"$timestamp\")"
+        SWIFT_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, $options, $signing]"
+    done
 }
 if "$WITH_SWIFT"; then
     install_swift_host swift "$ROOT/ui_apple_darwin/host/build.sh"
@@ -133,7 +157,7 @@ POLICY_EOF
         profile copy-google-resources "$CP" cp '[[Lit("-R"), Lit("Resources/."), Any]]' "$GOOGLE_DIR"
     fi
     profile cp "$CP" cp '[[Lit("-R"), Any, Any]]'
-    profile codesign "$CODESIGN" codesign '[[Lit("--force"), Lit("--sign"), Any, Any], [Lit("--force"), Lit("--sign"), Any, Lit("--entitlements"), Any, Any]'"$SWIFT_SIGN"']'
+    profile codesign "$CODESIGN" codesign '[[Lit("--force"), Lit("--sign"), Any, Any], [Lit("--force"), Lit("--sign"), Any, Lit("--entitlements"), Any, Any]'"$ARCHIVE_SIGN$SWIFT_SIGN"']'
     profile lsregister "$LSREGISTER" lsregister '[[Lit("-f"), Any]]'
     profile open "$OPEN" open '[[Any]]'
     echo "])"
@@ -145,12 +169,8 @@ echo "== Building pyra =="
     --dir . --grant Stdout --grant Stderr --grant Tasks --grant Env=PWD \
     --grant "Exec=$POLICY $NAMES"
 
-cat > "$PREFIX/bin/pyra" <<LAUNCHER_EOF
-#!/bin/sh
-# Written by tools/pyra/install.sh: approves pyra's Exec grant and starts it.
-exec "$SHARE/pyra-bin" "--hirsel-exec=$POLICY $NAMES" "\$@"
-LAUNCHER_EOF
-chmod +x "$PREFIX/bin/pyra"
+/usr/bin/python3 -I -B -S "$ROOT/tools/pyra/project/install.py" "$ROOT" "$SHARE" "$HIRSEL_BIN" \
+    "$NAMES" "$APPLE_SERVICES" "$WITH_PHOTOS"
 
 echo "Installed $PREFIX/bin/pyra"
 case ":$PATH:" in

@@ -65,6 +65,7 @@ pub opaque resource type DarwinWindow {
     ring_buf: List[u32],
     sublayer_buf: List[u32],
     native_views: List[(u32, u64)],
+    providers: surfaces.Registry,
     native_tab_key: u64,
     uploaded_outline_gen: u64,
     uploaded_image_words: u64,
@@ -188,6 +189,7 @@ pub fn open_window_with_options(
         ring_buf: take ring_buf,
         sublayer_buf: take sublayer_buf,
         native_views: list.new(),
+        providers: surfaces.registry(),
         native_tab_key: 0,
         uploaded_outline_gen: 0,
         uploaded_image_words: 0,
@@ -199,7 +201,7 @@ pub fn open_window_with_options(
         should_close: false,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
+        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))) => {
             gpu_native.destroy(gc, take gh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -397,6 +399,19 @@ pub fn show_alert(w: DarwinWindow, id: u32, alert: ui_core.desktop.Alert) -> boo
     win_native.begin_dialog(w.win_cap, w.win, id, wire.encode_alert(alert)) != 0
 }
 
+// Attach a second Hirsel scene. Create the child hidden and keep servicing
+// both windows. The parent receives the usual DialogFinished(id, result).
+// A child already serving as a sheet cannot start another modal operation.
+pub fn begin_sheet(parent: DarwinWindow, child: DarwinWindow, id: u32) -> bool waits {
+    win_native.begin_sheet(parent.win_cap, parent.win, child.win, id) != 0
+}
+
+// Report ButtonChosen(button) to the parent. Use cancel_dialog(parent)
+// for DialogCancelled. Dropping the child also cancels it.
+pub fn end_sheet(parent: DarwinWindow, child: DarwinWindow, button: u32) -> bool waits {
+    win_native.end_sheet(parent.win_cap, parent.win, child.win, button) != 0
+}
+
 // Always present the system print sheet. A false completion combines
 // cancellation and printing errors, as reported by NSPrintOperation.
 pub fn print_text(w: DarwinWindow, id: u32, title: String, text: String) -> bool waits {
@@ -506,6 +521,8 @@ pub type NativeServices {
     notifications: bool,
     pdf: bool,
     web_auth: bool,
+    map_view: bool,
+    quick_look: bool,
 }
 
 pub fn native_services(w: DarwinWindow) -> NativeServices waits {
@@ -514,6 +531,7 @@ pub fn native_services(w: DarwinWindow) -> NativeServices waits {
         web_view: (bits & 1) != 0, video_view: (bits & 2) != 0, video_frames: (bits & 4) != 0,
         local_auth: (bits & 8) != 0, core_image: (bits & 16) != 0, file_types: (bits & 32) != 0,
         notifications: (bits & 64) != 0, pdf: (bits & 128) != 0, web_auth: (bits & 256) != 0,
+        map_view: (bits & 512) != 0, quick_look: (bits & 1024) != 0,
     )
 }
 
@@ -628,13 +646,51 @@ pub fn cancel_plugin_call(w: DarwinWindow, channel: u32, id: u32) -> bool waits 
 
 pub fn remove_plugin(mut w: DarwinWindow, channel: u32) -> bool waits {
     if win_native.plugin_remove(w.win_cap, w.win, channel) == 0 { return false }
+    forget_binding(mut w, channel)
+    true
+}
+
+fn forget_binding(mut w: DarwinWindow, channel: u32) {
     for i in 0 .. list.len(w.native_views) {
         if w.native_views[i].0 == channel {
             let _ = std.list.remove(mut w.native_views, i)
             break
         }
     }
-    true
+}
+
+// Most applications use the typed enable helpers in each provider.
+pub fn enable_surface(mut w: DarwinWindow, name: String, factory: u32) -> bool {
+    surfaces.enable(mut w.providers, name, factory)
+}
+
+pub fn surface_mounted(w: DarwinWindow, key: u64) -> bool noalloc {
+    surfaces.channel(w.providers, key) != 0
+}
+
+pub fn is_surface(w: DarwinWindow, key: u64, provider: String) -> bool noalloc {
+    surfaces.provides(w.providers, key, provider)
+}
+
+pub fn focus_surface(w: DarwinWindow, key: u64) -> bool waits {
+    let ch = surfaces.channel(w.providers, key)
+    ch != 0 && focus_native_view(w, ch)
+}
+
+// Each action has its own reply id. A second action of the same kind
+// waits for the app to drain the first. Zero is reserved for reconciliation.
+pub fn surface_command(w: DarwinWindow, key: u64, method: u32, data: Bytes) -> bool waits {
+    let ch = surfaces.channel(w.providers, key)
+    ch != 0 && method != 0 && call_plugin(w, ch, method, method, data)
+}
+
+pub fn free_channel(w: DarwinWindow, first: u32) -> u32 waits {
+    win_native.free_channel(w.win_cap, w.win, first)
+}
+
+pub fn retire_surface(mut w: DarwinWindow, channel: u32) waits {
+    win_native.surface_retire(w.win_cap, w.win, channel)
+    forget_binding(mut w, channel)
 }
 
 // Bind an installed NSView to a unique, keyed layout box. The next present
@@ -1279,7 +1335,11 @@ pub fn dispatch[Msg: plain](mut w: DarwinWindow, mut rr: ui_core.root.RenderRoot
         let data = if kind == EV_DIALOG || kind == EV_DROP || kind == EV_OPEN ||
             kind == EV_PLATFORM_REPLY || kind == EV_PLATFORM_EVENT { event_payload(w, i) } else { list.new() }
         if let Some(take ev) = wire.desktop_event(kind, a0, a1, a2, take data) {
-            ui_core.root.handle_desktop_event(mut rr, take ev)
+            if kind == EV_PLATFORM_REPLY || kind == EV_PLATFORM_EVENT {
+                ui_core.root.handle_desktop_event(mut rr, surfaces.route(mut w.providers, a0, take ev))
+            } else {
+                ui_core.root.handle_desktop_event(mut rr, take ev)
+            }
             needs_redraw = true
         }
     }
@@ -1413,6 +1473,11 @@ fn submit_root[Msg](
 ) -> Result[(), HostError] waits {
     gpu_native.trace_mark(w.gpu_cap, w.gpu, 8, rr.stats.layout_nodes, rr.stats.painted_nodes, rr.stats.reused_fragments)
     sync_ime_context(mut w, rr)
+    if list.len(rr.tree.surfaces) != 0 || !surfaces.empty(w.providers) {
+        let mut providers = replace(mut w.providers, surfaces.registry())
+        surfaces.sync(mut providers, mut w, mut rr)
+        w.providers = take providers
+    }
     sync_native_views(mut w, rr)
     let _ = sync_a11y_tree(mut w, mut rr)
     let gen = rr.fonts.outlines.generation

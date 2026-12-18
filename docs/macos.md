@@ -1,8 +1,8 @@
 # Building a native macOS app with Hirsel UI
 
-For a source-linked comparison of the current host with Flutter's engine and first-party packages, see [macOS parity](macos-parity.md). The [native services and plugin guide](macos-plugins.md) explains how to add AppKit controls, a WebKit page, video, authentication, settings and app files. [Hirsel Preview](../examples/native_darwin) combines those services in one app.
+Start with [building a Hirsel app](macos-apps.md) for project setup, typed commands and specialized system views. This guide describes the lower-level window and event APIs. The [Flutter comparison](macos-parity.md) and [plugin reference](macos-plugins.md) cover individual capabilities.
 
-[Hirsel Notes](../examples/desktop_darwin/main.hirsel) is a runnable example. Each note has its own AppKit window, Metal renderer, editor and menu. Try ⌘N, ⌘O, ⌘S, Window → Keep on Top and closing an edited note. Drop text into a note or drag the footer's **Drag text** label to another app. Open accepts UTF-8 text or Markdown up to 128 KiB in this example. Save As asks for the destination every time.
+[Hirsel Notes](../examples/desktop_darwin/main.hirsel) pairs each AppKit window with a Metal renderer and a [Hirsel editor, sidebar and inspector](../examples/notes_app/notes.hirsel). Try ⌘N, ⌘O, ⌘S, ⌘F, ⌘I, ⌘, and Window → Keep on Top. Drop text into a note or drag text out from its footer. Open accepts UTF-8 text or Markdown up to 128 KiB. Save As asks for the destination every time. For a stable app identity and optional recent-file restoration use `pyra run examples/desktop_darwin`.
 
 ```sh
 hirsel build examples/desktop_darwin -o target/desktop_darwin
@@ -10,7 +10,7 @@ hirsel build examples/desktop_darwin -o target/desktop_darwin
 ./target/desktop_darwin
 ```
 
-The smoke run opens two hidden windows, draws both, sends a menu action and text drop to one editor, resizes it, then closes the first and keeps pumping the second. It needs a macOS GUI session with Metal. The checked-in archives target Apple Silicon. The current Hirsel toolchain sets the executable's minimum macOS version to 26.0.
+The smoke run uses two hidden notes and a hidden Settings window. It tests a menu action, drop, resize, preferences, undo and search focus without saving user state. It needs a macOS GUI session with Metal. The checked-in archives target Apple Silicon. The current Hirsel toolchain sets the executable's minimum macOS version to 26.0.
 
 ## Desktop host background
 
@@ -42,6 +42,8 @@ Use the [example package](../examples/desktop_darwin/hirsel.hcfg) for dependency
 | `Foreign("local/ui_host_darwin@0/host/DarwinText")` | Optional installed font lookup and color emoji rasterization |
 | `Foreign("local/ui_host_darwin@0/document/DarwinDocuments")` | Optional I/O for Open and Save selections |
 | `Foreign("local/ui_host_darwin@0/document/DarwinFolders")` | Optional read-only access to user-selected folders |
+| `Foreign("local/ui_host_darwin@0/document/DarwinBookmarks")` | Optional access to remembered selections |
+| `Foreign("local/ui_host_darwin@0/preferences/DarwinPreferences")` | App-local settings and recent document metadata |
 
 Notes needs no directory grant. The types in [`ui_core.desktop`](../ui_core/desktop.hirsel) are pure values. No additional authority is required for shared view code or its tests.
 
@@ -71,7 +73,7 @@ for take signal in take signals {
 
 For multiple windows, call `pump_app` once on the first live window and `drain_app` once on each other window. Finish processing and presenting all windows before the next pump. This gives a live resize a chance to present inside AppKit's transaction.
 
-Applications that need to run their own logic between events can use the loop below. See `step` and `handle` in Notes. If an app's signal handler requests another paste, call `drain_app_signals` again before sleeping. Apps that intercept platform requests can keep using `pump_into_root`, `drain_into_root`, `ui_core.root.drain_signals` and `mac.host.handle_host_signal`.
+Applications that need to run their own logic between events can use the loop below. See `step` and `process` in Notes. If an app's signal handler requests another paste, call `drain_app_signals` again before sleeping. Apps that intercept platform requests can keep using `pump_into_root`, `drain_into_root`, `ui_core.root.drain_signals` and `mac.host.handle_host_signal`.
 
 ```hirsel
 let n = if first { mac.host.poll(mut win, timeout_ms) } else { mac.host.drain_events(mut win) }
@@ -125,6 +127,8 @@ To start an [AppKit dragging session](https://developer.apple.com/documentation/
 
 ## Menus and sheets
 
+For typed actions, use [`mac.app.menus`](../ui_host_darwin/app.hirsel). A menu and a Hirsel button can deliver the same `SigAction`. The host also accepts low-level numeric commands.
+
 ```hirsel
 let file = ui_core.desktop.Menu(title: "File", items: [
     ui_core.desktop.shortcut(42, "Open…", "o", ui_core.root.MOD_META),
@@ -137,6 +141,8 @@ The key window supplies the menu bar. The names `App`, `File`, `Edit` and `Windo
 `popup_menu(win, items, x, y)` schedules a contextual menu in content points. `set_dock_menu(win, items)` supplies commands for the [Dock menu](https://developer.apple.com/documentation/appkit/nsapplicationdelegate/applicationdockmenu(_:)). `set_status_menu(win, title, items)` creates or updates a [status item](https://developer.apple.com/documentation/appkit/nsstatusbar) owned by that window. Empty lists remove either auxiliary menu. The owner receives `MenuAction(id)`. `ShareText(text)` inserts [the system Share item](https://developer.apple.com/documentation/appkit/nssharingservicepicker) for a snapshot of the supplied text. AppKit handles the service the user chooses.
 
 Secondary clicks and Control-clicks both emit `SigRightClick` on keyed views. Use its coordinates with `popup_menu`. For a menu bar utility, set `LSUIElement = true` under `[macos.info]` in `pyra.toml` and open the owner window with `visible = false`.
+
+To attach a custom Hirsel dialog to a window, create a hidden child and call `mac.host.begin_sheet(parent.win, child.win, request_id)`. Continue pumping the child with `mac.app.events`. End it with `mac.host.end_sheet(parent.win, child.win, button)`. The parent receives `DialogFinished`. A window can present one sheet at a time. See [AppKit sheet presentation](https://developer.apple.com/documentation/appkit/nswindow/beginsheet(_:completionhandler:)) and the [host tests](../ui_host_darwin/native/desktop_test.m).
 
 ### File panels and alerts
 
@@ -192,6 +198,8 @@ HirselExternalURLSchemes = ["tel", "example-notes"]
 Pyra writes `CFBundleURLTypes` and `CFBundleDocumentTypes` with an alternate viewer role for the document types. Use bare schemes and existing uniform type identifiers. `OpenUrl` and `OpenFiles` go to the front window, with launch-time messages queued for the first window. Treat all incoming values as untrusted. Receiving a link never launches it.
 
 ## Verification and boundaries
+
+See [macOS verification](macos-verification.md) for the combined run, image comparisons and opt-in signed tests.
 
 ```sh
 hirsel test --workspace . -j 1

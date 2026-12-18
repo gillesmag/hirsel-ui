@@ -61,4 +61,4 @@ pub fn main(
 }
 HIRSEL
 tools/pyra/macos-host build "$stage/client" -o "$stage/consumer"
-"$stage/consumer"
+if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$stage/consumer"; fi

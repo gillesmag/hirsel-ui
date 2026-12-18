@@ -58,7 +58,7 @@ static BOOL same_item(ScopedItem *doc) {
            original.st_dev == current.st_dev && original.st_ino == current.st_ino;
 }
 
-static uint32_t item_bookmark(void *handle, uint8_t *dst, uint64_t cap) {
+static inline uint32_t item_bookmark(void *handle, uint8_t *dst, uint64_t cap) {
     ScopedItem *doc = handle;
     if (!doc || doc->writable || doc->fd < 0) return 0;
     void *pool = objc_autoreleasePoolPush();
@@ -73,7 +73,7 @@ static uint32_t item_bookmark(void *handle, uint8_t *dst, uint64_t cap) {
     return (uint32_t)n;
 }
 
-static void *reopen_item(const uint8_t *src, uint64_t len, uint32_t *stale, uint64_t words, BOOL folder) {
+static inline void *reopen_item(const uint8_t *src, uint64_t len, uint32_t *stale, uint64_t words, BOOL folder) {
     if (!src || !len || len > (1u << 20) || !stale || !words) return NULL;
     void *pool = objc_autoreleasePoolPush();
     BOOL outdated = 0;
@@ -88,7 +88,7 @@ static void *reopen_item(const uint8_t *src, uint64_t len, uint32_t *stale, uint
     return doc;
 }
 
-static void release_item(void *handle) {
+static inline void release_item(void *handle) {
     void *pool = objc_autoreleasePoolPush();
     if (handle) finish_item(handle);
     objc_autoreleasePoolPop(pool);

@@ -1,0 +1,52 @@
+// Real app views and platform fonts, without an NSWindow, preferences, private files or user input.
+fn render(
+    gpu: Foreign[ui_host_darwin.host.DarwinGpu], text: Foreign[ui_host_darwin.host.DarwinText], out: Dir,
+    name: String, width: u32, height: u32, dark: bool, show_settings: bool, cpu_only: bool,
+) -> Result[(), ui_host_darwin.host.HostError] waits {
+    let mut rr: ui_core.root.RenderRoot[notes_app.app.Msg] =
+        ui_core.root.root_new(float.from_int(width), float.from_int(height), 1.0)
+    let fonts = ui_host_darwin.host.register_ui_fonts(text, mut rr.fonts)
+    let mut th = if dark { ui_widgets.theme.theme_dark() } else { ui_widgets.theme.theme_light() }
+    th.font_ui = fonts.regular
+    th.font_mono = fonts.mono
+    let prefs = notes_app.app.Prefs(history: true, restore: false, large: false, mono: false)
+    if show_settings {
+        let body = notes_app.app.settings(th, fonts.bold, prefs, "", rr.viewport)
+        ui_core.root.set_view(mut rr, take body)
+    } else {
+        let mut st = notes_app.app.init("Field notes.md",
+            "A weekend on the coast\n\nTake the early train to Haarlem and cycle west to the dunes.\n\nBring the little camera and a notebook.\nRemember to check the tide before we leave.", 3)
+        let recents: List[notes_app.app.Recent] = [
+            notes_app.app.Recent(id: 3, title: "Field notes.md"),
+            notes_app.app.Recent(id: 2, title: "Packing list.txt"),
+            notes_app.app.Recent(id: 1, title: "Ideas for next spring.md"),
+        ]
+        let chrome = ui_core.window.chrome_from_event(0, 76.0, 0.0, 40.0)
+        if dark { let _ = notes_app.app.act(mut st, mut rr, Find, 0.0) }
+        else { let _ = notes_app.app.act(mut st, mut rr, Inspector, 0.0) }
+        let _ = notes_app.app.render(mut st, mut rr, th, fonts.bold, recents, prefs, chrome, 0.0, true)
+        ui_core.root.redraw(mut rr)
+        let _ = notes_app.app.render(mut st, mut rr, th, fonts.bold, recents, prefs, chrome, 1.0, true)
+    }
+    ui_core.root.redraw(mut rr)
+    let cpu = ui_test.raster.render_scene_with_images(rr.scene, rr.fonts.outlines, rr.images, width, height, 1.0, th.surface)
+    if let Error(_) = std.file.write(out, "\(name)_cpu.png", ui_test.png.encode_rgba(cpu)) { return Error(FrameSubmitFailed(-91)) }
+    if cpu_only { return Ok(()) }
+    let pixels = ui_host_darwin.host.render_offscreen_rgba(gpu, mut rr, width, height, th.surface, [])?
+    let metal = ui_test.raster.FrameBuffer(width, height, pixels: take pixels, owners: [])
+    if let Error(_) = std.file.write(out, "\(name)_metal.png", ui_test.png.encode_rgba(metal)) { return Error(FrameSubmitFailed(-92)) }
+    let diff = ui_test.raster.diff_framebuffers(cpu, metal, 14)
+    let total: u64 = int.widen(width) * int.widen(height)
+    let summary = "mismatched=\(diff.mismatched_pixels)/\(total) max_delta=\(diff.max_channel_delta)\n"
+    if let Error(_) = std.file.write(out, "\(name)_status.txt", string.as_bytes(summary)) { return Error(FrameSubmitFailed(-93)) }
+    if diff.mismatched_pixels > total / 100 { return Error(FrameSubmitFailed(-94)) }
+    Ok(())
+}
+
+pub fn compare(
+    gpu: Foreign[ui_host_darwin.host.DarwinGpu], text: Foreign[ui_host_darwin.host.DarwinText], out: Dir, cpu_only: bool,
+) -> Result[(), ui_host_darwin.host.HostError] waits {
+    render(gpu, text, out, "notes", 940, 620, false, false, cpu_only)?
+    render(gpu, text, out, "notes_compact", 520, 360, true, false, cpu_only)?
+    render(gpu, text, out, "notes_settings", 432, 380, false, true, cpu_only)
+}

@@ -78,7 +78,7 @@ jobs:
         run: |
           mkdir -p out
           ls -la /usr/share/vulkan/icd.d/ || true
-          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          LVP_ICD=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit 2>/dev/null || true)
           echo "Detected lavapipe ICD: ${LVP_ICD:-none}"
           vulkaninfo --summary || true
           hirsel build --release -o out/gpu_diff examples/gpu_diff
@@ -118,3 +118,60 @@ jobs:
             out/bench_report.txt
             out/workbench.png
           if-no-files-found: ignore
+
+  test-macos:
+    runs-on: macos-26
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      # v0.5.2-pre publishes Linux binaries. Build the matching macOS
+      # compiler, standalone runtime and Darwin kit from the release commit.
+      HIRSEL_COMMIT: 6649bdd77d222d09036284ebf148b7aa8a4bd7ba
+    steps:
+      - name: Check out Hirsel UI
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ui
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Cache the pinned compiler
+        id: compiler
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/hirsel
+          key: macos-26-arm64-hirsel-v1-${{ env.HIRSEL_COMMIT }}
+      - name: Check out the compiler source
+        if: steps.compiler.outputs.cache-hit != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: hirsel-lang/hirsel
+          ref: ${{ env.HIRSEL_COMMIT }}
+          path: compiler
+          persist-credentials: false
+      - name: Build the packaged Apple Silicon compiler
+        if: steps.compiler.outputs.cache-hit != 'true'
+        working-directory: compiler
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          test "$(git rev-parse HEAD)" = "$HIRSEL_COMMIT"
+          rustup toolchain install --no-self-update
+          tools/install-cargo-toolchain.sh --prefix "$RUNNER_TEMP/hirsel"
+      - name: Verify the macOS host, bundles and reference scenes
+        working-directory: ui
+        run: |
+          export PATH="$RUNNER_TEMP/hirsel:$PATH"
+          export HIRSEL="$RUNNER_TEMP/hirsel/hirsel"
+          export HIRSEL_VISUAL_RESULTS="$RUNNER_TEMP/visual-results"
+          tools/ci/macos.sh --with-google
+      - name: Save actual app renders and comparison reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-visual-results
+          path: ${{ runner.temp }}/visual-results
+          if-no-files-found: ignore
+          retention-days: 7

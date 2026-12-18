@@ -63,7 +63,7 @@ enum {
     EV_MENU          = 21, // application-defined action
     EV_DIALOG        = 22, // request, outcome, button index; file paths in payload
     EV_DROP          = 23, // x, y, kind; file paths or text in payload
-    EV_OPEN          = 24, // files or deep links from Launch Services
+    EV_OPEN          = 24, // files, deep links or a Spotlight result
     EV_DRAG          = 25, // position and pasteboard types, or drag exit
     EV_CLIPBOARD_CHANGED = 26, // low and high halves of changeCount
     EV_DRAG_FINISHED = 27, // whether the outgoing drag was copied
@@ -169,6 +169,9 @@ typedef struct DarwinWinState {
     id sheet;
     uint32_t sheet_id;
     uint64_t sheet_generation;
+    uint32_t sheet_child;
+    uint32_t sheet_parent;
+    BOOL ending_sheet;
     BOOL sync_present; // the Metal layer presents with the Core Animation transaction (live resize)
     BOOL low_latency;  // requested for this window outside live resize
     BOOL resized_since_tick;
@@ -890,6 +893,7 @@ static id view_a11y_focused(id self, SEL _cmd) {
 static void add_transfer_methods(Class cls);
 static uint32_t sample_clipboard(uint32_t timeout_ms);
 static void app_open_urls(id self, SEL cmd, id app, id urls);
+static BOOL app_continue_activity(id self, SEL cmd, id app, id activity, id restore);
 static void app_payload(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len);
 static id file_url(id path);
 #include "darwin_desktop.h"
@@ -1051,6 +1055,8 @@ static void install_main_menu(id app) {
     class_addMethod(target_cls, sel_registerName("hdarwAction:"), (IMP)menu_action, "v@:@");
     class_addMethod(target_cls, sel_registerName("validateMenuItem:"), (IMP)menu_validate, "B@:@");
     class_addMethod(target_cls, sel_registerName("application:openURLs:"), (IMP)app_open_urls, "v@:@@");
+    class_addMethod(target_cls, sel_registerName("application:continueUserActivity:restorationHandler:"),
+                    (IMP)app_continue_activity, "B@:@@@?");
     class_addMethod(target_cls, sel_registerName("applicationDockMenu:"), (IMP)app_dock_menu, "@@:@");
     objc_registerClassPair(target_cls);
     // Lives as long as the process, like the menu that points at it.
@@ -1330,6 +1336,16 @@ void hdarw_close(void *win) {
     void *pool = objc_autoreleasePoolPush();
     DarwinWinState *st = (DarwinWinState *)win;
     if (st) {
+        // A custom sheet has its own Hirsel window lifetime. Cancel from
+        // either end and let a late completion find its owner by id.
+        if (st->sheet_parent) {
+            DarwinWinState *owner = for_id(st->sheet_parent);
+            if (owner && owner->sheet_child == st->window_id) hdarw_cancel_dialog(owner);
+        }
+        if (st->sheet_child) {
+            DarwinWinState *child = for_id(st->sheet_child);
+            if (child) child->sheet_parent = 0;
+        }
         DarwinWinState **link = &g_windows;
         while (*link && *link != st) link = &(*link)->next;
         if (*link) *link = st->next;

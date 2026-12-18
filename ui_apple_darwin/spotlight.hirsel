@@ -1,0 +1,52 @@
+pub opaque type DarwinSpotlight {}
+
+pub fn install(cap: Foreign[DarwinSpotlight], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, spotlight_native.register(cap), channel, b"")
+}
+pub type Item { identifier: String, title: String, summary: String, keywords: List[String], days: u32 }
+
+pub fn check(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn available(take result: ui_core.desktop.PlatformResult) -> Result[bool, service.Failure] {
+    let code = service.payload(take result)?
+    if list.len(code) != 1 || code[0] > 1 { return Error(InvalidReply) }
+    Ok(code[0] == 1)
+}
+
+fn encode(item: Item) -> Option[Bytes] {
+    if !service.valid_name(item.identifier) || !service.text_valid(item.title, 512, false)
+        || !service.text_valid(item.summary, 4096, true) || item.days == 0 || item.days > 365
+        || list.len(item.keywords) > 16 { return None }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, item.identifier)
+    mac.wire.put_text(mut args, item.title)
+    mac.wire.put_text(mut args, item.summary)
+    mac.wire.put_u32(mut args, item.days)
+    mac.wire.put_u32(mut args, int.narrow(list.len(item.keywords)))
+    for keyword in item.keywords {
+        if !service.text_valid(keyword, 128, false) { return None }
+        mac.wire.put_text(mut args, keyword)
+    }
+    Some(take args)
+}
+
+// Explicit opt-in indexing only. Selecting a result delivers an opaque
+// SigDesktop(SpotlightItem(identifier)), including on cold launch.
+pub fn index(win: mac.host.DarwinWindow, channel: u32, id: u32, item: Item) -> bool waits {
+    let Some(take data) = encode(item) else { return false }
+    mac.host.call_plugin(win, channel, id, 2, data)
+}
+
+pub fn remove(win: mac.host.DarwinWindow, channel: u32, id: u32, identifier: String) -> bool waits {
+    if !service.valid_name(identifier) { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, identifier)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+// Only the app's Hirsel UI domain is cleared.
+pub fn clear(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 4, b"")
+}

@@ -1,0 +1,42 @@
+pub opaque type DarwinContacts {}
+
+pub fn install(cap: Foreign[DarwinContacts], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, contacts_native.register(cap), channel, b"")
+}
+
+// Decode both replies with service.access. Request access only from
+// an explicit user action. Installation and checking never prompt.
+pub fn check_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 2, b"")
+}
+pub type Contact: codec {
+    identifier: String,
+    given_name: String,
+    family_name: String,
+    organization: String,
+    email: List[String],
+    phone: List[String],
+}
+
+// Search by name, never enumerate the entire address book. The OS may
+// limit results to the contacts previously selected by the user.
+pub fn search(win: mac.host.DarwinWindow, channel: u32, id: u32, name: String, limit: u32) -> bool waits {
+    if !service.valid_name(name) || limit == 0 || limit > 50 { return false }
+    let mut args: Bytes = list.new()
+    mac.wire.put_text(mut args, name)
+    mac.wire.put_u32(mut args, limit)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+pub fn matches(take result: ui_core.desktop.PlatformResult) -> Result[List[Contact], service.Failure] {
+    let people: List[Contact] = service.parse(service.payload(take result)?)?
+    if list.len(people) > 50 { return Error(InvalidReply) }
+    for person in people {
+        if person.identifier == "" || list.len(person.email) > 8 || list.len(person.phone) > 8 { return Error(InvalidReply) }
+    }
+    Ok(take people)
+}

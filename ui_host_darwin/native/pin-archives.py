@@ -13,11 +13,13 @@ PIN = re.compile(
 )
 
 
-def check(package, stage=None):
+def check(package, stage=None, *, quiet=False):
     config = package / "hirsel.hcfg"
     output = package / NATIVE
     source = stage or output
     pending = {}
+    if any(p.is_symlink() for p in (package, config, package / "native", output, source)):
+        raise SystemExit(f"{package}: symlinked native package or manifest")
     manifest = config.read_text()
 
     def pin(match):
@@ -25,13 +27,16 @@ def check(package, stage=None):
         if name in pending:
             raise SystemExit(f"{config}: duplicate pin for {name}")
         archive = source / name
+        if archive.is_symlink() or not archive.is_file():
+            raise SystemExit(f"{archive}: missing or symlinked archive")
         data = archive.read_bytes()
         if not data.startswith(b"!<arch>\n") or len(data) == 8:
             raise SystemExit(f"{archive}: missing or empty archive")
         digest = hashlib.sha256(data).hexdigest()
         if stage is None and digest != expected:
             raise SystemExit(f"{archive}: expected {expected}, found {digest}")
-        print(f"{part}_native sha256: {digest}")
+        if not quiet:
+            print(f"{part}_native sha256: {digest}")
         pending[name] = data
         return prefix + digest + '"'
 

@@ -1,32 +1,40 @@
-// Hirsel Notes. Each window has its own render root, native menus and document.
-// "mac" is the dependency alias for ui_host_darwin in hirsel.hcfg.
-const NEW: u32 = 1
-const OPEN: u32 = 2
-const SAVE: u32 = 3
-const PIN: u32 = 4
-const COPY_ALL: u32 = 5
-const PASTE: u32 = 6
-const DISCARD: u32 = 7
-
-type Note {
-    path: String,
-    text: String,
-}
+// Hirsel Notes. AppKit owns the windows, file panels and system commands.
+// All content, including the toolbar, sidebar, inspector and settings, lives
+// in the portable notes_app library.
+const OPEN: u32 = 1
+const SAVE: u32 = 2
+const DISCARD: u32 = 3
 
 type Pad {
-    win: mac.host.DarwinWindow,
-    root: ui_core.root.RenderRoot[u32],
-    note: Note,
-    font: u32,
-    edited: bool,
-    pinned: bool,
-    status: String,
+    window: mac.app.Window[notes.app.Msg],
+    state: notes.app.State,
+    generation: u64,
+    asking: bool,
 }
 
-type RunError = Host(mac.host.HostError) | MenuFailed | SmokeFailed
+type Pending { state: notes.app.State, represented: String }
 
-fn blank() -> Note {
-    Note(path: string.new(), text: string.new())
+type Shared {
+    runtime: mac.app.Runtime,
+    docs: Foreign[mac.document.DarwinDocuments],
+    preferences: Foreign[mac.preferences.DarwinPreferences],
+    bookmarks: Foreign[mac.document.DarwinBookmarks],
+    prefs: notes.app.Prefs,
+    recents: List[notes.app.Recent],
+    pending: List[Pending],
+    show_settings: bool,
+    settings_status: String,
+    generation: u64,
+    quitting: bool,
+    smoke: bool,
+}
+
+type RunError = Window(mac.app.Error) | SmokeFailed
+
+fn blank() -> notes.app.State { notes.app.init("Untitled.txt", "", 0) }
+
+fn queue(mut shared: Shared, take state: notes.app.State, path: String) {
+    list.push(mut shared.pending, Pending(state: take state, represented: string.from(path)))
 }
 
 fn filename(path: String) -> String {
@@ -37,324 +45,468 @@ fn filename(path: String) -> String {
     }
 }
 
-fn menus(pinned: bool) -> List[ui_core.desktop.Menu] {
-    let cmd = ui_core.root.MOD_META
-    let mut pin = ui_core.desktop.menu_command(PIN, "Keep on Top")
-    pin.checked = pinned
-    [
-        ui_core.desktop.Menu(title: "File", items: [
-            ui_core.desktop.shortcut(NEW, "New", "n", cmd),
-            ui_core.desktop.shortcut(OPEN, "Open…", "o", cmd),
-            ui_core.desktop.shortcut(SAVE, "Save As…", "s", cmd),
-        ]),
-        ui_core.desktop.Menu(title: "Window", items: [Command(take pin)]),
-    ]
+fn storage(shared: Shared) -> mac.session.Store noalloc {
+    mac.session.store(shared.preferences, shared.bookmarks)
 }
 
-fn tool(action: u32, title: String, font: u32, ink: ui_core.geom.Color, hover: ui_core.geom.Color) -> ui_core.vnode.View[u32] {
-    ui_core.vnode.button(
-        ui_core.vnode.key_str(title), string.from(title),
-        [FontId(font), FontSize(13.0), PadXY(x: 10.0, y: 6.0), Radius(6.0), TextColor(ink)],
-        [Bg(hover)], action,
-    )
-}
-
-fn note_view(text: String, status: String, font: u32, w: f32, h: f32, settings: ui_core.desktop.Settings) -> ui_core.vnode.View[u32] {
-    let ink = ui_core.geom.hex(if settings.dark { 0xF5F5F7 } else { 0x1C1C1E })
-    let paper = ui_core.geom.hex(if settings.dark { 0x202022 } else { 0xFFFFFF })
-    let bar = ui_core.geom.hex(if settings.dark { 0x2D2D30 } else { 0xF2F2F5 })
-    let hover = ui_core.geom.hex(if settings.dark { 0x45454A } else { 0xDEDEE3 })
-    let border = if settings.increase_contrast { ink } else { hover }
-    let byte_count = string.byte_len(text)
-    ui_core.vnode.col([W(w), H(h), Bg(bar)], [
-        ui_core.vnode.row([H(44.0), AlignItems(AlignCenter), PadXY(x: 10.0, y: 0.0), Gap(4.0)], [
-            tool(NEW, "New", font, ink, hover),
-            tool(OPEN, "Open…", font, ink, hover),
-            tool(SAVE, "Save As…", font, ink, hover),
-            tool(COPY_ALL, "Copy All", font, ink, hover),
-        ]),
-        ui_core.vnode.named(ui_core.vnode.text_area(
-            ui_core.vnode.key_str("note"), string.from(text), "Write a note or drop text here",
-            [W(w), H(h - 74.0), Pad(18.0), FontId(font), FontSize(16.0), Bg(paper),
-                TextColor(ink), Border(width: 1.0, color: border), Clip],
-            [Border(width: 1.5, color: settings.accent)], None,
-        ), "Note"),
-        ui_core.vnode.row([H(30.0), PadXY(x: 16.0, y: 0.0), AlignItems(AlignCenter), JustifyContent(JustifyBetween)], [
-            ui_core.vnode.text_v(string.from(status), [FontId(font), FontSize(12.0), TextColor(ink)]),
-            if byte_count == 0 {
-                ui_core.vnode.text_v("0 bytes", [FontId(font), FontSize(12.0), TextColor(ink)])
-            } else {
-                ui_core.vnode.text_keyed(ui_core.vnode.key_str("drag-note"), "Drag text · \(byte_count) bytes",
-                    [FontId(font), FontSize(12.0), TextColor(ink), Draggable, Cursor(CursorGrab)])
-            },
-        ]),
-    ])
-}
-
-fn paint(mut pad: Pad, text_cap: Foreign[mac.host.DarwinText], first: bool) -> Result[(), RunError] waits {
-    let settings = mac.host.system_settings(pad.win)
-    let size = pad.root.viewport
-    let content = note_view(pad.note.text, pad.status, pad.font, size.w, size.h, settings)
-    ui_core.root.set_view(mut pad.root, take content)
-    if first { let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note")) }
-    match mac.host.present_root_with_emoji(mut pad.win, text_cap, mut pad.root, settings.accent) {
-        Ok(()) => Ok(()),
-        Error(e) => Error(Host(e)),
+fn refresh(mut shared: Shared) waits {
+    shared.recents = list.new()
+    shared.generation += 1
+    if !shared.prefs.history { return }
+    let Ok(take entries) = mac.session.recents(storage(shared)) else {
+        shared.settings_status = "Could not load history. Clear recent files to reset it."
+        return
     }
+    for take entry in take entries {
+        let mac.session.Recent(id, title: take title, ..) = take entry
+        list.push(mut shared.recents, notes.app.Recent(id, title: take title))
+    }
+}
+
+fn load(doc: mac.document.Document) -> Result[String, String] waits {
+    match mac.document.read(doc, 131072) {
+        Ok(take data) => match string.from_utf8(take data) {
+            Ok(take text) => Ok(take text),
+            Error(_) => Error("Choose a UTF-8 file"),
+        },
+        Error(TooLarge) => Error("Choose a file up to 128 KiB"),
+        Error(_) => Error("Could not read this file"),
+    }
+}
+
+fn reopen(mut shared: Shared, id: u64) -> Result[(), String] waits {
+    if !shared.prefs.history { return Error("History is off") }
+    let Ok(take doc) = mac.session.reopen(storage(shared), shared.docs, id) else {
+        return Error("Use Open to select this file again")
+    }
+    let text = load(doc)?
+    for item in shared.recents {
+        if item.id == id {
+            let state = notes.app.init(string.from(item.title), take text, id)
+            list.push(mut shared.pending, Pending(state: take state, represented: ""))
+            return Ok(())
+        }
+    }
+    Error("File is no longer in history")
+}
+
+fn load_session(mut shared: Shared) waits {
+    if shared.smoke { return }
+    let p = shared.preferences
+    let history = mac.session.flag(p, "notes.history", false)
+    shared.prefs = notes.app.Prefs(history, restore: history && mac.session.flag(p, "notes.restore", false),
+        large: mac.session.flag(p, "notes.large", false), mono: mac.session.flag(p, "notes.mono", false))
+    refresh(mut shared)
+    if !shared.prefs.restore { return }
+    let Ok(ids) = mac.session.restore_open(storage(shared)) else { return }
+    let mut missing = false
+    for id in ids {
+        if let Error(_) = reopen(mut shared, id) { missing = true }
+    }
+    if missing {
+        if list.len(shared.pending) == 0 { queue(mut shared, blank(), "") }
+        shared.pending[0].state.status = "Some files need to be opened again"
+    }
+    refresh(mut shared)
+}
+
+fn save_session(mut shared: Shared, pads: List[Pad]) waits {
+    if shared.smoke || !shared.prefs.restore { return }
+    let mut ids: List[u64] = list.new()
+    for pad in pads {
+        if pad.state.recent != 0 { list.push(mut ids, pad.state.recent) }
+    }
+    if let Error(_) = mac.session.save_open(storage(shared), ids) {
+        shared.settings_status = "Could not save open files"
+    }
+}
+
+fn set_flag(mut shared: Shared, key: String, on: bool) -> bool waits {
+    if shared.smoke { return true }
+    match mac.preferences.set(shared.preferences, key, PrefBool(on)) {
+        Ok(()) => true,
+        Error(_) => { shared.settings_status = "Could not save this preference"; false },
+    }
+}
+
+fn setting(mut shared: Shared, msg: notes.app.Msg) waits {
+    shared.settings_status = ""
+    let prefs = shared.prefs
+    if msg == History || msg == ClearHistory {
+        if msg == History && !prefs.history {
+            if !shared.smoke {
+                if let Error(_) = mac.document.remembered(shared.bookmarks) {
+                    shared.settings_status = "Run the bundled app to use recent files."
+                    return
+                }
+            }
+            if set_flag(mut shared, "notes.history", true) { shared.prefs.history = true }
+        } else {
+            if msg == History {
+                if !set_flag(mut shared, "notes.history", false) { return }
+                shared.prefs.history = false
+                shared.prefs.restore = false
+                let _ = set_flag(mut shared, "notes.restore", false)
+            }
+            if !shared.smoke {
+                if let Error(_) = mac.session.clear(storage(shared)) {
+                    shared.settings_status = "History could not be fully cleared."
+                }
+            }
+        }
+        refresh(mut shared)
+    } else if msg == Restore && prefs.history {
+        if set_flag(mut shared, "notes.restore", !prefs.restore) {
+            shared.prefs.restore = !prefs.restore
+            if !shared.smoke && prefs.restore { let _ = mac.session.save_open(storage(shared), []) }
+        }
+    } else if msg == Large || msg == Mono {
+        if msg == Large && set_flag(mut shared, "notes.large", !prefs.large) { shared.prefs.large = !prefs.large }
+        if msg == Mono && set_flag(mut shared, "notes.mono", !prefs.mono) { shared.prefs.mono = !prefs.mono }
+    }
+    shared.generation += 1
+}
+
+fn theme(w: mac.app.Window[notes.app.Msg]) -> ui_widgets.theme.Theme noalloc {
+    ui_widgets.theme.desktop(w.settings, w.fonts.regular, w.fonts.mono)
+}
+
+fn paint(mut pad: Pad, shared: Shared, now: f64) -> Result[(), RunError] waits {
+    let th = theme(pad.window)
+    let frames = notes.app.render(mut pad.state, mut pad.window.root, th, pad.window.fonts.bold,
+        shared.recents, shared.prefs, mac.host.chrome(pad.window.win), now, pad.window.settings.reduce_motion)
+    mac.app.frames(mut pad.window, frames)
+    if let Error(e) = mac.app.menus(mut pad.window, notes.app.menus(pad.state, shared.recents)) { return Error(Window(e)) }
+    if let Error(e) = mac.app.present(mut pad.window, th.surface) { return Error(Window(e)) }
+    pad.generation = shared.generation
+    Ok(())
 }
 
 fn new_pad(
-    win_cap: Foreign[mac.host.DarwinWin], gpu_cap: Foreign[mac.host.DarwinGpu],
-    text_cap: Foreign[mac.host.DarwinText], take note: Note, visible: bool,
+    shared: Shared, take state: notes.app.State, restore: bool, now: f64,
 ) -> Result[Pad, RunError] waits {
-    let mut opts = mac.host.window_options(640, 420)
-    opts.visible = visible
+    let mut opts = mac.host.window_options(940, 620)
+    opts.titlebar = IntegratedTitlebar
     opts.prevent_close = true
-    let win = match mac.host.open_window_with_options(win_cap, gpu_cap, filename(note.path), opts, list.new()) {
+    opts.visible = !shared.smoke
+    let created: Result[mac.app.Window[notes.app.Msg], mac.app.Error] = mac.app.open(shared.runtime, state.title, opts)
+    let window = match take created {
         Ok(take w) => take w,
-        Error(e) => return Error(Host(e)),
+        Error(e) => return Error(Window(e)),
     }
-    mac.host.set_min_size(win, 380, 240)
-    mac.host.set_frame_ticks(win, false)
-    mac.host.set_drop_types(win, [DropText, DropUrl])
-    if !mac.host.set_menu(win, menus(false)) { return Error(MenuFailed) }
-    let _ = mac.host.set_dock_menu(win, [ui_core.desktop.item(NEW, "New Note"), ui_core.desktop.item(OPEN, "Open…")])
-    if note.path != "" { let _ = mac.host.set_represented_file(win, note.path) }
-    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(640.0, 420.0, mac.host.scale_factor(win))
-    if let Some(info) = mac.host.window_info(win) { ui_core.root.handle_window_focus(mut rr, info.focused) }
-    let font = mac.host.register_first_font(text_cap, mut rr.fonts, ["ArialMT", "HelveticaNeue"])
-    ui_text.text.enable_emoji(mut rr.fonts)
-    let mut pad = Pad(win: take win, root: take rr, note: take note, font: font, edited: false, pinned: false, status: "UTF-8")
-    paint(mut pad, text_cap, true)?
-    let _ = mac.host.drain_app_signals(mut pad.win, mut pad.root)
+    mac.host.set_min_size(window.win, 520, 360)
+    if restore && !shared.smoke { let _ = mac.session.restore_window(shared.preferences, "notes", window.win) }
+    mac.host.set_drop_types(window.win, [DropText, DropUrl])
+    let _ = mac.host.set_dock_menu(window.win, [
+        ui_core.desktop.item(ui_core.actions.id_for("new"), "New Note"),
+        ui_core.desktop.item(ui_core.actions.id_for("open"), "Open…"),
+    ])
+    let mut pad = Pad(window: take window, state: take state, generation: 0, asking: false)
+    paint(mut pad, shared, now)?
+    let _ = mac.app.pending(mut pad.window)
     Ok(take pad)
 }
 
-fn set_edited(mut pad: Pad, edited: bool) waits {
-    if edited != pad.edited { mac.host.set_document_edited(pad.win, edited) }
-    pad.edited = edited
-    pad.status = if edited { "Edited" } else { "Saved" }
-}
-
-fn command(mut pad: Pad, id: u32, mut pending: List[Note]) waits {
-    if id == NEW {
-        list.push(mut pending, blank())
-    } else if id == OPEN || id == SAVE {
-        let mut panel = ui_core.desktop.file_dialog(if id == OPEN { OpenFile } else { SaveFile })
-        panel.extensions = ["txt", "md"]
-        if id == SAVE { panel.suggested_name = filename(pad.note.path) }
-        if !mac.host.show_file_dialog(pad.win, id, panel) { pad.status = "Could not open the panel" }
-    } else if id == PIN {
-        pad.pinned = !pad.pinned
-        mac.host.set_always_on_top(pad.win, pad.pinned)
-        let _ = mac.host.set_menu(pad.win, menus(pad.pinned))
-    } else if id == COPY_ALL {
-        pad.status = if mac.host.clipboard_set_text(pad.win, pad.note.text) { "Copied" } else { "Copy failed" }
-    } else if id == PASTE {
-        let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note"))
-        ui_core.root.clipboard_request(mut pad.root)
-    }
-}
-
-fn selected_file(
-    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], id: u32, path: String, mut pending: List[Note],
-) waits {
-    let Ok(take doc) = mac.document.selected(docs, pad.win, id, 0) else {
-        pad.status = "Could not access this file"
+fn selected_file(mut pad: Pad, mut shared: Shared, id: u32, path: String) waits {
+    let Ok(take doc) = mac.document.selected(shared.docs, pad.window.win, id, 0) else {
+        pad.state.status = "Could not access this file"
         return
     }
     if id == OPEN {
-        match mac.document.read(doc, 131072) {
-            Ok(take raw) => match string.from_utf8(take raw) {
-                Ok(take text) => list.push(mut pending, Note(path: string.from(path), text: take text)),
-                Error(_) => { pad.status = "Choose a UTF-8 file" },
-            },
-            Error(TooLarge) => { pad.status = "Choose a file up to 128 KiB" },
-            Error(_) => { pad.status = "Could not read this file" },
+        let text = match load(doc) {
+            Ok(take text) => take text,
+            Error(take message) => { pad.state.status = take message; return },
         }
-    } else if id == SAVE {
-        match mac.document.write(doc, string.as_bytes(pad.note.text)) {
-            Ok(()) => {
-                pad.note.path = string.from(path)
-                mac.host.set_title(pad.win, filename(path))
-                let _ = mac.host.set_represented_file(pad.win, path)
-                set_edited(mut pad, false)
-            },
-            Error(_) => { pad.status = "Could not save this file" },
-        }
-    }
-}
-
-fn handle(
-    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], mut pending: List[Note],
-) waits {
-    while list.len(pad.root.signals) > 0 {
-        let signals = mac.host.drain_app_signals(mut pad.win, mut pad.root)
-        for take signal in take signals {
-            match take signal {
-                SigAction(id) | SigDesktop(MenuAction(id)) => command(mut pad, id, mut pending),
-                SigTextChanged(key: _, value: take value) => {
-                    pad.note.text = take value
-                    set_edited(mut pad, true)
-                },
-                SigPointerDrag(drag) => {
-                    if drag.key == ui_core.vnode.key_str("drag-note") && pad.note.text != ""
-                        && (!float.eq(drag.dx, 0.0) || !float.eq(drag.dy, 0.0)) {
-                        let _ = mac.host.begin_drag_text(pad.win, pad.note.text)
-                    }
-                },
-                SigDesktop(DragFinished(copied)) => {
-                    pad.status = if copied { "Text copied" } else { "Drag cancelled" }
-                },
-                SigRightClick(key: _, x, y) => {
-                    let mut paste = ui_core.desktop.menu_command(PASTE, "Paste")
-                    paste.enabled = mac.host.clipboard_has_text(pad.win)
-                    let mut items: List[ui_core.desktop.MenuItem] = [
-                        ui_core.desktop.item(COPY_ALL, "Copy All"), Command(take paste),
-                        Separator, ui_core.desktop.item(SAVE, "Save As…"),
-                    ]
-                    if pad.note.text != "" { list.push(mut items, ShareText(string.from(pad.note.text))) }
-                    let _ = mac.host.popup_menu(pad.win, items, x, y)
-                },
-                SigDesktop(Drop(x: _, y: _, data: DroppedText(take text)))
-                | SigDesktop(Drop(x: _, y: _, data: DroppedUrl(take text))) => {
-                    let _ = ui_core.root.focus_key(mut pad.root, ui_core.vnode.key_str("note"))
-                    ui_core.root.handle_paste(mut pad.root, text)
-                },
-                SigDesktop(CloseRequested(..)) => {
-                    if pad.edited {
-                        let mut alert = ui_core.desktop.alert("Discard this note’s changes?", "Unsaved text will be lost.")
-                        alert.buttons = ["Keep Editing", "Discard Changes"]
-                        alert.cancel_button = Some(0)
-                        let _ = mac.host.show_alert(pad.win, DISCARD, alert)
-                    } else { mac.host.request_close(mut pad.win) }
-                },
-                SigDesktop(DialogFinished(id, result: FilesChosen(take files))) => {
-                    if list.len(files) > 0 { selected_file(mut pad, docs, id, files[0], mut pending) }
-                },
-                SigDesktop(DialogFinished(id, result: ButtonChosen(button))) => {
-                    if id == DISCARD && button == 1 { mac.host.request_close(mut pad.win) }
-                },
-                SigDesktop(DialogFinished(id: _, result: DialogFailed)) => { pad.status = "Dialog failed" },
-                _ => {},
+        let mut next = notes.app.init(filename(path), take text, 0)
+        if shared.prefs.history {
+            match mac.session.remember(storage(shared), path, doc) {
+                Ok(recent) => { next.recent = recent; refresh(mut shared) },
+                Error(_) => { next.status = "Opened without saving to history" },
             }
         }
+        queue(mut shared, take next, path)
+    } else if id == SAVE {
+        match mac.document.write(doc, string.as_bytes(pad.state.text)) {
+            Ok(()) => {
+                pad.state.title = filename(path)
+                pad.state.saved = string.from(pad.state.text)
+                pad.state.status = "Saved"
+                // Save As confers write access only. Do not retain it or
+                // restore an older source file in the saved document's place.
+                pad.state.recent = 0
+                mac.host.set_title(pad.window.win, pad.state.title)
+                let _ = mac.host.set_represented_file(pad.window.win, path)
+                mac.host.set_document_edited(pad.window.win, false)
+            },
+            Error(_) => { pad.state.status = "Could not save this file" },
+        }
     }
 }
 
-fn step(
-    mut pad: Pad, docs: Foreign[mac.document.DarwinDocuments], text_cap: Foreign[mac.host.DarwinText],
-    mut pending: List[Note], first: bool, wait_ms: u32,
-) -> Result[(), RunError] waits {
-    // One AppKit pump per turn. Settle focus and clipboard effects before
-    // dispatching the next event, then paint at most once per window.
-    let n = if first { mac.host.poll(mut pad.win, wait_ms) } else { mac.host.drain_events(mut pad.win) }
-    let mut dirty = false
-    for i in 0 .. n {
-        if mac.host.dispatch(mut pad.win, mut pad.root, i) { dirty = true }
-        handle(mut pad, docs, mut pending)
+fn command(mut pad: Pad, mut shared: Shared, msg: notes.app.Msg, now: f64) waits {
+    if notes.app.act(mut pad.state, mut pad.window.root, msg, now) { return }
+    match msg {
+        NewNote => queue(mut shared, blank(), ""),
+        OpenNote | SaveAs => {
+            let id = if msg == OpenNote { OPEN } else { SAVE }
+            let mut panel = ui_core.desktop.file_dialog(if id == OPEN { OpenFile } else { SaveFile })
+            panel.extensions = ["txt", "md"]
+            if id == SAVE { panel.suggested_name = string.from(pad.state.title) }
+            if !mac.host.show_file_dialog(pad.window.win, id, panel) { pad.state.status = "Could not open the panel" }
+        },
+        Reopen(id) => {
+            if let Error(take message) = reopen(mut shared, id) { pad.state.status = take message }
+            refresh(mut shared)
+        },
+        TogglePin => {
+            pad.state.pinned = !pad.state.pinned
+            mac.host.set_always_on_top(pad.window.win, pad.state.pinned)
+        },
+        CopyAll => {
+            pad.state.status = if mac.host.clipboard_set_text(pad.window.win, pad.state.text) { "Copied" } else { "Copy failed" }
+        },
+        Settings => { shared.show_settings = true },
+        ClearHistory => setting(mut shared, msg),
+        _ => {},
     }
-    if dirty && !mac.host.should_close(pad.win) {
-        paint(mut pad, text_cap, false)?
-        handle(mut pad, docs, mut pending)
+}
+
+fn popup(pad: Pad, x: f32, y: f32) waits {
+    let mut paste = ui_core.desktop.menu_command(ui_core.actions.id_for("paste"), "Paste")
+    paste.enabled = mac.host.clipboard_has_text(pad.window.win)
+    let mut items: List[ui_core.desktop.MenuItem] = [
+        ui_core.desktop.item(ui_core.actions.id_for("copy"), "Copy All"), Command(take paste),
+        Separator, ui_core.desktop.item(ui_core.actions.id_for("save"), "Save As…"),
+    ]
+    if pad.state.text != "" { list.push(mut items, ShareText(string.from(pad.state.text))) }
+    let _ = mac.host.popup_menu(pad.window.win, items, x, y)
+}
+
+fn close_request(mut pad: Pad, mut shared: Shared, quit: bool) waits {
+    if quit { shared.quitting = true }
+    if pad.asking { return }
+    if !notes.app.edited(pad.state) {
+        mac.app.close(mut pad.window)
+        return
+    }
+    let mut alert = ui_core.desktop.alert("Discard this note’s changes?", "Unsaved text will be lost.")
+    alert.buttons = ["Keep Editing", "Discard Changes"]
+    alert.cancel_button = Some(0)
+    pad.asking = mac.host.show_alert(pad.window.win, DISCARD, alert)
+    if !pad.asking { shared.quitting = false }
+}
+
+fn process(
+    mut pad: Pad, mut shared: Shared, take signals: List[ui_core.root.RenderRootSignal[notes.app.Msg]], now: f64,
+) waits {
+    for take signal in take signals {
+        match take signal {
+            SigAction(msg) => command(mut pad, mut shared, msg, now),
+            SigTextChanged(key, value: take value) => {
+                let prior = notes.app.edited(pad.state)
+                notes.app.changed(mut pad.state, mut pad.window.root, key, take value)
+                if notes.app.edited(pad.state) != prior { mac.host.set_document_edited(pad.window.win, !prior) }
+            },
+            SigEscape => {
+                if pad.state.more.open { command(mut pad, mut shared, Dismiss, now) }
+                else if pad.state.searching { command(mut pad, mut shared, Done, now) }
+            },
+            SigKey(key_code, mods, ..) => {
+                let _ = ui_widgets.shell_page.key_pressed(mut pad.state.shell,
+                    ui_core.root.focused_key(pad.window.root), key_code, mods, true, now)
+            },
+            SigPointerDrag(drag) => {
+                if drag.key == ui_core.vnode.key_str("drag-note") && pad.state.text != ""
+                    && (!float.eq(drag.dx, 0.0) || !float.eq(drag.dy, 0.0)) {
+                    let _ = mac.host.begin_drag_text(pad.window.win, pad.state.text)
+                } else { let _ = ui_widgets.shell_page.dragged(mut pad.state.shell, drag, now) }
+            },
+            SigPointerDragEnd(key, cancelled) => { let _ = ui_widgets.shell_page.drag_ended(mut pad.state.shell, key, cancelled) },
+            SigDesktop(DragFinished(copied)) => {
+                pad.state.status = if copied { "Text copied" } else { "Drag cancelled" }
+            },
+            SigRightClick(x, y, ..) => popup(pad, x, y),
+            SigDesktop(Drop(x: _, y: _, data: DroppedText(take text)))
+            | SigDesktop(Drop(x: _, y: _, data: DroppedUrl(take text))) => {
+                let _ = ui_core.root.focus_key(mut pad.window.root, notes.app.editor())
+                ui_core.root.handle_paste(mut pad.window.root, text)
+            },
+            SigDesktop(CloseRequested(quit)) => close_request(mut pad, mut shared, quit),
+            SigDesktop(DialogFinished(id, result: FilesChosen(take files))) => {
+                if list.len(files) > 0 { selected_file(mut pad, mut shared, id, files[0]) }
+            },
+            SigDesktop(DialogFinished(id, result)) => {
+                if id == DISCARD {
+                    pad.asking = false
+                    if let ButtonChosen(1) = result { mac.app.close(mut pad.window) }
+                    else { shared.quitting = false }
+                }
+                if let DialogFailed = result { pad.state.status = "Dialog failed" }
+            },
+            _ => {},
+        }
+        if mac.app.closed(pad.window) { break }
+    }
+}
+
+fn seconds(clock: Clock) -> f64 waits {
+    let ns: f64 = float.from_int(std.clock.boot_ns(clock))
+    ns / 1000000000.0
+}
+
+fn step(mut pad: Pad, mut shared: Shared, clock: Clock, wait: Option[u32]) -> Result[(), RunError] waits {
+    let (dirty, take batch) = mac.app.events(mut pad.window, wait)
+    let now = seconds(clock)
+    let changed = list.len(batch) > 0
+    process(mut pad, mut shared, take batch, now)
+    while list.len(pad.window.root.signals) > 0 && !mac.app.closed(pad.window) {
+        let pending = mac.app.pending(mut pad.window)
+        process(mut pad, mut shared, take pending, now)
+    }
+    if (dirty || changed || pad.generation != shared.generation) && !mac.app.closed(pad.window) {
+        paint(mut pad, shared, now)?
     }
     Ok(())
 }
 
-// Exercise the standard loop too, before the document-specific loop takes
-// over. Each new window has an initial chrome event, even when hidden.
-fn hidden_startup(mut pad: Pad, first: bool) -> bool waits {
-    let (redraw, _) = if first { mac.host.pump_app(mut pad.win, mut pad.root, 0) }
-        else { mac.host.drain_app(mut pad.win, mut pad.root) }
-    redraw && !ui_core.root.window_focused(pad.root)
+fn paint_settings(mut w: mac.app.Window[notes.app.Msg], shared: Shared) -> Result[(), RunError] waits {
+    let th = theme(w)
+    let _ = ui_core.root.set_focus_look(mut w.root, ui_widgets.theme.focus_look(th))
+    let tree = notes.app.settings(th, w.fonts.bold, shared.prefs, shared.settings_status, w.root.viewport)
+    if let Error(e) = mac.app.draw(mut w, take tree, th.surface) { return Error(Window(e)) }
+    Ok(())
+}
+
+fn new_settings(shared: Shared) -> Result[mac.app.Window[notes.app.Msg], RunError] waits {
+    let mut opts = mac.host.window_options(432, 380)
+    opts.centered = true
+    opts.resizable = false
+    opts.visible = !shared.smoke
+    let created: Result[mac.app.Window[notes.app.Msg], mac.app.Error] = mac.app.open(shared.runtime, "Settings", opts)
+    let mut window = match take created {
+        Ok(take w) => take w,
+        Error(e) => return Error(Window(e)),
+    }
+    if let Error(e) = mac.app.menus(mut window, [
+        ui_core.actions.menu("File", [ui_core.actions.shortcut("new", "New Note", "n", ui_core.root.MOD_META, NewNote)]),
+    ]) { return Error(Window(e)) }
+    paint_settings(mut window, shared)?
+    Ok(take window)
+}
+
+fn settings_step(
+    mut settings: List[mac.app.Window[notes.app.Msg]], mut shared: Shared, wait: Option[u32],
+) -> Result[(), RunError] waits {
+    if shared.show_settings {
+        shared.show_settings = false
+        if list.len(settings) == 0 { list.push(mut settings, new_settings(shared)?) }
+        else if !shared.smoke { mac.host.activate(settings[0].win) }
+    }
+    if list.len(settings) == 0 { return Ok(()) }
+    let (dirty, take batch) = mac.app.events(mut settings[0], wait)
+    let mut redraw = dirty
+    for take sig in take batch {
+        match take sig {
+            SigAction(NewNote) => queue(mut shared, blank(), ""),
+            SigAction(msg) => { setting(mut shared, msg); redraw = true },
+            SigEscape => mac.app.close(mut settings[0]),
+            _ => {},
+        }
+    }
+    if mac.app.closed(settings[0]) { list.clear(mut settings) }
+    else if redraw { paint_settings(mut settings[0], shared)? }
+    Ok(())
+}
+
+fn smoke_test(mut shared: Shared, clock: Clock) -> Result[(), RunError] waits {
+    let now = seconds(clock)
+    let mut pads: List[Pad] = [new_pad(shared, blank(), false, now)?, new_pad(shared, blank(), false, now)?]
+    let mut settings: List[mac.app.Window[notes.app.Msg]] = list.new()
+    let (a, _) = mac.app.events(mut pads[0].window, Some(0))
+    let (b, _) = mac.app.events(mut pads[1].window, None)
+    if !a || !b || ui_core.root.window_focused(pads[0].window.root)
+        || mac.host.window_id(pads[0].window.win) == mac.host.window_id(pads[1].window.win) { return Error(SmokeFailed) }
+    if !mac.host.set_size(pads[1].window.win, 560, 360) { return Error(SmokeFailed) }
+    for id in ["pin", "prefs"] {
+        ui_core.root.handle_desktop_event(mut pads[1].window.root, MenuAction(ui_core.actions.id_for(id)))
+    }
+    ui_core.root.handle_desktop_event(mut pads[1].window.root, Drop(x: 24.0, y: 62.0, data: DroppedText("Hirsel 🎵")))
+    step(mut pads[0], mut shared, clock, Some(0))?
+    step(mut pads[1], mut shared, clock, None)?
+    settings_step(mut settings, mut shared, None)?
+    let Some(info) = mac.host.window_info(pads[1].window.win) else { return Error(SmokeFailed) }
+    if info.visible || !info.document_edited || !info.always_on_top || pads[1].state.text != "Hirsel 🎵"
+        || !float.eq(pads[1].window.root.viewport.w, 560.0) || !float.eq(pads[0].window.root.viewport.w, 940.0)
+        || notes.app.edited(pads[0].state) || pads[0].state.pinned || list.len(settings) != 1 { return Error(SmokeFailed) }
+    let previous = mac.host.window_id(settings[0].win)
+    shared.show_settings = true
+    list.push(mut settings[0].root.signals, SigAction(Large))
+    settings_step(mut settings, mut shared, Some(0))?
+    if list.len(settings) != 1 || mac.host.window_id(settings[0].win) != previous || !shared.prefs.large {
+        return Error(SmokeFailed)
+    }
+    if let Ok(_) = mac.document.selected(shared.docs, pads[0].window.win, OPEN, 0) { return Error(SmokeFailed) }
+    let _ = std.list.remove(mut pads, 0)
+    if !mac.host.set_size(pads[0].window.win, 520, 360) { return Error(SmokeFailed) }
+    let messages: List[notes.app.Msg] = [Edit(Undo), Inspector, Find]
+    for msg in messages {
+        list.push(mut pads[0].window.root.signals, SigAction(msg))
+    }
+    step(mut pads[0], mut shared, clock, Some(0))?
+    if !float.eq(pads[0].window.root.viewport.w, 520.0) || notes.app.edited(pads[0].state)
+        || ui_core.root.focused_key(pads[0].window.root) != notes.app.search() { return Error(SmokeFailed) }
+    Ok(())
 }
 
 pub fn main(
     win_cap: Foreign[mac.host.DarwinWin], gpu_cap: Foreign[mac.host.DarwinGpu],
     text_cap: Foreign[mac.host.DarwinText], docs: Foreign[mac.document.DarwinDocuments],
-    argv: Args,
+    bookmarks: Foreign[mac.document.DarwinBookmarks], preferences: Foreign[mac.preferences.DarwinPreferences],
+    clock: Clock, argv: Args,
 ) -> Result[(), RunError] waits {
     let mut smoke = false
     for i in 0 .. args.len(argv) {
         if let Some(word) = args.get(argv, i) { if word == "--smoke" { smoke = true } }
     }
-    let mut pads: List[Pad] = [new_pad(win_cap, gpu_cap, text_cap, blank(), !smoke)?]
-    if smoke {
-        list.push(mut pads, new_pad(win_cap, gpu_cap, text_cap, blank(), false)?)
-        if !hidden_startup(mut pads[0], true) || !hidden_startup(mut pads[1], false) { return Error(SmokeFailed) }
-        if mac.host.window_id(pads[0].win) == mac.host.window_id(pads[1].win) { return Error(SmokeFailed) }
-        if !mac.host.set_size(pads[1].win, 560, 360) { return Error(SmokeFailed) }
-        ui_core.root.handle_desktop_event(mut pads[1].root, MenuAction(PIN))
-        ui_core.root.handle_desktop_event(mut pads[1].root, Drop(x: 24.0, y: 62.0, data: DroppedText("Hirsel 🎵")))
-    }
-    while list.len(pads) != 0 {
-        let mut pending: List[Note] = list.new()
+    let mut shared = Shared(runtime: mac.app.runtime(win_cap, gpu_cap, text_cap), docs, preferences, bookmarks,
+        prefs: notes.app.defaults(), recents: [], pending: [], show_settings: false, settings_status: "",
+        generation: 1, quitting: false, smoke)
+    if smoke { return smoke_test(mut shared, clock) }
+    load_session(mut shared)
+    let mut pads: List[Pad] = list.new()
+    let mut settings: List[mac.app.Window[notes.app.Msg]] = list.new()
+    if list.len(shared.pending) == 0 { queue(mut shared, blank(), "") }
+    while list.len(shared.pending) > 0 || list.len(pads) > 0 || list.len(settings) > 0 {
+        for take queued in replace(mut shared.pending, list.new()) {
+            let Pending(state: take state, represented: take path) = take queued
+            let pad = new_pad(shared, take state, list.len(pads) == 0, seconds(clock))?
+            if path != "" { let _ = mac.host.set_represented_file(pad.window.win, path) }
+            list.push(mut pads, take pad)
+        }
+        let was_quitting = shared.quitting
         for i in 0 .. list.len(pads) {
-            step(mut pads[i], docs, text_cap, mut pending, i == 0, if smoke { 0u32 } else { 500u32 })?
+            let wait = if i == 0 { Some(if pads[i].generation == shared.generation { 500u32 } else { 0u32 }) } else { None }
+            step(mut pads[i], mut shared, clock, wait)?
         }
-        if smoke {
-            let Some(info) = mac.host.window_info(pads[1].win) else { return Error(SmokeFailed) }
-            if info.visible || !info.document_edited || !info.always_on_top || pads[1].note.text != "Hirsel 🎵"
-                || !float.eq(pads[1].root.viewport.w, 560.0) || !float.eq(pads[0].root.viewport.w, 640.0)
-                || pads[0].edited || pads[0].pinned || pads[0].note.text != "" {
-                return Error(SmokeFailed)
-            }
-            if let Ok(_) = mac.document.selected(docs, pads[0].win, OPEN, 0) { return Error(SmokeFailed) }
-            let _ = std.list.remove(mut pads, 0)
-            if !mac.host.set_size(pads[0].win, 520, 360) { return Error(SmokeFailed) }
-            step(mut pads[0], docs, text_cap, mut pending, true, 0)?
-            if !float.eq(pads[0].root.viewport.w, 520.0) { return Error(SmokeFailed) }
-            return Ok(())
-        }
+        settings_step(mut settings, mut shared, if list.len(pads) == 0 { Some(500) } else { None })?
+        if shared.quitting && !was_quitting { save_session(mut shared, pads) }
         let mut i = 0u64
         while i < list.len(pads) {
-            if mac.host.should_close(pads[i].win) { let _ = std.list.remove(mut pads, i) }
-            else { i += 1 }
-        }
-        for take note in take pending {
-            list.push(mut pads, new_pad(win_cap, gpu_cap, text_cap, take note, true)?)
+            if mac.app.closed(pads[i].window) {
+                let _ = mac.session.remember_window(shared.preferences, "notes", pads[i].window.win)
+                let _ = std.list.remove(mut pads, i)
+                if !shared.quitting { save_session(mut shared, pads) }
+            } else {
+                if pads[i].generation != shared.generation { paint(mut pads[i], shared, seconds(clock))? }
+                i += 1
+            }
         }
     }
     Ok(())
 }
 
 @test
-fn note_editor_uses_the_system_clipboard_shortcuts() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(640.0, 420.0, 1.0)
-    let settings = mac.wire.decode_settings(0, 0x007aff, "en_US")
-    ui_core.root.set_view(mut rr, note_view("A note", "UTF-8", 0, 640.0, 420.0, settings))
-    ui_core.root.set_mac_keys(mut rr, true)
-    assert(ui_core.root.focus_key(mut rr, ui_core.vnode.key_str("note")))
-    ui_core.root.redraw(mut rr)
-    assert(ui_core.scene.scene_instance_count(rr.scene) > 4)
-    for k in [ui_core.root.KEY_A, ui_core.root.KEY_C, ui_core.root.KEY_V] {
-        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: k, mods: ui_core.root.MOD_META))
-    }
-    let mut copied = false
-    let mut requested = false
-    for sig in ui_core.root.drain_signals(mut rr) {
-        match sig {
-            SigClipboardStore(t) => { copied = t == "A note" },
-            SigClipboardRequest => { requested = true },
-            _ => {},
-        }
-    }
-    assert(copied && requested)
-    ui_core.root.handle_paste(mut rr, "Two\nlines")
-    assert(ui_core.root.text_input_value(rr, rr.focused_node) == "Two\nlines")
-    let key = ui_core.vnode.key_str("drag-note")
-    let Some(area) = ui_core.root.rect_of_key(rr, key) else { return Error(()) }
-    let x = area.x + area.w * 0.5
-    let y = area.y + area.h * 0.5
-    ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0, clicks: 1))
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x + 7.0, y: y))
-    let mut dragged = false
-    for sig in ui_core.root.drain_signals(mut rr) {
-        if let SigPointerDrag(drag) = sig {
-            if drag.key == key && float.eq(drag.dx, 7.0) { dragged = true }
-        }
-    }
-    assert(dragged)
+fn note_titles_strip_the_directory() -> Result[(), ()] {
     assert(filename("/tmp/🧩/café.md") == "café.md" && filename("") == "Untitled.txt")
     Ok(())
 }

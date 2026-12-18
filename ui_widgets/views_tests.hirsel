@@ -801,3 +801,61 @@ fn the_zoom_stage_hears_its_wheel_and_drag_and_its_buttons_do_not_drag_it() -> R
     assert(ui_core.root.focused_key(rr) == zoom.focus_key(key))
     Ok(())
 }
+@test
+fn desktop_uses_system_accent_and_readable_button_ink() -> Result[(), ()] {
+    for dark in [false, true] {
+        for contrast in [false, true] {
+            let colors: List[u32] = [0xFFD60A, 0xBF5AF2, 0x000000, 0xFFFFFF, 0x007AFF, 0x818181, 0x34C759]
+            for color in colors {
+                let settings = ui_core.desktop.Settings(
+                    dark, accent: ui_core.geom.hex(color), increase_contrast: contrast,
+                    reduce_motion: false, reduce_transparency: false, differentiate_without_color: false,
+                    voice_over: false, app_active: true, app_hidden: false, locale: "en",
+                )
+                let th = theme.desktop(settings, 23, 42)
+                assert(th.font_ui == 23 && th.font_mono == 42)
+                assert(palette.srgb8(th.accent) == palette.srgb8(settings.accent))
+                assert(float.ge(palette.contrast(th.on_accent, th.accent), 4.5))
+                assert(float.ge(palette.contrast(th.on_accent, th.accent_hover), 4.5))
+                assert(float.ge(palette.contrast(th.border_focus, th.surface), if contrast { 4.5 } else { 3.0 }))
+                assert(float.ge(palette.contrast(theme.focus_look(th).caret, th.surface), 3.0))
+                assert(float.ge(palette.contrast(th.text, th.selected_hover), 4.5))
+                if contrast { assert(palette.srgb8(th.border) == palette.srgb8(th.text_muted)) }
+            }
+        }
+    }
+    Ok(())
+}
+@test
+fn map_models_validate_coordinates_ink_and_message_limits() -> Result[(), ()] {
+    let a = ui_core.desktop.Coordinate(latitude: 52.3, longitude: 4.9)
+    let b = ui_core.desktop.Coordinate(latitude: 52.4, longitude: 4.8)
+    let area = ui_core.desktop.MapRegion(center: a, latitude_delta: 0.1, longitude_delta: 0.1)
+    let pins: List[media.Pin] = [media.Pin(id: 1, point: a, title: "Test", subtitle: "")]
+    let other = media.Pin(id: 1, point: b, title: "Duplicate", subtitle: "")
+    let mut lines: List[media.Polyline] = [media.Polyline(points: [a, b], width: 3.0, stroke: ui_core.geom.hex(0x1447C5))]
+    assert(media.valid_pins(pins) && !media.valid_pins([clone(pins[0]), other]))
+    assert(media.valid_map(pins, lines))
+    let model: ui_core.vnode.View[u32] = media.map_with_lines(1, [], area, Streets, true, pins, lines)
+    let SurfaceNode(content: take content, ..) = take model else { return Error(()) }
+    assert(content.tab_stop && content.method == 4 && list.len(content.data) == 44 + 32 + 4 + 24 + 32)
+    lines[0].stroke.a = 0.1
+    assert(!media.valid_map([], lines))
+    lines[0].stroke = ui_core.geom.hex(0x1447C5)
+    lines[0].width = 0.0
+    assert(!media.valid_map([], lines))
+    lines[0].width = 2.0
+    lines[0].points = [a]
+    assert(!media.valid_map([], lines))
+    lines[0].points = [a, ui_core.desktop.Coordinate(latitude: 91.0, longitude: 4.8)]
+    assert(!media.valid_map([], lines))
+    let bad: ui_core.vnode.View[u32] = media.map_with_lines(1, [], area, Streets, false, [], lines)
+    let SurfaceNode(content: take rejected, ..) = take bad else { return Error(()) }
+    assert(!rejected.tab_stop && list.len(rejected.data) == 0)
+    lines[0].points = []
+    list.fill(mut lines[0].points, 16384, a)
+    assert(media.valid_map([], lines))
+    list.push(mut lines[0].points, b)
+    assert(!media.valid_map([], lines))
+    Ok(())
+}

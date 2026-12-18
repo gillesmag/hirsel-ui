@@ -1,0 +1,73 @@
+pub opaque type DarwinCalendar {}
+
+pub fn install(cap: Foreign[DarwinCalendar], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+    mac.host.install_plugin(win, calendar_native.register(cap), channel, b"")
+}
+
+// Decode both replies with service.access. Request access only from
+// an explicit user action. Installation and checking never prompt.
+pub fn check_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 2, b"")
+}
+pub type Appointment: codec {
+    identifier: String,
+    title: String,
+    start_ms: i64,
+    end_ms: i64,
+    all_day: bool,
+}
+
+// Check or request only the ability to add events. Limited means write-only.
+// The full access requests above are for apps that also read calendar data.
+pub fn check_write(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 5, b"")
+}
+
+pub fn request_write(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 6, b"")
+}
+
+fn range(start_ms: u64, end_ms: u64) -> Option[Bytes] {
+    if start_ms >= end_ms || end_ms >= 253402300800000 || end_ms - start_ms > 31622400000 { return None }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u64(mut args, start_ms)
+    mac.wire.put_u64(mut args, end_ms)
+    Some(take args)
+}
+
+// Unix milliseconds, at most 366 days. Returns a bounded sample ordered
+// by start time. A smaller time interval can be used to refine a full page.
+pub fn query(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, start_ms: u64, end_ms: u64, limit: u32,
+) -> bool waits {
+    if limit == 0 || limit > 200 { return false }
+    let Some(take period) = range(start_ms, end_ms) else { return false }
+    let mut args = take period
+    mac.wire.put_u32(mut args, limit)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+pub fn events(take result: ui_core.desktop.PlatformResult) -> Result[List[Appointment], service.Failure] {
+    let appointments: List[Appointment] = service.parse(service.payload(take result)?)?
+    if list.len(appointments) > 200 { return Error(InvalidReply) }
+    for event in appointments {
+        if event.identifier == "" || event.end_ms < event.start_ms { return Error(InvalidReply) }
+    }
+    Ok(take appointments)
+}
+
+// Commit a timed, non-recurring event to the default calendar. Use only
+// after the user has reviewed and confirmed the event.
+pub fn create(
+    win: mac.host.DarwinWindow, channel: u32, id: u32, start_ms: u64, end_ms: u64, title: String,
+) -> bool waits {
+    if !service.text_valid(title, 512, false) { return false }
+    let Some(take period) = range(start_ms, end_ms) else { return false }
+    let mut args = take period
+    mac.wire.put_text(mut args, title)
+    mac.host.call_plugin(win, channel, id, 4, args)
+}

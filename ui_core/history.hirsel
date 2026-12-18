@@ -1,0 +1,48 @@
+// Bounded undo for application models. Text editors already maintain
+// their own granular undo history, so never snapshot an entire RenderRoot.
+// A nonzero group combines adjacent changes such as a slider drag.
+pub opaque type History[T] {
+    previous: List[T],
+    future: List[T],
+    limit: u64,
+    group: u64,
+}
+
+pub fn new[T](limit: u64) -> History[T] {
+    History(previous: list.new(), future: list.new(), limit, group: 0)
+}
+
+pub fn clear[T](mut h: History[T]) {
+    list.clear(mut h.previous)
+    list.clear(mut h.future)
+    h.group = 0
+}
+
+pub fn end_group[T](mut h: History[T]) noalloc { h.group = 0 }
+
+pub fn can_undo[T](h: History[T]) -> bool noalloc { list.len(h.previous) > 0 }
+pub fn can_redo[T](h: History[T]) -> bool noalloc { list.len(h.future) > 0 }
+
+pub fn change[T](mut h: History[T], mut current: T, take next: T, group: u64) {
+    list.clear(mut h.future)
+    let old = replace(mut current, take next)
+    if h.limit != 0 && (group == 0 || group != h.group) {
+        if list.len(h.previous) == h.limit { let _ = std.list.remove(mut h.previous, 0) }
+        list.push(mut h.previous, take old)
+    }
+    h.group = group
+}
+
+pub fn undo[T](mut h: History[T], mut current: T) -> bool {
+    let Some(take previous) = list.pop(mut h.previous) else { return false }
+    list.push(mut h.future, replace(mut current, take previous))
+    end_group(mut h)
+    true
+}
+
+pub fn redo[T](mut h: History[T], mut current: T) -> bool {
+    let Some(take next) = list.pop(mut h.future) else { return false }
+    list.push(mut h.previous, replace(mut current, take next))
+    end_group(mut h)
+    true
+}
