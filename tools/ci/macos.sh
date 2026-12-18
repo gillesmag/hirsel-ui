@@ -32,6 +32,7 @@ macos_check() {
     if [ "$code" -ne 0 ]; then
         site="$(sed -En \
             -e 's/.*Assertion failed: .*, function ([[:alnum:]_]+), file ([[:alnum:]_.-]+), line ([0-9]+).*/\1 (\2:\3)/p' \
+            -e 's#^(.*/)?([[:alnum:]_.-]+\.swift:[0-9]+:[0-9]+): error:.*#\2#p' \
             -e 's/^.*[/ ]([[:alnum:]_.-]+\.swift:[0-9]+): (Fatal error|Assertion failed|Precondition failed).*/\1/p' \
             -e "s/.*uncaught exception '([[:alnum:]_]+)'.*/\\1/p" \
             "$stage/check.log" | tail -1)"

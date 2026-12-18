@@ -44,7 +44,11 @@ if [ "$(cat "$out/launch.txt")" != "$expected" ] ||
 fi
 mkdir -p "$out/Resources/HirselLicenses"
 cp -R .build/release/*.bundle "$out/Resources/"
-test -f "$out/Resources/GoogleSignIn_GoogleSignIn.bundle/Contents/Resources/PrivacyInfo.xcprivacy"
+# SwiftPM 6.3 emits flat resource bundles. SwiftPM 6.4 uses the macOS
+# Contents layout. Preserve the package's layout and validate its manifest.
+resources="$out/Resources/GoogleSignIn_GoogleSignIn.bundle"
+if [ -d "$resources/Contents" ]; then resources="$resources/Contents/Resources"; fi
+plutil -lint "$resources/PrivacyInfo.xcprivacy"
 for package in .build/checkouts/*; do
     cp "$package/LICENSE" "$out/Resources/HirselLicenses/$(basename "$package").txt"
 done

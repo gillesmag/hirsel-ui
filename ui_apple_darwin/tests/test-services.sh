@@ -124,7 +124,9 @@ otool -L "$exe" >linked.txt
 grep -q '@executable_path/../Frameworks/libHirselAppleServices.dylib' linked.txt
 if [ "$mode" = --with-google-sign-in ]; then
     test -f "$app/Contents/Resources/HirselLicenses/GoogleSignIn-iOS.txt"
-    plutil -lint "$app/Contents/Resources/GoogleSignIn_GoogleSignIn.bundle/Contents/Resources/PrivacyInfo.xcprivacy"
+    # Check that signing preserved the whole bundle validated by the installer.
+    bundle=GoogleSignIn_GoogleSignIn.bundle
+    diff -qr "$PREFIX/share/pyra"/google-*/Resources/"$bundle" "$app/Contents/Resources/$bundle"
 else
     test ! -e "$app/Contents/Resources/GoogleSignIn_GoogleSignIn.bundle"
 fi

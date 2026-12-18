@@ -6,7 +6,7 @@ import AVFAudio
 // Larger clips can be uploaded incrementally without exceeding the ABI limit.
 @MainActor
 @objc(happle_AudioV1)
-final class AudioService: Service, AVAudioPlayerDelegate {
+final class AudioService: Service, @MainActor AVAudioPlayerDelegate {
     struct State: Codable {
         let playing: Bool
         let position_ms: UInt64
