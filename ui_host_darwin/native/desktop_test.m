@@ -5,6 +5,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#include "hirsel_plugin.h"
 #import "hdarw_abi.h"
 #undef HIRSEL_ABI_TEXT
 #import "hdarg_abi.h"
@@ -27,7 +28,8 @@ static BOOL testMetal(void) {
 
 enum { Words = 8, Capacity = 128, Key = 6, Resize = 8, Close = 11, Focus = 12, Preedit = 13, Commit = 14,
        Click = 16, Permission = 17, WindowChanged = 18, AppState = 19, Settings = 20, Menu = 21, Dialog = 22,
-       Drop = 23, Open = 24, Drag = 25, ClipboardChanged = 26, DragFinished = 27 };
+       Drop = 23, Open = 24, Drag = 25, ClipboardChanged = 26, DragFinished = 27,
+       Gesture = 28, PhysicalKey = 29, Modifiers = 30, Reply = 31, PlatformEvent = 32, PlatformFrame = 33 };
 enum { Text = 1, Html = 2, Rtf = 4, Png = 8, Files = 16, Url = 32 };
 typedef struct {
     void *host;
@@ -268,12 +270,10 @@ static float scalar(uint32_t bits) {
 static IMP originalSend;
 static NSWindow *nestedTarget;
 static BOOL enteredNested, resumedNested;
-static NSUInteger syntheticReleases;
 static void handleSynthetic(NSApplication *app, SEL cmd, NSEvent *event) {
     if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
         event.type == NSEventTypeLeftMouseDragged ||
         event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeRightMouseUp) {
-        if (event.type == NSEventTypeLeftMouseUp && event.eventNumber == 123) ++syntheticReleases;
         if (nestedTarget && event.type == NSEventTypeRightMouseDown && event.window == nestedTarget) {
             enteredNested = YES;
             [nestedTarget setContentSize:NSMakeSize(429, 281)];
@@ -1465,8 +1465,8 @@ static void notifications(Fixture *a, Fixture *b) {
     localCenter.settings = nil;
 }
 
-#include "plugin_test.h"
 #include "input_test.h"
+#include "plugin_test.h"
 #include "print_test.h"
 #include "image_test.h"
 #include "web_test.h"

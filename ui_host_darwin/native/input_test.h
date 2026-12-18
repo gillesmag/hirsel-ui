@@ -7,6 +7,7 @@
 @property float rotation;
 @property NSEventModifierFlags modifierFlags;
 @property NSTimeInterval timestamp;
+@property NSInteger clickCount;
 @property unsigned short keyCode;
 @property BOOL isARepeat, hasPreciseScrollingDeltas;
 @property NSPoint locationInWindow;
@@ -31,6 +32,23 @@ static NSEvent *nextInput(id self, SEL cmd, NSEventMask mask, NSDate *end, NSRun
 }
 
 static void sendInput(id self, SEL cmd, NSEvent *event) { ++sends; }
+
+typedef struct {
+    Method next, send;
+    IMP oldNext, oldSend;
+} InputHooks;
+
+static InputHooks interceptInput(void) {
+    Method next = class_getInstanceMethod(NSApp.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    Method send = class_getInstanceMethod(NSApp.class, @selector(sendEvent:));
+    return (InputHooks){next, send, method_setImplementation(next, (IMP)nextInput),
+                       method_setImplementation(send, (IMP)sendInput)};
+}
+
+static void restoreInput(InputHooks hooks) {
+    method_setImplementation(hooks.send, hooks.oldSend);
+    method_setImplementation(hooks.next, hooks.oldNext);
+}
 
 static void feed(Fixture *f, InputFixture *input) {
     sends = 0;
@@ -125,10 +143,7 @@ static void gesturesAndKeys(void) {
     event.locationInWindow = surface;
     event.timestamp = 1.25;
     event.modifierFlags = NSEventModifierFlagOption;
-    Method next = class_getInstanceMethod(NSApp.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
-    Method send = class_getInstanceMethod(NSApp.class, @selector(sendEvent:));
-    IMP oldNext = method_setImplementation(next, (IMP)nextInput);
-    IMP oldSend = method_setImplementation(send, (IMP)sendInput);
+    InputHooks hooks = interceptInput();
     event.type = NSEventTypeMagnify;
     event.magnification = 0.125;
     event.phase = NSEventPhaseChanged;
@@ -270,7 +285,6 @@ static void gesturesAndKeys(void) {
         assert(!record(&f, Key) && !record(&f, PhysicalKey) && w.firstResponder == w.contentView);
         assert(hdarw_focused_plugin(f.host) == 0);
     }
-    method_setImplementation(send, oldSend);
-    method_setImplementation(next, oldNext);
+    restoreInput(hooks);
     hdarw_close(f.host);
 }

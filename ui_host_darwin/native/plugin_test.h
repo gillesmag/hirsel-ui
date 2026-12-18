@@ -1,10 +1,7 @@
 // Included by desktop_test.m. Exercise a third-party descriptor rather
 // than relying on any built-in plugin's implementation.
-#include "hirsel_plugin.h"
 #import <CoreVideo/CoreVideo.h>
 #import <AVFoundation/AVFoundation.h>
-
-enum { Gesture = 28, PhysicalKey = 29, Modifiers = 30, Reply = 31, PlatformEvent = 32, PlatformFrame = 33 };
 
 typedef struct {
     uint64_t ticket;
@@ -245,20 +242,23 @@ static void pluginCalls(void) {
     assert(pa.disposed == 1 && !pa.cancelled && !hdarw_plugin_event(ta, 0, NULL, 0));
 }
 
-static void checkChildClick(Fixture *f, NSWindow *window, BOOL reachesHirsel) {
-    // A pump handles up to 64 events. Earlier wakeups can fill a whole
-    // batch, so an empty result alone does not prove that the child got it.
-    NSUInteger before = syntheticReleases;
-    mouse(window, NSEventTypeLeftMouseDown, 0);
-    mouse(window, NSEventTypeLeftMouseUp, 0);
-    BOOL down = NO, up = NO;
-    for (unsigned batch = 0; batch < 64 && before == syntheticReleases; ++batch) {
-        poll(f);
-        down |= record(f, 2) != NULL;
-        up |= record(f, 3) != NULL;
-    }
-    assert(syntheticReleases == before + 1);
-    assert(down == reachesHirsel && up == reachesHirsel);
+static void checkChildClick(Fixture *f, NSWindow *window, NSPoint point, BOOL reachesHirsel) {
+    // Target the hidden window directly. Each poll consumes one event, so
+    // an unrelated AppKit wakeup cannot stand in for the expected click.
+    InputFixture *event = [InputFixture new];
+    event.window = window;
+    event.locationInWindow = [window.contentView convertPoint:point toView:nil];
+    event.clickCount = 1;
+    event.type = NSEventTypeLeftMouseDown;
+    feed(f, event);
+    uint32_t *down = record(f, 2);
+    assert(sends == 1 && (down != NULL) == reachesHirsel);
+    if (down) assert(scalar(down[1]) == point.x && scalar(down[2]) == point.y);
+    event.type = NSEventTypeLeftMouseUp;
+    feed(f, event);
+    uint32_t *up = record(f, 3);
+    assert(sends == 1 && (up != NULL) == reachesHirsel);
+    if (up) assert(scalar(up[1]) == point.x && scalar(up[2]) == point.y);
 }
 
 static void nativeViews(void) {
@@ -292,14 +292,16 @@ static void nativeViews(void) {
     hdarw_set_ime_active(f.host, 0);
     assert(hdarw_plugin_focus(f.host, 0));
     assert(window.firstResponder == window.contentView);
-    Method send = class_getInstanceMethod(NSApp.class, @selector(sendEvent:));
-    originalSend = method_setImplementation(send, (IMP)handleSynthetic);
-    checkChildClick(&f, window, NO);
+    drain(&f);
+    InputHooks hooks = interceptInput();
+    NSPoint middle = NSMakePoint(NSMidX(box.frame), NSMidY(box.frame));
+    checkChildClick(&f, window, middle, NO);
+    checkChildClick(&f, window, NSMakePoint(30, middle.y), YES); // clipped part of the field
     uint32_t hidden = 0;
     assert(hdarw_plugin_view(f.host, 2, &hidden, 1) && box.hidden);
     assert(![window.contentView.accessibilityChildren containsObject:accessible]);
-    checkChildClick(&f, window, YES);
-    method_setImplementation(send, originalSend);
+    checkChildClick(&f, window, middle, YES);
+    restoreInput(hooks);
     words[0] = 0x7fc00000;
     assert(!hdarw_plugin_view(f.host, 2, words, 9) && box.hidden);
     assert(hdarw_plugin_remove(f.host, 2) && !box.superview && !search.window);
